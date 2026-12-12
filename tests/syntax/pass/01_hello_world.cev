@@ -1,0 +1,4 @@
+fn main() {
+    @println("Hello, Cev!");
+    @print("no-newline ", 42);
+}

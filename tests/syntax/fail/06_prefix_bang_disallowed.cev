@@ -1,0 +1,4 @@
+// EXPECT-ERROR: prefix '!' is not allowed; use @not(expr)
+fn test(ok: bool) bool {
+    return !ok;
+}

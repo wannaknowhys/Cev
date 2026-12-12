@@ -1,0 +1,11 @@
+fn control(flag: bool, x: i32, r: .* i32) i32 {
+    defer @println("cleanup");
+    var i = 0;
+    while (i < 3 && @not(flag)) {
+        i = i + 1;
+    }
+    var neg_x = @neg(x);
+    var inv = @bnot(i);
+    var res = if (neg_x > 0) r! else inv;
+    return res;
+}

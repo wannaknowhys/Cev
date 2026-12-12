@@ -1,0 +1,4 @@
+// EXPECT-ERROR: explicit parentheses required when mixing '&' and '=='
+fn test(a: i32) bool {
+    return a & 1 == 0;
+}

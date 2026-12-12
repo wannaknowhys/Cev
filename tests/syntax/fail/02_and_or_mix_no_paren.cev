@@ -1,0 +1,4 @@
+// EXPECT-ERROR: explicit parentheses required when mixing '&&' and '||'
+fn test(a: bool, b: bool, c: bool) bool {
+    return a && b || c;
+}

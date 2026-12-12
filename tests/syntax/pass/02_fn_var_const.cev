@@ -1,0 +1,9 @@
+fn add(a: i32, b: i32) i32 {
+    return a + b;
+}
+
+fn main() {
+    const x = 10;
+    var y: i32 = add(x, 20);
+    @println("sum =", y);
+}

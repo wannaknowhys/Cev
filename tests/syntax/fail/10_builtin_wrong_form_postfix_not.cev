@@ -1,0 +1,4 @@
+// EXPECT-ERROR: '@not' is a prefix builtin; write @not(...)
+fn test(ok: bool) bool {
+    return ok.@not();
+}

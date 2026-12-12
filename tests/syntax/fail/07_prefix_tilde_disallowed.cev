@@ -1,0 +1,4 @@
+// EXPECT-ERROR: prefix '~' is not allowed; use @bnot(expr)
+fn test(mask: u32) u32 {
+    return ~mask;
+}

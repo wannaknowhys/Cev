@@ -1,0 +1,4 @@
+// EXPECT-ERROR: builtin '@cast' must be written in postfix form
+fn test(x: u32) i32 {
+    return @cast(x, i32);
+}
