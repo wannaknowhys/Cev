@@ -2,15 +2,14 @@
 #define CEV_AST_H
 
 #include "arena.h"
+#include "buf.h"
 #include "diag.h"
 #include "lexer.h"
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdio.h>
 
 typedef struct CevType CevType;
 typedef struct CevExpr CevExpr;
 typedef struct CevStmt CevStmt;
+typedef struct SemaType SemaType;
 
 typedef enum {
     TY_NAMED = 0,
@@ -62,6 +61,9 @@ typedef enum {
 struct CevExpr {
     CevExprKind kind;
     CevSpan span;
+    SemaType *sema_type;
+    bool is_lvalue;
+    bool is_mutable;
     union {
         struct {
             CevStr text;
@@ -90,6 +92,7 @@ struct CevExpr {
         struct {
             CevExpr *target;
             CevType *type;
+            SemaType *resolved_type;
         } cast;
         struct {
             CevExpr *callee;
@@ -134,8 +137,9 @@ struct CevStmt {
         struct {
             bool is_const;
             CevStr name;
-            CevType *type; /* optional, may be NULL */
-            CevExpr *init; /* optional, may be NULL */
+            CevType *type;           /* optional, may be NULL */
+            CevExpr *init;           /* optional, may be NULL */
+            SemaType *resolved_type; /* populated by sema */
         } var_decl;
         struct {
             CevExpr *lhs;
@@ -160,6 +164,7 @@ struct CevStmt {
 typedef struct {
     CevStr name;
     CevType *type;
+    SemaType *resolved_type; /* populated by sema */
     CevSpan span;
 } CevParam;
 
@@ -167,8 +172,9 @@ typedef struct {
     CevStr name;
     CevParam *params;
     size_t param_count;
-    CevType *return_type; /* NULL means void */
-    CevExpr *body;        /* EXPR_BLOCK */
+    CevType *return_type;         /* NULL means void */
+    SemaType *resolved_ret_type;  /* populated by sema */
+    CevExpr *body;                /* EXPR_BLOCK */
     CevSpan span;
 } CevFnDecl;
 
@@ -177,6 +183,6 @@ typedef struct {
     size_t fn_count;
 } CevProgram;
 
-void cev_ast_dump(const CevProgram *prog, FILE *out);
+void cev_ast_dump_buf(const CevProgram *prog, CevBuf *out);
 
 #endif /* CEV_AST_H */

@@ -1,0 +1,23 @@
+#ifndef CEV_DIAG_H
+#define CEV_DIAG_H
+
+#include "arena.h"
+
+typedef struct {
+    CevArena *arena;
+    CevDiag *items;
+    size_t count;
+    size_t cap;
+    bool oom;
+} CevDiagList;
+
+void cev_diag_init(CevDiagList *list, CevArena *arena);
+void cev_diag_errorf(CevDiagList *list, CevSpan span, const char *fmt, ...);
+void cev_diag_errorf_note(CevDiagList *list,
+                          CevSpan span,
+                          CevSpan note_span,
+                          const char *note_msg,
+                          const char *fmt,
+                          ...);
+
+#endif /* CEV_DIAG_H */

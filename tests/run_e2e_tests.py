@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Compile and execute Cev end-to-end tests via cevc."""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+
+def main() -> int:
+    if len(sys.argv) < 2 or len(sys.argv) > 3:
+        print("Usage: run_e2e_tests.py <path-to-cevc> [cc-path]", file=sys.stderr)
+        return 2
+
+    cevc_path = Path(sys.argv[1]).resolve()
+    cc_path = sys.argv[2] if len(sys.argv) == 3 else None
+    if not cevc_path.is_file():
+        print(f"cevc executable not found: {cevc_path}", file=sys.stderr)
+        return 2
+
+    repo_root = Path(__file__).resolve().parent.parent
+    out_dir = repo_root / "temp" / "e2e"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    exe_ext = ".exe" if os.name == "nt" else ""
+
+    cases = [
+        {
+            "file": repo_root / "examples" / "hello.cev",
+            "expect_rc": 0,
+            "expect_stdout": "Hello, Cev!\n",
+        },
+        {
+            "file": repo_root / "tests" / "e2e" / "01_fn_arith_control.cev",
+            "expect_rc": 0,
+            "expect_stdout": (
+                "wrap_u: 4 sat_u: 255 sat_sub: 0\n"
+                "wrap_i: -128 sat_mul: 127\n"
+                "acc: 6 picked: 100 neg: -100 bnot0: -1 sz: 4\n"
+            ),
+        },
+        {
+            "file": repo_root / "tests" / "e2e" / "02_pointers_arrays_const.cev",
+            "expect_rc": 0,
+            "expect_stdout": (
+                "arr: 11 22\n"
+                "x: 42 read_const: 42\n"
+                "read_pp: 42\n"
+            ),
+        },
+        {
+            "file": repo_root / "tests" / "e2e" / "03_defer_order.cev",
+            "expect_rc": 0,
+            "expect_stdout": (
+                "blk-body\n"
+                "blk-defer-2\n"
+                "blk-defer-1\n"
+                "fn-defer-1\n"
+                "fn-defer-2\n"
+                "ret: 77 after: 99\n"
+            ),
+        },
+        {
+            "file": repo_root / "tests" / "e2e" / "04_main_exit_code.cev",
+            "expect_rc": 42,
+            "expect_stdout": "exit42\n",
+        },
+        {
+            "file": repo_root / "tests" / "e2e" / "05_overflow_trap.cev",
+            "expect_nonzero": True,
+            "expect_stderr_sub": "integer overflow",
+        },
+    ]
+
+    failures = 0
+    for c in cases:
+        src_file: Path = c["file"]
+        rel = src_file.relative_to(repo_root)
+        exe_file = out_dir / f"{src_file.stem}{exe_ext}"
+
+        cmd = [str(cevc_path), str(src_file), "-o", str(exe_file)]
+        if cc_path:
+            cmd += ["--cc", cc_path]
+        comp = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if comp.returncode != 0:
+            print(f"[FAIL] compile {rel} (rc={comp.returncode})")
+            if comp.stderr:
+                print(comp.stderr.rstrip())
+            failures += 1
+            continue
+
+        run = subprocess.run([str(exe_file)], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        stdout_norm = run.stdout.replace("\r\n", "\n")
+
+        if c.get("expect_nonzero"):
+            sub = c["expect_stderr_sub"]
+            if run.returncode == 0 or sub not in run.stderr:
+                print(
+                    f"[FAIL] runtime trap {rel}: rc={run.returncode}, "
+                    f"stderr={run.stderr.strip()!r}"
+                )
+                failures += 1
+            else:
+                print(f"[PASS] {rel} (trapped as expected)")
+            continue
+
+        if run.returncode != c["expect_rc"] or stdout_norm != c["expect_stdout"]:
+            print(
+                f"[FAIL] runtime {rel}\n"
+                f"  expected rc={c['expect_rc']}, stdout={c['expect_stdout']!r}\n"
+                f"  actual   rc={run.returncode}, stdout={stdout_norm!r}\n"
+                f"  stderr={run.stderr.strip()!r}"
+            )
+            failures += 1
+        else:
+            print(f"[PASS] {rel}")
+
+    total = len(cases)
+    print(f"\nSummary: {total - failures}/{total} e2e tests passed")
+    return 0 if failures == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

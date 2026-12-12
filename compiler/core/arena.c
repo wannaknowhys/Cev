@@ -13,18 +13,35 @@ struct CevArenaChunk {
     unsigned char data[];
 };
 
+static void *default_alloc(void *ctx, size_t size) {
+    (void)ctx;
+    return malloc(size);
+}
+
+static void default_free(void *ctx, void *ptr) {
+    (void)ctx;
+    free(ptr);
+}
+
 static size_t align_up(size_t value, size_t align) {
     size_t mask = align - 1u;
     return (value + mask) & ~mask;
 }
 
-bool cev_arena_init(CevArena *arena, size_t default_chunk_size) {
+bool cev_arena_init(CevArena *arena, size_t default_chunk_size, const CevAllocator *alloc) {
     if (arena == NULL) {
         return false;
     }
     arena->head = NULL;
     arena->default_chunk_size =
         default_chunk_size > 0u ? default_chunk_size : CEV_ARENA_DEFAULT_CHUNK;
+    if (alloc != NULL && alloc->alloc != NULL && alloc->free != NULL) {
+        arena->allocator = *alloc;
+    } else {
+        arena->allocator.ctx = NULL;
+        arena->allocator.alloc = default_alloc;
+        arena->allocator.free = default_free;
+    }
     return true;
 }
 
@@ -59,7 +76,8 @@ void *cev_arena_alloc(CevArena *arena, size_t size, size_t align) {
     if (cap > SIZE_MAX - sizeof(CevArenaChunk)) {
         return NULL;
     }
-    CevArenaChunk *next = malloc(sizeof(CevArenaChunk) + cap);
+    CevArenaChunk *next = arena->allocator.alloc(
+        arena->allocator.ctx, sizeof(CevArenaChunk) + cap);
     if (next == NULL) {
         return NULL;
     }
@@ -80,7 +98,7 @@ void cev_arena_destroy(CevArena *arena) {
     CevArenaChunk *cur = arena->head;
     while (cur != NULL) {
         CevArenaChunk *next = cur->next;
-        free(cur);
+        arena->allocator.free(arena->allocator.ctx, cur);
         cur = next;
     }
     arena->head = NULL;

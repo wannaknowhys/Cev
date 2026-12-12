@@ -1,0 +1,6 @@
+// EXPECT-ERROR: @neg requires signed integer or float
+fn main() {
+    var u: u32 = 5;
+    var v = @neg(u);
+    @println(v);
+}

@@ -1,0 +1,18 @@
+fn compute(p: .* i32) i32 {
+    defer p.* = 99;
+    defer @println("fn-defer-2");
+    defer @println("fn-defer-1");
+    p.* = 77;
+    return p.*;
+}
+
+fn main() {
+    if (true) {
+        defer @println("blk-defer-1");
+        defer @println("blk-defer-2");
+        @println("blk-body");
+    }
+    var val: i32 = 0;
+    const ret = compute(val.&);
+    @println("ret:", ret, "after:", val);
+}

@@ -1,0 +1,46 @@
+#ifndef CEV_SEMA_H
+#define CEV_SEMA_H
+
+#include "ast.h"
+
+typedef enum {
+    STY_VOID = 0,
+    STY_BOOL,
+    STY_INT,
+    STY_FLOAT,
+    STY_STR,
+    STY_UNTYPED_INT,
+    STY_UNTYPED_FLOAT,
+    STY_PTR,
+    STY_ARRAY,
+    STY_FN
+} SemaTypeKind;
+
+struct SemaType {
+    SemaTypeKind kind;
+    bool is_const;
+    union {
+        struct {
+            uint8_t bits; /* 8, 16, 32, 64 */
+            bool is_signed;
+            bool is_size; /* isize / usize */
+        } int_ty;
+        struct {
+            uint8_t bits; /* 32, 64 */
+        } float_ty;
+        struct {
+            SemaType *inner;
+        } ptr;
+        struct {
+            uint64_t len;
+            SemaType *elem;
+        } array;
+        struct {
+            CevFnDecl *decl;
+        } fn;
+    } as;
+};
+
+bool cev_sema_check(CevProgram *prog, CevArena *arena, CevDiagList *diags);
+
+#endif /* CEV_SEMA_H */

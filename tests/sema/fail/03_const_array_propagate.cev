@@ -1,0 +1,4 @@
+// EXPECT-ERROR: cannot assign to immutable const target
+fn mutate(p: .* const [4]i32) {
+    p.*[0] = 99;
+}

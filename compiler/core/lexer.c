@@ -183,7 +183,7 @@ static bool lex_number(Lexer *lx, size_t start_pos, uint32_t line, uint32_t col)
 }
 
 static bool lex_string(Lexer *lx, size_t start_pos, uint32_t line, uint32_t col) {
-    advance_char(lx); /* opening quote */
+    advance_char(lx);
     while (lx->pos < lx->len) {
         char c = peek_at(lx, 0u);
         if (c == '"') {

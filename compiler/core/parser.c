@@ -63,6 +63,17 @@ static bool is_adjacent(const CevToken *a, const CevToken *b) {
     return (uint64_t)b->span.offset == (uint64_t)a->span.offset + (uint64_t)a->span.len;
 }
 
+static CevSpan span_cover(CevSpan a, CevSpan b) {
+    uint32_t start = a.offset < b.offset ? a.offset : b.offset;
+    uint32_t end_a = a.offset + a.len;
+    uint32_t end_b = b.offset + b.len;
+    uint32_t end = end_a > end_b ? end_a : end_b;
+    CevSpan out = a;
+    out.offset = start;
+    out.len = end - start;
+    return out;
+}
+
 static void *alloc_node(Parser *p, size_t size) {
     void *ptr = cev_arena_alloc(p->arena, size, sizeof(void *));
     if (ptr == NULL) {
@@ -92,7 +103,7 @@ static CevType *parse_type(Parser *p) {
         CevType *node = alloc_node(p, sizeof(CevType));
         if (node == NULL) return NULL;
         node->kind = TY_CONST;
-        node->span = t->span;
+        node->span = span_cover(t->span, inner->span);
         node->as.const_qual.inner = inner;
         return node;
     }
@@ -106,7 +117,7 @@ static CevType *parse_type(Parser *p) {
         CevType *node = alloc_node(p, sizeof(CevType));
         if (node == NULL) return NULL;
         node->kind = TY_PTR;
-        node->span = t->span;
+        node->span = span_cover(t->span, inner->span);
         node->as.ptr.inner = inner;
         return node;
     }
@@ -130,7 +141,7 @@ static CevType *parse_type(Parser *p) {
         CevType *node = alloc_node(p, sizeof(CevType));
         if (node == NULL) return NULL;
         node->kind = TY_ARRAY;
-        node->span = t->span;
+        node->span = span_cover(t->span, elem->span);
         node->as.array.len_expr = len_expr;
         node->as.array.elem = elem;
         return node;
@@ -172,13 +183,13 @@ static bool is_prefix_only_name(CevStr name) {
            cev_str_eq_cstr(name, "bnot");
 }
 
-static CevExpr **parse_arg_list(Parser *p, size_t *out_count) {
+static CevExpr **parse_arg_list(Parser *p, size_t *out_count, CevSpan *out_end_span) {
     *out_count = 0u;
     if (!expect(p, TOK_LPAREN, "'('")) {
         return NULL;
     }
     if (cur(p)->kind == TOK_RPAREN) {
-        advance(p);
+        *out_end_span = advance(p)->span;
         return NULL;
     }
 
@@ -204,7 +215,7 @@ static CevExpr **parse_arg_list(Parser *p, size_t *out_count) {
 
         if (match(p, TOK_COMMA)) {
             if (cur(p)->kind == TOK_RPAREN) {
-                break; /* allow trailing comma */
+                break;
             }
             continue;
         }
@@ -214,12 +225,13 @@ static CevExpr **parse_arg_list(Parser *p, size_t *out_count) {
     if (!expect(p, TOK_RPAREN, "')'")) {
         return NULL;
     }
+    *out_end_span = prev_tok(p)->span;
     *out_count = count;
     return args;
 }
 
 static CevExpr *parse_if_expr(Parser *p) {
-    const CevToken *if_tok = advance(p); /* 'if' */
+    const CevToken *if_tok = advance(p);
     if (!expect(p, TOK_LPAREN, "'(' after 'if'")) {
         return NULL;
     }
@@ -252,7 +264,8 @@ static CevExpr *parse_if_expr(Parser *p) {
     CevExpr *node = alloc_node(p, sizeof(CevExpr));
     if (node == NULL) return NULL;
     node->kind = EXPR_IF;
-    node->span = if_tok->span;
+    node->span = span_cover(if_tok->span,
+                            else_branch != NULL ? else_branch->span : then_branch->span);
     node->as.if_expr.cond = cond;
     node->as.if_expr.then_branch = then_branch;
     node->as.if_expr.else_branch = else_branch;
@@ -274,8 +287,7 @@ static CevExpr *parse_primary(Parser *p) {
             CevExpr *node = alloc_node(p, sizeof(CevExpr));
             if (node == NULL) return NULL;
             node->kind = next->kind == TOK_INT_LIT ? EXPR_INT : EXPR_FLOAT;
-            node->span = t->span;
-            node->span.len = t->span.len + next->span.len;
+            node->span = span_cover(t->span, next->span);
             node->as.num_lit.text = next->text;
             node->as.num_lit.is_neg = true;
             return node;
@@ -353,14 +365,16 @@ static CevExpr *parse_primary(Parser *p) {
             return NULL;
         }
         size_t arg_count = 0u;
-        CevExpr **args = parse_arg_list(p, &arg_count);
-        if (p->diags->count > 0u || p->fatal) {
+        CevSpan end_span = t->span;
+        size_t err_before = p->diags->count;
+        CevExpr **args = parse_arg_list(p, &arg_count, &end_span);
+        if (p->diags->count > err_before || p->fatal) {
             return NULL;
         }
         CevExpr *node = alloc_node(p, sizeof(CevExpr));
         if (node == NULL) return NULL;
         node->kind = EXPR_BUILTIN_CALL;
-        node->span = t->span;
+        node->span = span_cover(t->span, end_span);
         node->as.builtin.name = t->text;
         node->as.builtin.args = args;
         node->as.builtin.arg_count = arg_count;
@@ -374,6 +388,7 @@ static CevExpr *parse_primary(Parser *p) {
         if (!expect(p, TOK_RPAREN, "')'")) {
             return NULL;
         }
+        inner->span = span_cover(t->span, prev_tok(p)->span);
         return inner;
     }
 
@@ -423,7 +438,7 @@ static CevExpr *parse_postfix(Parser *p) {
             if (t->kind == TOK_DOT_STAR) node->kind = EXPR_POSTFIX_DEREF;
             else if (t->kind == TOK_DOT_AMP) node->kind = EXPR_POSTFIX_ADDR;
             else node->kind = EXPR_POSTFIX_UNWRAP;
-            node->span = t->span;
+            node->span = span_cover(expr->span, t->span);
             node->as.unary.target = expr;
             expr = node;
             continue;
@@ -437,7 +452,7 @@ static CevExpr *parse_postfix(Parser *p) {
             CevExpr *node = alloc_node(p, sizeof(CevExpr));
             if (node == NULL) return NULL;
             node->kind = EXPR_POSTFIX_INDEX;
-            node->span = t->span;
+            node->span = span_cover(expr->span, prev_tok(p)->span);
             node->as.index.target = expr;
             node->as.index.index = index;
             expr = node;
@@ -455,7 +470,7 @@ static CevExpr *parse_postfix(Parser *p) {
             CevExpr *node = alloc_node(p, sizeof(CevExpr));
             if (node == NULL) return NULL;
             node->kind = EXPR_POSTFIX_FIELD;
-            node->span = fld->span;
+            node->span = span_cover(expr->span, fld->span);
             node->as.field.target = expr;
             node->as.field.field = fld->text;
             expr = node;
@@ -488,7 +503,7 @@ static CevExpr *parse_postfix(Parser *p) {
                 CevExpr *node = alloc_node(p, sizeof(CevExpr));
                 if (node == NULL) return NULL;
                 node->kind = EXPR_POSTFIX_CAST;
-                node->span = name->span;
+                node->span = span_cover(expr->span, prev_tok(p)->span);
                 node->as.cast.target = expr;
                 node->as.cast.type = ty;
                 expr = node;
@@ -504,7 +519,7 @@ static CevExpr *parse_postfix(Parser *p) {
                 CevExpr *node = alloc_node(p, sizeof(CevExpr));
                 if (node == NULL) return NULL;
                 node->kind = EXPR_POSTFIX_SIZE;
-                node->span = name->span;
+                node->span = span_cover(expr->span, name->span);
                 node->as.unary.target = expr;
                 expr = node;
                 continue;
@@ -517,12 +532,14 @@ static CevExpr *parse_postfix(Parser *p) {
 
         if (t->kind == TOK_LPAREN) {
             size_t arg_count = 0u;
-            CevExpr **args = parse_arg_list(p, &arg_count);
-            if (p->diags->count > 0u || p->fatal) return NULL;
+            CevSpan end_span = t->span;
+            size_t err_before = p->diags->count;
+            CevExpr **args = parse_arg_list(p, &arg_count, &end_span);
+            if (p->diags->count > err_before || p->fatal) return NULL;
             CevExpr *node = alloc_node(p, sizeof(CevExpr));
             if (node == NULL) return NULL;
             node->kind = EXPR_CALL;
-            node->span = t->span;
+            node->span = span_cover(expr->span, end_span);
             node->as.call.callee = expr;
             node->as.call.args = args;
             node->as.call.arg_count = arg_count;
@@ -615,7 +632,6 @@ static int standard_tier(BinClass c) {
 }
 
 static BinRel bin_rel(BinClass left, BinClass right) {
-    /* Same-operator-class associativity */
     if (left == right) {
         if (left == BIN_CMP || left == BIN_SHIFT) {
             return REL_ERROR;
@@ -627,21 +643,19 @@ static BinRel bin_rel(BinClass left, BinClass right) {
     int tr = standard_tier(right);
     if (tl > 0 && tr > 0) {
         if (tl == tr) {
-            /* Only BIN_AND and BIN_OR share tier 1; mixing them requires parens */
             return REL_ERROR;
         }
         return tl > tr ? REL_LEFT : REL_RIGHT;
     }
 
-    /* Mixing bitwise, wrapping, or saturating ops with anything else requires parens */
     return REL_ERROR;
 }
 
-static CevExpr *make_binary(Parser *p, CevTokenKind op, CevSpan span, CevExpr *lhs, CevExpr *rhs) {
+static CevExpr *make_binary(Parser *p, CevTokenKind op, CevExpr *lhs, CevExpr *rhs) {
     CevExpr *node = alloc_node(p, sizeof(CevExpr));
     if (node == NULL) return NULL;
     node->kind = EXPR_BINARY;
-    node->span = span;
+    node->span = span_cover(lhs->span, rhs->span);
     node->as.binary.op = op;
     node->as.binary.lhs = lhs;
     node->as.binary.rhs = rhs;
@@ -674,8 +688,9 @@ static CevExpr *parse_binary(Parser *p) {
             BinRel rel = bin_rel(top_cls, next_cls);
 
             if (rel == REL_ERROR) {
-                cev_diag_errorf(
-                    p->diags, next_op.span,
+                cev_diag_errorf_note(
+                    p->diags, next_op.span, top_op.span,
+                    "previous unparenthesized operator here",
                     "explicit parentheses required when mixing '%s' and '%s'",
                     cev_token_kind_name(top_op.kind),
                     cev_token_kind_name(next_op.kind));
@@ -688,7 +703,7 @@ static CevExpr *parse_binary(Parser *p) {
             CevExpr *rhs = vals[--val_sp];
             CevExpr *lhs = vals[--val_sp];
             op_sp--;
-            CevExpr *combined = make_binary(p, top_op.kind, top_op.span, lhs, rhs);
+            CevExpr *combined = make_binary(p, top_op.kind, lhs, rhs);
             if (combined == NULL) return NULL;
             vals[val_sp++] = combined;
         }
@@ -709,7 +724,7 @@ static CevExpr *parse_binary(Parser *p) {
         CevToken top_op = ops[--op_sp];
         CevExpr *rhs = vals[--val_sp];
         CevExpr *lhs = vals[--val_sp];
-        CevExpr *combined = make_binary(p, top_op.kind, top_op.span, lhs, rhs);
+        CevExpr *combined = make_binary(p, top_op.kind, lhs, rhs);
         if (combined == NULL) return NULL;
         vals[val_sp++] = combined;
     }
@@ -722,7 +737,7 @@ static CevExpr *parse_expr(Parser *p) {
 }
 
 static CevStmt *parse_var_stmt(Parser *p) {
-    const CevToken *kw = advance(p); /* var or const */
+    const CevToken *kw = advance(p);
     bool is_const = (kw->kind == TOK_KW_CONST);
 
     const CevToken *name = cur(p);
@@ -759,7 +774,7 @@ static CevStmt *parse_var_stmt(Parser *p) {
     CevStmt *st = alloc_node(p, sizeof(CevStmt));
     if (st == NULL) return NULL;
     st->kind = STMT_VAR;
-    st->span = kw->span;
+    st->span = span_cover(kw->span, prev_tok(p)->span);
     st->as.var_decl.is_const = is_const;
     st->as.var_decl.name = name->text;
     st->as.var_decl.type = ty;
@@ -786,7 +801,7 @@ static CevStmt *parse_stmt(Parser *p) {
         CevStmt *st = alloc_node(p, sizeof(CevStmt));
         if (st == NULL) return NULL;
         st->kind = STMT_RETURN;
-        st->span = t->span;
+        st->span = span_cover(t->span, prev_tok(p)->span);
         st->as.ret.value = val;
         return st;
     }
@@ -798,7 +813,7 @@ static CevStmt *parse_stmt(Parser *p) {
         CevStmt *st = alloc_node(p, sizeof(CevStmt));
         if (st == NULL) return NULL;
         st->kind = STMT_DEFER;
-        st->span = t->span;
+        st->span = span_cover(t->span, inner->span);
         st->as.defer_stmt.stmt = inner;
         return st;
     }
@@ -814,7 +829,7 @@ static CevStmt *parse_stmt(Parser *p) {
         CevStmt *st = alloc_node(p, sizeof(CevStmt));
         if (st == NULL) return NULL;
         st->kind = STMT_WHILE;
-        st->span = t->span;
+        st->span = span_cover(t->span, body->span);
         st->as.while_stmt.cond = cond;
         st->as.while_stmt.body = body;
         return st;
@@ -830,7 +845,7 @@ static CevStmt *parse_stmt(Parser *p) {
         CevStmt *st = alloc_node(p, sizeof(CevStmt));
         if (st == NULL) return NULL;
         st->kind = STMT_ASSIGN;
-        st->span = expr->span;
+        st->span = span_cover(expr->span, prev_tok(p)->span);
         st->as.assign.lhs = expr;
         st->as.assign.rhs = rhs;
         return st;
@@ -850,6 +865,19 @@ static CevStmt *parse_stmt(Parser *p) {
     return st;
 }
 
+static void sync_stmt(Parser *p) {
+    while (cur(p)->kind != TOK_EOF) {
+        if (cur(p)->kind == TOK_SEMI) {
+            advance(p);
+            return;
+        }
+        if (cur(p)->kind == TOK_RBRACE) {
+            return;
+        }
+        advance(p);
+    }
+}
+
 static CevExpr *parse_block(Parser *p) {
     const CevToken *lb = cur(p);
     if (!expect(p, TOK_LBRACE, "'{'")) {
@@ -864,7 +892,9 @@ static CevExpr *parse_block(Parser *p) {
     while (cur(p)->kind != TOK_RBRACE && cur(p)->kind != TOK_EOF) {
         CevStmt *st = parse_stmt(p);
         if (st == NULL) {
-            return NULL;
+            if (p->fatal) return NULL;
+            sync_stmt(p);
+            continue;
         }
         if (count == cap) {
             size_t new_cap = cap * 2u;
@@ -884,7 +914,7 @@ static CevExpr *parse_block(Parser *p) {
     CevExpr *block = alloc_node(p, sizeof(CevExpr));
     if (block == NULL) return NULL;
     block->kind = EXPR_BLOCK;
-    block->span = lb->span;
+    block->span = span_cover(lb->span, prev_tok(p)->span);
     block->as.block.stmts = stmts;
     block->as.block.stmt_count = count;
     return block;
@@ -935,7 +965,8 @@ static CevFnDecl *parse_fn_decl(Parser *p) {
             }
             params[param_count].name = pname->text;
             params[param_count].type = ptype;
-            params[param_count].span = pname->span;
+            params[param_count].resolved_type = NULL;
+            params[param_count].span = span_cover(pname->span, ptype->span);
             param_count++;
 
             if (match(p, TOK_COMMA)) {
@@ -965,8 +996,9 @@ static CevFnDecl *parse_fn_decl(Parser *p) {
     fn->params = params;
     fn->param_count = param_count;
     fn->return_type = ret_ty;
+    fn->resolved_ret_type = NULL;
     fn->body = body;
-    fn->span = kw->span;
+    fn->span = span_cover(kw->span, body->span);
     return fn;
 }
 
@@ -998,7 +1030,12 @@ bool cev_parse(const CevTokenList *tokens,
     while (cur(&p)->kind != TOK_EOF) {
         CevFnDecl *fn = parse_fn_decl(&p);
         if (fn == NULL) {
-            return false;
+            if (p.fatal) return false;
+            /* Skip to next 'fn' keyword or EOF to preserve partial program */
+            while (cur(&p)->kind != TOK_EOF && cur(&p)->kind != TOK_KW_FN) {
+                advance(&p);
+            }
+            continue;
         }
         if (count == cap) {
             size_t new_cap = cap * 2u;

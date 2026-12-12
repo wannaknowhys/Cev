@@ -1,0 +1,6 @@
+// EXPECT-ERROR: cannot assign to immutable const target
+fn main() {
+    var x: i32 = 1;
+    const a: [2] .* i32;
+    a[0] = x.&;
+}

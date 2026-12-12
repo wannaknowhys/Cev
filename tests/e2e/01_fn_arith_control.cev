@@ -1,0 +1,31 @@
+fn add(a: i32, b: i32) i32 {
+    return a + b;
+}
+
+fn main() {
+    const a: u8 = 250;
+    const b: u8 = 10;
+    const wrap_u = a +% b;
+    const sat_u = a +| b;
+    const sat_sub: u8 = 3 -| 10;
+
+    const si: i8 = 127;
+    const wrap_i = si +% 1;
+    const sat_mul: i8 = 100 *| 3;
+
+    var acc = 0;
+    var i = 0;
+    while (i < 4) {
+        acc = acc + i;
+        i = i + 1;
+    }
+
+    const picked = if (add(2, 3) == 5 && @not(false)) 100 else -1;
+    const n = @neg(picked);
+    const bn = @bnot(0).@cast(i32);
+    const sz = picked.@size;
+
+    @println("wrap_u:", wrap_u, "sat_u:", sat_u, "sat_sub:", sat_sub);
+    @println("wrap_i:", wrap_i, "sat_mul:", sat_mul);
+    @println("acc:", acc, "picked:", picked, "neg:", n, "bnot0:", bn, "sz:", sz);
+}

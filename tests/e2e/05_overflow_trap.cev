@@ -1,0 +1,9 @@
+fn bump(x: i32) i32 {
+    return x + 1;
+}
+
+fn main() {
+    var max_i32: i32 = 2147483647;
+    var boom = bump(max_i32);
+    @println(boom);
+}

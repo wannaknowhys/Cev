@@ -1,0 +1,9 @@
+// EXPECT-ERROR: cannot discard 'const' qualifier
+fn take_mut(p: .* i32) {
+    p.* = 2;
+}
+
+fn main() {
+    const x: i32 = 1;
+    take_mut(x.&);
+}

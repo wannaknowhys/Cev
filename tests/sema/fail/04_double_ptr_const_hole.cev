@@ -1,0 +1,10 @@
+// EXPECT-ERROR: cannot add inner 'const' qualification without 'const' on outer pointer levels
+fn take(pp: .* .* const i32) {
+    @println(pp);
+}
+
+fn main() {
+    var x: i32 = 1;
+    var p: .* i32 = x.&;
+    take(p.&);
+}

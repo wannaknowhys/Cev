@@ -5,21 +5,41 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
-add_executable(cevc
-    src/arena.c
-    src/diag.c
-    src/lexer.c
-    src/ast.c
-    src/parser.c
-    src/main.c
+add_library(cev_core STATIC
+    core/arena.c
+    core/buf.c
+    core/diag.c
+    core/lexer.c
+    core/ast.c
+    core/parser.c
+    core/sema.c
+    core/codegen_c.c
+    core/unit.c
 )
+
+target_include_directories(cev_core
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/core
+)
+
+add_executable(cevc
+    cli/driver.c
+    cli/main.c
+)
+
+target_link_libraries(cevc PRIVATE cev_core)
+target_include_directories(cevc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cli)
 
 if(WIN32)
     target_compile_definitions(cevc PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
 
 if(MSVC)
+    target_compile_options(cev_core PRIVATE /W4)
     target_compile_options(cevc PRIVATE /W4)
 else()
+    target_compile_options(cev_core PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(cevc PRIVATE -Wall -Wextra -Wpedantic)
 endif()

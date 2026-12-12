@@ -1,0 +1,31 @@
+fn read_const(p: .* const i32) i32 {
+    return p.*;
+}
+
+fn read_pp(pp: .* const .* const i32) i32 {
+    return pp.*.*;
+}
+
+fn mutate_via_const_array(p: .* const [2] .* i32) {
+    p.*[0].* = 42;
+}
+
+fn main() {
+    var arr: [4]i32;
+    arr[0] = 11;
+    arr[1] = 22;
+    const ap: .* [4]i32 = arr.&;
+    @println("arr:", ap.*[0], ap.*[1]);
+
+    var x: i32 = 10;
+    var y: i32 = 20;
+    var ptrs: [2] .* i32;
+    ptrs[0] = x.&;
+    ptrs[1] = y.&;
+
+    mutate_via_const_array(ptrs.&);
+    @println("x:", x, "read_const:", read_const(x.&));
+
+    var px: .* i32 = x.&;
+    @println("read_pp:", read_pp(px.&));
+}

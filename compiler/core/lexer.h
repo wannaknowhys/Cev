@@ -3,8 +3,6 @@
 
 #include "arena.h"
 #include "diag.h"
-#include <stdbool.h>
-#include <stddef.h>
 
 typedef enum {
     TOK_EOF = 0,
