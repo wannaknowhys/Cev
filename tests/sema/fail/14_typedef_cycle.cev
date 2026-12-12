@@ -1,0 +1,3 @@
+// EXPECT-ERROR: circular typedef 'A'
+typedef A = .* B;
+typedef B = A;

@@ -38,12 +38,20 @@ struct CevType {
     } as;
 };
 
+typedef struct {
+    CevStr name;
+    CevExpr *value;
+    CevSpan span;
+} CevStructInitField;
+
 typedef enum {
     EXPR_INT = 0,
     EXPR_FLOAT,
     EXPR_STR,
     EXPR_BOOL,
     EXPR_IDENT,
+    EXPR_STRUCT_LIT,     /* Name{ field: val, ... } */
+    EXPR_ARRAY_LIT,      /* [e0, e1, ...] */
     EXPR_POSTFIX_DEREF,  /* expr.* */
     EXPR_POSTFIX_ADDR,   /* expr.& */
     EXPR_POSTFIX_UNWRAP, /* expr! */
@@ -55,7 +63,7 @@ typedef enum {
     EXPR_BUILTIN_CALL,   /* @name(args...) */
     EXPR_BINARY,         /* lhs op rhs */
     EXPR_IF,             /* if (cond) then_expr [else else_expr] */
-    EXPR_BLOCK           /* { stmts... } */
+    EXPR_BLOCK           /* [label:] { stmts... } */
 } CevExprKind;
 
 struct CevExpr {
@@ -78,6 +86,15 @@ struct CevExpr {
         struct {
             CevStr name;
         } ident;
+        struct {
+            CevStr type_name;
+            CevStructInitField *fields;
+            size_t field_count;
+        } struct_lit;
+        struct {
+            CevExpr **elems;
+            size_t elem_count;
+        } array_lit;
         struct {
             CevExpr *target;
         } unary;
@@ -117,6 +134,12 @@ struct CevExpr {
         struct {
             CevStmt **stmts;
             size_t stmt_count;
+            bool has_label;
+            CevStr label;
+            CevSpan label_span;
+            bool is_value_block;
+            bool used_break;
+            size_t codegen_id;
         } block;
     } as;
 };
@@ -127,6 +150,8 @@ typedef enum {
     STMT_RETURN,
     STMT_DEFER,
     STMT_WHILE,
+    STMT_BREAK,
+    STMT_CONTINUE,
     STMT_EXPR
 } CevStmtKind;
 
@@ -154,7 +179,26 @@ struct CevStmt {
         struct {
             CevExpr *cond;
             CevExpr *body; /* EXPR_BLOCK */
+            bool has_label;
+            CevStr label;
+            CevSpan label_span;
+            bool used_break;
+            bool used_continue;
+            size_t codegen_id;
         } while_stmt;
+        struct {
+            bool has_label;
+            CevStr label;
+            CevSpan label_span;
+            CevExpr *value; /* optional, may be NULL */
+            size_t target_id;
+        } brk;
+        struct {
+            bool has_label;
+            CevStr label;
+            CevSpan label_span;
+            size_t target_id;
+        } cont;
         struct {
             CevExpr *expr;
         } expr_stmt;
@@ -179,6 +223,32 @@ typedef struct {
 } CevFnDecl;
 
 typedef struct {
+    CevStr name;
+    CevType *type;
+    SemaType *resolved_type;
+    CevSpan span;
+} CevStructField;
+
+typedef struct {
+    CevStr name;
+    CevStructField *fields;
+    size_t field_count;
+    SemaType *resolved_type;
+    CevSpan span;
+} CevStructDecl;
+
+typedef struct {
+    CevStr name;
+    CevType *type;
+    SemaType *resolved_type;
+    CevSpan span;
+} CevTypedefDecl;
+
+typedef struct {
+    CevStructDecl **structs;
+    size_t struct_count;
+    CevTypedefDecl **typedefs;
+    size_t typedef_count;
     CevFnDecl **fns;
     size_t fn_count;
 } CevProgram;

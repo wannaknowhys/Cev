@@ -17,11 +17,15 @@ typedef enum {
 
     /* Keywords */
     TOK_KW_FN,
+    TOK_KW_STRUCT,
+    TOK_KW_TYPEDEF,
     TOK_KW_VAR,
     TOK_KW_CONST,
     TOK_KW_IF,
     TOK_KW_ELSE,
     TOK_KW_WHILE,
+    TOK_KW_BREAK,
+    TOK_KW_CONTINUE,
     TOK_KW_RETURN,
     TOK_KW_DEFER,
     TOK_KW_TRUE,

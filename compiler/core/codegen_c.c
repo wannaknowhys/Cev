@@ -10,6 +10,12 @@ struct DeferScope {
     const CevStmt **stmts;
     size_t count;
     size_t cap;
+    bool is_loop;
+    bool has_label;
+    CevStr label;
+    size_t target_id;
+    const char *result_var;
+    const SemaType *result_type;
 };
 
 typedef struct {
@@ -40,26 +46,34 @@ static const char *c_int_suffix(const SemaType *t) {
     }
 }
 
-static const char *c_scalar_base(const SemaType *t) {
+static void emit_c_scalar_base(CevBuf *out, const SemaType *t) {
     switch (t->kind) {
-    case STY_VOID: return "void";
-    case STY_BOOL: return "bool";
-    case STY_STR: return "cev_str_t";
+    case STY_VOID: cev_buf_puts(out, "void"); break;
+    case STY_BOOL: cev_buf_puts(out, "bool"); break;
+    case STY_STR: cev_buf_puts(out, "cev_str_t"); break;
     case STY_INT:
         if (t->as.int_ty.is_size) {
-            return t->as.int_ty.is_signed ? "intptr_t" : "uintptr_t";
+            cev_buf_puts(out, t->as.int_ty.is_signed ? "intptr_t" : "uintptr_t");
+        } else {
+            switch (t->as.int_ty.bits) {
+            case 8: cev_buf_puts(out, t->as.int_ty.is_signed ? "int8_t" : "uint8_t"); break;
+            case 16: cev_buf_puts(out, t->as.int_ty.is_signed ? "int16_t" : "uint16_t"); break;
+            case 32: cev_buf_puts(out, t->as.int_ty.is_signed ? "int32_t" : "uint32_t"); break;
+            case 64: cev_buf_puts(out, t->as.int_ty.is_signed ? "int64_t" : "uint64_t"); break;
+            default: cev_buf_puts(out, "int32_t"); break;
+            }
         }
-        switch (t->as.int_ty.bits) {
-        case 8: return t->as.int_ty.is_signed ? "int8_t" : "uint8_t";
-        case 16: return t->as.int_ty.is_signed ? "int16_t" : "uint16_t";
-        case 32: return t->as.int_ty.is_signed ? "int32_t" : "uint32_t";
-        case 64: return t->as.int_ty.is_signed ? "int64_t" : "uint64_t";
-        default: return "int32_t";
-        }
+        break;
     case STY_FLOAT:
-        return t->as.float_ty.bits == 32u ? "float" : "double";
+        cev_buf_puts(out, t->as.float_ty.bits == 32u ? "float" : "double");
+        break;
+    case STY_STRUCT:
+        cev_buf_puts(out, "cev_s_");
+        cev_buf_put_str(out, t->as.strct.decl->name);
+        break;
     default:
-        return "void";
+        cev_buf_puts(out, "void");
+        break;
     }
 }
 
@@ -80,10 +94,10 @@ static void emit_c_declarator(CevBuf *out,
         n++;
         if (cur->kind == STY_PTR) {
             cur = cur->as.ptr.inner;
-            prop_const = false; /* pointer stop */
+            prop_const = false;
         } else if (cur->kind == STY_ARRAY) {
             cur = cur->as.array.elem;
-            prop_const = c; /* inline array propagation */
+            prop_const = c;
         } else {
             break;
         }
@@ -103,9 +117,8 @@ static void emit_c_declarator(CevBuf *out,
     if (base_const) {
         cev_buf_puts(out, "const ");
     }
-    cev_buf_puts(out, c_scalar_base(base));
+    emit_c_scalar_base(out, base);
 
-    /* Build declarator core inside-out from variable name outward (indices 0 .. n-2) */
     CevArena *tmp_arena = out->arena;
     CevBuf decl;
     cev_buf_init(&decl, tmp_arena);
@@ -267,6 +280,76 @@ static void emit_c_preamble(CevBuf *out) {
 
 static void emit_expr(Codegen *cg, const CevExpr *e);
 static void emit_stmt(Codegen *cg, const CevStmt *st, int depth);
+static void emit_block(Codegen *cg, const CevExpr *block, int depth,
+                       bool is_loop, bool has_label, CevStr label,
+                       size_t target_id, const char *result_var,
+                       const SemaType *result_type, bool emit_brk_label,
+                       bool emit_cont_label);
+
+static void hoist_expr_blocks(Codegen *cg, const CevExpr *e, int depth) {
+    if (e == NULL) return;
+    switch (e->kind) {
+    case EXPR_STRUCT_LIT:
+        for (size_t i = 0u; i < e->as.struct_lit.field_count; i++) {
+            hoist_expr_blocks(cg, e->as.struct_lit.fields[i].value, depth);
+        }
+        break;
+    case EXPR_ARRAY_LIT:
+        for (size_t i = 0u; i < e->as.array_lit.elem_count; i++) {
+            hoist_expr_blocks(cg, e->as.array_lit.elems[i], depth);
+        }
+        break;
+    case EXPR_POSTFIX_DEREF:
+    case EXPR_POSTFIX_ADDR:
+    case EXPR_POSTFIX_UNWRAP:
+    case EXPR_POSTFIX_SIZE:
+        hoist_expr_blocks(cg, e->as.unary.target, depth);
+        break;
+    case EXPR_POSTFIX_INDEX:
+        hoist_expr_blocks(cg, e->as.index.target, depth);
+        hoist_expr_blocks(cg, e->as.index.index, depth);
+        break;
+    case EXPR_POSTFIX_FIELD:
+        hoist_expr_blocks(cg, e->as.field.target, depth);
+        break;
+    case EXPR_POSTFIX_CAST:
+        hoist_expr_blocks(cg, e->as.cast.target, depth);
+        break;
+    case EXPR_CALL:
+        hoist_expr_blocks(cg, e->as.call.callee, depth);
+        for (size_t i = 0u; i < e->as.call.arg_count; i++) {
+            hoist_expr_blocks(cg, e->as.call.args[i], depth);
+        }
+        break;
+    case EXPR_BUILTIN_CALL:
+        for (size_t i = 0u; i < e->as.builtin.arg_count; i++) {
+            hoist_expr_blocks(cg, e->as.builtin.args[i], depth);
+        }
+        break;
+    case EXPR_BINARY:
+        hoist_expr_blocks(cg, e->as.binary.lhs, depth);
+        hoist_expr_blocks(cg, e->as.binary.rhs, depth);
+        break;
+    case EXPR_IF:
+        /* Only hoist condition eagerly; branches stay guarded */
+        hoist_expr_blocks(cg, e->as.if_expr.cond, depth);
+        break;
+    case EXPR_BLOCK:
+        if (e->as.block.is_value_block) {
+            char res_var[48];
+            snprintf(res_var, sizeof(res_var), "_cev_blk_%zu", e->as.block.codegen_id);
+            emit_indent(cg, depth);
+            emit_c_declarator(cg->out, e->sema_type, res_var, false);
+            cev_buf_puts(cg->out, " = {0};\n");
+            emit_block(cg, e, depth, false, e->as.block.has_label, e->as.block.label,
+                       e->as.block.codegen_id, res_var, e->sema_type,
+                       e->as.block.used_break, false);
+        }
+        break;
+    default:
+        break;
+    }
+}
 
 static void emit_cast_if_needed(Codegen *cg, const SemaType *dst, const CevExpr *rhs) {
     if (dst != NULL && rhs != NULL && dst->kind == STY_PTR &&
@@ -346,6 +429,15 @@ static const char *bin_helper_prefix(CevTokenKind op) {
     }
 }
 
+static void emit_array_lit_braced(Codegen *cg, const CevExpr *e) {
+    cev_buf_puts(cg->out, "{ ");
+    for (size_t i = 0u; i < e->as.array_lit.elem_count; i++) {
+        if (i > 0u) cev_buf_puts(cg->out, ", ");
+        emit_cast_if_needed(cg, e->sema_type->as.array.elem, e->as.array_lit.elems[i]);
+    }
+    cev_buf_puts(cg->out, " }");
+}
+
 static void emit_expr(Codegen *cg, const CevExpr *e) {
     if (e == NULL) return;
     switch (e->kind) {
@@ -383,6 +475,40 @@ static void emit_expr(Codegen *cg, const CevExpr *e) {
         cev_buf_puts(cg->out, "cev_v_");
         cev_buf_put_str(cg->out, e->as.ident.name);
         break;
+    case EXPR_STRUCT_LIT: {
+        const CevStructDecl *sd = e->sema_type->as.strct.decl;
+        cev_buf_puts(cg->out, "((cev_s_");
+        cev_buf_put_str(cg->out, sd->name);
+        cev_buf_puts(cg->out, "){ ");
+        if (e->as.struct_lit.field_count == 0u) {
+            cev_buf_puts(cg->out, "0");
+        } else {
+            for (size_t i = 0u; i < e->as.struct_lit.field_count; i++) {
+                if (i > 0u) cev_buf_puts(cg->out, ", ");
+                const CevStructInitField *init_f = &e->as.struct_lit.fields[i];
+                const SemaType *ft = NULL;
+                for (size_t j = 0u; j < sd->field_count; j++) {
+                    if (cev_str_eq(sd->fields[j].name, init_f->name)) {
+                        ft = sd->fields[j].resolved_type;
+                        break;
+                    }
+                }
+                cev_buf_puts(cg->out, ".cev_f_");
+                cev_buf_put_str(cg->out, init_f->name);
+                cev_buf_puts(cg->out, " = ");
+                emit_cast_if_needed(cg, ft, init_f->value);
+            }
+        }
+        cev_buf_puts(cg->out, " })");
+        break;
+    }
+    case EXPR_ARRAY_LIT:
+        cev_buf_puts(cg->out, "((");
+        emit_c_declarator(cg->out, e->sema_type, "", false);
+        cev_buf_putc(cg->out, ')');
+        emit_array_lit_braced(cg, e);
+        cev_buf_putc(cg->out, ')');
+        break;
     case EXPR_POSTFIX_DEREF:
         cev_buf_puts(cg->out, "(*(");
         emit_expr(cg, e->as.unary.target);
@@ -400,6 +526,24 @@ static void emit_expr(Codegen *cg, const CevExpr *e) {
         emit_expr(cg, e->as.index.index);
         cev_buf_putc(cg->out, ']');
         break;
+    case EXPR_POSTFIX_FIELD: {
+        const SemaType *tt = e->as.field.target->sema_type;
+        if (tt->kind == STY_ARRAY) {
+            cev_buf_printf(cg->out, "((uintptr_t)%lluULL)",
+                           (unsigned long long)tt->as.array.len);
+        } else if (tt->kind == STY_STR) {
+            cev_buf_puts(cg->out, "((uintptr_t)(");
+            emit_expr(cg, e->as.field.target);
+            cev_buf_puts(cg->out, ").len)");
+        } else if (tt->kind == STY_STRUCT) {
+            cev_buf_putc(cg->out, '(');
+            emit_expr(cg, e->as.field.target);
+            cev_buf_puts(cg->out, ".cev_f_");
+            cev_buf_put_str(cg->out, e->as.field.field);
+            cev_buf_putc(cg->out, ')');
+        }
+        break;
+    }
     case EXPR_POSTFIX_CAST:
         cev_buf_puts(cg->out, "((");
         emit_c_declarator(cg->out, e->as.cast.resolved_type, "", false);
@@ -480,12 +624,23 @@ static void emit_expr(Codegen *cg, const CevExpr *e) {
         emit_expr(cg, e->as.if_expr.else_branch);
         cev_buf_puts(cg->out, "))");
         break;
+    case EXPR_BLOCK:
+        if (e->as.block.is_value_block) {
+            cev_buf_printf(cg->out, "_cev_blk_%zu", e->as.block.codegen_id);
+        }
+        break;
     default:
         break;
     }
 }
 
-static bool push_defer_scope(Codegen *cg) {
+static bool push_defer_scope(Codegen *cg,
+                             bool is_loop,
+                             bool has_label,
+                             CevStr label,
+                             size_t target_id,
+                             const char *result_var,
+                             const SemaType *result_type) {
     DeferScope *sc = cev_arena_alloc(cg->arena, sizeof(DeferScope), sizeof(void *));
     if (sc == NULL) {
         cg->diags->oom = true;
@@ -495,6 +650,12 @@ static bool push_defer_scope(Codegen *cg) {
     sc->stmts = NULL;
     sc->count = 0u;
     sc->cap = 0u;
+    sc->is_loop = is_loop;
+    sc->has_label = has_label;
+    sc->label = label;
+    sc->target_id = target_id;
+    sc->result_var = result_var;
+    sc->result_type = result_type;
     cg->defers = sc;
     return true;
 }
@@ -544,38 +705,80 @@ static void emit_all_defers(Codegen *cg, int depth) {
     }
 }
 
-static void emit_block(Codegen *cg, const CevExpr *block, int depth) {
-    emit_indent(cg, depth);
-    cev_buf_puts(cg->out, "{\n");
-    if (!push_defer_scope(cg)) return;
+static DeferScope *find_target_scope(Codegen *cg, size_t target_id) {
+    for (DeferScope *sc = cg->defers; sc != NULL; sc = sc->parent) {
+        if (sc->target_id == target_id) {
+            return sc;
+        }
+    }
+    return NULL;
+}
 
-    bool returned = false;
-    for (size_t i = 0u; i < block->as.block.stmt_count; i++) {
-        const CevStmt *st = block->as.block.stmts[i];
-        emit_stmt(cg, st, depth + 1);
-        if (st->kind == STMT_RETURN) {
-            returned = true;
+static void emit_defers_up_to(Codegen *cg, const DeferScope *stop_scope, int depth) {
+    for (const DeferScope *sc = cg->defers; sc != NULL; sc = sc->parent) {
+        emit_scope_defers(cg, sc, depth);
+        if (sc == stop_scope) {
             break;
         }
     }
-    if (!returned) {
+}
+
+static void emit_block(Codegen *cg,
+                       const CevExpr *block,
+                       int depth,
+                       bool is_loop,
+                       bool has_label,
+                       CevStr label,
+                       size_t target_id,
+                       const char *result_var,
+                       const SemaType *result_type,
+                       bool emit_brk_label,
+                       bool emit_cont_label) {
+    emit_indent(cg, depth);
+    cev_buf_puts(cg->out, "{\n");
+    if (!push_defer_scope(cg, is_loop, has_label, label, target_id, result_var, result_type)) {
+        return;
+    }
+
+    bool terminated = false;
+    for (size_t i = 0u; i < block->as.block.stmt_count; i++) {
+        const CevStmt *st = block->as.block.stmts[i];
+        emit_stmt(cg, st, depth + 1);
+        if (st->kind == STMT_RETURN || st->kind == STMT_BREAK || st->kind == STMT_CONTINUE) {
+            terminated = true;
+            break;
+        }
+    }
+    if (!terminated) {
         emit_scope_defers(cg, cg->defers, depth + 1);
+    }
+    if (emit_cont_label) {
+        emit_indent(cg, depth + 1);
+        cev_buf_printf(cg->out, "_cev_cont_%zu: ;\n", target_id);
     }
     pop_defer_scope(cg);
     emit_indent(cg, depth);
     cev_buf_puts(cg->out, "}\n");
+    if (emit_brk_label) {
+        emit_indent(cg, depth);
+        cev_buf_printf(cg->out, "_cev_brk_%zu: ;\n", target_id);
+    }
 }
 
 static void emit_if_stmt(Codegen *cg, const CevExpr *ie, int depth) {
+    hoist_expr_blocks(cg, ie->as.if_expr.cond, depth);
     emit_indent(cg, depth);
     cev_buf_puts(cg->out, "if (");
     emit_expr(cg, ie->as.if_expr.cond);
     cev_buf_puts(cg->out, ") ");
     if (ie->as.if_expr.then_branch->kind == EXPR_BLOCK) {
+        const CevExpr *tb = ie->as.if_expr.then_branch;
         cev_buf_putc(cg->out, '\n');
-        emit_block(cg, ie->as.if_expr.then_branch, depth);
+        emit_block(cg, tb, depth, false, tb->as.block.has_label, tb->as.block.label,
+                   tb->as.block.codegen_id, NULL, NULL, tb->as.block.used_break, false);
     } else {
         cev_buf_puts(cg->out, "{\n");
+        hoist_expr_blocks(cg, ie->as.if_expr.then_branch, depth + 1);
         emit_indent(cg, depth + 1);
         emit_expr(cg, ie->as.if_expr.then_branch);
         cev_buf_puts(cg->out, ";\n");
@@ -589,10 +792,13 @@ static void emit_if_stmt(Codegen *cg, const CevExpr *ie, int depth) {
             cev_buf_putc(cg->out, '\n');
             emit_if_stmt(cg, ie->as.if_expr.else_branch, depth);
         } else if (ie->as.if_expr.else_branch->kind == EXPR_BLOCK) {
+            const CevExpr *eb = ie->as.if_expr.else_branch;
             cev_buf_putc(cg->out, '\n');
-            emit_block(cg, ie->as.if_expr.else_branch, depth);
+            emit_block(cg, eb, depth, false, eb->as.block.has_label, eb->as.block.label,
+                       eb->as.block.codegen_id, NULL, NULL, eb->as.block.used_break, false);
         } else {
             cev_buf_puts(cg->out, "{\n");
+            hoist_expr_blocks(cg, ie->as.if_expr.else_branch, depth + 1);
             emit_indent(cg, depth + 1);
             emit_expr(cg, ie->as.if_expr.else_branch);
             cev_buf_puts(cg->out, ";\n");
@@ -606,6 +812,9 @@ static void emit_stmt(Codegen *cg, const CevStmt *st, int depth) {
     if (st == NULL) return;
     switch (st->kind) {
     case STMT_VAR: {
+        if (st->as.var_decl.init != NULL) {
+            hoist_expr_blocks(cg, st->as.var_decl.init, depth);
+        }
         char var_name[256];
         snprintf(var_name, sizeof(var_name), "cev_v_%.*s",
                  (int)st->as.var_decl.name.len, st->as.var_decl.name.ptr);
@@ -614,7 +823,11 @@ static void emit_stmt(Codegen *cg, const CevStmt *st, int depth) {
                           st->as.var_decl.is_const);
         if (st->as.var_decl.init != NULL) {
             cev_buf_puts(cg->out, " = ");
-            emit_cast_if_needed(cg, st->as.var_decl.resolved_type, st->as.var_decl.init);
+            if (st->as.var_decl.init->kind == EXPR_ARRAY_LIT) {
+                emit_array_lit_braced(cg, st->as.var_decl.init);
+            } else {
+                emit_cast_if_needed(cg, st->as.var_decl.resolved_type, st->as.var_decl.init);
+            }
         } else {
             cev_buf_puts(cg->out, " = {0}");
         }
@@ -622,33 +835,65 @@ static void emit_stmt(Codegen *cg, const CevStmt *st, int depth) {
         break;
     }
     case STMT_ASSIGN:
-        emit_indent(cg, depth);
-        emit_expr(cg, st->as.assign.lhs);
-        cev_buf_puts(cg->out, " = ");
-        emit_cast_if_needed(cg, st->as.assign.lhs->sema_type, st->as.assign.rhs);
-        cev_buf_puts(cg->out, ";\n");
+        hoist_expr_blocks(cg, st->as.assign.lhs, depth);
+        hoist_expr_blocks(cg, st->as.assign.rhs, depth);
+        if (st->as.assign.lhs->sema_type != NULL &&
+            st->as.assign.lhs->sema_type->kind == STY_ARRAY) {
+            char tmp_name[32];
+            snprintf(tmp_name, sizeof(tmp_name), "_cev_arr_%zu", cg->tmp_counter++);
+            emit_indent(cg, depth);
+            cev_buf_puts(cg->out, "{\n");
+            emit_indent(cg, depth + 1);
+            emit_c_declarator(cg->out, st->as.assign.lhs->sema_type, tmp_name, false);
+            cev_buf_puts(cg->out, " = ");
+            if (st->as.assign.rhs->kind == EXPR_ARRAY_LIT) {
+                emit_array_lit_braced(cg, st->as.assign.rhs);
+                cev_buf_puts(cg->out, ";\n");
+            } else {
+                cev_buf_puts(cg->out, "{0};\n");
+                emit_indent(cg, depth + 1);
+                cev_buf_printf(cg->out, "memcpy(&%s, &(", tmp_name);
+                emit_expr(cg, st->as.assign.rhs);
+                cev_buf_printf(cg->out, "), sizeof(%s));\n", tmp_name);
+            }
+            emit_indent(cg, depth + 1);
+            cev_buf_puts(cg->out, "memcpy(&(");
+            emit_expr(cg, st->as.assign.lhs);
+            cev_buf_printf(cg->out, "), &%s, sizeof(%s));\n", tmp_name, tmp_name);
+            emit_indent(cg, depth);
+            cev_buf_puts(cg->out, "}\n");
+        } else {
+            emit_indent(cg, depth);
+            emit_expr(cg, st->as.assign.lhs);
+            cev_buf_puts(cg->out, " = ");
+            emit_cast_if_needed(cg, st->as.assign.lhs->sema_type, st->as.assign.rhs);
+            cev_buf_puts(cg->out, ";\n");
+        }
         break;
     case STMT_RETURN:
         if (st->as.ret.value == NULL) {
             emit_all_defers(cg, depth);
             emit_indent(cg, depth);
             cev_buf_puts(cg->out, "return;\n");
-        } else if (has_any_defers(cg)) {
-            char tmp_name[32];
-            snprintf(tmp_name, sizeof(tmp_name), "_cev_ret_%zu", cg->tmp_counter++);
-            emit_indent(cg, depth);
-            emit_c_declarator(cg->out, cg->cur_ret_type, tmp_name, false);
-            cev_buf_puts(cg->out, " = ");
-            emit_cast_if_needed(cg, cg->cur_ret_type, st->as.ret.value);
-            cev_buf_puts(cg->out, ";\n");
-            emit_all_defers(cg, depth);
-            emit_indent(cg, depth);
-            cev_buf_printf(cg->out, "return %s;\n", tmp_name);
         } else {
-            emit_indent(cg, depth);
-            cev_buf_puts(cg->out, "return ");
-            emit_cast_if_needed(cg, cg->cur_ret_type, st->as.ret.value);
-            cev_buf_puts(cg->out, ";\n");
+            hoist_expr_blocks(cg, st->as.ret.value, depth);
+            if (has_any_defers(cg)) {
+                char tmp_name[32];
+                snprintf(tmp_name, sizeof(tmp_name), "_cev_ret_%zu", cg->tmp_counter++);
+                emit_indent(cg, depth);
+                emit_c_declarator(cg->out, cg->cur_ret_type, tmp_name, false);
+                cev_buf_puts(cg->out, " = ");
+                emit_cast_if_needed(cg, cg->cur_ret_type, st->as.ret.value);
+                cev_buf_puts(cg->out, ";\n");
+                emit_all_defers(cg, depth);
+                emit_indent(cg, depth);
+                cev_buf_printf(cg->out, "return %s;\n", tmp_name);
+            } else {
+                emit_indent(cg, depth);
+                cev_buf_puts(cg->out, "return ");
+                emit_cast_if_needed(cg, cg->cur_ret_type, st->as.ret.value);
+                cev_buf_puts(cg->out, ";\n");
+            }
         }
         break;
     case STMT_DEFER:
@@ -659,15 +904,45 @@ static void emit_stmt(Codegen *cg, const CevStmt *st, int depth) {
         cev_buf_puts(cg->out, "while (");
         emit_expr(cg, st->as.while_stmt.cond);
         cev_buf_puts(cg->out, ")\n");
-        emit_block(cg, st->as.while_stmt.body, depth);
+        emit_block(cg, st->as.while_stmt.body, depth, true,
+                   st->as.while_stmt.has_label, st->as.while_stmt.label,
+                   st->as.while_stmt.codegen_id, NULL, NULL,
+                   st->as.while_stmt.used_break, st->as.while_stmt.used_continue);
         break;
+    case STMT_BREAK: {
+        DeferScope *target = find_target_scope(cg, st->as.brk.target_id);
+        if (st->as.brk.value != NULL && target != NULL && target->result_var != NULL) {
+            hoist_expr_blocks(cg, st->as.brk.value, depth);
+            emit_indent(cg, depth);
+            cev_buf_printf(cg->out, "%s = ", target->result_var);
+            emit_cast_if_needed(cg, target->result_type, st->as.brk.value);
+            cev_buf_puts(cg->out, ";\n");
+        }
+        emit_defers_up_to(cg, target, depth);
+        emit_indent(cg, depth);
+        cev_buf_printf(cg->out, "goto _cev_brk_%zu;\n", st->as.brk.target_id);
+        break;
+    }
+    case STMT_CONTINUE: {
+        DeferScope *target = find_target_scope(cg, st->as.cont.target_id);
+        emit_defers_up_to(cg, target, depth);
+        emit_indent(cg, depth);
+        cev_buf_printf(cg->out, "goto _cev_cont_%zu;\n", st->as.cont.target_id);
+        break;
+    }
     case STMT_EXPR: {
         const CevExpr *ex = st->as.expr_stmt.expr;
         if (ex->kind == EXPR_IF) {
             emit_if_stmt(cg, ex, depth);
         } else if (ex->kind == EXPR_BLOCK) {
-            emit_block(cg, ex, depth);
+            if (ex->as.block.is_value_block) {
+                hoist_expr_blocks(cg, ex, depth);
+            } else {
+                emit_block(cg, ex, depth, false, ex->as.block.has_label, ex->as.block.label,
+                           ex->as.block.codegen_id, NULL, NULL, ex->as.block.used_break, false);
+            }
         } else {
+            hoist_expr_blocks(cg, ex, depth);
             emit_indent(cg, depth);
             emit_expr(cg, ex);
             cev_buf_puts(cg->out, ";\n");
@@ -675,6 +950,60 @@ static void emit_stmt(Codegen *cg, const CevStmt *st, int depth) {
         break;
     }
     }
+}
+
+static void emit_struct_def_dfs(Codegen *cg,
+                                const CevProgram *prog,
+                                size_t idx,
+                                uint8_t *state);
+
+static void emit_struct_deps_in_type(Codegen *cg,
+                                     const CevProgram *prog,
+                                     const SemaType *t,
+                                     uint8_t *state) {
+    if (t == NULL) return;
+    if (t->kind == STY_ARRAY) {
+        emit_struct_deps_in_type(cg, prog, t->as.array.elem, state);
+        return;
+    }
+    if (t->kind == STY_STRUCT) {
+        for (size_t i = 0u; i < prog->struct_count; i++) {
+            if (prog->structs[i] == t->as.strct.decl) {
+                emit_struct_def_dfs(cg, prog, i, state);
+                break;
+            }
+        }
+    }
+}
+
+static void emit_struct_def_dfs(Codegen *cg,
+                                const CevProgram *prog,
+                                size_t idx,
+                                uint8_t *state) {
+    if (state[idx] != 0u) return;
+    state[idx] = 1u;
+    const CevStructDecl *sd = prog->structs[idx];
+    for (size_t j = 0u; j < sd->field_count; j++) {
+        emit_struct_deps_in_type(cg, prog, sd->fields[j].resolved_type, state);
+    }
+
+    cev_buf_puts(cg->out, "struct cev_s_");
+    cev_buf_put_str(cg->out, sd->name);
+    cev_buf_puts(cg->out, " {\n");
+    if (sd->field_count == 0u) {
+        cev_buf_puts(cg->out, "    uint8_t _cev_empty;\n");
+    } else {
+        for (size_t j = 0u; j < sd->field_count; j++) {
+            char fname[256];
+            snprintf(fname, sizeof(fname), "cev_f_%.*s",
+                     (int)sd->fields[j].name.len, sd->fields[j].name.ptr);
+            cev_buf_puts(cg->out, "    ");
+            emit_c_declarator(cg->out, sd->fields[j].resolved_type, fname, false);
+            cev_buf_puts(cg->out, ";\n");
+        }
+    }
+    cev_buf_puts(cg->out, "};\n\n");
+    state[idx] = 2u;
 }
 
 static void emit_fn_signature(Codegen *cg, const CevFnDecl *fn) {
@@ -718,7 +1047,27 @@ bool cev_codegen_c(const CevProgram *prog, CevArena *arena, CevDiagList *diags, 
 
     emit_c_preamble(out);
 
-    /* Forward declarations */
+    /* Forward typedefs for all structs */
+    for (size_t i = 0u; i < prog->struct_count; i++) {
+        cev_buf_puts(out, "typedef struct cev_s_");
+        cev_buf_put_str(out, prog->structs[i]->name);
+        cev_buf_puts(out, " cev_s_");
+        cev_buf_put_str(out, prog->structs[i]->name);
+        cev_buf_puts(out, ";\n");
+    }
+    if (prog->struct_count > 0u) {
+        cev_buf_putc(out, '\n');
+        uint8_t *state = cev_arena_alloc(arena, prog->struct_count * sizeof(uint8_t), 1u);
+        if (state == NULL) {
+            diags->oom = true;
+            return false;
+        }
+        for (size_t i = 0u; i < prog->struct_count; i++) {
+            emit_struct_def_dfs(&cg, prog, i, state);
+        }
+    }
+
+    /* Forward declarations for functions */
     for (size_t i = 0u; i < prog->fn_count; i++) {
         emit_fn_signature(&cg, prog->fns[i]);
         cev_buf_puts(out, ";\n");
@@ -736,7 +1085,7 @@ bool cev_codegen_c(const CevProgram *prog, CevArena *arena, CevDiagList *diags, 
         cg.cur_ret_type = fn->resolved_ret_type;
         emit_fn_signature(&cg, fn);
         cev_buf_putc(out, '\n');
-        emit_block(&cg, fn->body, 0);
+        emit_block(&cg, fn->body, 0, false, false, cev_str_from(NULL, 0u), 0u, NULL, NULL, false, false);
         cev_buf_putc(out, '\n');
     }
 

@@ -1,0 +1,10 @@
+// EXPECT-ERROR: cannot assign to immutable const target
+struct Vec2 {
+    x: i32,
+    y: i32,
+}
+
+fn main() {
+    const v = Vec2{ x: 1, y: 2 };
+    v.x = 3;
+}

@@ -1,0 +1,39 @@
+fn main() {
+    var i = 0;
+    var sum = 0;
+    while (i < 5) {
+        i = i + 1;
+        defer @print("d");
+        if (i == 2) {
+            continue;
+        }
+        if (i == 4) {
+            break;
+        }
+        sum = sum + i;
+    }
+    @println("");
+
+    var r = 0;
+    var c = 0;
+    outer: while (r < 3) {
+        c = 0;
+        while (c < 3) {
+            if (r == 1 && c == 2) {
+                break :outer;
+            }
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+
+    const picked = blk: {
+        defer @println("blk-defer");
+        if (sum > 0) {
+            break :blk sum + 100;
+        }
+        break :blk 0;
+    };
+
+    @println("sum:", sum, "rc:", r, c, "picked:", picked);
+}

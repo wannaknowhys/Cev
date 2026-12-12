@@ -1,0 +1,9 @@
+// EXPECT-ERROR: cannot assign to immutable const target
+struct Node {
+    val: i32,
+    next: .* Node,
+}
+
+fn mutate(n: .* const Node, other: .* Node) {
+    n.*.next = other;
+}

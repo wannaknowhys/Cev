@@ -122,11 +122,15 @@ static void skip_ws_and_comments(Lexer *lx) {
 
 static CevTokenKind keyword_or_ident(CevStr text) {
     if (cev_str_eq_cstr(text, "fn")) return TOK_KW_FN;
+    if (cev_str_eq_cstr(text, "struct")) return TOK_KW_STRUCT;
+    if (cev_str_eq_cstr(text, "typedef")) return TOK_KW_TYPEDEF;
     if (cev_str_eq_cstr(text, "var")) return TOK_KW_VAR;
     if (cev_str_eq_cstr(text, "const")) return TOK_KW_CONST;
     if (cev_str_eq_cstr(text, "if")) return TOK_KW_IF;
     if (cev_str_eq_cstr(text, "else")) return TOK_KW_ELSE;
     if (cev_str_eq_cstr(text, "while")) return TOK_KW_WHILE;
+    if (cev_str_eq_cstr(text, "break")) return TOK_KW_BREAK;
+    if (cev_str_eq_cstr(text, "continue")) return TOK_KW_CONTINUE;
     if (cev_str_eq_cstr(text, "return")) return TOK_KW_RETURN;
     if (cev_str_eq_cstr(text, "defer")) return TOK_KW_DEFER;
     if (cev_str_eq_cstr(text, "true")) return TOK_KW_TRUE;
@@ -362,11 +366,15 @@ const char *cev_token_kind_name(CevTokenKind kind) {
     case TOK_STR_LIT: return "STR";
     case TOK_BUILTIN: return "BUILTIN";
     case TOK_KW_FN: return "fn";
+    case TOK_KW_STRUCT: return "struct";
+    case TOK_KW_TYPEDEF: return "typedef";
     case TOK_KW_VAR: return "var";
     case TOK_KW_CONST: return "const";
     case TOK_KW_IF: return "if";
     case TOK_KW_ELSE: return "else";
     case TOK_KW_WHILE: return "while";
+    case TOK_KW_BREAK: return "break";
+    case TOK_KW_CONTINUE: return "continue";
     case TOK_KW_RETURN: return "return";
     case TOK_KW_DEFER: return "defer";
     case TOK_KW_TRUE: return "true";

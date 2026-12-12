@@ -1,0 +1,13 @@
+fn main() {
+    var bytes: [3]u8 = [1, 2, 3];
+    var nums = [10, 20, 30];
+    nums = [40, 50, 60];
+    const lit_len = [7, 8, 9, 10].len;
+
+    const s_en = "Hello";
+    const s_zh = "你好";
+
+    @println("bytes:", bytes[0], bytes[2], "len:", bytes.len);
+    @println("nums:", nums[0], nums[2], "lit_len:", lit_len);
+    @println("str_len:", s_en.len, s_zh.len);
+}

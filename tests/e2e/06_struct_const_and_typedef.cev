@@ -1,0 +1,31 @@
+typedef NodePtr = .* Node;
+
+struct Vec2 {
+    x: i32,
+    y: i32,
+}
+
+struct Node {
+    val: i32,
+    next: NodePtr,
+}
+
+fn add_vec(a: Vec2, b: Vec2) Vec2 {
+    return Vec2{ x: a.x + b.x, y: a.y + b.y };
+}
+
+fn touch_const_node(n: .* const Node) {
+    n.*.next.*.val = 99;
+}
+
+fn main() {
+    const v1 = Vec2{ x: 3, y: 4 };
+    const v2 = Vec2{ x: 5, y: 6 };
+    const sum = add_vec(v1, v2);
+    @println("vec:", sum.x, sum.y);
+
+    var tail = Node{ val: 10, next: 0.@cast(NodePtr) };
+    var head = Node{ val: 1, next: tail.& };
+    touch_const_node(head.&);
+    @println("nodes:", head.val, tail.val);
+}

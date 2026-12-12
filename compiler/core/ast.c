@@ -97,12 +97,39 @@ static void dump_stmt(const CevStmt *s, CevBuf *out, int depth) {
         cev_buf_puts(out, ")\n");
         break;
     case STMT_WHILE:
-        cev_buf_puts(out, "(while\n");
+        cev_buf_puts(out, "(while");
+        if (s->as.while_stmt.has_label) {
+            cev_buf_puts(out, " :");
+            cev_buf_put_str(out, s->as.while_stmt.label);
+        }
+        cev_buf_putc(out, '\n');
         dump_expr(s->as.while_stmt.cond, out, depth + 1);
         cev_buf_putc(out, '\n');
         dump_expr(s->as.while_stmt.body, out, depth + 1);
         cev_buf_putc(out, '\n');
         indent(out, depth);
+        cev_buf_puts(out, ")\n");
+        break;
+    case STMT_BREAK:
+        cev_buf_puts(out, "(break");
+        if (s->as.brk.has_label) {
+            cev_buf_puts(out, " :");
+            cev_buf_put_str(out, s->as.brk.label);
+        }
+        if (s->as.brk.value != NULL) {
+            cev_buf_putc(out, '\n');
+            dump_expr(s->as.brk.value, out, depth + 1);
+            cev_buf_putc(out, '\n');
+            indent(out, depth);
+        }
+        cev_buf_puts(out, ")\n");
+        break;
+    case STMT_CONTINUE:
+        cev_buf_puts(out, "(continue");
+        if (s->as.cont.has_label) {
+            cev_buf_puts(out, " :");
+            cev_buf_put_str(out, s->as.cont.label);
+        }
         cev_buf_puts(out, ")\n");
         break;
     case STMT_EXPR:
@@ -148,6 +175,33 @@ static void dump_expr(const CevExpr *e, CevBuf *out, int depth) {
     case EXPR_IDENT:
         cev_buf_puts(out, "(ident ");
         cev_buf_put_str(out, e->as.ident.name);
+        cev_buf_putc(out, ')');
+        break;
+    case EXPR_STRUCT_LIT:
+        cev_buf_puts(out, "(struct-lit ");
+        cev_buf_put_str(out, e->as.struct_lit.type_name);
+        for (size_t i = 0u; i < e->as.struct_lit.field_count; i++) {
+            cev_buf_putc(out, '\n');
+            indent(out, depth + 1);
+            cev_buf_putc(out, '(');
+            cev_buf_put_str(out, e->as.struct_lit.fields[i].name);
+            cev_buf_putc(out, '\n');
+            dump_expr(e->as.struct_lit.fields[i].value, out, depth + 2);
+            cev_buf_putc(out, '\n');
+            indent(out, depth + 1);
+            cev_buf_putc(out, ')');
+        }
+        cev_buf_putc(out, '\n');
+        indent(out, depth);
+        cev_buf_putc(out, ')');
+        break;
+    case EXPR_ARRAY_LIT:
+        cev_buf_puts(out, "(array-lit\n");
+        for (size_t i = 0u; i < e->as.array_lit.elem_count; i++) {
+            dump_expr(e->as.array_lit.elems[i], out, depth + 1);
+            cev_buf_putc(out, '\n');
+        }
+        indent(out, depth);
         cev_buf_putc(out, ')');
         break;
     case EXPR_POSTFIX_DEREF:
@@ -252,7 +306,12 @@ static void dump_expr(const CevExpr *e, CevBuf *out, int depth) {
         cev_buf_putc(out, ')');
         break;
     case EXPR_BLOCK:
-        cev_buf_puts(out, "(block\n");
+        cev_buf_puts(out, "(block");
+        if (e->as.block.has_label) {
+            cev_buf_puts(out, " :");
+            cev_buf_put_str(out, e->as.block.label);
+        }
+        cev_buf_putc(out, '\n');
         for (size_t i = 0u; i < e->as.block.stmt_count; i++) {
             dump_stmt(e->as.block.stmts[i], out, depth + 1);
         }
@@ -267,6 +326,32 @@ void cev_ast_dump_buf(const CevProgram *prog, CevBuf *out) {
         return;
     }
     cev_buf_puts(out, "(program\n");
+    for (size_t i = 0u; i < prog->typedef_count; i++) {
+        const CevTypedefDecl *td = prog->typedefs[i];
+        indent(out, 1);
+        cev_buf_puts(out, "(typedef ");
+        cev_buf_put_str(out, td->name);
+        cev_buf_puts(out, " = ");
+        dump_type(td->type, out);
+        cev_buf_puts(out, ")\n");
+    }
+    for (size_t i = 0u; i < prog->struct_count; i++) {
+        const CevStructDecl *st = prog->structs[i];
+        indent(out, 1);
+        cev_buf_puts(out, "(struct ");
+        cev_buf_put_str(out, st->name);
+        cev_buf_putc(out, '\n');
+        for (size_t j = 0u; j < st->field_count; j++) {
+            indent(out, 2);
+            cev_buf_putc(out, '(');
+            cev_buf_put_str(out, st->fields[j].name);
+            cev_buf_puts(out, ": ");
+            dump_type(st->fields[j].type, out);
+            cev_buf_puts(out, ")\n");
+        }
+        indent(out, 1);
+        cev_buf_puts(out, ")\n");
+    }
     for (size_t i = 0u; i < prog->fn_count; i++) {
         const CevFnDecl *fn = prog->fns[i];
         indent(out, 1);

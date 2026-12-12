@@ -1,0 +1,10 @@
+// EXPECT-ERROR: missing field 'y' in 'Vec2' literal
+struct Vec2 {
+    x: i32,
+    y: i32,
+}
+
+fn main() {
+    var v = Vec2{ x: 1 };
+    @println(v.x);
+}

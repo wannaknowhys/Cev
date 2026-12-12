@@ -70,6 +70,32 @@ def main() -> int:
             "expect_nonzero": True,
             "expect_stderr_sub": "integer overflow",
         },
+        {
+            "file": repo_root / "tests" / "e2e" / "06_struct_const_and_typedef.cev",
+            "expect_rc": 0,
+            "expect_stdout": (
+                "vec: 8 10\n"
+                "nodes: 1 99\n"
+            ),
+        },
+        {
+            "file": repo_root / "tests" / "e2e" / "07_array_lit_and_len.cev",
+            "expect_rc": 0,
+            "expect_stdout": (
+                "bytes: 1 3 len: 3\n"
+                "nums: 40 60 lit_len: 4\n"
+                "str_len: 5 6\n"
+            ),
+        },
+        {
+            "file": repo_root / "tests" / "e2e" / "08_labels_break_continue_defer.cev",
+            "expect_rc": 0,
+            "expect_stdout": (
+                "dddd\n"
+                "blk-defer\n"
+                "sum: 4 rc: 1 2 picked: 104\n"
+            ),
+        },
     ]
 
     failures = 0

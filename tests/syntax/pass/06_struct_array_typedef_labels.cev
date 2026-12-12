@@ -1,0 +1,25 @@
+typedef VecPtr = .* Vec2;
+
+struct Vec2 {
+    x: i32,
+    y: i32,
+}
+
+fn make_vec(a: i32, b: i32) Vec2 {
+    var v = Vec2{ x: a, y: b };
+    var arr: [3]u8 = [1, 2, 3];
+    const vp: VecPtr = v.&;
+    const picked = blk: {
+        if (arr.len == 3) {
+            break :blk vp.*.x + vp.*.y;
+        }
+        break :blk 0;
+    };
+    outer: while (true) {
+        if (picked > 0) {
+            break :outer;
+        }
+        continue :outer;
+    }
+    return v;
+}

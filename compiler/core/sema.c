@@ -19,12 +19,33 @@ struct SemaScope {
     size_t cap;
 };
 
+typedef struct TargetFrame TargetFrame;
+struct TargetFrame {
+    TargetFrame *parent;
+    bool is_loop;
+    bool has_label;
+    CevStr label;
+    CevSpan label_span;
+    bool used_break;
+    bool used_continue;
+    bool in_defer;
+    size_t id;
+    SemaType *value_type;
+    bool has_value_break;
+    CevExpr **break_vals;
+    size_t break_val_count;
+    size_t break_val_cap;
+};
+
 typedef struct {
     CevArena *arena;
     CevDiagList *diags;
     CevProgram *prog;
     SemaScope *scope;
+    TargetFrame *targets;
+    size_t next_target_id;
     SemaType *cur_ret_type;
+    uint8_t *typedef_state; /* 0 = unvisited, 1 = visiting, 2 = done */
 
     SemaType *ty_void;
     SemaType *ty_bool;
@@ -149,6 +170,10 @@ static void format_type_name(const SemaType *t, char *buf, size_t cap, size_t *p
         if (n > 0) *pos += (size_t)n;
         format_type_name(t->as.array.elem, buf, cap, pos);
         return;
+    case STY_STRUCT:
+        n = snprintf(buf + *pos, cap - *pos, "%.*s",
+                     (int)t->as.strct.decl->name.len, t->as.strct.decl->name.ptr);
+        break;
     case STY_FN:
         n = snprintf(buf + *pos, cap - *pos, "fn");
         break;
@@ -196,6 +221,8 @@ static bool same_base_type(const SemaType *a, const SemaType *b, bool check_cons
     case STY_ARRAY:
         return a->as.array.len == b->as.array.len &&
                same_base_type(a->as.array.elem, b->as.array.elem, true);
+    case STY_STRUCT:
+        return a->as.strct.decl == b->as.strct.decl;
     case STY_FN:
         return a->as.fn.decl == b->as.fn.decl;
     }
@@ -282,7 +309,6 @@ static bool check_ptr_compat(Sema *s,
                             (unsigned long long)src_inner->as.array.len);
             return false;
         }
-        /* For inline array elements, constness propagates from dst_inner->is_const */
         return check_ptr_compat(s,
                                 dst_inner->as.array.elem,
                                 src_inner->as.array.elem,
@@ -370,6 +396,44 @@ static CevFnDecl *lookup_fn(Sema *s, CevStr name) {
     return NULL;
 }
 
+static CevStructDecl *lookup_struct(Sema *s, CevStr name) {
+    for (size_t i = 0u; i < s->prog->struct_count; i++) {
+        if (cev_str_eq(s->prog->structs[i]->name, name)) {
+            return s->prog->structs[i];
+        }
+    }
+    return NULL;
+}
+
+static bool is_builtin_type_name(CevStr n) {
+    return cev_str_eq_cstr(n, "void") || cev_str_eq_cstr(n, "bool") ||
+           cev_str_eq_cstr(n, "i8") || cev_str_eq_cstr(n, "i16") ||
+           cev_str_eq_cstr(n, "i32") || cev_str_eq_cstr(n, "i64") ||
+           cev_str_eq_cstr(n, "isize") || cev_str_eq_cstr(n, "u8") ||
+           cev_str_eq_cstr(n, "u16") || cev_str_eq_cstr(n, "u32") ||
+           cev_str_eq_cstr(n, "u64") || cev_str_eq_cstr(n, "usize") ||
+           cev_str_eq_cstr(n, "f32") || cev_str_eq_cstr(n, "f64");
+}
+
+static SemaType *resolve_type(Sema *s, const CevType *t);
+
+static SemaType *resolve_typedef_idx(Sema *s, size_t idx) {
+    CevTypedefDecl *td = s->prog->typedefs[idx];
+    if (s->typedef_state[idx] == 2u) {
+        return td->resolved_type;
+    }
+    if (s->typedef_state[idx] == 1u) {
+        cev_diag_errorf(s->diags, td->span, "circular typedef '%.*s'",
+                        (int)td->name.len, td->name.ptr);
+        return NULL;
+    }
+    s->typedef_state[idx] = 1u;
+    SemaType *res = resolve_type(s, td->type);
+    s->typedef_state[idx] = 2u;
+    td->resolved_type = res;
+    return res;
+}
+
 static SemaType *resolve_type(Sema *s, const CevType *t) {
     if (t == NULL) {
         return s->ty_void;
@@ -391,6 +455,15 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
         if (cev_str_eq_cstr(n, "usize")) return s->ty_usize;
         if (cev_str_eq_cstr(n, "f32")) return s->ty_f32;
         if (cev_str_eq_cstr(n, "f64")) return s->ty_f64;
+        CevStructDecl *st = lookup_struct(s, n);
+        if (st != NULL) {
+            return st->resolved_type;
+        }
+        for (size_t i = 0u; i < s->prog->typedef_count; i++) {
+            if (cev_str_eq(s->prog->typedefs[i]->name, n)) {
+                return resolve_typedef_idx(s, i);
+            }
+        }
         cev_diag_errorf(s->diags, t->span, "unknown type '%.*s'", (int)n.len, n.ptr);
         return NULL;
     }
@@ -431,6 +504,10 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
         }
         SemaType *elem = resolve_type(s, t->as.array.elem);
         if (elem == NULL) return NULL;
+        if (elem->kind == STY_VOID) {
+            cev_diag_errorf(s->diags, t->span, "array element cannot be 'void'");
+            return NULL;
+        }
         SemaType *arr = make_type(s, STY_ARRAY);
         if (arr == NULL) return NULL;
         arr->as.array.len = len;
@@ -441,12 +518,79 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
     return NULL;
 }
 
+static bool coerce_expr(Sema *s, CevExpr *e, SemaType *target);
+
+static bool coerce_block_values(Sema *s, TargetFrame *tf, SemaType *target) {
+    for (size_t i = 0u; i < tf->break_val_count; i++) {
+        if (!coerce_expr(s, tf->break_vals[i], target)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool coerce_block_breaks_in_stmt(Sema *s, CevStmt *st, size_t block_id, SemaType *target);
+
+static bool coerce_block_breaks_in_expr(Sema *s, CevExpr *e, size_t block_id, SemaType *target) {
+    if (e == NULL) return true;
+    if (e->kind == EXPR_BLOCK) {
+        for (size_t i = 0u; i < e->as.block.stmt_count; i++) {
+            if (!coerce_block_breaks_in_stmt(s, e->as.block.stmts[i], block_id, target)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (e->kind == EXPR_IF) {
+        return coerce_block_breaks_in_expr(s, e->as.if_expr.then_branch, block_id, target) &&
+               coerce_block_breaks_in_expr(s, e->as.if_expr.else_branch, block_id, target);
+    }
+    return true;
+}
+
+static bool coerce_block_breaks_in_stmt(Sema *s, CevStmt *st, size_t block_id, SemaType *target) {
+    if (st == NULL) return true;
+    if (st->kind == STMT_BREAK && st->as.brk.target_id == block_id && st->as.brk.value != NULL) {
+        return coerce_expr(s, st->as.brk.value, target);
+    }
+    if (st->kind == STMT_WHILE) {
+        return coerce_block_breaks_in_expr(s, st->as.while_stmt.body, block_id, target);
+    }
+    if (st->kind == STMT_EXPR) {
+        return coerce_block_breaks_in_expr(s, st->as.expr_stmt.expr, block_id, target);
+    }
+    return true;
+}
+
 static bool coerce_expr(Sema *s, CevExpr *e, SemaType *target) {
     if (e == NULL || e->sema_type == NULL || target == NULL) {
         return false;
     }
 
-    /* Strip top-level const on value target when matching */
+    if (e->kind == EXPR_ARRAY_LIT && e->sema_type->kind == STY_ARRAY &&
+        (e->sema_type->as.array.elem->kind == STY_UNTYPED_INT ||
+         e->sema_type->as.array.elem->kind == STY_UNTYPED_FLOAT)) {
+        if (target->kind != STY_ARRAY) {
+            cev_diag_errorf(s->diags, e->span, "cannot assign array literal to '%s'",
+                            type_str(s, target));
+            return false;
+        }
+        if (e->as.array_lit.elem_count != target->as.array.len) {
+            cev_diag_errorf(s->diags, e->span,
+                            "array literal length %zu does not match expected length %llu",
+                            e->as.array_lit.elem_count,
+                            (unsigned long long)target->as.array.len);
+            return false;
+        }
+        for (size_t i = 0u; i < e->as.array_lit.elem_count; i++) {
+            if (!coerce_expr(s, e->as.array_lit.elems[i], target->as.array.elem)) {
+                return false;
+            }
+        }
+        e->sema_type = target;
+        return true;
+    }
+
     if (e->sema_type->kind == STY_UNTYPED_INT) {
         if (target->kind == STY_INT) {
             if (e->kind == EXPR_INT) {
@@ -491,6 +635,13 @@ static bool coerce_expr(Sema *s, CevExpr *e, SemaType *target) {
                 e->sema_type = target;
                 return true;
             }
+            if (e->kind == EXPR_BLOCK) {
+                if (!coerce_block_breaks_in_expr(s, e, e->as.block.codegen_id, target)) {
+                    return false;
+                }
+                e->sema_type = target;
+                return true;
+            }
         } else if (target->kind == STY_FLOAT) {
             e->sema_type = target;
             if (e->kind == EXPR_BINARY) {
@@ -500,6 +651,10 @@ static bool coerce_expr(Sema *s, CevExpr *e, SemaType *target) {
                 }
             } else if (e->kind == EXPR_BUILTIN_CALL && cev_str_eq_cstr(e->as.builtin.name, "@neg")) {
                 if (!coerce_expr(s, e->as.builtin.args[0], target)) {
+                    return false;
+                }
+            } else if (e->kind == EXPR_BLOCK) {
+                if (!coerce_block_breaks_in_expr(s, e, e->as.block.codegen_id, target)) {
                     return false;
                 }
             }
@@ -528,6 +683,10 @@ static bool coerce_expr(Sema *s, CevExpr *e, SemaType *target) {
                 if (!coerce_expr(s, e->as.builtin.args[0], target)) {
                     return false;
                 }
+            } else if (e->kind == EXPR_BLOCK) {
+                if (!coerce_block_breaks_in_expr(s, e, e->as.block.codegen_id, target)) {
+                    return false;
+                }
             }
             return true;
         }
@@ -551,6 +710,22 @@ static bool coerce_expr(Sema *s, CevExpr *e, SemaType *target) {
 
 static bool finalize_default_type(Sema *s, CevExpr *e) {
     if (e == NULL || e->sema_type == NULL) return false;
+    if (e->kind == EXPR_ARRAY_LIT && e->sema_type->kind == STY_ARRAY) {
+        if (e->sema_type->as.array.elem->kind == STY_UNTYPED_INT) {
+            SemaType *arr = make_type(s, STY_ARRAY);
+            if (arr == NULL) return false;
+            arr->as.array.len = e->sema_type->as.array.len;
+            arr->as.array.elem = s->ty_i32;
+            return coerce_expr(s, e, arr);
+        }
+        if (e->sema_type->as.array.elem->kind == STY_UNTYPED_FLOAT) {
+            SemaType *arr = make_type(s, STY_ARRAY);
+            if (arr == NULL) return false;
+            arr->as.array.len = e->sema_type->as.array.len;
+            arr->as.array.elem = s->ty_f64;
+            return coerce_expr(s, e, arr);
+        }
+    }
     if (e->sema_type->kind == STY_UNTYPED_INT) {
         return coerce_expr(s, e, s->ty_i32);
     }
@@ -563,9 +738,57 @@ static bool finalize_default_type(Sema *s, CevExpr *e) {
 static SemaType *check_expr(Sema *s, CevExpr *e);
 static bool check_stmt(Sema *s, CevStmt *st);
 
-static bool check_block_expr(Sema *s, CevExpr *block, bool allow_open_scope) {
-    (void)allow_open_scope;
-    if (!push_scope(s)) return false;
+static bool block_always_exits(const CevExpr *block) {
+    if (block == NULL || block->kind != EXPR_BLOCK) return false;
+    for (size_t i = 0u; i < block->as.block.stmt_count; i++) {
+        const CevStmt *st = block->as.block.stmts[i];
+        if (st->kind == STMT_RETURN || st->kind == STMT_BREAK || st->kind == STMT_CONTINUE) {
+            return true;
+        }
+        if (st->kind == STMT_EXPR && st->as.expr_stmt.expr->kind == EXPR_IF) {
+            const CevExpr *ie = st->as.expr_stmt.expr;
+            if (ie->as.if_expr.else_branch != NULL &&
+                block_always_exits(ie->as.if_expr.then_branch) &&
+                block_always_exits(ie->as.if_expr.else_branch)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool check_block_expr(Sema *s, CevExpr *block, bool allow_value_breaks) {
+    TargetFrame tf;
+    memset(&tf, 0, sizeof(tf));
+    tf.is_loop = false;
+    tf.has_label = block->as.block.has_label;
+    tf.label = block->as.block.label;
+    tf.label_span = block->as.block.label_span;
+    tf.id = s->next_target_id++;
+
+    if (tf.has_label) {
+        for (TargetFrame *p = s->targets; p != NULL; p = p->parent) {
+            if (p->has_label && cev_str_eq(p->label, tf.label)) {
+                cev_diag_errorf_note(s->diags, tf.label_span, p->label_span,
+                                     "previous label here",
+                                     "duplicate label '%.*s'",
+                                     (int)tf.label.len, tf.label.ptr);
+                break;
+            }
+        }
+        block->as.block.codegen_id = tf.id;
+    }
+
+    if (allow_value_breaks && tf.has_label) {
+        tf.parent = s->targets;
+        s->targets = &tf;
+    }
+
+    if (!push_scope(s)) {
+        if (allow_value_breaks && tf.has_label) s->targets = tf.parent;
+        return false;
+    }
+
     bool ok = true;
     for (size_t i = 0u; i < block->as.block.stmt_count; i++) {
         if (!check_stmt(s, block->as.block.stmts[i])) {
@@ -573,7 +796,31 @@ static bool check_block_expr(Sema *s, CevExpr *block, bool allow_open_scope) {
         }
     }
     pop_scope(s);
-    block->sema_type = s->ty_void;
+
+    if (allow_value_breaks && tf.has_label) {
+        s->targets = tf.parent;
+        if (!tf.used_break && !tf.used_continue) {
+            cev_diag_errorf(s->diags, tf.label_span, "unused label '%.*s'",
+                            (int)tf.label.len, tf.label.ptr);
+            ok = false;
+        }
+        block->as.block.used_break = tf.used_break;
+    }
+
+    if (tf.has_value_break) {
+        if (!block_always_exits(block)) {
+            cev_diag_errorf(s->diags, block->span,
+                            "value-producing block ':%.*s' may exit without 'break :%.*s <val>'",
+                            (int)tf.label.len, tf.label.ptr,
+                            (int)tf.label.len, tf.label.ptr);
+            ok = false;
+        }
+        block->as.block.is_value_block = true;
+        block->sema_type = tf.value_type != NULL ? tf.value_type : s->ty_void;
+    } else {
+        block->as.block.is_value_block = false;
+        block->sema_type = s->ty_void;
+    }
     return ok;
 }
 
@@ -612,7 +859,6 @@ static SemaType *check_binary(Sema *s, CevExpr *e) {
         return s->ty_bool;
     }
 
-    /* Resolve untyped literal against typed peer if one side is typed */
     if (lt->kind == STY_UNTYPED_INT && rt->kind != STY_UNTYPED_INT) {
         if (!coerce_expr(s, lhs, rt)) return NULL;
         lt = lhs->sema_type;
@@ -715,6 +961,94 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                         (int)e->as.ident.name.len, e->as.ident.name.ptr);
         return NULL;
     }
+    case EXPR_STRUCT_LIT: {
+        CevType tmp_named;
+        tmp_named.kind = TY_NAMED;
+        tmp_named.span = e->span;
+        tmp_named.as.named.name = e->as.struct_lit.type_name;
+        SemaType *ty = resolve_type(s, &tmp_named);
+        if (ty == NULL) return NULL;
+        if (ty->kind != STY_STRUCT) {
+            cev_diag_errorf(s->diags, e->span, "'%.*s' is not a struct type",
+                            (int)e->as.struct_lit.type_name.len,
+                            e->as.struct_lit.type_name.ptr);
+            return NULL;
+        }
+        CevStructDecl *sd = ty->as.strct.decl;
+        bool *seen = NULL;
+        if (sd->field_count > 0u) {
+            seen = cev_arena_alloc(s->arena, sd->field_count * sizeof(bool), 1u);
+            if (seen == NULL) {
+                s->diags->oom = true;
+                return NULL;
+            }
+        }
+        for (size_t i = 0u; i < e->as.struct_lit.field_count; i++) {
+            CevStructInitField *init_f = &e->as.struct_lit.fields[i];
+            size_t found_idx = SIZE_MAX;
+            for (size_t j = 0u; j < sd->field_count; j++) {
+                if (cev_str_eq(sd->fields[j].name, init_f->name)) {
+                    found_idx = j;
+                    break;
+                }
+            }
+            if (found_idx == SIZE_MAX) {
+                cev_diag_errorf(s->diags, init_f->span,
+                                "struct '%.*s' has no field '%.*s'",
+                                (int)sd->name.len, sd->name.ptr,
+                                (int)init_f->name.len, init_f->name.ptr);
+                return NULL;
+            }
+            if (seen[found_idx]) {
+                cev_diag_errorf(s->diags, init_f->span,
+                                "duplicate field '%.*s' in struct literal",
+                                (int)init_f->name.len, init_f->name.ptr);
+                return NULL;
+            }
+            seen[found_idx] = true;
+            if (check_expr(s, init_f->value) == NULL) return NULL;
+            if (sd->fields[found_idx].resolved_type != NULL) {
+                if (!coerce_expr(s, init_f->value, sd->fields[found_idx].resolved_type)) {
+                    return NULL;
+                }
+            }
+        }
+        for (size_t j = 0u; j < sd->field_count; j++) {
+            if (!seen[j]) {
+                cev_diag_errorf(s->diags, e->span,
+                                "missing field '%.*s' in '%.*s' literal",
+                                (int)sd->fields[j].name.len, sd->fields[j].name.ptr,
+                                (int)sd->name.len, sd->name.ptr);
+                return NULL;
+            }
+        }
+        e->sema_type = ty;
+        return e->sema_type;
+    }
+    case EXPR_ARRAY_LIT: {
+        SemaType *elem_ty = NULL;
+        for (size_t i = 0u; i < e->as.array_lit.elem_count; i++) {
+            SemaType *et = check_expr(s, e->as.array_lit.elems[i]);
+            if (et == NULL) return NULL;
+            if (elem_ty == NULL) {
+                elem_ty = et;
+            } else if ((elem_ty->kind == STY_UNTYPED_INT || elem_ty->kind == STY_UNTYPED_FLOAT) &&
+                       (et->kind != STY_UNTYPED_INT && et->kind != STY_UNTYPED_FLOAT)) {
+                elem_ty = et;
+            }
+        }
+        if (elem_ty != NULL && elem_ty->kind != STY_UNTYPED_INT && elem_ty->kind != STY_UNTYPED_FLOAT) {
+            for (size_t i = 0u; i < e->as.array_lit.elem_count; i++) {
+                if (!coerce_expr(s, e->as.array_lit.elems[i], elem_ty)) return NULL;
+            }
+        }
+        SemaType *arr = make_type(s, STY_ARRAY);
+        if (arr == NULL) return NULL;
+        arr->as.array.len = (uint64_t)e->as.array_lit.elem_count;
+        arr->as.array.elem = elem_ty;
+        e->sema_type = arr;
+        return e->sema_type;
+    }
     case EXPR_POSTFIX_DEREF: {
         SemaType *tt = check_expr(s, e->as.unary.target);
         if (tt == NULL) return NULL;
@@ -723,7 +1057,6 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                             type_str(s, tt));
             return NULL;
         }
-        /* Pointer stop rule: mutability of pointee depends ONLY on pointee's const */
         e->sema_type = tt->as.ptr.inner;
         e->is_lvalue = true;
         e->is_mutable = !tt->as.ptr.inner->is_const;
@@ -759,6 +1092,8 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                             type_str(s, tt));
             return NULL;
         }
+        if (!finalize_default_type(s, target)) return NULL;
+        tt = target->sema_type;
         if (it->kind == STY_UNTYPED_INT) {
             if (!coerce_expr(s, idx, s->ty_usize)) return NULL;
             it = idx->sema_type;
@@ -766,7 +1101,6 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             cev_diag_errorf(s->diags, idx->span, "array index must be an integer type");
             return NULL;
         }
-        /* Compile-time bounds check when index is an integer literal */
         if (idx->kind == EXPR_INT && !idx->as.num_lit.is_neg) {
             uint64_t val = 0u;
             if (parse_u64_literal(idx->as.num_lit.text, &val) && val >= tt->as.array.len) {
@@ -776,7 +1110,6 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                 return NULL;
             }
         }
-        /* Inline const propagation rule */
         SemaType *elem = tt->as.array.elem;
         bool mut = target->is_lvalue && target->is_mutable && !elem->is_const;
         e->sema_type = mut ? elem : with_const(s, elem);
@@ -784,9 +1117,51 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         e->is_mutable = mut;
         return e->sema_type;
     }
-    case EXPR_POSTFIX_FIELD:
-        cev_diag_errorf(s->diags, e->span, "struct field access is not yet supported in v0");
+    case EXPR_POSTFIX_FIELD: {
+        CevExpr *target = e->as.field.target;
+        SemaType *tt = check_expr(s, target);
+        if (tt == NULL) return NULL;
+        if (tt->kind == STY_ARRAY) {
+            if (!finalize_default_type(s, target)) return NULL;
+            if (cev_str_eq_cstr(e->as.field.field, "len")) {
+                e->sema_type = s->ty_usize;
+                return e->sema_type;
+            }
+            cev_diag_errorf(s->diags, e->span, "array has no field '%.*s'",
+                            (int)e->as.field.field.len, e->as.field.field.ptr);
+            return NULL;
+        }
+        if (tt->kind == STY_STR) {
+            if (cev_str_eq_cstr(e->as.field.field, "len")) {
+                e->sema_type = s->ty_usize;
+                return e->sema_type;
+            }
+            cev_diag_errorf(s->diags, e->span, "string has no field '%.*s'",
+                            (int)e->as.field.field.len, e->as.field.field.ptr);
+            return NULL;
+        }
+        if (tt->kind == STY_STRUCT) {
+            const CevStructDecl *sd = tt->as.strct.decl;
+            for (size_t i = 0u; i < sd->field_count; i++) {
+                if (cev_str_eq(sd->fields[i].name, e->as.field.field)) {
+                    SemaType *ft = sd->fields[i].resolved_type;
+                    if (ft == NULL) return NULL;
+                    bool mut = target->is_lvalue && target->is_mutable && !ft->is_const;
+                    e->sema_type = mut ? ft : with_const(s, ft);
+                    e->is_lvalue = target->is_lvalue;
+                    e->is_mutable = mut;
+                    return e->sema_type;
+                }
+            }
+            cev_diag_errorf(s->diags, e->span, "struct '%.*s' has no field '%.*s'",
+                            (int)sd->name.len, sd->name.ptr,
+                            (int)e->as.field.field.len, e->as.field.field.ptr);
+            return NULL;
+        }
+        cev_diag_errorf(s->diags, e->span, "type '%s' has no field '%.*s'",
+                        type_str(s, tt), (int)e->as.field.field.len, e->as.field.field.ptr);
         return NULL;
+    }
     case EXPR_POSTFIX_CAST: {
         SemaType *src_ty = check_expr(s, e->as.cast.target);
         SemaType *dst_ty = resolve_type(s, e->as.cast.type);
@@ -798,11 +1173,19 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                 e->sema_type = dst_ty;
                 return e->sema_type;
             }
+            if (src_ty->kind == STY_UNTYPED_INT && dst_ty->kind == STY_PTR) {
+                if (!coerce_expr(s, e->as.cast.target, s->ty_usize)) return NULL;
+                e->as.cast.resolved_type = dst_ty;
+                e->sema_type = dst_ty;
+                return e->sema_type;
+            }
         }
         bool ok = false;
         if (is_numeric(src_ty) && is_numeric(dst_ty)) ok = true;
         else if (src_ty->kind == STY_BOOL && dst_ty->kind == STY_INT) ok = true;
         else if (src_ty->kind == STY_PTR && dst_ty->kind == STY_PTR) ok = true;
+        else if (src_ty->kind == STY_INT && dst_ty->kind == STY_PTR) ok = true;
+        else if (src_ty->kind == STY_PTR && dst_ty->kind == STY_INT) ok = true;
 
         if (!ok) {
             cev_diag_errorf(s->diags, e->span, "invalid .@cast from '%s' to '%s'",
@@ -963,10 +1346,28 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         return e->sema_type;
     }
     case EXPR_BLOCK:
-        if (!check_block_expr(s, e, false)) return NULL;
+        if (!check_block_expr(s, e, true)) return NULL;
         return e->sema_type;
     }
     return NULL;
+}
+
+static bool record_break_val(Sema *s, TargetFrame *tf, CevExpr *val) {
+    if (tf->break_val_count == tf->break_val_cap) {
+        size_t new_cap = tf->break_val_cap == 0u ? 4u : tf->break_val_cap * 2u;
+        CevExpr **next = cev_arena_alloc(s->arena, new_cap * sizeof(CevExpr *), sizeof(void *));
+        if (next == NULL) {
+            s->diags->oom = true;
+            return false;
+        }
+        if (tf->break_val_count > 0u) {
+            memcpy(next, tf->break_vals, tf->break_val_count * sizeof(CevExpr *));
+        }
+        tf->break_vals = next;
+        tf->break_val_cap = new_cap;
+    }
+    tf->break_vals[tf->break_val_count++] = val;
+    return true;
 }
 
 static bool check_stmt(Sema *s, CevStmt *st) {
@@ -1033,13 +1434,21 @@ static bool check_stmt(Sema *s, CevStmt *st) {
         if (check_expr(s, val) == NULL) return false;
         return coerce_expr(s, val, s->cur_ret_type);
     }
-    case STMT_DEFER:
+    case STMT_DEFER: {
         if (st->as.defer_stmt.stmt != NULL && st->as.defer_stmt.stmt->kind == STMT_RETURN) {
             cev_diag_errorf(s->diags, st->as.defer_stmt.stmt->span,
                             "'return' is not allowed inside 'defer'");
             return false;
         }
-        return check_stmt(s, st->as.defer_stmt.stmt);
+        TargetFrame defer_guard;
+        memset(&defer_guard, 0, sizeof(defer_guard));
+        defer_guard.in_defer = true;
+        defer_guard.parent = s->targets;
+        s->targets = &defer_guard;
+        bool ok = check_stmt(s, st->as.defer_stmt.stmt);
+        s->targets = defer_guard.parent;
+        return ok;
+    }
     case STMT_WHILE: {
         CevExpr *cond = st->as.while_stmt.cond;
         SemaType *ct = check_expr(s, cond);
@@ -1050,7 +1459,136 @@ static bool check_stmt(Sema *s, CevStmt *st) {
                             type_str(s, ct));
             return false;
         }
-        return check_block_expr(s, st->as.while_stmt.body, false);
+        TargetFrame tf;
+        memset(&tf, 0, sizeof(tf));
+        tf.is_loop = true;
+        tf.has_label = st->as.while_stmt.has_label;
+        tf.label = st->as.while_stmt.label;
+        tf.label_span = st->as.while_stmt.label_span;
+        tf.id = s->next_target_id++;
+        st->as.while_stmt.codegen_id = tf.id;
+
+        if (tf.has_label) {
+            for (TargetFrame *p = s->targets; p != NULL; p = p->parent) {
+                if (p->has_label && cev_str_eq(p->label, tf.label)) {
+                    cev_diag_errorf_note(s->diags, tf.label_span, p->label_span,
+                                         "previous label here",
+                                         "duplicate label '%.*s'",
+                                         (int)tf.label.len, tf.label.ptr);
+                    break;
+                }
+            }
+        }
+        tf.parent = s->targets;
+        s->targets = &tf;
+        bool ok = check_block_expr(s, st->as.while_stmt.body, false);
+        s->targets = tf.parent;
+
+        st->as.while_stmt.used_break = tf.used_break;
+        st->as.while_stmt.used_continue = tf.used_continue;
+
+        if (tf.has_label && !tf.used_break && !tf.used_continue) {
+            cev_diag_errorf(s->diags, tf.label_span, "unused label '%.*s'",
+                            (int)tf.label.len, tf.label.ptr);
+            ok = false;
+        }
+        return ok;
+    }
+    case STMT_BREAK: {
+        TargetFrame *target = NULL;
+        for (TargetFrame *p = s->targets; p != NULL; p = p->parent) {
+            if (p->in_defer) {
+                cev_diag_errorf(s->diags, st->span, "cannot break out of 'defer'");
+                return false;
+            }
+            if (st->as.brk.has_label) {
+                if (p->has_label && cev_str_eq(p->label, st->as.brk.label)) {
+                    target = p;
+                    break;
+                }
+            } else if (p->is_loop) {
+                target = p;
+                break;
+            }
+        }
+        if (target == NULL) {
+            if (st->as.brk.has_label) {
+                cev_diag_errorf(s->diags, st->as.brk.label_span,
+                                "unknown break label ':%.*s'",
+                                (int)st->as.brk.label.len, st->as.brk.label.ptr);
+            } else {
+                cev_diag_errorf(s->diags, st->span, "'break' outside of loop");
+            }
+            return false;
+        }
+        if (st->as.brk.value != NULL) {
+            if (!st->as.brk.has_label || target->is_loop) {
+                cev_diag_errorf(s->diags, st->span,
+                                "value break is only allowed for labeled blocks");
+                return false;
+            }
+            SemaType *vt = check_expr(s, st->as.brk.value);
+            if (vt == NULL) return false;
+            if (!record_break_val(s, target, st->as.brk.value)) return false;
+            if (!target->has_value_break) {
+                target->has_value_break = true;
+                target->value_type = vt;
+            } else {
+                if ((target->value_type->kind == STY_UNTYPED_INT ||
+                     target->value_type->kind == STY_UNTYPED_FLOAT) &&
+                    (vt->kind != STY_UNTYPED_INT && vt->kind != STY_UNTYPED_FLOAT)) {
+                    if (!coerce_block_values(s, target, vt)) return false;
+                    target->value_type = vt;
+                } else {
+                    if (!coerce_expr(s, st->as.brk.value, target->value_type)) return false;
+                }
+            }
+        } else if (target->has_value_break) {
+            cev_diag_errorf(s->diags, st->span,
+                            "cannot mix value break and void break for label ':%.*s'",
+                            (int)target->label.len, target->label.ptr);
+            return false;
+        }
+        target->used_break = true;
+        st->as.brk.target_id = target->id;
+        return true;
+    }
+    case STMT_CONTINUE: {
+        TargetFrame *target = NULL;
+        for (TargetFrame *p = s->targets; p != NULL; p = p->parent) {
+            if (p->in_defer) {
+                cev_diag_errorf(s->diags, st->span, "cannot continue out of 'defer'");
+                return false;
+            }
+            if (st->as.cont.has_label) {
+                if (p->has_label && cev_str_eq(p->label, st->as.cont.label)) {
+                    if (!p->is_loop) {
+                        cev_diag_errorf(s->diags, st->as.cont.label_span,
+                                        "'continue' target ':%.*s' is not a loop",
+                                        (int)st->as.cont.label.len, st->as.cont.label.ptr);
+                        return false;
+                    }
+                    target = p;
+                    break;
+                }
+            } else if (p->is_loop) {
+                target = p;
+                break;
+            }
+        }
+        if (target == NULL) {
+            if (st->as.cont.has_label) {
+                cev_diag_errorf(s->diags, st->as.cont.label_span,
+                                "unknown continue label ':%.*s'",
+                                (int)st->as.cont.label.len, st->as.cont.label.ptr);
+            } else {
+                cev_diag_errorf(s->diags, st->span, "'continue' outside of loop");
+            }
+            return false;
+        }
+        target->used_continue = true;
+        st->as.cont.target_id = target->id;
+        return true;
     }
     case STMT_EXPR: {
         CevExpr *ex = st->as.expr_stmt.expr;
@@ -1078,6 +1616,30 @@ static bool block_always_returns(const CevExpr *block) {
     return false;
 }
 
+static bool contains_struct_by_value(const SemaType *t, const CevStructDecl *target,
+                                     const CevStructDecl **stack, size_t depth) {
+    if (t == NULL) return false;
+    if (t->kind == STY_ARRAY) {
+        return contains_struct_by_value(t->as.array.elem, target, stack, depth);
+    }
+    if (t->kind != STY_STRUCT) {
+        return false;
+    }
+    const CevStructDecl *sd = t->as.strct.decl;
+    if (sd == target) return true;
+    for (size_t i = 0u; i < depth; i++) {
+        if (stack[i] == sd) return false;
+    }
+    if (depth >= 64u) return false;
+    stack[depth] = sd;
+    for (size_t i = 0u; i < sd->field_count; i++) {
+        if (contains_struct_by_value(sd->fields[i].resolved_type, target, stack, depth + 1u)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool cev_sema_check(CevProgram *prog, CevArena *arena, CevDiagList *diags) {
     if (prog == NULL || arena == NULL || diags == NULL) {
         return false;
@@ -1088,8 +1650,95 @@ bool cev_sema_check(CevProgram *prog, CevArena *arena, CevDiagList *diags) {
     s.arena = arena;
     s.diags = diags;
     s.prog = prog;
+    s.next_target_id = 1u;
     init_builtin_types(&s);
     if (diags->oom) return false;
+
+    if (prog->typedef_count > 0u) {
+        s.typedef_state = cev_arena_alloc(arena, prog->typedef_count * sizeof(uint8_t), 1u);
+        if (s.typedef_state == NULL) {
+            diags->oom = true;
+            return false;
+        }
+    }
+
+    /* Pass 0a: register struct placeholders and check duplicate type names */
+    for (size_t i = 0u; i < prog->struct_count; i++) {
+        CevStructDecl *sd = prog->structs[i];
+        if (is_builtin_type_name(sd->name)) {
+            cev_diag_errorf(diags, sd->span, "struct cannot shadow builtin type '%.*s'",
+                            (int)sd->name.len, sd->name.ptr);
+        }
+        for (size_t j = 0u; j < i; j++) {
+            if (cev_str_eq(prog->structs[j]->name, sd->name)) {
+                cev_diag_errorf_note(diags, sd->span, prog->structs[j]->span,
+                                     "previous struct declaration here",
+                                     "duplicate struct '%.*s'",
+                                     (int)sd->name.len, sd->name.ptr);
+            }
+        }
+        SemaType *st = make_type(&s, STY_STRUCT);
+        if (st == NULL) return false;
+        st->as.strct.decl = sd;
+        sd->resolved_type = st;
+    }
+
+    /* Pass 0b: check duplicate typedef names & resolve typedefs */
+    for (size_t i = 0u; i < prog->typedef_count; i++) {
+        CevTypedefDecl *td = prog->typedefs[i];
+        if (is_builtin_type_name(td->name)) {
+            cev_diag_errorf(diags, td->span, "typedef cannot shadow builtin type '%.*s'",
+                            (int)td->name.len, td->name.ptr);
+        }
+        CevStructDecl *dup_s = lookup_struct(&s, td->name);
+        if (dup_s != NULL) {
+            cev_diag_errorf_note(diags, td->span, dup_s->span,
+                                 "previous struct declaration here",
+                                 "typedef '%.*s' conflicts with struct",
+                                 (int)td->name.len, td->name.ptr);
+        }
+        for (size_t j = 0u; j < i; j++) {
+            if (cev_str_eq(prog->typedefs[j]->name, td->name)) {
+                cev_diag_errorf_note(diags, td->span, prog->typedefs[j]->span,
+                                     "previous typedef here",
+                                     "duplicate typedef '%.*s'",
+                                     (int)td->name.len, td->name.ptr);
+            }
+        }
+        resolve_typedef_idx(&s, i);
+    }
+
+    /* Pass 0c: resolve struct fields & check recursive value cycles */
+    for (size_t i = 0u; i < prog->struct_count; i++) {
+        CevStructDecl *sd = prog->structs[i];
+        for (size_t j = 0u; j < sd->field_count; j++) {
+            for (size_t k = 0u; k < j; k++) {
+                if (cev_str_eq(sd->fields[k].name, sd->fields[j].name)) {
+                    cev_diag_errorf_note(diags, sd->fields[j].span, sd->fields[k].span,
+                                         "previous field here",
+                                         "duplicate field '%.*s' in struct '%.*s'",
+                                         (int)sd->fields[j].name.len, sd->fields[j].name.ptr,
+                                         (int)sd->name.len, sd->name.ptr);
+                }
+            }
+            SemaType *ft = resolve_type(&s, sd->fields[j].type);
+            if (ft != NULL && ft->kind == STY_VOID) {
+                cev_diag_errorf(diags, sd->fields[j].span, "struct field cannot have type 'void'");
+            }
+            sd->fields[j].resolved_type = ft;
+        }
+    }
+    for (size_t i = 0u; i < prog->struct_count; i++) {
+        CevStructDecl *sd = prog->structs[i];
+        const CevStructDecl *stack[64];
+        for (size_t j = 0u; j < sd->field_count; j++) {
+            if (contains_struct_by_value(sd->fields[j].resolved_type, sd, stack, 0u)) {
+                cev_diag_errorf(diags, sd->fields[j].span,
+                                "recursive struct '%.*s' by value is not allowed (use '.*')",
+                                (int)sd->name.len, sd->name.ptr);
+            }
+        }
+    }
 
     /* Pass 1: register all function signatures & check duplicate names */
     for (size_t i = 0u; i < prog->fn_count; i++) {

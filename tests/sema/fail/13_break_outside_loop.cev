@@ -1,0 +1,4 @@
+// EXPECT-ERROR: 'break' outside of loop
+fn main() {
+    break;
+}

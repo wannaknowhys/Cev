@@ -13,6 +13,7 @@ typedef enum {
     STY_UNTYPED_FLOAT,
     STY_PTR,
     STY_ARRAY,
+    STY_STRUCT,
     STY_FN
 } SemaTypeKind;
 
@@ -35,6 +36,9 @@ struct SemaType {
             uint64_t len;
             SemaType *elem;
         } array;
+        struct {
+            CevStructDecl *decl;
+        } strct;
         struct {
             CevFnDecl *decl;
         } fn;

@@ -67,6 +67,10 @@ CevUnit *cev_unit_create(const char *filename,
     unit->tokens.items = NULL;
     unit->tokens.count = 0u;
     unit->tokens.cap = 0u;
+    unit->prog.structs = NULL;
+    unit->prog.struct_count = 0u;
+    unit->prog.typedefs = NULL;
+    unit->prog.typedef_count = 0u;
     unit->prog.fns = NULL;
     unit->prog.fn_count = 0u;
     return unit;
