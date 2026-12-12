@@ -1,0 +1,1455 @@
+# Cev 语言设计笔记
+
+- 版本：v0.2（草稿，随讨论持续更新）
+- 来源：2026-10-07 前后多轮早期设计讨论结构化整理
+- 状态：语言名已定为 Cev（见 §0），语义多处待澄清（见 §18）
+
+> 一句话定位：一个比 C 更现代、但仍然贴近机器的异步系统语言。
+> 程序员写接近同步 C 的控制流，编译器/runtime 把它变成可迁移的 continuation/frame，
+> 由 SQ/CQ（或类似 completion queue）驱动执行。
+
+---
+
+## 0. 语言命名：Cev（原暂定名「Jav」）
+
+- **2026-12-12 拍板**：语言正式定名为 **`Cev`**（读音 /sɛv/，取 **C** + **Ev**ent / **C**ompletion **Ev**ent），源码扩展名定为 **`.cev`**，取代原暂定名「Jav」（见 §18 Q1）。
+- **为何淘汰「Jav」**（历史评估存档）：虽然短且好打，但与 Java 仅差一字母易被混淆且 SEO 被淹没；在中文互联网语境下 `JAV` 联想过于强势；三字母命名空间也基本被占满。
+- 注：本地工作区文件夹暂仍保留 `Jav` 未改名，日后按需统一调整。
+
+---
+
+## 1. 总体定位
+
+Cev 不是"给 C 加 async/await"，而是：
+
+> 以 completion / event 为底层抽象、以顺序式控制流为表层语法、
+> 以 module/actor 为资源与生命周期边界的现代系统语言。
+
+### 明确不想走的路
+
+- **Rust**：ownership / borrow checker / lifetime 成为语言中心
+- **Go**：GC + goroutine/channel 的高层运行时模型
+- **Rust/传统 async**：Future → poll → waker → executor 的层层间接
+- **C++**：对象、模板、RAII、复杂类型系统不断叠加
+- **FP**：map/filter/reduce、value-centric semantics、函数组合成为核心抽象
+- **JS**：Promise / event-loop / GC / V8 式动态运行时
+- **闭包**（2026-11-18 用户拍板：绝对不搞）：不引入捕获外层局部变量的运行期闭包；参数抽象、回调、延迟执行三个能力不打包进一个“闭包”抽象。唯一例外是 §5.1 的 stream 可重入 frame——它是长期存活、可反复 resume 的 frame，不是闭包。
+
+### 审美坐标
+
+> C 的控制流 + io_uring/RDMA 的 completion 模型 + 编译器管理 continuation + 少量现代语言设施。
+
+---
+
+## 2. 核心执行模型：SQ → CQ → resume
+
+这是整个设计最核心的东西。一个异步操作**不是**：
+
+```
+call() → Future → poll() → waker → executor
+```
+
+而是：
+
+```
+Frame
+  │
+  ├── SQE ──→ OS / device / another actor
+  │
+  └── sleep
+              │
+              ↓
+             CQE
+              │
+              ↓
+        resume Frame
+```
+
+即 **Submit → Completion → Resume**。例如 `x = await file.read(...)` 底层接近：
+
+```
+submit READ + userdata/frame
+        ↓
+      suspend
+        ↓
+       CQE
+        ↓
+    resume frame
+        ↓
+x = completion.result
+```
+
+所以这里的 `await` 不是 JS 那种 Promise 语法糖，而是：
+
+> 让当前 continuation/frame 暂停，并等待一个 completion，然后从这里继续执行。
+
+关键连接件是 **event/completion queue**，而不是 callback——OS ↔ userspace 用 SQ/CQ 对话。
+
+---
+
+## 3. Frame：真正的异步执行实体
+
+核心主张：**call stack 应该保持为"程序的执行历史"，但不能被绑定到 OS thread**。
+
+异步函数挂起后，逻辑不消失，程序员也不用手写 continuation。
+编译器/runtime 把必要的栈状态变成一个 Frame：
+
+```
+Frame
+├── locals（局部变量）
+├── instruction/resume point（恢复点）
+├── pending operations（未完成的 SQE）
+├── ownership/lifetime information
+├── actor-local context
+└── failure/cleanup state
+```
+
+于是：
+
+```
+thread A → frame X suspend → thread B → resume frame X
+```
+
+这是一种 **stackful-looking、compiler-managed、thread-independent continuation**。
+程序员看到的永远是：
+
+```
+a = await foo();
+b = await bar(a);
+return baz(b);
+```
+
+而不是 callback / .then() 链，也不需要显式暴露 continuation。
+
+### 堆 frame：对"栈"的彻底颠覆（2026-10-07 用户拍板）
+
+- 每个 worker thread 的栈是**纯粹临时的"大 register file"**——只放 transient 的
+  scratch 数据，不承载任何语义上的调用栈。
+- 每次 `await` 在**堆上新建一个 frame，这个 frame 就是栈帧本身**：
+  调用栈不再是一段连续内存，而是一条堆上的 frame 链。
+- frame suspend 时，live 状态本来就在堆 frame 里，thread 栈上无残留；
+  因此 frame 可以在任意 worker 之间迁移（§3 原有的 thread-independent 在此落地）。
+
+---
+
+## 4. await 是控制流原语，不是 Future 操作
+
+对传统 async/await 的核心不满：`async fn → Future → poll → Waker → Executor`
+最后都成了程序员必须理解的语义负担。
+
+在这里 `x = await foo()` 就是一个直接的控制流操作：
+
+> 提交/等待一个异步 completion，然后恢复当前 frame。
+
+它更接近 **suspend + resume-point**，而不是 Future combinator。
+正因如此，它可以自然统一 async、iterator、stream、event、coroutine——
+本质上都是"控制流在某点 suspend，之后从该点 resume"。
+
+---
+
+## 5. 并发：start / await any / await all
+
+并发控制被抽象成控制流层面的原语：
+
+```
+a = start foo()
+b = start bar()
+
+x = await any(a, b)      # 任一完成
+```
+
+```
+a = start foo()
+b = start bar()
+
+x, y = await all(a, b)   # 全部完成
+```
+
+重点：**直接操作多个正在运行的 computation/frame**，
+而不是把一堆 Future 当普通 value 玩。并发是控制流层面的东西。
+
+**`start` 必须写在 `await any/all` 里面（2026-11-18 用户拍板，结构化并发）**：
+`await all(start foo(), start bar())` 才是并发的写法；`start` 不得作为
+独立语句先启动、后 `await`。理由：普通调用默认 `await`（串行），`start`
+若脱离 `await any/all` 的词法作用域，子 frame 的 owner、lifetime 与
+`await` 点的对应关系就得靠程序员心算；收进 `await` 里面，子 frame 的
+owner = any-frame、lifetime = 该 `await` 表达式的作用域，结构上不可能
+漏 `await`、不可能泄漏。`spawn` 仍是唯一的 fire-and-forget（不返回可
+`await` 的 handle，见 §5 any-frame 与 Q8）。旧写法
+`a = start foo(); b = start bar(); await all(a, b)` 自本条起作废，
+见 §18 Q3 更新与 Q26。
+
+### any-frame（2026-10-07 用户拍板，2026-10-08 细化 any/all 语义）
+
+`await any` / `await all` 在底层创建一个 **any-frame**：
+
+- 每个子任务 `return` 时**唤醒 any-frame**，any-frame 把这次完成记录下来；
+- 满足条件后，any-frame 自行退出。
+- **`await any` 语义**：子任务的错误被 any-frame **静默收集、不转播**
+  （不触发 handler 搜索）；第一个**成功**的完成使 any-frame 以该值完成；
+  若全部子任务失败，any-frame 以**聚合错误**（打包所有子任务的错误，
+  类似 AggregateError）完成，该聚合错误在 await 点按正常错误流程处理。
+  成功后的"输家"继续 detach 跑完，其迟到 completion（含错误）静默丢弃。
+- **输家 frame 的 owner = any-frame**（2026-10-17 用户拍板）：any-frame 为
+  自持有可重入 frame（类似 stream），可多次 resume；**return（向 await 点
+  交付结果）与析构解耦**——await 提前返回后 any-frame 继续存活，直到最后
+  一个子 frame 完成才析构。await 提前返回且有输家存活时，any-frame 在脱离
+  caller 链的瞬间转自持有（detach = ownership 转 self 的实例）。
+  析构条件形式化：结果已交付 ∧ 所有子 frame 完成。
+- **`await all` 语义**（2026-10-08 用户拍板）：any-frame 对错误**穿透不截流**——
+  子任务错误在执行中即沿调用链做 handler 搜索（上游 handler 可多次触发；
+  waiter 挂起中 handler 可重入，await-all 继续等待不解除挂起）；
+  搜索到头无人认领则该子任务的数组槽位记为 `Err(E)`（整体不失败）。
+  `await all` **永远等待全部子任务返回**，最终以数组形式返回各子任务结果，
+  拆包（谁成功谁失败）是 caller 的事。`await all` **整体永不失败**——数组
+  元素为 tagged union（ok/err），err 元素应携带处置元数据（被哪个 handler
+  认领过 / 无人认领），避免上游与 caller 对同一错误重复处置。
+
+> 注：无取消语义（§9）的前提下，drop `start` 返回的 handle 只能是 detach
+>（fire-and-forget），待最终确认。`await any` 中没被选中的子任务归宿见 §18 Q13。
+
+### 5.1 Stream：可重入 frame（2026-10-07 用户拍板；2026-11-18 起由 §5.2 Pipe 模型取代，见下）
+
+> 2026-11-18 修订：本节的旧 stream 模型（长期存活的可重入 frame、只有
+> `stop()` 能停）**不再作为首选模型**，由 §5.2 的 Pipe 模型取代。旧模型
+> 的史料保留在此，仅作对照；`stop()` 的语义、stream 的创建与归属
+> （Q15/Q16）改按 §5.2 重新定义：长期 stream = source 永不 EOF 的 pipe，
+> `stop()` = 给 source 注入 EOF（completion，不是取消），pipe 随即按
+> EOF 传播自然结束。旧模型里“只有 stream 能 `stop()`”这句话自本条起
+> 失效，见 Q15 更新。
+
+stream 由**可重入 frame** 构成——它们不 run-to-completion，而是长期存活、
+反复接收 CQE 与 SQE：
+
+- **SQE 相当于 tagged union**：携带命令（command）+ 参数，是发给 stream frame 的"消息"；
+- CQE 是 stream frame 等待的外部 completion；
+- 只有 stream 能 `stop()`——这是全语言唯一的"停下来"机制（§9）。
+
+直观理解：stream ≈ 常驻的 actor，其 mailbox 里跑的是 SQE（tagged union 命令）。
+这与 §6 的 module/mailbox 模型是同一枚硬币的两面。
+
+- **归属提议**（2026-10-17 用户提议"创建者持有，析构时才 resume"，待拍板）：
+  stream 由创建者持有；创建者的**完成**被 gate 在 stream 析构上（持有 ≠
+  创建后立刻挂起——期间 creator 照常执行，stream 作为可重入 frame 在别的
+  worker 上跑）；stream 死亡作为 completion 恢复 creator 做收尾。
+  推论：长寿 stream 必须建在长寿 frame 里（main / 包 init / 自持有 spawn frame）；
+  逃生口：ownership 可显式转移（给包对象持有或转自持有，与 spawn 二选一同构），
+  否则 helper 里建 stream 的合理需求无处安放。
+
+### 5.2 Pipe：source / drain / filter（2026-11-18 用户拍板，取代 §5.1 旧 stream 模型）
+
+**Pipe 没有 loop，纯粹事件触发。** Pipe 本身不驱动、不轮询、不跑循环；
+它只是**接线 + 持有 + 等完成**：把组件的端口连起来，持有组件的所有权，
+等所有组件完成（EOF / Err 传播到头），再以 completion 返回。事件的
+触发方永远是组件自己：push 由 source 触发，pull 由 drain 触发。
+Pipe 的 frame 是等组件完成的 any-frame（见 §5），不是循环 frame。
+
+**组件只有三种，按端口分，不按 frame 分：**
+
+- **source**：只有输出口，产数据。
+- **drain**：只有输入口，吃数据。
+- **filter**：既有输入口又有输出口，中间变数据。
+
+**每个组件就是一个 frame（2026-11-18 用户拍板，对齐模型）：**
+source/drain/filter 各自就是一个 heap frame（见 §3），不是普通
+函数、不是普通 struct。Pipe 组装时按顺序把上下游地址记录到 frame
+里面：`src.downstream = filter`、`filter.upstream = src`、
+`filter.downstream = drain`、`drain.upstream = filter`，依此类推。
+组装完 SQE/CQE 自然知道怎么流动：source 有数据就调
+`downstream.on_data`，drain 要数据就调 `upstream.next()`，地址就
+是存在 frame 里的上下游指针（按 §9 默认传指针，caller 存活期 ⊇
+pipe 执行期）。Pipe 本身不是处理数据的 frame，它是**接线记录 +
+持有 + 等完成**：持有组件 frame 的所有权，等所有组件完成再以
+completion 返回（见 §5.2 开头与 Q27）。组件实例是单 pipe 的：
+一个 frame 实例一次只能 wired 进一条 pipe（地址只有一个上下游），
+想在另一条 pipe 里用同样逻辑就再建一个实例；“可复用”指同一 frame
+可先后处理多个 chunk，不是同时进两条 pipe。
+
+**Frame 一次只能处理一个 chunk（2026-11-18 用户拍板）：**
+frame 可复用、但不能同时处理多个 chunk。处理完一个 chunk、本次
+进入返回后，才能处理下一个 chunk；处理中（含本次进入内 `await`
+挂起期间）frame 一直是 busy，下一个 QE 进 mailbox 排队，不并发跑。
+Frame 自己有个**小锁，由编译器前端搞定**（用户不写、不碰）：
+小锁 = mailbox 入队锁 + busy 标志，不是阻塞线程的互斥锁、不是用户
+共享业务结构的锁（那是另一把锁，见 §5.2 共享结构）。入队时短暂持
+锁（只做 queue 操作），本次进入执行时不持线程锁（worker 线程可去跑
+别的 frame），挂起时 busy 仍置位（frame 忙、但线程不堵）。前端须
+生成：进入时置 busy、返回时清 busy 并 dispatch 下一条排队 QE；并发
+调同一 frame 的 `on_data`/`next()` 时一律进 mailbox 排队，不得并行
+跑。throughput 每 frame 即一 chunk 串行，latency 含 `await`；要并行
+就多建组件 frame 分片，不得在同一 frame 内并发处理。
+
+**Push / pull / push+pull 是端口的属性，不是组件的属性。**
+一个组件可以一头 push、一头 pull。`push+pull` = 同时实现 push 端口
+与 pull 端口（双向口，如一条 TCP 连接）。
+
+**`start` 的参数注明类型，编译器检查（2026-11-18 用户拍板）：**
+`start pipe(...)`（实际写法为 `await all(start pipe1, start pipe2)`，
+见 §5）须在参数中注明每个端口是 `push` / `pull` / `push+pull`，
+编译器检查所连组件是否支持该端口要求的所有函数（接口表见下，
+函数名待最终拍板，见 Q26）。类型不匹配直接编译错，不留运行时才发现的口子。
+
+**接口表（2026-11-18 用户拍板：名字就是 `on_data` 和 `next`）：**
+
+严格地说两者语义上**都是 async**：`on_data` 是 async（可 `await`，
+如需发送则挂起等发送完成）；`next()` 是 async（挂起等下一个结果）。
+区别不在 sync/async，而在**谁先发起**：push 由 source 发起、调下游
+的 `on_data`；pull 由 drain 发起、调上游的 `next()`。背压的控制方
+也不一样：pull 的背压由 drain 自己控制（想拉才调 `next()`，不想拉
+就不调）；push 的背压见下“背压双机制”。
+
+- **Push 下游（filter / drain 作为 push 的接收方）须支持：**
+  - `on_data(data: T)`：上游有数据时调用；async；返回的 CQE 即背压
+    控制命令（见下），不是仅表示“收到了”。若已关闭，返回 `Err(CLOSED)`。
+  - `on_eof()`：上游干净结束时调用；下游须 flush 并结束。
+  - `on_error(e: E)`：上游失败时调用；下游按 §10 走自己的 switch，
+    改业务对象、该重试重试、该退出退出。
+- **Pull 上游（source / filter 作为 pull 的提供方）须支持：**
+  - `next()`：下游需要数据时调用；async，挂起等下一个结果；
+    返回 `Item(T) | Eof | Err(E)` 三种之一。`Eof` = 干净结束，
+    `Err(E)` = 失败（含 `CLOSE` 变体，见下）。
+  - 无 `close()`：drain 停止调用 `next()` 即表示不再需要；上游靠
+    共享业务结构（见下）或下一个事件得知，不靠显式取消。
+- **Push+pull 组件须同时实现上面两组。**
+
+**背压双机制（2026-11-18 用户提出，两者都要，见 Q26）：**
+
+- **带内：`on_data` 的返回值 CQE 即背压控制命令。** 如
+  `Success + pause` = “这份数据好了，但是停，别再推了”；
+  `Success + continue` = “好了，继续推”；`Err(CLOSED)` = “别再推了，
+  已关”。Source 必须 `await on_data` 的完成才推下一份，所以带内
+  背压是**无竞态**的：pause 在下一份推之前就已生效，不存在“下一份
+  已在路上、pause 消息还在路上”的交叉。
+- **带外：控制命令有独立入口。** Drain 可在任何时候（不只在 `on_data`
+  里）调 source 的 `pause()` / `resume()` / `close()`，每个都是发给
+  source 的可重入 frame 的一个独立 SQE（消息），进 mailbox 排队、
+  按序 dispatch。`pause()` = 停产、保状态、可恢复；`resume()` = 恢复，
+  未 pause 时为 no-op（幂等）；`close()` = 停产、完成、释资源、不可
+  恢复，幂等且 sticky（关了就是关了，再推即 `Err(CLOSED)`）。
+  带外控制用于无数据流动时的控制（如业务决定停、用户按了停、下游
+  已关），带内控制用于有数据流动时的逐项流控。两者不是二选一：
+  只用带内，drain 没法在没数据时停 source；只用带外，逐项背压有竞态。
+- **方向规则：** 控制只往上游走（下游控上游），数据只往下游走
+  （上游推下游）或按需往上游要（下游拉上游）。上游不直接控下游，
+  只通过 `next()` 返回 `Eof`/`Err` 或调 `on_eof`/`on_error` 告诉下游。
+
+**可重入 frame 的形态：QE 模型（2026-11-18 用户拍板，方案 A；handler
+概念撤回）：**
+
+可重入 frame 在语法上**不是普通函数**。普通函数是一进一出：
+调、跑完、返回、frame 死。可重入 frame 是一进多出：**入口点是
+初始化**（`init`，跑一次、建状态），之后 frame 只有**一个入口函数**，
+每次被调进来的参数就是一个 **QE**，函数体内 `switch` QE 分发，
+没有按 tag 分到不同 handler 的那一层（此前写进本节的 handler 分发是
+assistant 的脑补，用户未想象过，2026-11-18 撤回）。Frame 的局部变量
+即**跨次进入持久的状态**（类比 Win32 的 `GWLP_USERDATA` 指向的
+结构体），不是某一次调用的局部变量。`on_data` / `next` 等不是独立
+handler 函数，是 stream 域里某些 function number 的名字（见下）。
+
+- **QE 分子类型、子类型不 switch（2026-11-18 用户拍板，取代
+  “最大公约数统一起”；同日纠正：子类型不是 switch 的）：**
+  不把所有 SQE/CQE 压进一个统一样式。io_uring / NVMe / RDMA 各自
+  尊重现有的（原有布局、原有操作号、原有语义不动），Cev 自己的叫
+  **Cev**（frame 间消息，即 stream 域，fn 如 `on_data` / `on_eof` /
+  `next` / `pause` / `resume` / `close` 等）。**子类型不是 switch
+  的：具体代码显式指定用哪种子类型，不同类型的 QE 不能投递到
+  一个地方、认不出来。** 每种子类型有自己的投递点 / 等待点：
+  Cev QE 进 frame 的 mailbox、走 frame 唯一入口（入口内只 switch
+  Cev 的 fn）；io_uring CQE 只在写明 `loop wait io_uring_cqe` 的
+  那个 await 点等，NVMe / RDMA 同理各有自己的等待点。类型在代码
+  里，不在数据里——await 点写明等什么子类型，编译器就按那个子
+  类型检查，前端不靠运行时 tag 分子类型，用户不手写 cast。
+  将来有新的 SQ/CQ 类型就加一个新子类型与新的显式等待点，不改
+  Cev 核心、不改已有子类型。硬件 CQE 本来不带 fn 时，fn 由 userdata
+  指回的 pending 操作恢复，恢复发生在该子类型的等待点，不经过
+  统一入口。
+- **边界显式声明、frame 内直接 call 式（2026-11-18 用户拍板）：**
+  和边界打交道的地方显式声明用哪种子类型，如“以 io_uring SQE call，
+  loop wait io_uring CQE”——提交时写明是 io_uring SQE，等完成时
+  写明是等 io_uring CQE，转换（io_uring CQE 结果 → Cev QE 发下游）
+  写在边界处，不藏在 runtime 的隐式翻译层里。边界写在 frame 内：
+  frame 的入口处理 Cev QE 的某一个 fn 分支时，直接 `call` 对应子
+  类型的 SQE/WQE，再在写明的等待点 `await` 它的 CQE/WC，恢复后
+  继续往下走（发 Cev QE 下游或返回 Cev CQE 上游）。`loop wait`
+  是等 CQ 的等待循环（挂起等完成、有完成才 dispatch），不是轮询、
+  不是忙等，与 §5.2“全事件触发、没有轮询/阻塞等”一致。
+  关键区分：Cev QE 是**可随时到达的消息**（进 mailbox、走唯一入口、
+  入口内 switch fn）；硬件 CQE/WC 是**某一次 outbound call 的
+  返回**（只与发它的那个 await 点对应，恢复即回到那个点，不进
+  统一入口、不 switch 子类型）。两者不要混投到一个地方。
+- **顺序化（每 frame 一次只处理一个 QE）：** 同一 frame 的 QE 按
+  mailbox 顺序一个接一个处理，一个处理完（或到下一个 `await` 挂起）
+  前，下一个不跑。进入内可 `await`（如处理 on_data 时 `await` 发送）；
+  `await` 期间到的 QE 进 mailbox 排队，等本次进入恢复并返回后再
+  dispatch。这保证同一 frame 的状态变更无数据竞争；不同 frame
+  （两条 pipe）可并发，共享业务结构的规则见 Q28。
+- **Stream 域的 function number 约定（待定编号，见 Q29）：**
+  stream 里规定某些 fn 就是 `on_data` / `on_eof` / `on_error` /
+  `next` / `pause` / `resume` / `close` 等。编号是库/标准层的约定，
+  不是语言硬编码；语言只定 QE 的形状和分发机制。
+- **直通 io_uring / NVMe / RDMA（2026-11-18 用户拍板的设计目标，
+  按分子类型 + 显式等待点重述）：** 同一套 frame 代码无需翻译层即可
+  直通，方式是边界处显式换子类型与等待点：要走 io_uring 就在 frame
+  内 `call io_uring_sqe`（fn = io_uring opcode，userdata = frame +
+  操作）提交到 io_uring SQ，在写明的等待点等 io_uring CQE；要走
+  NVMe 就 `call nvme_sqe` 提交到 NVMe SQ，在 NVMe 的等待点等；
+  要走 RDMA 就 `call rdma_wqe` 提交到 QP 的 SQ，在 RDMA 的等待点
+  等 WC（CQE）。回来的完成按 userdata 交回**发它的那个等待点**，
+  不是统一入口。换队列只换边界声明的提交目标与等待点，不换 frame
+  代码。RDMA 的 SQ/RQ/CQ/EQ 在实现上都是 circular queue（ring，
+  单生产者单消费者），但 verbs API 不暴露一个叫 ring 的对象，这点
+  与 io_uring 显式的 SQ ring / CQ ring 不同，见 Q29 注。
+- **Init 可否 `await` 待定：** init 跑一次、建状态；若 init 需 `await`
+  （如 connect），frame 在 init 完成前是否就绪、期间到的 QE 是排队
+  还是拒绝，见 Q29。
+
+**SQE / CQE 映射（层别提醒）：** SQ/CQ 层永远是 submit 再 complete，
+都是 pull 的样子；流层的 push/pull 指**谁先发起逻辑传输**，别跟 SQ/CQ
+层混了。Push 在 SQ/CQ 层实现为：source 提交数据 SQE（或直接调用下游
+`on_data`，由 `on_data` 内部提交发送 SQE），CQE 到达即 `on_data` 完成。
+Pull 在 SQ/CQ 层实现为：drain 调用 `next()`，`next()` 内部提交请求 SQE，
+挂起等 CQE（Item / Eof / Err）。
+
+**Pull 的 `next()` 收到 `ERR:CLOSE` 怎么办（2026-11-18 用户拍板）：**
+`CLOSE` 是值，不是隐式终止。drain 的 `next()` 返回 `Err(CLOSE)` 后，
+drain 走**自己的 switch**：改业务对象就改业务对象（标记关闭、清状态、
+记重试次数等），该退出就退出（`return`，pipe 随之结束），该重试就重试
+（重建 source、重置状态、重新开始）。Pipe 不替 drain 决定，CLOSE 不
+自动杀另一条 pipe。
+
+**收发两条 pipe 共享同一个业务结构（2026-11-18 用户拍板）：**
+如 TCP 收发是两条 pipe，但业务代码最终操纵同一个结构（如 `Session` /
+`ConnState`）。一边断了，另一边**不是被杀**，而是在**下一个事件**上
+看见共享结构的变化（标志位 / 状态机已变），再自行转换到对应流程：
+重试或退出。协调靠共享结构 + 下一个事件的检查，不靠取消、不靠隐式
+kill。共享结构由创建两条 pipe 的 caller 持有（owner = caller），两条
+pipe 按 §9 默认传指针借用（caller 存活期 ⊇ pipe 执行期，caller 挂在
+`await all` 上等两条 pipe 完，不会先死）。
+
+**共享结构用户自己创建、自己加锁（2026-11-18 用户拍板）：**
+共享的数据结构由用户自己创建、自己加锁，runtime 不替用户顺序化、
+不替用户仲裁、不跟踪绑定关系。网络绑到 client session、GUI 绑到
+窗口对象，即业务结构以 session/window 为寿命锚点：session/window
+活着结构就活着，死了结构就死了；pipe 借用它，caller 持有它。
+多路 inbound/outbound 聚合到同一个 session/window 也完全不管：
+runtime 不登记、不计数、不限制几路绑一个结构，聚合是用户的结构
+选择，不是 runtime 的概念。锁大概率是**乐观锁**（见下）：读版本 +
+做事（含 `await`）+ 提交时 CAS 版本，版本变了就重试；悲观互斥锁
+只许用在同步临界区（区内无 `await`）。**锁不能跨 `await`**
+（见 Q30）：互斥锁的 guard 寿命不得跨过 `await` 点，前端应检查；
+乐观锁天然不跨 `await`（不持锁、只在提交时 CAS），故为 async 代码
+的首选。寿命仍走 owner 链：锁只管变更互斥，不管寿命；session/window
+若提前死，借用它的 pipe 须以 `Err(CLOSED)` 完成其 pending 的 `next()` /
+`on_data`，不得留悬垂指针，见 Q28/Q30。
+
+**全事件触发、没有轮询/阻塞等（2026-11-18 用户拍板，设计理念）：**
+死循环接 SQE/CQE，类比 Win32 死循环接 MSG，只不过消息是 tagged union
+（SQE = 命令、CQE = 完成，各自带 tag + 载荷，见 §5.2 可重入 frame）。
+Runtime 的循环是**等 CQ**（如 io_uring_enter 等待、epoll 等待），不是
+轮询、不是忙等、不是阻塞线程等事件：没 completion 就挂起 worker、
+有 completion 才 dispatch。用户代码、pipe、组件一律不写轮询循环；
+所有等待都是挂起 frame 等 completion。`booking`（用户原词，理解为
+轮询/忙等/阻塞等）在 Cev 里不存在。
+
+**示例（示意语法，2026-11-18 用户给出的 TCP 例子，Q12 语法未定）：**
+
+```
+fn serve() {
+    src = TcpSource::listen(8080);          // source, 产 Conn
+    drain = TcpDrain::connect("10.0.0.1:80"); // drain, 吃 Msg
+    // pipe1: src -> listener（listener 为用户写的函数，吃 Conn）
+    // pipe2: sender -> drain（sender 为用户写的函数，产 Msg）
+    results = await all(
+        start pipe(src, listener, push),
+        start pipe(sender, drain, push),
+    );
+    // 两条 pipe 都结束（EOF/Err 传播到头），await all 才返回数组
+}
+```
+
+**与旧 stream 的关系：** 长期 stream = source 永不 EOF 的 pipe；
+`stop()` = 给 source 注入 EOF（completion，不是取消），pipe 随即按
+EOF 传播自然结束。旧 §5.1 里“只有 stream 能 `stop()`”的提法作废。
+
+---
+
+## 6. Module / Actor：资源与生命周期边界
+
+"对象"被往后推，**module** 被放到中心。Module 不只是 namespace，
+它拥有 state、scheduling、mailbox、actor-local storage、concurrency boundary、
+ownership boundary、lifecycle：
+
+```
+Module
+├── state
+├── functions（entry points）
+├── scheduler
+├── mailbox / queue
+├── actor-local storage
+└── owned async work
+```
+
+推论：
+
+- **function 是 module 的 entry point**，而不是到处漂浮的 object method。
+- 接口解析不是 `object → vtable → virtual function`，
+  而是 **module ID + function ID**——静态、直接、容易 ABI 化。
+
+一句话：**module 同时是 namespace + actor + scheduling boundary + ownership boundary**。
+这是整个语言结构里最有特色的一点。
+
+### 6.1 包模型：main / import / 包表（2026-10-12 用户拍板）
+
+> 2026-10-12 用户拍板：**module 改名"包"**。§6 的 module 即包——资源与
+> 生命周期边界的工程单位，同时是构建与分发单位。以下统一用"包"。
+
+**有 main 的包 = Cargo 式双视图**：有 main 的包可构建为 executable，
+无 main 的包为 library；同一个有 main 的包可被 import 当 library 用
+（binary+lib 双视图）。**main 本人不可被 import**——caller 还得组装 argv、
+main 要的是整个进程上下文（argv/env/信号处置），"过于狂野"。
+
+生态对照（为什么是这个形状）：Cargo 显式二分（binary 不可被依赖）；
+Go 一刀切（`package main` 不可 import，"is a program, not an importable package"）；
+npm/Python 不分（入口靠元数据声明：`bin` 字段 / `if __name__ == "__main__"`）；
+Zig 语言不分、只有 `build-exe`/`build-lib`。Cev 取"Go 的一刀切 + Cargo 的混装退路"：
+有 main ⇒ executable（Go 模型），包可被 import 为 library（Cargo 混装），
+唯独 main 本人不在 import 面内。npm/Python 的"入口靠元数据声明"撞显式性偏好，不学。
+
+**包带 global struct**，import 时初始化；**link-time 包单实例**，
+重复 import 为 no-op 非错误；global init 可异步但阻塞 importer；
+**循环 import 编译期禁止**——阻塞-init 语义下循环 = 死锁（A.init 等 B、
+B.init 等 A）或部分初始化可见（撕开 share-nothing）；escape hatch 是把
+循环边拆成接口包（07-09 的 interface = module id + fn id 的 map 正好用上）。
+
+**actor array 整体视为 package 实例粒度的单例**：global struct 一份、
+多 head 共享；"link time"放宽理解为"main 跑之前"，单例语义不变。
+（待定：多 head 并发写这份 struct 的规则，如 init 后只读——见 Q20。）
+
+**import vs include 是两码事，C 式文本 include 永不引入语言。**
+import 是唯一的跨包复用机制（带运行时语义：link-time 单实例、触发 global init、
+拿 actor 句柄、跨 actor 边界）；包内多文件天然同属一包，无需关键字
+（Go/Rust/Zig 式）；代码片段复用走受控元编程；FFI 声明走 `extern`。
+include 在包=actor 模型下是"偷渡进别人的失败域"——C 头文件地狱的根源。
+
+**包表枚举反射 API**（锚定场景：2026-10-12 用户提出的 git-like CLI——
+一动作一包、链接时自动组合、运行时枚举动作 + help 聚合）：
+- 入口在 runtime；包表数据链接时烘焙；枚举范围 = 本链接单元内所有包；简单实现。
+- 元数据（`name`/`help`/`entry` 三件套，放 global struct 还是包级 const，未定——见 Q19）
+  即注册：`help` 命令遍历包表聚合；零注册胶水；漏注册在语言层面不可能
+  （Go 的 `init()`+blank import 式静默缺失在此模型下不存在）。
+- **"链接时自动组合"归构建系统**：DCE 会扔掉无引用包 → help 静默缺命令
+  （最坏的失败模式），所以构建系统必须用 glob 强制把命令包加进链接集合；
+  倾向方案：构建系统机器生成自动 import 清单文件（可 gitignore），main import 它，
+  复用已有 import/init 语义，DCE 看到引用边；须写进构建规范
+  （如包清单声明 `auto_link = ["cmd/*"]`，或约定 `cmd/` 目录语义）。
+  反射枚举域 = import 闭包 + glob 强加 = DCE 画出的边界。
+- bonus：Cargo 双视图下，子命令包可独立编译成独立二进制（git 原生多二进制发行），
+  设计天然对上。
+
+**`.jav` 扩展名评估存档**（2026-12-12 更新：已正式定名 Cev，源码扩展名定为 `.cev`，Q1 关闭）：旧名下 `.jav` 撞车但撞的是僵尸——
+扩展名数据库注册为"Java Language Source Code"（Oracle 名下，流行度 Low）；
+javac 只认 `.java`；无实际工具冲突。改名后扩展名随之改为 `.cev`。
+
+**包-文件映射**（Q17 关闭，2026-10-12 用户拍板）：**有 metadata 文件的目录 = 包**。
+包内可分子文件夹组织代码，无 metadata 的子文件夹只是代码组织，**不算子包**；
+想独立成包就给子目录加自己的 metadata 文件。比 Go 的"目录即包"更干净——
+靠显式标记而非约定，声明与位置不可能撒谎。metadata 文件内容（Q21）：
+包名（缺省 = 目录名，可覆盖）、有无 main、command 描述符、hook 声明等。
+
+**import 即函数调用 + 链接指引**（2026-10-12 用户拍板）：`import "foo"` =
+① 链接指引（静态可枚举，链接器据此定包集合、烘焙包表）；② 幂等阻塞的 init
+函数调用（语义即 `await foo.init()`：第一次真跑、后面 no-op；init 可异步，
+importer 挂起等 completion）。**init 顺序 = import 执行顺序（DFS）**：
+包自身的 imports 先跑完，再跑自身 init 体——依赖天然先于被依赖者，
+拓扑序自然涌现，不需要额外 tie-break 规则。main 不可 import 不受影响
+（import 调的是 init，不是 main）。函数体内的 import 语义同样自洽
+（lazy init），v1 可先只允许顶层。
+
+**import 通配符**（2026-10-12 用户要求支持）：`import "cmd/*"` 构建时展开为
+cmd 下**直接子目录**中有 metadata 文件的包集合（单层 `*` 先行，`**` 以后再说）。
+展开结果按**路径字节序（code-unit order，与 locale 无关）排序**——Bazel 的
+`glob()` 官方文档即此规定；`readdir` 原生顺序是文件系统相关的（ext4 为 hash 序），
+不排序必踩坑。**通配 import 只做链接 + 初始化，不把名字引进作用域**
+（展开集合构建时才确定，裸名可见撞显式性偏好）；调度走运行时包表 / 常量数组。
+
+**通配 import 返回值 = 受限静态反射**（2026-10-12 用户提出并修正）：
+`mods = import "cmd/*"` 求值为**编译器常量数组**，成员 struct
+`{模块名指针, FuncMeta 指针数组}`——注意是函数 **metadata** 指针，
+不是函数指针（用户亲口修正）。FuncMeta 可解析函数名 + 完整签名
+（参数类型列表 + 返回类型）；metadata 具体格式以后设计（Q22）。
+这是教科书式的受限静态反射：反射点只有一个（import 通配），结果是
+link-time 常量（编译器展开通配时即知包集合，数组物化进 rodata，
+零运行时开销）。它和"链接时烘焙包表"是**同一份数据的两个视图**
+（编译期视图 = 常量数组，运行期视图 = runtime 包表 API），
+DCE 故事因此更硬：数组元素引用各包元数据，引用边显式存在，
+跨包误删在构造上不可能。普通 import 语义统一为返回包描述符：
+`ns = import "foo"` 即显式别名（顶替 Go 的 `import ns "foo"`）——
+import 三重身份齐了：链接指引 + 幂等 init 调用 + 包描述符求值。
+调用模式：框架约定 entry 签名，编译器用 metadata 做**编译期校验**
+（签名不匹配直接报错），调用直接生成、零间接开销。
+三处自动衔接：① FuncMeta 取 library 视图，天然不含 main；
+② 签名描述复用 TypeDescriptor 机制（§8/动态世界四层）；
+③ may-suspend 标记可进 metadata，与 Q3 的 effect 分析联动。
+
+**DCE 闭环**（Q18 收敛，2026-10-12）：① 构建系统算出完整包集合
+（import 闭包 + 通配展开）；② 拓扑排序（无循环已保证）；③ 链接器烘焙包表，
+烘焙的包自动成为 DCE roots；④ DCE 只在包内删符号；⑤ 启动按序跑 global init。
+**构建系统必须把"目录 listing 本身"当作构建输入**（增删子目录触发重算，
+否则增量构建漏新命令——Bazel 用户交过这学费）。通配 import 取代之前倾向的
+"构建系统机器生成 import 清单"方案：一行源码通配顶替一整套机器生成文件，
+更干净。**命令重名不管**（用户拍板）：特定工程的约束，
+与语言、包管理器、链接器无关。
+
+**Project builder**（2026-10-12 用户提出，assistant 认可）：不用 make 系工具，
+自研；用 Cev 自身编写（Zig 式自举，吃自己狗粮）；**模板驱动**
+（metadata + 目录约定，95% 项目零构建代码）；留 pre/post 插入点跑 Cev 代码
+做编排（hook 声明放 metadata 或约定目录，builder 编译后调用，
+传只读项目信息 + 受限操作上下文）。Guardrail：① 编译器保持独立可用
+（单包构建不经过 builder），打破自举循环依赖；② hook API 小而稳定，
+只做编排不做构建逻辑（CMake/Gradle DSL 是反面教材）。标准管线：
+发现包 → 解析 import（含通配展开→排序）→ 包集合 + 静态查循环 →
+编译（增量：内容 hash + listing 输入）→ 链接 + 烘焙包表 → 产出。
+
+---
+
+## 7. 不做传统 OOP
+
+```
+object                        module
+├── hidden state               ├── explicit state
+├── vtable                     ├── explicit entry points
+├── virtual dispatch           ├── explicit scheduling
+├── implicit lifetime          └── explicit communication
+└── method call
+```
+
+左边不是想要的基础模型，右边才是。
+
+---
+
+## 8. Ownership：明确，但不成为语言本身
+
+与 Rust 思路差异最大的地方。不是认为 ownership 不重要——恰恰相反，
+异步系统里这些问题必须是明确的：
+
+- 谁拥有 frame？谁负责 resume？
+- 谁负责失败？谁负责 cleanup？
+- 谁拥有 buffer？什么时候可以释放？
+
+但不希望程序员每天写 `'a` / `&mut` / `Arc<>` / `Pin<>` / `Send` / `Sync`……
+
+方向：**ownership/lifetime 是 runtime/compiler 的结构性约束，
+而不是把整个语言变成 lifetime theorem prover**。
+
+> ownership explicit ≠ ownership ceremony-heavy
+
+> 设计注脚（2026-10-15）：Rust 的教训可概括为"正则写业务"——精确 lifetime 判定在图灵完备语言中不可判定，任何可停机的 checker 必然保守；Rust 把"补全证明"的工作交给程序员，而证明语言（`'a` 标记）是非图灵完备的约束系统。写不出的证明三种下场（重构代码迎合 checker／`Arc<Mutex<>>` 套娃／unsafe 开口子），恰如正则写业务的三种死法。Cev 取"结构即证明"：completion 模型里 frame 天生有唯一 owner，无物可证，故无需证明语言。
+
+---
+
+## 9. 每个 frame 有明确责任者（owner）
+
+一个异步 frame 有明确的 owner，负责：memory、resume、ALS、failure、cleanup。
+异步任务不是"谁都可以碰的一坨 Future"，它有明确生命周期：
+
+```
+create frame → running → suspended → resumed → completed / failed → cleanup
+```
+
+failure、资源回收从此有了真正的语义归属。
+
+### 无取消语义（2026-10-07 用户拍板）
+
+**frame 不能被取消。** 没有 cancellation 原语——这是 deliberate 的设计决定，
+不是缺失的功能。能"停"下来的只有 stream（§5.1），通过 `stream.stop()`。
+
+### Owner 身份（2026-10-17 用户拍板）
+
+- **普通 frame 的 owner = caller**，一直上溯到 main；main 为根，自持有
+  （self-owner）。await 即 caller 挂起等 callee，callee 完成后 caller 恢复
+  并负责回收 callee frame——C 调用栈纪律在堆 frame 链上的重演。
+- **spawn 的 frame 二选一**：① package-level object 持有引用
+  （owner = 该包对象）；② 自由 frame，自持有（self-owner）——
+  "意义的来源，生命周期的起止点"。
+- **调用传参语义**（2026-10-17 细化，取代 blanket 复制规则）：普通呼叫链
+  **默认传指针**（零拷贝）；callee 可能活过 caller 时（spawn / start /
+  detach）参数必须 **move**（所有权转移进新 frame）。
+  安全论证即 owner 链本身：caller 存活期 ⊇ callee 执行期——caller 在 callee
+  完成前不可能被销毁（销毁只能由 owner 在完成后发起，链上溯至 main；
+  **无取消语义是这条论证的承重墙**，有取消则指针悬空）。
+  推论：spawn/start 的参数一律 move——spawned frame 生命周期独立于 spawner，
+  不能赌 spawner 先不走（`start` 后面可能接 `await any`，输家 detach 活过
+  starter，故 `start` 按 spawn-like 处理）。
+- **owner 不能先于 owned 消亡**（一般原则，2026-10-17）：消亡请求是异步的，
+  completion 在 owned frame 清零时到达。实例：**包卸载是异步的**——包里的
+  function frame 未消失不能完成卸载（正如栈没空时 unload library 会跑飞）；
+  unload 请求发起后，包对象等其所有 function frame（含其拥有的 spawn frame、
+  自持有的包代码 frame、未析构的 any-frame）消失，最后一帧消失即卸载完成
+  （CQE）。病理注记：A 的 frame await 等 B、B 的完成又 gate 在 A 卸载上
+  即死锁，属病理，文档记一笔即可。
+- 术语澄清："栈变量"指 **frame 局部变量**（逻辑栈 = frame 链，见 §3），
+  不是 thread 栈变量。
+
+> ⚠️ 待澄清：owner 非正常消亡时（如包卸载）名下 frame 的归宿——见 §18 Q24；
+> detach 瞬间的 ownership 转移规则（倾向：detach = 转 self-owner）待拍板。
+
+---
+
+## 10. 错误也是 completion
+
+不喜欢 exception 那种"从控制流里 magically 冒出来"的模型。
+倾向：
+
+```
+CQE
+├── success
+└── error
+```
+
+> 错误不是突然冒出来的魔法，而是 completion 的一种结果。
+
+这和 SQ/CQ 模型是统一的。注意：**没有 cancelled 分支**——frame 不可取消（§9）；
+`stream.stop()` 是独立机制，不是 CQE 的一种（其语义见 §18 Q15）。
+
+### 错误处理两阶段（2026-10-08 用户拍板）
+
+**先抢救（代数效应式），抢救失败退化为值（错误码式）**——全程无隐式 terminate：
+
+1. **抢救阶段**：子任务以错误完成时，按 callee 所在包 → caller 函数 →
+   caller 所在包 → 沿调用链上溯做 handler 搜索。认领的 handler 按其结局执行：
+   resume（重试/恢复）、re-raise（转换后继续上溯搜索）、显式 `swallow`。
+   包级 handler"悄悄吞"被语法禁止（结局必须三选一显式写出，待最终确认）。
+2. **退化阶段**：搜索到头无人认领，错误退化为**有类型的错误值**，在最近的
+   await 边界物化：
+   - 普通 `await`：await 表达式的值变为 `Err(E)`，caller 用 `if err`/match
+     显式处理（Q8 语法）；
+   - `await all`：该子任务的数组槽位记为 `Err(E)`（整体不失败；err 元素携带
+     处置元数据：被哪个 handler 认领过 / 完全无人认领）；
+   - `await any`：不适用（any-frame 截流，子任务错误进静默收集；全失败时的
+     聚合错误在 await 点走本两阶段流程）；
+   - `spawn` 任务根：无 await 边界，错误值被丢弃（fire-and-forget 的定义）；
+   - `main`：await 边界即程序边界 → 错误值递交给**平台终止处理器**
+     （hosted 库：打印错误报告 + 进程退出码，类比 Rust `main -> Result`；
+     freestanding：平台自定义，如 halt / reboot / 触发 fault）。
+
+推论：**没有任何错误会隐式炸掉进程**。语言不提供 abort/exit 原语——
+终止是**库（平台）**的事，不在语言里：hosted 下"退出"有 OS 可接，
+freestanding 下根本没有"退出"的概念（无进程可退、无 OS 可接退出码），
+语义只能由平台库定义。语言只保证两件事：错误模型本身不依赖任何退出概念
+
+### 触发点定义：事件 vs 值（2026-10-12 用户拍板）
+
+10-08 的 phase 1（handler 搜索）一直缺触发器定义，此处补完。
+**错误是 tagged union 值，但"触碰"它是事件**：
+
+| 点位 | 语义 |
+|---|---|
+| 构造 unhappy union | **事件**：发起 handler 搜索 |
+| `!` 解包遇 unhappy | **事件**：发起 handler 搜索（断言失败）|
+| FFI / 系统边界入境（C-style → tagged union）| **事件**：= 构造（含错误 CQE 的转换）|
+| `switch` / 模式匹配 | 值观察点，不触发 |
+| `return` / 值传递 | 值流动，不触发 |
+| `await`（async fn 返回 unhappy） | 值交付点，不触发 |
+| FFI 出境（tagged union → C-style）| 显式转换，不触发 |
+
+- **"退化"发生在构造点的搜索失败那一刻，不是返回时**：`r = Err(e)` 构造即触发；
+  搜索失败后 `r` 即为纯值（有类型错误码）；`return r` 只是值传递。
+  推论：**触发成本只发生在错误源头一次**——N 层原样返回 unhappy 都是零成本值传递，
+  因为一次 handler 搜索本身走完全调用链（callee 包 → caller 函数 → caller 包 → 上溯），
+  逐层重复触发是冗余的。
+- **`!` = 带 handler 搜索的 `?`**：`x = f()!` 中 f 返回 unhappy，
+  则从当前函数链发起搜索；找到 handler 按结局处置（resume 给出干净值则继续）；
+  搜不到则本函数提前返回该 unhappy 值（纯值传递，不触发新搜索；
+  caller 若也用 `!`，则由 caller 的 `!` 发起自己的搜索）。
+  需要类型转换的转发（E → E'）视为新构造。
+- **fixer 收敛形态**（08-20 分支"双轨 + unwind + abort"正式收敛，史料消化开放问题 Q6 关闭）：
+  保留"错误是特殊控制流触发器"哲学与"在 failure site 拦截 + in-place 修复 +
+  重试原操作"机制——构造时触发正是为了 frame 尚在、可 resume 重试；
+  若错误只是纯值流到 `!` 才处理，"不展开栈原地修"无从谈起。
+  **unwind 与 abort 之死**：handler 处置只有 resume / re-raise / 显式 swallow，
+  无栈展开；搜索失败则值化，无 die。防无限循环沿用 08-22 规则
+  （一个 fixer 只处理一次 failure attempt，search cursor 从外侧继续）。
+- 编译器优化联动：静态可证明 handler 链为空的触发点，可消除为纯值构造
+  （与 Q3 的 may-suspend effect 分析是同一套分析，一鱼两吃）。
+（第二阶段结束于"值物化"），以及 main 的错误值会被递交给平台终止处理器。
+
+> ⚠️ 待澄清：`x = await foo()` 失败时的具体语法怎么写——见 §18 Q8。
+
+- **Result 不可嵌套**（2026-08-20 初定，2026-10-15 用户重申继续有效）：
+  `Result<Result<T, E1>, E2>` 是编译错误，`foo()!!` 非法。
+  （其他 08-20 细节如"谁解 union 谁 free err"、"不鼓励传递 result union"
+  仍待定，须再确认与两阶段错误模型 / tagged union 提案的兼容性。）
+
+---
+
+## 11. FFI：同步 / 异步两条 ABI
+
+- **同步**：C-style call / return：`foo(args) → result`
+- **异步**：submit / complete：
+
+```
+SQE { operation, args, userdata/frame }
+        ↓
+CQE { result, userdata/frame }
+```
+
+目标是成为一种**语言中立、runtime 中立的稳定 ABI**，
+而不是绑定 V8、Promise 或某一个 executor。
+
+### 后端路线（2026-10-17 用户拍板）
+
+- **前端输出文本 LLVM IR**（`.ll`）：codegen 的 bug 直接可读，工具链无关。
+  frame 的 suspend/resume 是前端做的状态机变换，IR 层只看到普通函数调用 +
+  结构体 + 帧指针——LLVM IR 没有一等 continuation，Cev 也不需要。
+- **driver 为可插拔窄接口**：`ir2exe(ir, triple) -> exe`，默认实现 shell out
+  调 `zig cc`（v0 甚至直接生成 C 走 `zig cc -target ...` 一把梭），
+  备用实现 `llc + lld`。v1 起：`.ll` → `llc` 产出 `.o` → `zig cc` 只做链接
+  （`zig cc` 直接吃 `.ll` 的能力待实测）。
+- **"zig 还是 LLVM"是伪二分**：`zig cc` 的代码生成本就是 LLVM backend，
+  IR 输出格式与 driver 选型正交。依赖 zig **工具** ≠ 依赖 zig **语言**
+  （跟依赖 clang 一回事）；换 driver 是几百行的事，不算绑死。
+- **zig 真正的价值**是 cross 工具链（`-target` 一把梭、自带 musl/mingw/
+  macOS SDK 头、lld 集成），省的是 sysroot 与 libc 的脏活。
+- 限定：Q2 若纳入 freestanding/bare-metal，zig 的 hosted 假设
+  （libc、默认 linker script）反而碍事，彼时切 raw LLVM + 自写 linker script——
+  窄接口现在就把这条路留好了。
+
+- **匿名成员提升（2026-10-15 用户拍板，方案 b）**：外部（FFI 镜像的）C 类型
+  做 C11 式匿名成员提升，方便写 binding；提升隔离在 FFI 边界，
+  永不进入 Cev 定义的类型。
+
+---
+
+## 12. Static world 与 Dynamic world 共存
+
+静态类型保持 layout-known / direct / zero-cost：
+
+```
+struct / int / float / pointer / array   ← 非常接近 C
+```
+
+进入 dynamic world 后才有：Tagged Value、TypeDescriptor、Handle、runtime check。
+
+```
+native boundary → explicit conversion → dynamic value
+```
+
+核心原则：**动态性存在，但只在需要它的边界付费**——
+不为了动态性把整个语言 boxing。
+
+> ⚠️ 待澄清：dynamic world 有没有 GC、谁做回收——见 §18 Q10。
+
+---
+
+## 13. Static type 是"机器结构描述"，不是数学证明系统
+
+```
+想要：  type → layout → ABI → machine
+不要：  type → generic → trait → constraint → higher-order abstraction → type gymnastics
+```
+
+类型是描述机器结构的，不是让程序员花大量时间"证明类型"的另一种编程语言。
+
+> ⚠️ 待澄清：泛型要到什么程度、有没有 comptime/宏——见 §18 Q7。
+
+### 三禁：源码层零隐式机制（2026-10-15 用户拍板）
+
+源码语言层面彻底禁止三种隐式机制，**无逃生口**：
+
+1. **零隐式数值转换**：任何数值类型之间的转换必须显式 cast。
+2. **数组不退化**：数组不隐式退化为指针；调 C 函数时显式传 `.ptr` + `.len`。
+3. **禁 C11 匿名成员提升**：Cev 定义的类型里，匿名 struct/union 成员不提升，
+   访问写全路径（比 Zig 更进一步——Zig 的 translate-c 给生成名如 `unnamed_0`
+   也不提升）。
+
+> 注：这里的"退化"≠ C 的 array decay。Cev 数组模型里的"退化"指 descriptor 的
+> 表示简化（一维时 descriptor 只剩一个 `usize` length），是表示层的事；
+> "只缺最高维长度"（如 `Matrix[][4]`，extent={rows,4}）是 dynamic descriptor，
+> 正经公民，不算"缺失"；三禁里的"不退化"指类型系统不做隐式 array→pointer 转换。
+
+管辖范围是源码语言层面，FFI 侧不需要禁令豁免：FFI 声明里把 C 类型写死
+（`c_int`、`c_size_t`），调用处显式 cast；C 的 vararg 类型提升是编译器按 C ABI
+规则生成的 lowering，不属于语言层隐式转换，与禁令不冲突。
+
+"显式标记的低安全模式"回退方案已明确拒绝——本语言内禁止就是禁止，不留口子。
+
+---
+
+## 14. 并发模型：事件 + 资源，而不是线程 + 锁
+
+基本单位不是 thread / mutex / condition variable，而是：
+
+> frame / module / actor / SQ / CQ / mailbox / event
+
+CPU thread 只是**执行资源**，不是程序语义本身：
+
+- Thread ≠ Task
+- Thread ≠ Stack ownership
+- Thread ≠ Actor
+
+一个 frame 可以在不同 worker 上迁移。
+
+---
+
+## 15. 设计哲学：Controller DOF ≥ Controlled Object DOF
+
+如果被控对象具有 parallelism、ordering、backpressure、cancellation、
+affinity、resource ownership 等维度，那么 runtime 的控制接口也应该能表达
+这些维度——不能让一个贫乏的 scheduler abstraction 强行控制复杂异步系统。
+
+这就是反感 `Everything = Future / Promise / Task` 的原因：
+它把一个多维系统压缩成了单一抽象。
+
+> ⚠️ 待澄清：调度器具体暴露哪些控制旋钮、用户能否自定义调度策略——见 §18 Q6。
+
+---
+
+## 16. 架构总图
+
+```
+Language
+                       │
+              sequential C-like code
+                       │
+              ┌────────┴────────┐
+              │                 │
+           call()             await
+              │                 │
+          sync FFI          suspend frame
+                                │
+                         ┌──────┴──────┐
+                         │             │
+                        SQE           frame
+                         │             │
+                    OS/device       sleeping
+                         │             │
+                         └──────┬──────┘
+                                │
+                               CQE
+                                │
+                                ▼
+                         resume frame
+                                │
+                                ▼
+                         sequential code
+
+
+             ┌──────────────────────────┐
+             │          Module          │
+             │                          │
+             │ state                    │
+             │ functions                │
+             │ actor-local storage      │
+             │ mailbox                  │
+             │ scheduling               │
+             │ ownership/lifecycle      │
+             └────────────┬─────────────┘
+                          │
+                   module/function ID
+                          │
+                     direct dispatch
+```
+
+---
+
+## 17. 最准确的定义（转述）
+
+> 它不是"一个更好的 async/await 语言"，而是一个
+> **以 completion-oriented execution 为机器模型、
+> 以 frame/continuation 为控制流模型、
+> 以 module/actor 为资源边界、
+> 以 C-like static representation 为数据模型**的系统语言。
+
+贯穿始终的核心张力：
+
+> **让程序员写简单的顺序代码，但底层不要为了这个简单
+> 而牺牲机器级的可解释性和控制力。**
+
+---
+
+## 18. 待澄清的问题（Open Questions）
+
+回答后我会把结论写回对应章节，并在这里标记已解决。
+
+- [x] **Q1 名字**（2026-12-12 拍板）：正式定名 **Cev**（扩展名 `.cev`），取代原暂定名「Jav」，评估见 §0。
+- [ ] **Q2 目标平台**：首要目标是 Linux（io_uring）吗？Windows IOCP / macOS kqueue
+      进不进首版？裸机 / 嵌入式在不在 scope 里？
+- [x] **Q3 start/await 语义**（2026-10-07 已定大半，10-08 细化 any/all；
+      2026-11-18 更新：`start` 必须写在 `await any/all` 里面）：
+      `await any/all` 创建 any-frame，子任务 return 即唤醒并记录，满足条件后
+      自行退出。`await any` = 首个成功胜出（子任务错误静默收集不转播），
+      全失败则以聚合错误完成；`await all` = 错误穿透（执行中即做 handler 搜索），
+      永远等全部子任务返回数组，整体永不失败，拆包是 caller 的事。
+      无取消语义，故 drop handle 只能是 detach（待最终确认）。
+      `await any` 没被选中的子任务归宿见新增 Q13。
+      （2026-11-18 追加拍板：`start` 只许出现在 `await any/all` 的参数里，
+      写法为 `await all(start foo(), start bar())`；独立语句
+      `a = start foo(); b = start bar(); await all(a, b)` 作废。理由见 §5：
+      结构化并发，子 frame 的 owner/lifetime 锚定在该 `await` 表达式上，
+      不可能漏 `await`、不可能泄漏。适用范围待定：是否所有 `start` 都如此，
+      还是仅 pipe 的 `start` 如此，见 Q26。）
+- [x] **Q4 取消与 owner**（2026-10-07 已定一半）：**无取消语义**；唯一能停的是
+      `stream.stop()`。owner 身份已定（2026-10-17）：普通 frame owner = caller，
+      上溯至 main（根，自持有）；spawn frame 二选一（包对象持有 / 自持有）。
+      剩余：owner 非正常消亡（包卸载）时名下 frame 的归宿——见 Q24；
+      detach 瞬间的 ownership 转移规则待拍板（倾向 detach = 转 self-owner）。
+- [x] **Q5 Frame 内存**（2026-10-07 已定）：每次 `await` 在**堆上新建 frame**，
+      frame 即栈帧；worker thread 栈只是临时"大 register file"（scratch）。
+      剩余：分配器策略（per-module arena？全局堆？frame 池化？）对性能的影响评估。
+- [ ] **Q6 调度器**：每个 module 自带 scheduler，还是全局 work-stealing 线程池？
+      用户能否自定义调度策略（比如 affinity）？§15 要求的"控制旋钮"
+      具体是哪些？
+- [ ] **Q7 类型系统**：泛型要到什么程度？有 comptime / 宏吗？
+      `struct` 布局是否完全 C 兼容（packed / align 可控）？
+- [ ] **Q8 错误语法**：`x = await foo()` 失败时具体怎么写？
+      `if err` 分支？Result 式返回值？取消和错误在语法层面是否可见区分？
+      （2026-10-08 已定 handler 搜索语义：错误即 CQE 中的 tagged union 值；
+      搜索顺序：callee 所在包 → caller 函数 → caller 所在包 → 沿调用链上溯；
+      **spawn 任务根与 `await any` 的 any-frame 为截止点，不再上溯**；
+      `await all` 的 any-frame 对错误穿透（执行中即沿链做 handler 搜索），
+      最终以数组返回。`await any` 下子任务错误被 any-frame 静默收集
+      （不触发 handler 搜索）；仅全失败时的聚合错误物化为
+      any-frame 的 completion 值，handler 搜索从 await 点调用方链重启。
+      待定：包级 handler 结局必须显式（resume/重试、re-raise、显式 `swallow`
+      标记三选一，"悄悄吞"语法禁止）。
+      （2026-10-08 已定 spawn 语义：spawn 按定义就是 fire-and-forget，
+      不返回可 await 的 handle；spawn 起来又想等属滥用，一律用 `await all`。
+      推论：spawn 的任务函数必须是**错误封闭**的——所有错误路径在任务内部
+      显式收敛（handler 结局显式化规则在此强制执行）。
+      （2026-10-08 用户修正：取消"spawned root 扔给 main / main 不接则 terminate"
+      规则。新规则——**抢救失败退化为值**：handler 搜索到头无人认领，错误退化为
+      有类型的错误值，在最近 await 边界物化（普通 await→`Err` 值；
+      `await all`→数组槽位记 `Err`；`spawn` 根→丢弃；
+      `main`→进程干净退出，类比 Rust `main -> Result`，待确认）。
+      全程无隐式 terminate。待定：跨包错误表示（tag 全集/统一表示）；
+      err 值的处置元数据格式；诊断钩子（debug 构建记录被丢弃的 spawn 错误？）。
+      已决（2026-10-08）：语言不提供 abort/exit 原语（平台库的事）；
+      不做 must-use 强制（显式丢弃是程序员的明确选择，语言只管显式性不管正确性，
+       accidental 漏检留给 linter）。
+- [ ] **Q9 Module 间通信**：只有 mailbox 吗？是否允许共享内存？
+      如果允许，同步原语是什么（还是坚持"事件+资源"，不用 mutex）？
+- [ ] **Q10 内存回收**：有没有 GC（哪怕只在 dynamic world）？
+      frame / buffer 的释放是确定性的（owner 负责）还是需要某种回收机制？
+- [x] **Q11 MVP 范围**（2026-10-17 用户拍板，三档路线）：
+      **v0**（hello world）：同步子集 + builtin `print` + C 转译后端 +
+      `zig cc` 驱动（单包、单文件、Linux x86_64）。验证：程序入口（`_start`→
+      `main`，argv 形状）、字符串字面量的 static 表示（rodata 布局）、
+      同步调用的 frame（走 thread 栈，与 C 一致，Q14 最小实例）、
+      构建闭环（单包→编译→链接→可执行文件）、退出（平台终止处理器最小实例，
+      hosted Linux 下即 exit syscall）。**零新概念**：无 await、无堆 frame、
+      无 FFI、无包系统。**v1**：前端改发**文本 LLVM IR**（`.ll`，可读可调试）；
+      同步 FFI（`extern`，§11 前半）。**v2**：`await` + 堆 frame +
+      io_uring 后端；异步 FFI（submit/complete ABI，§11 后半）。
+      v0 故意一个新概念都不引入：起步的意义是让工具链先转起来，
+      不是把设计一次性兑现。
+- [ ] **Q12 语法与自举**：语法风格偏 C（分号、大括号）还是更现代？
+      `await` 是关键字还是上下文关键字？有计划用 Cev 写 Cev 编译器（自举）吗？
+- [ ] **Q13 await any 的"输家"归宿**：无取消语义下，`await any` 先返回后，
+      没被选中的子任务怎么办？继续跑完（detach）？有没有办法让它们停
+      （比如包一层 stream 再 stop）？——这是"无取消"最直接的代价。
+      （2026-10-08 已定：输家继续 detach 跑完；其迟到 completion（含错误）
+      静默丢弃，不转播、不进 handler 搜索。剩余：有无办法让输家停，
+      如包 stream 再 stop。）
+- [ ] **Q14 同步 call 的 frame**：只有 `await` 边界才在堆上物化 frame，
+      普通同步 call 呢？也在堆上，还是走 thread 栈（register file）？
+      这决定了同步调用的开销故事。
+- [ ] **Q15 stream.stop() 语义**（2026-11-18 起按 §5.2 Pipe 模型重定义，
+      旧定义作废）：`stop()` = 给 source 注入 EOF（completion，不是取消），
+      pipe 随即按 EOF 传播自然结束。待定：注入 EOF 是同步生效还是发一个
+      EOF 命令进队列？正在 pending 的 SQE / 未到达的 CQE 怎么办？注入后
+      已在跑的 `on_data` / 已挂起的 `next()` 如何收尾？资源谁回收？
+- [ ] **Q16 stream 的创建与归属**（2026-11-18 起按 §5.2 Pipe 模型重定义）：
+      pipe / 组件谁创建、owner 是谁？组件能否跨 module 传递？长期 pipe
+      （source 永不 EOF）必须建在长寿 frame 里吗？ownership 可否显式转移
+      （给包对象持有或转自持有）？
+- [x] **Q17 包-文件映射**：已拍板（2026-10-12）：有 metadata 文件的目录 = 包；
+      无 metadata 的子文件夹只是代码组织，不算子包。
+- [ ] **Q18 DCE 与构建 glob 配合**：闭环已定（2026-10-12）：构建系统算包集合
+      （import 闭包 + 通配展开）→ 链接器烘焙包表（= DCE roots）→ DCE 只在包内；
+      目录 listing 本身是构建输入；通配 import 取代"机器生成 import 清单"方案。
+      剩余：写进构建规范的具体形式（包清单声明 vs 目录约定）。
+- [ ] **Q19 命令元数据三件套位置**：`name`/`help`/`entry` 放 global struct
+      还是包级 const？（2026-10-12 git-like CLI 场景，未定。）
+- [ ] **Q20 actor array 多 head 并发写规则**：global struct 一份、多 head 共享
+      已定；并发写规则未定（如 init 后只读？写时谁仲裁？）。
+      （2026-10-12 包模型讨论，未定。）
+- [ ] **Q21 metadata 文件格式**：文件名叫什么、什么格式（TOML？）、
+      必填/选填字段（包名缺省目录名、main 标记、command 描述符、hook 声明…）。
+- [ ] **Q22 FuncMeta / 包 metadata 完整格式**：函数 metadata（名、签名、
+      may-suspend 标记…）、TypeMeta/ConstMeta 扩展位、与 TypeDescriptor 的对接。
+- [ ] **Q23 project builder 细节**：hook 阶段划分（v1 先 pre/post？）、
+      hook 上下文 API 形状、增量构建的输入指纹（内容 hash + listing）。
+- [ ] **Q24 import 创建的包对象与 OS 级动态加载（LoadLibrary/dlopen）的配合**
+      （2026-10-17 用户要求研究，部分已定）：**包卸载是异步的**已定（§9）——
+      包里的 function frame 未消失不能完成卸载（栈没空时 unload library 会跑飞）；
+      unload 请求发起后 completion 在 frame 清零时到达。
+      **Runtime 分层目标**（2026-10-17 夜用户拍板）：争取 Zig 档——实例作用域的
+      重 runtime，以 V8 `Isolate` / Lua `lua_State*` 为参照。轴不是"有没有 runtime"
+      （连 C 都有 CRT：Windows 下 OS 调的是 `mainCRTStartup` 不是 `main`，
+      Linux 下是 `_start` → `__libc_start_main`），而是"runtime 的全局状态能不能
+      有 N 份"。设计 invariant：**CevRT 的每一块状态必须能回答"哪个 instance
+      拥有我"**——答不上来、答"进程"的，即向 Go 档（进程单例、动态加载先天残废）
+      滑落。**代码单例 + 状态实例**：RT 代码单例（版本/ABI 在此层），RT 状态可
+      N 实例；版本检查管代码层，实例作用域管状态层，正交。
+      **版本检查方向**（2026-10-17 夜定）：DLL 只声明自己的构建版本（事实，取区间
+      `[min, max]` 不只下限）；RT 在 DLL init 时被调用
+      `cevrt_check_compat(dll_version)`，由 RT 裁决兼容/不兼容（判断）。原则：
+      **版本是事实，兼容是判断；事实由过去声明，判断由现在做出**——让 DLL 预判
+      未来的 RT 版本是构造上就不 calibrated。版本查询函数是"不朽 API"，
+      ABI 永不 breaking（鸡生蛋的起点）。
+      **"炸"语义**：炸得早、炸得响、炸得干净——init 返回明确错误（含双方版本号），
+      host 拒载该包；host 继续还是退出是 host 的政策。不炸成 UB/神秘崩溃。
+      **版本纪律**：ABI break ⇒ MAJOR bump，无例外（"不许猜"在版本层面）；
+      检查信的是版本号承诺，纪律崩了检查就是摆设。
+      **三种部署形态**：① RT 独立 DLL + exe 内 slim shim（薄 launcher 模式，
+      java.exe→jvm.dll、mscoree→CLR 为先例，主流收敛形态）：shim 极薄、ABI 永不变；
+      shim 找 RT DLL 的查找策略必须显式定义（防 DLL 劫持）；包 DLL 直接链 RT DLL
+      的 import lib（比"exe 导出符号"更顺，Windows 上后者是反习惯用法）。
+      ② RT 静态链入 exe（exe 导出符号给包 DLL）：文件最少；RT 升级 = 换 exe。
+      ③ 否决：RT 静态链入每个包 DLL（N 份 RT，版本地狱）。
+      **init 协议**（规则非建议）：`check_compat` 必须是包 init 导出的第一行；
+      init 不在 DllMain 里做（loader lock 红线），走显式 init 导出。
+      剩余已收敛（2026-11-19 用户确认候选默认）：① 卸载默认不卸载
+      （永不 FreeLibrary / `RTLD_NODELETE`），显式卸载走 `await foo.fini()`
+      先 join 所有被拥有的 frame 再 unmap；② init 顺序写死一种——静态
+      import table 绑定归 OS loader，显式 LoadLibrary/dlopen 归 Cev，
+      init 永不在 DllMain/constructor 里跑；③ 包粒度 = 动态库粒度，
+      用 OS 语义保包代码单实例（注：RT 代码单例已定，这里只剩包代码
+      多份问题）。③ 子问题已定（2026-11-19）：一个动态库可以同时
+      ship 多个包，加两条约束——每个包在进程里只有一个 shipping 模块
+      （防同一包被静态链进两个 DLL 变两份 global）；同 DLL 的包
+      同生共死（显式卸载须 join 全部同 DLL 包的 frame 后再 unmap）。
+      ④ scope 第 0 问已拍板（2026-11-19）：包可动态加载（选 B）；
+      rt.dll/rt.so 必须最先加载且单进程强制单实例（与"RT 代码单例"一致）。
+      候选方向：包不可卸载（只 load 不 unload）可彻底规避③。
+- [ ] **Q25 具名 break/continue 与 await/frame 边界（前端设计）**
+      （2026-11-18 原则已拍板，细则待定）：原则——词法上能写出来的
+      `break`/`continue` 都算合理用法，前端想办法让它成立；frame 边界是
+      实现细节，不是语义边界；`break` 不是跳，是完成目标（给目标发一个
+      completion，见 §10/§2 的 completion 模型）。待定：前端 5 处改造的
+      落地形式——LabelDef/LabelEnv 是否进 frame header、切段时 LabelEnv
+      如何带过 `await`、清理链的 detach 顺序与 `break` 带值的 move 规则、
+      出口 live 集取交集的 liveness 分析是否全局化、`continue` 的
+      loop-carried state 放哪。另：跨 function 传 label 的 A/B 两种写法
+      （A：`break_cap<T>` 当参数传；B：`start worker() with break :outer`）
+      用户倾向**否决**（疑为“永远不会支持的语法”，因其本质是把出口
+      continuation + 清理链打包成值传过去，换名闭包），待最终确认；
+      在 Pipe 模型下跨 frame 信号应走 completion/`await all` 返回值，
+      不走 label，见 §5.2。
+      **前端变换分层（2026-11-18 用户拍板“可以”）：** ① 源码层保持
+      结构化（`if`/`while`/`for`/`break:outer`/`await` 都留着，靠结构
+      做检查：break 合法性、清理顺序、guard 跨 `await`、live 集交集）。
+      ② 中层切成段图，切点是 await + label/goto + 循环头，彻底切碎；
+      每段是直线代码、中间不挂起，带 live-in/live-out、清理链、后继段
+      （带值）；`break`/`continue`/`goto`/`await`/`return` 在此层全是
+      段转移，`break` 是带清理链、带值的完成目标，不是机器跳转。
+      ③ 底层落成 IP-in-frame：每段一个号（= IP），frame 里存 `ip: u32`，
+      LLVM 里入口一个 `switch (ip)` 分发到各段，段尾要么 `ret`（完成）、
+      要么存下一个 IP 再挂起、要么直接 `br` 到下一段。状态机 = 去函数化
+      的 CPS（continuation 不用闭包，用（frame，IP）对表示）；不另搞
+      全 CPS（代码爆炸、LLVM 看不懂），不把源码写成 goto 面条（丢结构，
+      检查没法做）。可重入 frame 同一套机器：入口是普通函数，第一参数
+      是 QE，先 switch Cev 的 fn，fn 的分支内再按 await 切段；IP 分两层，
+      外层是这次处理哪个 QE（QE 间无 IP，处理完回 mailbox 等下一个），
+      内层是这次处理挂在哪个 await 上。本质复杂度见 §19 续7：此变换是
+      本质复杂（挂起 × 控制流 × 清理 × liveness 的组合），但 Cev 比 C++
+      coroutine 简单（无析构、无异常、无闭包、无取消），且可增量做
+      （先只做 await，再加 break/continue，再加 goto，再加可重入 frame）。
+- [ ] **Q26 Pipe 接口与 start 写法**（2026-11-18 名字已拍板：
+      就是 `on_data` 和 `next`；语义与背压待定）：① 已定：`on_data`
+      与 `next` 语义上都是 async（见 §5.2）；`on_data`/`next` 的
+      剩余名字（`on_eof`/`on_error`/`pause`/`resume`/`close` 等）
+      待最终拍板。② `on_data` 调用方是 `await`（串行、背压靠挂起）
+      还是 `start` 在 `await all` 里（并发）？默认是哪种？③ `start`
+      必须在 `await any/all` 里是否适用于所有 `start`，还是仅 pipe
+      的 `start`？④ 背压双机制的细节：带内 CQE 的命令集是否只有
+      `Success+pause` / `Success+continue` / `Err(CLOSED)`，还是另有
+      `Flush` 等？`pause()` 后已在途的 push 如何处理？`resume()` 未
+      pause 时是否 no-op？`close()` 后已在途的 `on_data` / 已挂起的
+      `next()` 如何收尾？⑤ Push 遇满的默认策略：block（挂起）为默认？
+      drop / 报错为显式选项？buffer 归谁、大小多少、满了谁负责？
+      ⑥ Filter 一头 push、一头 pull 时的适配 buffer 归谁、大小与满策略？
+- [ ] **Q27 Pipe 的驱动与持有**（2026-11-18 已定 pipe 无 loop、纯事件
+      触发；同日追加：每个组件就是一个 frame、frame 一次只处理一个 chunk、
+      小锁由前端搞定）：已定：组件即 frame，pipe 组装按顺序把上下游地址
+      记进 frame，SQE/CQE 按地址流动；pipe 本身是接线记录 + 持有 + 等完成，
+      不是处理数据的 frame；frame 可复用但一次只处理一个 chunk，busy 时
+      下一 chunk 进 mailbox 排队；小锁 = mailbox 入队锁 + busy 标志，由
+      前端生成，用户不写。待定：pipe 的 frame 是否就是等组件完成的
+      any-frame？组件的 owner = pipe 还是 caller？组件实例化时传的参数
+      （buffer、背压策略、重试次数等）放哪？Pipe 结束的条件形式化：
+      是否所有组件都完成（EOF/Err 传播到头）才算 pipe 完成？中途一个
+      组件 Err 时，pipe 是立刻以 Err 完成，还是等其余组件也收尾？
+      组件实例能否跨 pipe 复用（还是必须每 pipe 新建实例）？
+- [ ] **Q28 两条 pipe 共享业务结构的并发规则**（2026-11-18 原则已拍板，
+      机制待定；同日追加：用户自己创建、自己加锁）：原则——收发两条 pipe
+      操纵同一个业务结构，一边断了，另一边在下一个事件上看见共享结构变化，
+      自行转换到重试/退出流程；协调靠共享结构 + 下一个事件的检查，不靠
+      取消、不靠隐式 kill；共享结构由创建两条 pipe 的 caller 持有，两条
+      pipe 按 §9 默认传指针借用。已定：共享结构用户自己创建、自己加锁，
+      runtime 不顺序化、不仲裁、不跟踪绑定关系；网络绑 client session、
+      GUI 绑窗口对象；多路 inbound/outbound 聚合到同一结构也不管。
+      待定：① 事件是否还按包/any-frame 顺序化，还是完全并发、只靠用户锁？
+      （用户倾向后者，见 Q30。）② 挂起在 `next()` 里的 pipe 如何被另一边的
+      close 唤醒——是否以 `Err(CLOSED)` 完成其 pending 的 `next()`？
+      ③ `await` 点上业务结构必须处于一致状态的规则怎么写？④ 与 Q9
+      （module 间能否共享内存）与 Q20（多 head 并发写）的关系？
+      ⑤ 挂起的 `next()` 被 close 唤醒时，唤醒方是谁——关的那一方、
+      runtime，还是共享结构自己的 `close()` 方法？
+- [ ] **Q30 用户加锁的规则（乐观锁为主）**（2026-11-18 用户倾向，
+      细则待定）：① 乐观锁的 API 形态：读版本 + 做事 + 提交时 CAS，
+      版本变了重试还是返回 Err？重试次数有界吗？重试时已做的副作用
+      （如已提交的 SQE、已改的局部状态）如何处理？② 悲观互斥锁的
+      适用范围：只许同步临界区（区内无 `await`）？前端如何检查 guard
+      寿命不跨 `await`——liveness 分析还是类型上 guard 不可跨 `await`？
+      ③ 异步互斥锁（挂起等锁、不是阻塞线程）要不要提供？何时用乐观、
+      何时用悲观、何时用 channel/message，文档怎么写？④ 锁只管变更
+      互斥、不管寿命：session/window 提前死时，借用它的 pipe 如何以
+      `Err(CLOSED)` 收尾、不得留悬垂指针？
+- [ ] **Q29 可重入 frame 的语法形态（QE 模型，方案 A）**（2026-11-18
+      用户拍板 A、handler 概念撤回；语法与编号待定）：① 可重入 frame
+      是 `init` + **唯一入口函数**（参数即一个 QE，体内 `switch` 分发），
+      没有按 tag 分到不同 handler 的一层；`on_data` / `next` 等是
+      stream 域里某些 function number 的名字。② `init` 可否 `await`？
+      init 完成前 frame 是否就绪、期间到的 QE 排队还是拒绝？
+      ③ 顺序化的范围：每 frame 一次只处理一个 QE，还是每包/每
+      any-frame 一个？④ 进入内 `await` 挂起时，frame 状态（局部变量）
+      如何保存、mailbox 如何排队？⑤ 普通函数与可重入 frame 在类型
+      系统里是否区分（两种函数类型，还是同一种函数加标记）？
+      ⑥ QE 的具体形状：子类型**不是 switch 的**——具体代码显式指定
+      子类型，不同类型的 QE 不能投递到一个地方；每种子类型有自己的
+      投递点 / 等待点（Cev QE 进 mailbox、走唯一入口；io_uring CQE
+      只在写明的等待点等，NVMe / RDMA 同理）。Cev 子类型的公共头
+      字段（kind、fn、userdata、res/status、flags）与尺寸、payload
+      按 fn 定型的检查方式；硬件 CQE 不带 fn 时由 userdata 在该子
+      类型的等待点恢复 fn 的规则。⑦ Stream 域的 fn 编号表（on_data /
+      on_eof / on_error / next / pause / resume / close 各是几号）。
+      ⑧ 直通细节（frame 内直接 call 式）：同一 frame 代码提交到
+      io_uring SQ / NVMe SQ / RDMA QP 时，边界声明的写法（`call
+      io_uring_sqe` / `loop wait io_uring_cqe` 的语法）、提交目标
+      如何指定、CQ 等待由谁负责、回来的完成如何交回发它的那个等待
+      点（不进统一入口）。⑨ RDMA 注：SQ/RQ/CQ/EQ 在实现上都是
+      circular queue（ring，单生产者单消费者），verbs API 不暴露
+      叫 ring 的对象，与 io_uring 显式的 SQ ring / CQ ring 不同；
+      Cev 的 RDMA 子类型按 verbs 的 QP/SQ/RQ/CQ/WQE/WC 来，不另造
+      一个 ring 抽象。
+
+---
+
+## 19. 修订记录
+
+- 2026-10-07：v0.1 初稿。由早期设计讨论整理转写，补了名字评估（§0）、
+  待澄清问题清单（§18）、修订记录。名字未定，Q1–Q12 待回答。
+- 2026-10-07：v0.2。用户拍板四件事：①每次 `await` 在堆上新建 frame 即栈帧，
+  worker 栈只是临时"大 register file"；②`await any/all` 建 any-frame，
+  子任务 return 唤醒并记录，满足条件自行退出；③无取消语义，仅 `stream.stop()`
+  可停；④stream = 可重入 frame，收发 CQE/SQE，SQE 为 tagged union 传命令+参数。
+  Q3/Q4/Q5 大半解决，新增 Q13–Q16。
+- 2026-10-08：错误模型（handler 搜索）补充决策：错误即 CQE tagged union 值，
+  搜索顺序 callee 包 → caller 函数 → caller 包 → 上溯，spawn 任务根与 any-frame
+  为截止点（Q8 部分解决、Q13 半解决）；包级 handler 结局显式化与 spawn 无人
+  await 时错误 sink 待定；spawn 按定义为 fire-and-forget（不返回可 await 的
+  handle，想等用 await all），spawn 任务须错误封闭；spawned root 未处理错误
+  扔给 main，main 可定全局兜底策略、不接则 terminate（类比 uncaught exception/SEH）。
+- 2026-10-08：`await any` 语义细化：首个成功胜出、子任务错误静默收集不转播、
+  全失败以聚合错误（AggregateError 式）完成；输家 detach 后迟到 completion
+  静默丢弃。`await all` 语义拍板：错误穿透（执行中即 handler 搜索、可多次触发
+  上游 handler、waiter 挂起中可重入），永远等全部子任务返回数组，整体永不失败，
+  拆包是 caller 的事；err 数组元素应带处置元数据（防重复处置）。
+- 2026-10-08：用户修正错误兜底规则——取消"spawned root 扔给 main / 不接则
+  terminate"，改为**两阶段模型**（§10）：先代数效应式抢救（handler 搜索），
+  抢救失败退化为有类型的错误值在最近 await 边界物化（await→`Err` 值；
+  all→数组槽位；spawn 根→丢弃；main→递交给平台终止处理器）。
+  全程无隐式 terminate；语言不提供 abort/exit（平台库的事，freestanding
+  无"退出"概念）；不做 must-use 强制（语言只管显式性不管正确性）。
+- 2026-10-12：包模型拍板合入（新增 §6.1、Q17–Q20）：module 改名包；有 main 的包
+  = Cargo 式双视图（main 本人不可被 import）；包带 global struct、link-time 单实例、
+  重复 import 为 no-op、global init 可异步但阻塞 importer、循环 import 编译期禁止；
+  actor array 整体为 package 实例粒度单例（多 head 共享一份 global struct）；
+  C 式文本 include 永不引入，import 为唯一跨包复用机制，包内多文件同属一包无需关键字；
+  包表枚举反射 API（入口 runtime、链接时烘焙、枚举链接单元内所有包）锚定 git-like CLI
+  场景；"链接时自动组合"归构建系统（glob 强加 + 自动 import 清单，防 DCE 静默丢命令）；
+  `.jav` 扩展名评估存档（撞僵尸条目，无实际冲突，随改名走）。待定：包-文件映射（Q17）、
+  DCE/glob 构建规范（Q18）、命令元数据三件套位置（Q19）、多 head 并发写规则（Q20）。
+- 2026-10-12（夜）：包模型第二批拍板合入 §6.1：包-文件映射（有 metadata 文件的
+  目录 = 包，Q17 关闭）；import 即函数调用 + 链接指引，init 顺序 = import 执行
+  顺序（DFS，拓扑序自然涌现）；import 通配符（单层 `*`、路径字节序排序、
+  只链接+初始化不引名字）；通配 import 返回编译器常量数组（受限静态反射，
+  FuncMeta 指针非函数指针，同一份烘焙数据的编译期视图）；DCE 闭环
+  （烘焙=roots、listing 为构建输入，Q18 收敛）；命令重名不管；自研 project
+  builder（Jav 自举、模板驱动、pre/post 钩子）。新增 Q21–Q23。
+- 2026-10-12（夜）：错误模型 fixer 对撞关闭（史料消化开放问题 Q6）：
+  §10 补完 phase 1 触发器定义——错误是 tagged union 值，"触碰"是事件：
+  构造 unhappy / `!` 遇 unhappy / FFI 入境转换触发 handler 搜索；
+  switch·模式匹配·return·传递·await·FFI 出境不触发；
+  "退化"发生在构造点搜索失败那一刻；`!` = 带 handler 搜索的 `?`；
+  unwind/abort 死；fixer 收敛为"构造点拦截 + in-place 修复 + 值化兜底"。
+- 2026-10-15：三禁拍板合入（§13 新增"三禁"小节、§11 补 FFI 匿名提升政策、
+  §10 补 Result 嵌套禁令重申）：源码层彻底禁止三种隐式机制——零隐式数值转换、
+  数组不退化、禁 C11 匿名成员提升，无逃生口（"显式标记的低安全模式"回退方案
+  已明确拒绝）；管辖范围限源码语言层，FFI 侧声明写死 C 类型、调用处显式 cast，
+  C vararg 提升属 ABI lowering 不与禁令冲突；外部 C 类型做 C11 式匿名成员提升
+  （方案 b），隔离在 FFI 边界永不进入 Jav 类型；Result 嵌套禁令（08-20）重申有效。
+- 2026-10-17：owner 身份拍板合入 §9（Q4 前半关闭）：普通 frame owner = caller
+  上溯至 main（根自持有）；spawn frame 二选一（包对象持有 / 自持有，"意义的来源，
+  生命周期的起止点"）；调用传参 move = 复制到 callee frame；"栈变量"澄清为
+  frame 局部变量。新增 Q24：import 创建的包对象与 OS 级动态加载
+  （LoadLibrary/dlopen）配合待研究。剩余：owner 非正常消亡归宿、detach 瞬间
+  ownership 转移规则（倾向 detach = 转 self-owner）。
+- 2026-10-17（夜）：owner 规则第二批细化合入 §5/§9/Q24：① 传参规则细化取代
+  blanket 复制——普通呼叫链默认传指针（零拷贝，安全由 owner 链 + 无取消语义
+  保证），spawn/start/detach 参数必须 move；② 一般原则"owner 不能先于 owned
+  消亡"——消亡请求异步、completion 在 owned 清零时到达，包卸载是其实例
+  （Q24 前半关闭）；③ 输家 frame owner = any-frame，any-frame 自持有可重入、
+  return 与析构解耦（析构条件 = 结果已交付 ∧ 所有子 frame 完成）；
+  ④ stream 归属提议（待拍板）：创建者持有、创建者完成被 gate 在 stream 析构上、
+  死亡以 completion 恢复 creator，逃生口为显式转移 ownership。
+- 2026-10-17（夜）：Q24 第二批拍板合入（runtime 分层与版本检查设计）：
+      runtime 分层目标定为 Zig 档（实例作用域的重 runtime，V8 Isolate / Lua state
+      为参照；invariant：每块 JavRT 状态须回答"哪个 instance 拥有我"）；
+      代码单例 + 状态实例（版本检查管代码层，与实例作用域正交）；
+      版本检查方向反转（DLL 声明构建版本区间 `[min, max]`，RT 在 init 时调
+      `javrt_check_compat` 裁决；版本查询为不朽 API）；
+      "炸"语义定为早/响/干净（init 返回明确错误，host 拒载该包）；
+      版本纪律（ABI break ⇒ MAJOR bump，无例外）；
+      三种部署形态（RT 独立 DLL + slim shim / RT 静态链入 exe /
+      否决 RT 进每个包 DLL）；init 协议（check_compat 为包 init 导出第一行，
+      不在 DllMain 里做）。剩余：卸载发起者、跨 dll init 顺序、
+      多 dll 静态链接单实例语义、动态加载 scope 第 0 问（见 `docs/decisions/Q24-memo.md`）。
+- 2026-11-18：Zig 具名 break 对照与 Jav 落点合入（§1、§5、§5.2、Q25–Q28）：
+  ① 具名 break 五条已拍板（用户确认前 5 没问题）：非局域退出必须具名
+  （跨一层以上必须写标签，无标签 `break` 只许跳最内层）；直接抄 Zig
+  具名块 `blk: { ... break :blk v; }`，不抄 IIFE；表达式/语句界写死
+  （`if`/`switch`/`while`/`for`/块是表达式，声明/赋值/`defer` 是语句），
+  `break`/`continue`/`return`/`unreachable` 统一为 `noreturn`（底类型，
+  可与任意类型合并）；未用标签编译错（liveness：死的显式意图比隐式更坏）；
+  具名 switch 可作状态机（`continue :state new_val`，0.14 式）。
+  ② 闭包绝对不搞（§1 已记）：不引入捕获外层局部变量的运行期闭包，
+  参数抽象/回调/延迟执行三个能力不打包进一个“闭包”抽象；唯一例外是
+  stream/pipe 的可重入 frame（不是闭包）。
+  ③ 跨 await break 原则已拍板：词法上能写出来的 `break`/`continue`
+  都算合理用法，前端想办法让它成立；frame 边界是实现细节，不是语义
+  边界；`break` 不是跳，是完成目标（给目标发 completion）。细则待定，
+  见 Q25；跨 function 传 label 的 A/B 写法用户倾向否决（待最终确认），
+  跨 frame 信号在 Pipe 模型下走 completion/`await all` 返回值，不走 label。
+  ④ Pipe 模型已拍板（§5.2，取代 §5.1 旧 stream 模型）：组件只有
+  source/drain/filter 三种，按端口分；push/pull/push+pull 是端口属性；
+  pipe 无 loop、纯事件触发（push 由 source 触发，pull 由 drain 触发），
+  pipe 只是接线+持有+等完成；`start` 必须写在 `await any/all` 里面
+  （结构化并发，旧独立语句写法作废，见 §5/Q3）；`start` 参数注明端口
+  类型，编译器检查组件是否支持要求的所有函数；pull 的 `next()` 收到
+  `ERR:CLOSE` 是值，走 drain 自己的 switch，改业务对象、该退出退出、
+  该重试重试，不自动杀另一条 pipe；收发两条 pipe 共享同一个业务结构，
+  一边断了另一边在下一个事件上看见、自行转换到重试/退出流程，协调靠
+  共享结构 + 下一个事件检查，不靠取消。待定见 Q26–Q28：接口函数名、
+  `on_data` 是否 async 与背压策略、filter 适配 buffer、pipe 结束条件
+  形式化、共享结构的并发写规则与挂起 `next()` 如何被 close 唤醒。
+- 2026-11-18（续）：Pipe 接口与可重入 frame 形态合入（§5.2、Q26/Q28/Q29）：
+  ① 接口名拍板：就是 `on_data` 和 `next`，两者语义上都是 async；
+  pull 的背压由 drain 自己控制（想拉才调 `next()`），push 的背压见②。
+  ② 背压双机制都要：带内——`on_data` 的返回值 CQE 即背压控制命令，
+  如 `Success+pause`（好了但是停）、`Success+continue`、`Err(CLOSED)`，
+  source 须 `await on_data` 完成才推下一份，故无竞态；带外——控制命令
+  有独立入口，drain 可在任何时候调 source 的 `pause()`/`resume()`/
+  `close()`，每个都是发给 source 可重入 frame 的独立 SQE，进 mailbox
+  排队 dispatch；`pause` 停产保状态可恢复、`resume` 未 pause 时 no-op
+  幂等、`close` 停产完成释资源不可恢复且 sticky。方向规则：控制只往
+  上游走，数据只往下游走/按需往上游要。③ 可重入 frame 形态采纳 Win32
+  MSG 模型为心智模型：语法上不是普通函数，入口点是初始化，之后 runtime
+  跑 dispatch loop（用户不写，类比 `GetMessage` 循环），每来一个 SQE/CQE
+  按 tag dispatch 到对应 handler；frame 局部变量即跨 handler 持久的状态
+  （类比 `GWLP_USERDATA`）；同一 frame 的 handler 顺序化，一个跑完或到
+  下一个 `await` 前下一个不跑，`await` 期间到的消息进 mailbox 排队。
+  待定见 Q26/Q29：`on_eof`/`on_error`/`pause`/`resume`/`close` 等剩余
+  名字、带内命令集、init 可否 `await`、handler 顺序化范围、普通函数与
+  可重入 frame 在类型系统里是否区分。
+- 2026-11-18（续2）：全事件触发与用户加锁合入（§5.2、Q28/Q30）：
+  ① 命令先这样（`pause`/`resume`/`close` 与带内 `Success+pause` 等
+  不变）。② 死循环接 SQE/CQE 只是 Win32 死循环接 MSG 的类比：这边
+  死循环接的是 tagged union 的 SQE/CQE，设计理念是**全事件触发、
+  没有轮询/阻塞等**——runtime 的循环是等 CQ（io_uring/epoll 等待），
+  不是轮询、不是忙等、不是阻塞线程等事件；用户代码、pipe、组件一律
+  不写轮询循环，所有等待都是挂起 frame 等 completion。③ 共享结构
+  用户自己创建、自己加锁，runtime 不顺序化、不仲裁、不跟踪绑定关系；
+  网络绑 client session、GUI 绑窗口对象；多路 inbound/outbound 聚合
+  到同一结构也不管。锁大概率是乐观锁（读版本 + 做事 + 提交时 CAS，
+  版本变了重试），悲观互斥锁只许同步临界区；**锁不能跨 `await`**，
+  前端应检查 guard 寿命；寿命仍走 owner 链，锁不管寿命，session/window
+  提前死时借用它的 pipe 须以 `Err(CLOSED)` 收尾。待定见 Q28/Q30：
+  事件是否还顺序化、乐观锁 API 与重试语义、异步互斥锁要不要提供、
+  session 提前死的唤醒方是谁。
+- 2026-11-18（续3）：组件即 frame 对齐合入（§5.2、Q27/Q29）：
+  每个组件（source/drain/filter）就是一个 frame；pipe 组装时按顺序
+  把上下游地址记录到 frame 里面（`downstream`/`upstream` 指针，
+  按 §9 默认传指针），SQE/CQE 按地址流动；pipe 本身是接线记录 +
+  持有 + 等完成，不是处理数据的 frame；组件实例单 pipe（一次只能
+  wired 进一条 pipe，想复用逻辑就再建实例）。Frame 一次只能处理
+  一个 chunk：可复用、但不能同时处理多个 chunk，处理中（含本次进入
+  内 `await` 挂起期间）一直 busy，下一 chunk 进 mailbox 排队；
+  frame 自己有个小锁，由编译器前端搞定（小锁 = mailbox 入队锁 +
+  busy 标志，不是阻塞线程的互斥锁、不是用户共享业务结构的锁；
+  入队短暂持锁，进入执行不持线程锁，挂起时 busy 仍置位）。
+  待定见 Q27：pipe 的 frame 是否就是 any-frame、组件 owner、pipe
+  结束条件形式化、组件实例能否跨 pipe 复用。
+- 2026-11-18（续4）：QE 模型合入（§5.2、Q29；handler 概念撤回）：
+  用户拍板方案 A：可重入 frame 只有一个入口函数，参数即一个 QE，
+  体内 `switch` 分发；此前 §5.2 里“runtime 按 tag 分发到不同
+  handler（on_data/on_eof/…）”是 assistant 脑补，用户未想象过，
+  已撤回。QE 严格说不是普通的 tagged union：解开先看 SQE 还是 CQE，
+  再看 function number；公共头是各家队列模型的最大公约数（userdata、
+  function number、res/status 等），payload 按 fn 定型、前端按 fn
+  检查；stream 里规定某些 fn 就是 on_data 之类。设计目标是无缝直通
+  io_uring 乃至内核 NVMe/RDMA：同一 frame 代码填 QE 提交到对应队列，
+  回来的 CQE 由 runtime 按 userdata 交回同一入口、按 fn switch，
+  换队列只换提交目标、不换 frame 代码。待定见 Q29：QE 具体形状与
+  尺寸、stream fn 编号表、域的划分、硬件 CQE 不带 fn 时的恢复规则、
+  直通的提交目标与 CQ 等待分工。
+- 2026-11-18（续5）：QE 分子类型合入（§5.2、Q29）：
+  用户拍板：QE 分子类型，io_uring / NVMe / RDMA 各自尊重现有的，
+  Jav 自己的叫 Jav（frame 间消息，stream 域）；边界处显式声明子
+  类型，如“以 io_uring SQE call，loop wait io_uring CQE”，转换写
+  在边界处，不藏在 runtime 隐式翻译层里；将来有新的 SQ/CQ 类型就
+  加一个新子类型，不改 Jav 核心。RDMA 注：SQ/RQ/CQ/EQ 在实现上
+  都是 circular queue（ring，单生产者单消费者），verbs API 不暴露
+  叫 ring 的对象，与 io_uring 显式的 SQ ring / CQ ring 不同。
+- 2026-11-18（续6）：子类型不 switch 与 frame 内直接 call 合入
+  （§5.2、Q29）：用户纠正：QE 子类型**不是 switch 的**，具体代码
+  显式指定用哪种子类型，不同类型的 QE 不能投递到一个地方、认不
+  出来。每种子类型有自己的投递点 / 等待点：Jav QE 进 mailbox、
+  走唯一入口（入口内只 switch Jav 的 fn）；io_uring CQE 只在写明
+  `loop wait io_uring_cqe` 的 await 点等，NVMe / RDMA 同理。类型
+  在代码里，不在数据里。边界用 frame 内直接 call 式：frame 的入口
+  处理 Jav QE 的 fn 分支时，直接 `call` 对应子类型的 SQE/WQE，
+  再在写明的等待点 `await` 它的 CQE/WC。关键区分：Jav QE 是可随时
+  到达的消息（进 mailbox、走唯一入口、入口内 switch fn）；硬件
+  CQE/WC 是某一次 outbound call 的返回（只与发它的那个 await 点
+  对应，恢复即回到那个点，不进统一入口、不 switch 子类型）。
+- 2026-11-18（续7）：前端变换分层合入（Q25）：用户拍板“可以”：
+  源码层结构化 → 中层段图（await + label/goto + 循环头切碎，每段
+  直线、带 live 集、清理链、后继段，break/continue/goto/await/return
+  全是段转移）→ 底层 IP-in-frame（段号 = IP，frame 存 `ip: u32`，
+  LLVM 入口 `switch (ip)` 分发）。状态机 = 去函数化的 CPS，
+  continuation =（frame，IP）对；不搞全 CPS，不写 goto 面条。
+  本质复杂度：此变换是本质复杂——挂起 × 控制流 × 清理 × liveness
+  的组合情况数，靠脑子里一次想透是不现实的，想不透彻是正常的，
+  不是你一个人的问题。LLVM/C++ coroutine 有 bug 不是因为状态机
+  本身不可做，是因为 C++ 把析构（RAII）+ 异常 + coroutine 叠在一起，
+  析构顺序 × 挂起点 × 异常传播的组合才是 bug 温床；Jav 没有析构、
+  没有异常（错误是 completion 值）、没有闭包、没有取消，砍掉了
+  C++ 最难的那几维，剩下的 live 集 + 清理链 + 段转移是机械的、可
+  增量做的（先只做 await，再加 break/continue，再加 goto，再加
+  可重入 frame），且段图可先以文本形式输出、检查、模拟，不必先
+  落到 LLVM IR 再调。
+- 2026-11-19：Q24 scope 第 0 问拍板合入（§18 Q24）：包可动态加载
+  （选 B，非全静态）；rt.dll/rt.so 必须最先加载且单进程强制单实例，
+  与"RT 代码单例 + 状态实例"一致（代码层单例、状态层可 N 实例）。
+  版本管理沿用 2026-10-17 夜已定方向（DLL 声明构建版本区间
+  `[min, max]`、RT 在 init 调 `javrt_check_compat` 裁决、版本查询
+  为不朽 API、ABI break ⇒ MAJOR bump）。同日确认 Q24 三条候选默认：
+  ① 默认不卸载，显式卸载走 `await foo.fini()` join 帧后再 unmap；
+  ② init 顺序写死一种（静态 import table 归 OS loader，显式加载归
+  Jav，init 不在 DllMain 里跑）；③ 包粒度 = 动态库粒度，OS 语义保
+  包代码单实例。③ 子问题同日定：一个动态库可同时 ship 多个包，
+  加两条约束——每包只有一个 shipping 模块；同 DLL 的包同生共死。
+  剩余：部署形态①/②。
+- 2026-12-12：语言正式定名 **Cev**（/sɛv/，C + Event / Completion Event，扩展名 `.cev`，取代原暂定名「Jav」，Q1 关闭）；仓库按 Monorepo 结构整理（新增 `docs/decisions/` 等目录），初始化 Git 仓库。

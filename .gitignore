@@ -1,0 +1,22 @@
+# Local build outputs and scratch files
+temp/
+build/
+*.o
+*.obj
+*.s
+*.exe
+*.dll
+*.so
+*.dylib
+*.a
+*.lib
+*.pdb
+*.ilk
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
