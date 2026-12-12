@@ -1,0 +1,35 @@
+fn bump_idx(cnt: .* i32) usize {
+    cnt.* += 1;
+    return 0;
+}
+
+fn main() {
+    var arr: [2]i32 = [1, 2];
+    var cnt: i32 = 0;
+    arr[bump_idx(cnt.&)] += 10;
+    @println("single:", cnt, arr[0], arr[1]);
+
+    var z: i32 = 3;
+    z *= 1 + 2;
+    z += 5;
+    z -= 4;
+    z /= 2;
+    z %= 4;
+    var bits: u32 = 0b0011;
+    bits <<= 2;
+    bits |= 0b0010;
+    bits &= 0b1110;
+    bits ^= 0b0100;
+    bits >>= 1;
+    @println("ops:", z, bits);
+
+    var w: u8 = 250;
+    w +%= 10;
+    var s: u8 = 250;
+    s +|= 10;
+    var u: u8 = 20;
+    u -|= 50;
+    var f: f64 = 1.5;
+    f += 2.5;
+    @println("wrap_sat_f:", w, s, u, f);
+}

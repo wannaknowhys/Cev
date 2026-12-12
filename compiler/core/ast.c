@@ -71,7 +71,11 @@ static void dump_stmt(const CevStmt *s, CevBuf *out, int depth) {
         cev_buf_puts(out, ")\n");
         break;
     case STMT_ASSIGN:
-        cev_buf_puts(out, "(assign\n");
+        if (s->as.assign.op == TOK_ASSIGN) {
+            cev_buf_puts(out, "(assign\n");
+        } else {
+            cev_buf_printf(out, "(assign %s=\n", cev_token_kind_name(s->as.assign.op));
+        }
         dump_expr(s->as.assign.lhs, out, depth + 1);
         cev_buf_putc(out, '\n');
         dump_expr(s->as.assign.rhs, out, depth + 1);
@@ -169,8 +173,16 @@ static void dump_expr(const CevExpr *e, CevBuf *out, int depth) {
         cev_buf_put_str(out, e->as.str_lit.text);
         cev_buf_putc(out, ')');
         break;
+    case EXPR_CHAR:
+        cev_buf_puts(out, "(char ");
+        cev_buf_put_str(out, e->as.char_lit.text);
+        cev_buf_putc(out, ')');
+        break;
     case EXPR_BOOL:
         cev_buf_printf(out, "(bool %s)", e->as.bool_lit.value ? "true" : "false");
+        break;
+    case EXPR_NULL:
+        cev_buf_puts(out, "(null)");
         break;
     case EXPR_IDENT:
         cev_buf_puts(out, "(ident ");

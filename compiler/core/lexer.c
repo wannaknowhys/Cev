@@ -30,6 +30,14 @@ static bool is_hex_digit(unsigned char c) {
     return is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
 }
 
+static bool is_bin_digit(unsigned char c) {
+    return c == '0' || c == '1';
+}
+
+static bool is_oct_digit(unsigned char c) {
+    return c >= '0' && c <= '7';
+}
+
 static char peek_at(const Lexer *lx, size_t ahead) {
     if (lx->pos + ahead >= lx->len) {
         return '\0';
@@ -135,30 +143,52 @@ static CevTokenKind keyword_or_ident(CevStr text) {
     if (cev_str_eq_cstr(text, "defer")) return TOK_KW_DEFER;
     if (cev_str_eq_cstr(text, "true")) return TOK_KW_TRUE;
     if (cev_str_eq_cstr(text, "false")) return TOK_KW_FALSE;
+    if (cev_str_eq_cstr(text, "null")) return TOK_KW_NULL;
     return TOK_IDENT;
+}
+
+static bool lex_prefixed_int(Lexer *lx,
+                             size_t start_pos,
+                             uint32_t line,
+                             uint32_t col,
+                             const char *radix_name,
+                             bool (*pred)(unsigned char)) {
+    advance_char(lx);
+    advance_char(lx);
+    size_t digits = 0u;
+    while (lx->pos < lx->len) {
+        unsigned char ch = (unsigned char)peek_at(lx, 0u);
+        if (pred(ch) || ch == '_') {
+            if (ch != '_') digits++;
+            advance_char(lx);
+        } else {
+            break;
+        }
+    }
+    if (digits == 0u || is_ident_cont((unsigned char)peek_at(lx, 0u))) {
+        while (lx->pos < lx->len && is_ident_cont((unsigned char)peek_at(lx, 0u))) {
+            advance_char(lx);
+        }
+        CevSpan sp = {(uint32_t)start_pos, (uint32_t)(lx->pos - start_pos), line, col};
+        cev_diag_errorf(lx->diags, sp, "invalid %s integer literal", radix_name);
+        return push_token(lx, TOK_ERROR, start_pos, line, col);
+    }
+    return push_token(lx, TOK_INT_LIT, start_pos, line, col);
 }
 
 static bool lex_number(Lexer *lx, size_t start_pos, uint32_t line, uint32_t col) {
     CevTokenKind kind = TOK_INT_LIT;
-    if (peek_at(lx, 0u) == '0' && (peek_at(lx, 1u) == 'x' || peek_at(lx, 1u) == 'X')) {
-        advance_char(lx);
-        advance_char(lx);
-        size_t digits = 0u;
-        while (lx->pos < lx->len) {
-            unsigned char ch = (unsigned char)peek_at(lx, 0u);
-            if (is_hex_digit(ch) || ch == '_') {
-                if (ch != '_') digits++;
-                advance_char(lx);
-            } else {
-                break;
-            }
+    if (peek_at(lx, 0u) == '0') {
+        char p1 = peek_at(lx, 1u);
+        if (p1 == 'x' || p1 == 'X') {
+            return lex_prefixed_int(lx, start_pos, line, col, "hex", is_hex_digit);
         }
-        if (digits == 0u) {
-            CevSpan sp = {(uint32_t)start_pos, (uint32_t)(lx->pos - start_pos), line, col};
-            cev_diag_errorf(lx->diags, sp, "invalid hex integer literal");
-            return push_token(lx, TOK_ERROR, start_pos, line, col);
+        if (p1 == 'b' || p1 == 'B') {
+            return lex_prefixed_int(lx, start_pos, line, col, "binary", is_bin_digit);
         }
-        return push_token(lx, TOK_INT_LIT, start_pos, line, col);
+        if (p1 == 'o' || p1 == 'O') {
+            return lex_prefixed_int(lx, start_pos, line, col, "octal", is_oct_digit);
+        }
     }
 
     while (lx->pos < lx->len) {
@@ -199,7 +229,7 @@ static bool lex_string(Lexer *lx, size_t start_pos, uint32_t line, uint32_t col)
         }
         if (c == '\\') {
             advance_char(lx);
-            if (lx->pos < lx->len) {
+            if (lx->pos < lx->len && peek_at(lx, 0u) != '\n') {
                 advance_char(lx);
             }
             continue;
@@ -208,6 +238,31 @@ static bool lex_string(Lexer *lx, size_t start_pos, uint32_t line, uint32_t col)
     }
     CevSpan sp = {(uint32_t)start_pos, (uint32_t)(lx->pos - start_pos), line, col};
     cev_diag_errorf(lx->diags, sp, "unterminated string literal");
+    return push_token(lx, TOK_ERROR, start_pos, line, col);
+}
+
+static bool lex_char(Lexer *lx, size_t start_pos, uint32_t line, uint32_t col) {
+    advance_char(lx);
+    while (lx->pos < lx->len) {
+        char c = peek_at(lx, 0u);
+        if (c == '\'') {
+            advance_char(lx);
+            return push_token(lx, TOK_CHAR_LIT, start_pos, line, col);
+        }
+        if (c == '\n') {
+            break;
+        }
+        if (c == '\\') {
+            advance_char(lx);
+            if (lx->pos < lx->len && peek_at(lx, 0u) != '\n') {
+                advance_char(lx);
+            }
+            continue;
+        }
+        advance_char(lx);
+    }
+    CevSpan sp = {(uint32_t)start_pos, (uint32_t)(lx->pos - start_pos), line, col};
+    cev_diag_errorf(lx->diags, sp, "unterminated character literal");
     return push_token(lx, TOK_ERROR, start_pos, line, col);
 }
 
@@ -246,6 +301,10 @@ static bool lex_one(Lexer *lx) {
         return lex_string(lx, start_pos, line, col);
     }
 
+    if (c == '\'') {
+        return lex_char(lx, start_pos, line, col);
+    }
+
     advance_char(lx);
     char next = peek_at(lx, 0u);
 
@@ -259,9 +318,15 @@ static bool lex_one(Lexer *lx) {
     case ',': return push_token(lx, TOK_COMMA, start_pos, line, col);
     case ':': return push_token(lx, TOK_COLON, start_pos, line, col);
     case ';': return push_token(lx, TOK_SEMI, start_pos, line, col);
-    case '^': return push_token(lx, TOK_CARET, start_pos, line, col);
-    case '/': return push_token(lx, TOK_SLASH, start_pos, line, col);
-    case '%': return push_token(lx, TOK_PERCENT, start_pos, line, col);
+    case '^':
+        if (next == '=') { advance_char(lx); return push_token(lx, TOK_CARET_EQ, start_pos, line, col); }
+        return push_token(lx, TOK_CARET, start_pos, line, col);
+    case '/':
+        if (next == '=') { advance_char(lx); return push_token(lx, TOK_SLASH_EQ, start_pos, line, col); }
+        return push_token(lx, TOK_SLASH, start_pos, line, col);
+    case '%':
+        if (next == '=') { advance_char(lx); return push_token(lx, TOK_PERCENT_EQ, start_pos, line, col); }
+        return push_token(lx, TOK_PERCENT, start_pos, line, col);
     case '~': return push_token(lx, TOK_TILDE, start_pos, line, col);
 
     case '.':
@@ -271,26 +336,73 @@ static bool lex_one(Lexer *lx) {
         return push_token(lx, TOK_DOT, start_pos, line, col);
 
     case '+':
-        if (next == '%') { advance_char(lx); return push_token(lx, TOK_PLUS_WRAP, start_pos, line, col); }
-        if (next == '|') { advance_char(lx); return push_token(lx, TOK_PLUS_SAT, start_pos, line, col); }
+        if (next == '=') { advance_char(lx); return push_token(lx, TOK_PLUS_EQ, start_pos, line, col); }
+        if (next == '%') {
+            advance_char(lx);
+            if (peek_at(lx, 0u) == '=') {
+                advance_char(lx);
+                return push_token(lx, TOK_PLUS_WRAP_EQ, start_pos, line, col);
+            }
+            return push_token(lx, TOK_PLUS_WRAP, start_pos, line, col);
+        }
+        if (next == '|') {
+            advance_char(lx);
+            if (peek_at(lx, 0u) == '=') {
+                advance_char(lx);
+                return push_token(lx, TOK_PLUS_SAT_EQ, start_pos, line, col);
+            }
+            return push_token(lx, TOK_PLUS_SAT, start_pos, line, col);
+        }
         return push_token(lx, TOK_PLUS, start_pos, line, col);
 
     case '-':
-        if (next == '%') { advance_char(lx); return push_token(lx, TOK_MINUS_WRAP, start_pos, line, col); }
-        if (next == '|') { advance_char(lx); return push_token(lx, TOK_MINUS_SAT, start_pos, line, col); }
+        if (next == '=') { advance_char(lx); return push_token(lx, TOK_MINUS_EQ, start_pos, line, col); }
+        if (next == '%') {
+            advance_char(lx);
+            if (peek_at(lx, 0u) == '=') {
+                advance_char(lx);
+                return push_token(lx, TOK_MINUS_WRAP_EQ, start_pos, line, col);
+            }
+            return push_token(lx, TOK_MINUS_WRAP, start_pos, line, col);
+        }
+        if (next == '|') {
+            advance_char(lx);
+            if (peek_at(lx, 0u) == '=') {
+                advance_char(lx);
+                return push_token(lx, TOK_MINUS_SAT_EQ, start_pos, line, col);
+            }
+            return push_token(lx, TOK_MINUS_SAT, start_pos, line, col);
+        }
         return push_token(lx, TOK_MINUS, start_pos, line, col);
 
     case '*':
-        if (next == '%') { advance_char(lx); return push_token(lx, TOK_STAR_WRAP, start_pos, line, col); }
-        if (next == '|') { advance_char(lx); return push_token(lx, TOK_STAR_SAT, start_pos, line, col); }
+        if (next == '=') { advance_char(lx); return push_token(lx, TOK_STAR_EQ, start_pos, line, col); }
+        if (next == '%') {
+            advance_char(lx);
+            if (peek_at(lx, 0u) == '=') {
+                advance_char(lx);
+                return push_token(lx, TOK_STAR_WRAP_EQ, start_pos, line, col);
+            }
+            return push_token(lx, TOK_STAR_WRAP, start_pos, line, col);
+        }
+        if (next == '|') {
+            advance_char(lx);
+            if (peek_at(lx, 0u) == '=') {
+                advance_char(lx);
+                return push_token(lx, TOK_STAR_SAT_EQ, start_pos, line, col);
+            }
+            return push_token(lx, TOK_STAR_SAT, start_pos, line, col);
+        }
         return push_token(lx, TOK_STAR, start_pos, line, col);
 
     case '&':
         if (next == '&') { advance_char(lx); return push_token(lx, TOK_AND_AND, start_pos, line, col); }
+        if (next == '=') { advance_char(lx); return push_token(lx, TOK_AMP_EQ, start_pos, line, col); }
         return push_token(lx, TOK_AMP, start_pos, line, col);
 
     case '|':
         if (next == '|') { advance_char(lx); return push_token(lx, TOK_OR_OR, start_pos, line, col); }
+        if (next == '=') { advance_char(lx); return push_token(lx, TOK_PIPE_EQ, start_pos, line, col); }
         return push_token(lx, TOK_PIPE, start_pos, line, col);
 
     case '=':
@@ -302,12 +414,26 @@ static bool lex_one(Lexer *lx) {
         return push_token(lx, TOK_BANG, start_pos, line, col);
 
     case '<':
-        if (next == '<') { advance_char(lx); return push_token(lx, TOK_SHL, start_pos, line, col); }
+        if (next == '<') {
+            advance_char(lx);
+            if (peek_at(lx, 0u) == '=') {
+                advance_char(lx);
+                return push_token(lx, TOK_SHL_EQ, start_pos, line, col);
+            }
+            return push_token(lx, TOK_SHL, start_pos, line, col);
+        }
         if (next == '=') { advance_char(lx); return push_token(lx, TOK_LE, start_pos, line, col); }
         return push_token(lx, TOK_LT, start_pos, line, col);
 
     case '>':
-        if (next == '>') { advance_char(lx); return push_token(lx, TOK_SHR, start_pos, line, col); }
+        if (next == '>') {
+            advance_char(lx);
+            if (peek_at(lx, 0u) == '=') {
+                advance_char(lx);
+                return push_token(lx, TOK_SHR_EQ, start_pos, line, col);
+            }
+            return push_token(lx, TOK_SHR, start_pos, line, col);
+        }
         if (next == '=') { advance_char(lx); return push_token(lx, TOK_GE, start_pos, line, col); }
         return push_token(lx, TOK_GT, start_pos, line, col);
 
@@ -364,6 +490,7 @@ const char *cev_token_kind_name(CevTokenKind kind) {
     case TOK_INT_LIT: return "INT";
     case TOK_FLOAT_LIT: return "FLOAT";
     case TOK_STR_LIT: return "STR";
+    case TOK_CHAR_LIT: return "CHAR";
     case TOK_BUILTIN: return "BUILTIN";
     case TOK_KW_FN: return "fn";
     case TOK_KW_STRUCT: return "struct";
@@ -379,6 +506,7 @@ const char *cev_token_kind_name(CevTokenKind kind) {
     case TOK_KW_DEFER: return "defer";
     case TOK_KW_TRUE: return "true";
     case TOK_KW_FALSE: return "false";
+    case TOK_KW_NULL: return "null";
     case TOK_LPAREN: return "(";
     case TOK_RPAREN: return ")";
     case TOK_LBRACE: return "{";
@@ -418,6 +546,22 @@ const char *cev_token_kind_name(CevTokenKind kind) {
     case TOK_GE: return ">=";
     case TOK_AND_AND: return "&&";
     case TOK_OR_OR: return "||";
+    case TOK_PLUS_EQ: return "+=";
+    case TOK_MINUS_EQ: return "-=";
+    case TOK_STAR_EQ: return "*=";
+    case TOK_SLASH_EQ: return "/=";
+    case TOK_PERCENT_EQ: return "%=";
+    case TOK_PLUS_WRAP_EQ: return "+%=";
+    case TOK_MINUS_WRAP_EQ: return "-%=";
+    case TOK_STAR_WRAP_EQ: return "*%=";
+    case TOK_PLUS_SAT_EQ: return "+|=";
+    case TOK_MINUS_SAT_EQ: return "-|=";
+    case TOK_STAR_SAT_EQ: return "*|=";
+    case TOK_AMP_EQ: return "&=";
+    case TOK_PIPE_EQ: return "|=";
+    case TOK_CARET_EQ: return "^=";
+    case TOK_SHL_EQ: return "<<=";
+    case TOK_SHR_EQ: return ">>=";
     case TOK_TILDE: return "~";
     }
     return "<unknown>";

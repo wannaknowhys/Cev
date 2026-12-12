@@ -1,0 +1,36 @@
+struct Node {
+    val: i32,
+    next: .* Node,
+}
+
+fn demo(arr: .* [4]u8) i32 {
+    const p: .* u8 = arr.*.ptr;
+    const c: u8 = '\x41';
+    const b: i32 = 0b1010_0101;
+    const o: i32 = 0o755;
+    var x: i32 = 10;
+    x += 2 + 3;
+    x *= 2;
+    x -= 1;
+    x /= 3;
+    x %= 7;
+    x <<= 2;
+    x >>= 1;
+    x &= 0b1111;
+    x |= 0b0001;
+    x ^= 0b0010;
+    var u: u8 = c;
+    u +%= 200;
+    u -%= 10;
+    u *%= 2;
+    u +|= 100;
+    u -|= 50;
+    u *|= 2;
+    var n: Node = Node{ val: x + b + o, next: null };
+    const s: str = "hi\n\t\r\"\'\\\x21\0";
+    const sp: .* const u8 = s.ptr;
+    if (n.next == null && sp != null && p != null) {
+        return n.val + u.@cast(i32);
+    }
+    return 0;
+}

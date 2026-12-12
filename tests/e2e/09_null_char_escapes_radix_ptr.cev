@@ -1,0 +1,36 @@
+struct Node {
+    val: i32,
+    next: .* Node,
+}
+
+fn byte_at(p: .* const u8, off: usize) u8 {
+    return ((p.@cast(usize) + off).@cast(.* const u8)).*;
+}
+
+fn main() {
+    var n2: Node = Node{ val: 20, next: null };
+    var n1: Node = Node{ val: 10, next: n2.& };
+    var p: .* Node = if (true) n1.& else null;
+    var empty: .* Node = if (false) n1.& else null;
+    @println("null_chk:", p != null, p.*.next != null, p.*.next.*.next == null, empty == null);
+
+    const ch_def = 'A';
+    const ch_nl: u8 = '\n';
+    const ch_hex: i32 = '\x41';
+    @println("chars:", ch_def, ch_def.@size, ch_nl, ch_hex, 'a' == 'a');
+
+    const nul_s: str = "a\0b";
+    const sp: .* const u8 = nul_s.ptr;
+    @println("str:", "\x41\x42", nul_s.len, byte_at(sp, 0), byte_at(sp, 1), byte_at(sp, 2), byte_at(sp, 3));
+
+    const b: i32 = 0b1010_0101;
+    const o: i32 = 0o755;
+    @println("radix:", b, o);
+
+    var arr: [3]i32 = [1, 2, 3];
+    const ap: .* i32 = arr.ptr;
+    ap.* = 77;
+    const ca: [2]i32 = [8, 9];
+    const cp: .* const i32 = ca.ptr;
+    @println("ptr:", arr[0], cp.*);
+}

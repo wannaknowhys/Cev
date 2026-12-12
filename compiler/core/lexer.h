@@ -13,6 +13,7 @@ typedef enum {
     TOK_INT_LIT,
     TOK_FLOAT_LIT,
     TOK_STR_LIT,
+    TOK_CHAR_LIT,
     TOK_BUILTIN, /* @ident */
 
     /* Keywords */
@@ -30,6 +31,7 @@ typedef enum {
     TOK_KW_DEFER,
     TOK_KW_TRUE,
     TOK_KW_FALSE,
+    TOK_KW_NULL,
 
     /* Punctuation */
     TOK_LPAREN,
@@ -80,6 +82,24 @@ typedef enum {
 
     TOK_AND_AND, /* && */
     TOK_OR_OR,   /* || */
+
+    /* Compound assignments */
+    TOK_PLUS_EQ,       /* += */
+    TOK_MINUS_EQ,      /* -= */
+    TOK_STAR_EQ,       /* *= */
+    TOK_SLASH_EQ,      /* /= */
+    TOK_PERCENT_EQ,    /* %= */
+    TOK_PLUS_WRAP_EQ,  /* +%= */
+    TOK_MINUS_WRAP_EQ, /* -%= */
+    TOK_STAR_WRAP_EQ,  /* *%= */
+    TOK_PLUS_SAT_EQ,   /* +|= */
+    TOK_MINUS_SAT_EQ,  /* -|= */
+    TOK_STAR_SAT_EQ,   /* *|= */
+    TOK_AMP_EQ,        /* &= */
+    TOK_PIPE_EQ,       /* |= */
+    TOK_CARET_EQ,      /* ^= */
+    TOK_SHL_EQ,        /* <<= */
+    TOK_SHR_EQ,        /* >>= */
 
     TOK_TILDE /* ~ (reserved to report helpful error -> @bnot) */
 } CevTokenKind;

@@ -1,0 +1,6 @@
+// EXPECT-ERROR: cannot assign 'null' to non-pointer type
+
+fn main() {
+    var x: i32 = null;
+    @println(x);
+}

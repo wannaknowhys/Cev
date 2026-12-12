@@ -272,6 +272,62 @@ static CevExpr *parse_if_expr(Parser *p) {
     return node;
 }
 
+static int hex_digit_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool decode_escape_seq(Parser *p,
+                              const char *s,
+                              size_t len,
+                              size_t *io_idx,
+                              CevSpan span,
+                              uint8_t *out_byte) {
+    /* Consume leading backslash */
+    (*io_idx)++;
+    if (*io_idx >= len) {
+        cev_diag_errorf(p->diags, span, "unterminated escape sequence");
+        return false;
+    }
+    char esc = s[(*io_idx)++];
+    switch (esc) {
+    case 'n': *out_byte = (uint8_t)'\n'; return true;
+    case 't': *out_byte = (uint8_t)'\t'; return true;
+    case 'r': *out_byte = (uint8_t)'\r'; return true;
+    case '0': *out_byte = 0u; return true;
+    case '\\': *out_byte = (uint8_t)'\\'; return true;
+    case '"': *out_byte = (uint8_t)'"'; return true;
+    case '\'': *out_byte = (uint8_t)'\''; return true;
+    case 'x': {
+        if (*io_idx + 2u > len) {
+            cev_diag_errorf(
+                p->diags, span,
+                "invalid hex escape sequence; expected two hex digits after '\\x'");
+            return false;
+        }
+        int hi = hex_digit_val(s[*io_idx]);
+        int lo = hex_digit_val(s[*io_idx + 1u]);
+        if (hi < 0 || lo < 0) {
+            cev_diag_errorf(
+                p->diags, span,
+                "invalid hex escape sequence; expected two hex digits after '\\x'");
+            return false;
+        }
+        *io_idx += 2u;
+        *out_byte = (uint8_t)((hi << 4) | lo);
+        return true;
+    }
+    default: {
+        unsigned char uc = (unsigned char)esc;
+        cev_diag_errorf(p->diags, span, "unknown escape sequence '\\%c'",
+                        (uc >= 0x20u && uc <= 0x7Eu) ? esc : '?');
+        return false;
+    }
+    }
+}
+
 static CevExpr *parse_primary(Parser *p) {
     if (p->fatal) {
         return NULL;
@@ -321,11 +377,67 @@ static CevExpr *parse_primary(Parser *p) {
 
     if (t->kind == TOK_STR_LIT) {
         advance(p);
+        const char *raw = t->text.ptr + 1;
+        size_t inner_len = t->text.len - 2u;
+        uint8_t *bytes = cev_arena_alloc(p->arena, inner_len + 1u, 1u);
+        if (bytes == NULL) {
+            p->diags->oom = true;
+            p->fatal = true;
+            return NULL;
+        }
+        size_t i = 0u;
+        size_t out_len = 0u;
+        while (i < inner_len) {
+            uint8_t b = 0u;
+            if (raw[i] == '\\') {
+                if (!decode_escape_seq(p, raw, inner_len, &i, t->span, &b)) {
+                    return NULL;
+                }
+            } else {
+                b = (uint8_t)raw[i++];
+            }
+            bytes[out_len++] = b;
+        }
+        bytes[out_len] = 0u;
+
         CevExpr *node = alloc_node(p, sizeof(CevExpr));
         if (node == NULL) return NULL;
         node->kind = EXPR_STR;
         node->span = t->span;
         node->as.str_lit.text = t->text;
+        node->as.str_lit.bytes = bytes;
+        node->as.str_lit.byte_len = out_len;
+        return node;
+    }
+
+    if (t->kind == TOK_CHAR_LIT) {
+        advance(p);
+        const char *raw = t->text.ptr + 1;
+        size_t inner_len = t->text.len - 2u;
+        if (inner_len == 0u) {
+            cev_diag_errorf(p->diags, t->span, "empty character literal");
+            return NULL;
+        }
+        size_t idx = 0u;
+        uint8_t val = 0u;
+        if (raw[0] == '\\') {
+            if (!decode_escape_seq(p, raw, inner_len, &idx, t->span, &val)) {
+                return NULL;
+            }
+        } else {
+            val = (uint8_t)raw[0];
+            idx = 1u;
+        }
+        if (idx != inner_len) {
+            cev_diag_errorf(p->diags, t->span, "character literal must contain exactly one byte");
+            return NULL;
+        }
+        CevExpr *node = alloc_node(p, sizeof(CevExpr));
+        if (node == NULL) return NULL;
+        node->kind = EXPR_CHAR;
+        node->span = t->span;
+        node->as.char_lit.text = t->text;
+        node->as.char_lit.value = val;
         return node;
     }
 
@@ -336,6 +448,15 @@ static CevExpr *parse_primary(Parser *p) {
         node->kind = EXPR_BOOL;
         node->span = t->span;
         node->as.bool_lit.value = (t->kind == TOK_KW_TRUE);
+        return node;
+    }
+
+    if (t->kind == TOK_KW_NULL) {
+        advance(p);
+        CevExpr *node = alloc_node(p, sizeof(CevExpr));
+        if (node == NULL) return NULL;
+        node->kind = EXPR_NULL;
+        node->span = t->span;
         return node;
     }
 
@@ -879,6 +1000,28 @@ static CevStmt *parse_var_stmt(Parser *p) {
     return st;
 }
 
+static CevTokenKind compound_assign_binop(CevTokenKind k) {
+    switch (k) {
+    case TOK_PLUS_EQ: return TOK_PLUS;
+    case TOK_MINUS_EQ: return TOK_MINUS;
+    case TOK_STAR_EQ: return TOK_STAR;
+    case TOK_SLASH_EQ: return TOK_SLASH;
+    case TOK_PERCENT_EQ: return TOK_PERCENT;
+    case TOK_PLUS_WRAP_EQ: return TOK_PLUS_WRAP;
+    case TOK_MINUS_WRAP_EQ: return TOK_MINUS_WRAP;
+    case TOK_STAR_WRAP_EQ: return TOK_STAR_WRAP;
+    case TOK_PLUS_SAT_EQ: return TOK_PLUS_SAT;
+    case TOK_MINUS_SAT_EQ: return TOK_MINUS_SAT;
+    case TOK_STAR_SAT_EQ: return TOK_STAR_SAT;
+    case TOK_AMP_EQ: return TOK_AMP;
+    case TOK_PIPE_EQ: return TOK_PIPE;
+    case TOK_CARET_EQ: return TOK_CARET;
+    case TOK_SHL_EQ: return TOK_SHL;
+    case TOK_SHR_EQ: return TOK_SHR;
+    default: return TOK_EOF;
+    }
+}
+
 static CevStmt *parse_stmt(Parser *p) {
     if (p->fatal) return NULL;
     const CevToken *t = cur(p);
@@ -1018,7 +1161,10 @@ static CevStmt *parse_stmt(Parser *p) {
     CevExpr *expr = parse_expr(p);
     if (expr == NULL) return NULL;
 
-    if (match(p, TOK_ASSIGN)) {
+    CevTokenKind cur_kind = cur(p)->kind;
+    CevTokenKind compound_op = compound_assign_binop(cur_kind);
+    if (cur_kind == TOK_ASSIGN || compound_op != TOK_EOF) {
+        advance(p);
         CevExpr *rhs = parse_expr(p);
         if (rhs == NULL) return NULL;
         if (!expect(p, TOK_SEMI, "';' after assignment")) return NULL;
@@ -1026,6 +1172,7 @@ static CevStmt *parse_stmt(Parser *p) {
         if (st == NULL) return NULL;
         st->kind = STMT_ASSIGN;
         st->span = span_cover(expr->span, prev_tok(p)->span);
+        st->as.assign.op = (cur_kind == TOK_ASSIGN) ? TOK_ASSIGN : compound_op;
         st->as.assign.lhs = expr;
         st->as.assign.rhs = rhs;
         return st;

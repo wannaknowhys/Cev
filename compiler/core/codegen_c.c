@@ -364,12 +364,66 @@ static void emit_cast_if_needed(Codegen *cg, const SemaType *dst, const CevExpr 
     emit_expr(cg, rhs);
 }
 
+static bool parse_u64_lit(CevStr text, uint64_t *out_val) {
+    uint64_t base = 10u;
+    size_t i = 0u;
+    if (text.len >= 2u && text.ptr[0] == '0') {
+        if (text.ptr[1] == 'x' || text.ptr[1] == 'X') {
+            base = 16u;
+            i = 2u;
+        } else if (text.ptr[1] == 'b' || text.ptr[1] == 'B') {
+            base = 2u;
+            i = 2u;
+        } else if (text.ptr[1] == 'o' || text.ptr[1] == 'O') {
+            base = 8u;
+            i = 2u;
+        }
+    }
+    uint64_t val = 0u;
+    for (; i < text.len; i++) {
+        char c = text.ptr[i];
+        if (c == '_') continue;
+        uint64_t d = 0u;
+        if (c >= '0' && c <= '9') d = (uint64_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (uint64_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (uint64_t)(c - 'A' + 10);
+        else return false;
+        if (d >= base) return false;
+        val = val * base + d;
+    }
+    *out_val = val;
+    return true;
+}
+
 static void emit_num_text(Codegen *cg, CevStr text) {
     for (size_t i = 0u; i < text.len; i++) {
         if (text.ptr[i] != '_') {
             cev_buf_putc(cg->out, text.ptr[i]);
         }
     }
+}
+
+static void emit_c_escaped_bytes(CevBuf *out, const uint8_t *bytes, size_t len) {
+    cev_buf_putc(out, '"');
+    for (size_t i = 0u; i < len; i++) {
+        uint8_t b = bytes[i];
+        if (b == '\\') {
+            cev_buf_puts(out, "\\\\");
+        } else if (b == '"') {
+            cev_buf_puts(out, "\\\"");
+        } else if (b == '\n') {
+            cev_buf_puts(out, "\\n");
+        } else if (b == '\r') {
+            cev_buf_puts(out, "\\r");
+        } else if (b == '\t') {
+            cev_buf_puts(out, "\\t");
+        } else if (b >= 0x20u && b <= 0x7Eu) {
+            cev_buf_putc(out, (char)b);
+        } else {
+            cev_buf_printf(out, "\\%03o", (unsigned)b);
+        }
+    }
+    cev_buf_putc(out, '"');
 }
 
 static void emit_print_call(Codegen *cg, const CevExpr *e, bool newline) {
@@ -441,16 +495,30 @@ static void emit_array_lit_braced(Codegen *cg, const CevExpr *e) {
 static void emit_expr(Codegen *cg, const CevExpr *e) {
     if (e == NULL) return;
     switch (e->kind) {
-    case EXPR_INT:
+    case EXPR_INT: {
+        uint64_t mag = 0u;
         cev_buf_putc(cg->out, '(');
         emit_c_declarator(cg->out, e->sema_type, "", false);
         cev_buf_puts(cg->out, ")(");
-        if (e->as.num_lit.is_neg) {
-            cev_buf_putc(cg->out, '-');
+        if (parse_u64_lit(e->as.num_lit.text, &mag)) {
+            if (e->as.num_lit.is_neg && mag != 0u) {
+                if (mag == (uint64_t)INT64_MAX + 1ULL) {
+                    cev_buf_puts(cg->out, "(-9223372036854775807LL - 1LL)");
+                } else {
+                    cev_buf_printf(cg->out, "-%lluLL", (unsigned long long)mag);
+                }
+            } else {
+                cev_buf_printf(cg->out, "%lluULL", (unsigned long long)mag);
+            }
+        } else {
+            if (e->as.num_lit.is_neg) {
+                cev_buf_putc(cg->out, '-');
+            }
+            emit_num_text(cg, e->as.num_lit.text);
         }
-        emit_num_text(cg, e->as.num_lit.text);
         cev_buf_putc(cg->out, ')');
         break;
+    }
     case EXPR_FLOAT:
         if (e->as.num_lit.is_neg) {
             cev_buf_putc(cg->out, '-');
@@ -463,13 +531,21 @@ static void emit_expr(Codegen *cg, const CevExpr *e) {
         break;
     case EXPR_STR:
         cev_buf_puts(cg->out, "((cev_str_t){ ");
-        cev_buf_put_str(cg->out, e->as.str_lit.text);
-        cev_buf_puts(cg->out, ", sizeof(");
-        cev_buf_put_str(cg->out, e->as.str_lit.text);
-        cev_buf_puts(cg->out, ") - 1u })");
+        emit_c_escaped_bytes(cg->out, e->as.str_lit.bytes, e->as.str_lit.byte_len);
+        cev_buf_printf(cg->out, ", %zuu })", e->as.str_lit.byte_len);
+        break;
+    case EXPR_CHAR:
+        cev_buf_puts(cg->out, "((");
+        emit_c_declarator(cg->out, e->sema_type, "", false);
+        cev_buf_printf(cg->out, ")%uu)", (unsigned)e->as.char_lit.value);
         break;
     case EXPR_BOOL:
         cev_buf_puts(cg->out, e->as.bool_lit.value ? "true" : "false");
+        break;
+    case EXPR_NULL:
+        cev_buf_puts(cg->out, "((");
+        emit_c_declarator(cg->out, e->sema_type, "", false);
+        cev_buf_puts(cg->out, ")NULL)");
         break;
     case EXPR_IDENT:
         cev_buf_puts(cg->out, "cev_v_");
@@ -529,12 +605,24 @@ static void emit_expr(Codegen *cg, const CevExpr *e) {
     case EXPR_POSTFIX_FIELD: {
         const SemaType *tt = e->as.field.target->sema_type;
         if (tt->kind == STY_ARRAY) {
-            cev_buf_printf(cg->out, "((uintptr_t)%lluULL)",
-                           (unsigned long long)tt->as.array.len);
+            if (cev_str_eq_cstr(e->as.field.field, "ptr")) {
+                cev_buf_puts(cg->out, "(&( (");
+                emit_expr(cg, e->as.field.target);
+                cev_buf_puts(cg->out, ")[0] ))");
+            } else {
+                cev_buf_printf(cg->out, "((uintptr_t)%lluULL)",
+                               (unsigned long long)tt->as.array.len);
+            }
         } else if (tt->kind == STY_STR) {
-            cev_buf_puts(cg->out, "((uintptr_t)(");
-            emit_expr(cg, e->as.field.target);
-            cev_buf_puts(cg->out, ").len)");
+            if (cev_str_eq_cstr(e->as.field.field, "ptr")) {
+                cev_buf_puts(cg->out, "((const uint8_t *)((");
+                emit_expr(cg, e->as.field.target);
+                cev_buf_puts(cg->out, ").ptr))");
+            } else {
+                cev_buf_puts(cg->out, "((uintptr_t)(");
+                emit_expr(cg, e->as.field.target);
+                cev_buf_puts(cg->out, ").len)");
+            }
         } else if (tt->kind == STY_STRUCT) {
             cev_buf_putc(cg->out, '(');
             emit_expr(cg, e->as.field.target);
@@ -837,8 +925,45 @@ static void emit_stmt(Codegen *cg, const CevStmt *st, int depth) {
     case STMT_ASSIGN:
         hoist_expr_blocks(cg, st->as.assign.lhs, depth);
         hoist_expr_blocks(cg, st->as.assign.rhs, depth);
-        if (st->as.assign.lhs->sema_type != NULL &&
-            st->as.assign.lhs->sema_type->kind == STY_ARRAY) {
+        if (st->as.assign.op != TOK_ASSIGN) {
+            const SemaType *lt = st->as.assign.lhs->sema_type;
+            SemaType inner = *lt;
+            inner.is_const = false;
+            SemaType ptr_ty;
+            ptr_ty.kind = STY_PTR;
+            ptr_ty.is_const = false;
+            ptr_ty.as.ptr.inner = &inner;
+
+            char lhs_ptr[32];
+            snprintf(lhs_ptr, sizeof(lhs_ptr), "_cev_lhs_%zu", cg->tmp_counter++);
+
+            emit_indent(cg, depth);
+            cev_buf_puts(cg->out, "{\n");
+            emit_indent(cg, depth + 1);
+            emit_c_declarator(cg->out, &ptr_ty, lhs_ptr, false);
+            cev_buf_puts(cg->out, " = &(");
+            emit_expr(cg, st->as.assign.lhs);
+            cev_buf_puts(cg->out, ");\n");
+
+            emit_indent(cg, depth + 1);
+            cev_buf_printf(cg->out, "*%s = ", lhs_ptr);
+            CevTokenKind op = st->as.assign.op;
+            const char *helper = bin_helper_prefix(op);
+            if (helper != NULL && lt->kind == STY_INT) {
+                cev_buf_printf(cg->out, "%s_%s(*%s, ", helper, c_int_suffix(lt), lhs_ptr);
+                emit_expr(cg, st->as.assign.rhs);
+                cev_buf_puts(cg->out, ");\n");
+            } else {
+                cev_buf_putc(cg->out, '(');
+                emit_c_declarator(cg->out, &inner, "", false);
+                cev_buf_printf(cg->out, ")((*%s) %s (", lhs_ptr, cev_token_kind_name(op));
+                emit_expr(cg, st->as.assign.rhs);
+                cev_buf_puts(cg->out, "));\n");
+            }
+            emit_indent(cg, depth);
+            cev_buf_puts(cg->out, "}\n");
+        } else if (st->as.assign.lhs->sema_type != NULL &&
+                   st->as.assign.lhs->sema_type->kind == STY_ARRAY) {
             char tmp_name[32];
             snprintf(tmp_name, sizeof(tmp_name), "_cev_arr_%zu", cg->tmp_counter++);
             emit_indent(cg, depth);

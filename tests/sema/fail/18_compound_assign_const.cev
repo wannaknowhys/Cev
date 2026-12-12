@@ -1,0 +1,7 @@
+// EXPECT-ERROR: cannot assign to immutable const target
+
+fn main() {
+    const x = 1;
+    x += 2;
+    @println(x);
+}

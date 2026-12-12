@@ -48,7 +48,9 @@ typedef enum {
     EXPR_INT = 0,
     EXPR_FLOAT,
     EXPR_STR,
+    EXPR_CHAR,
     EXPR_BOOL,
+    EXPR_NULL,
     EXPR_IDENT,
     EXPR_STRUCT_LIT,     /* Name{ field: val, ... } */
     EXPR_ARRAY_LIT,      /* [e0, e1, ...] */
@@ -79,7 +81,13 @@ struct CevExpr {
         } num_lit;
         struct {
             CevStr text;
+            const uint8_t *bytes;
+            size_t byte_len;
         } str_lit;
+        struct {
+            CevStr text;
+            uint8_t value;
+        } char_lit;
         struct {
             bool value;
         } bool_lit;
@@ -167,6 +175,7 @@ struct CevStmt {
             SemaType *resolved_type; /* populated by sema */
         } var_decl;
         struct {
+            CevTokenKind op; /* TOK_ASSIGN or binary op for compound assignment */
             CevExpr *lhs;
             CevExpr *rhs;
         } assign;

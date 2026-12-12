@@ -1,0 +1,6 @@
+// EXPECT-ERROR: cannot infer pointer type for 'null'
+
+fn main() {
+    var p = null;
+    @println(p);
+}

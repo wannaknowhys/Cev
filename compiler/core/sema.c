@@ -63,7 +63,9 @@ typedef struct {
     SemaType *ty_f64;
     SemaType *ty_str;
     SemaType *ty_untyped_int;
+    SemaType *ty_untyped_char;
     SemaType *ty_untyped_float;
+    SemaType *ty_null;
 } Sema;
 
 static SemaType *make_type(Sema *s, SemaTypeKind kind) {
@@ -124,16 +126,25 @@ static void init_builtin_types(Sema *s) {
     s->ty_f64 = make_float_type(s, 64u);
     s->ty_str = make_type(s, STY_STR);
     s->ty_untyped_int = make_type(s, STY_UNTYPED_INT);
+    s->ty_untyped_char = make_type(s, STY_UNTYPED_CHAR);
     s->ty_untyped_float = make_type(s, STY_UNTYPED_FLOAT);
+    s->ty_null = make_type(s, STY_NULL);
+}
+
+static bool is_untyped_kind(SemaTypeKind k) {
+    return k == STY_UNTYPED_INT || k == STY_UNTYPED_CHAR ||
+           k == STY_UNTYPED_FLOAT || k == STY_NULL;
 }
 
 static bool is_numeric(const SemaType *t) {
     return t != NULL && (t->kind == STY_INT || t->kind == STY_FLOAT ||
-                         t->kind == STY_UNTYPED_INT || t->kind == STY_UNTYPED_FLOAT);
+                         t->kind == STY_UNTYPED_INT || t->kind == STY_UNTYPED_CHAR ||
+                         t->kind == STY_UNTYPED_FLOAT);
 }
 
 static bool is_integer(const SemaType *t) {
-    return t != NULL && (t->kind == STY_INT || t->kind == STY_UNTYPED_INT);
+    return t != NULL && (t->kind == STY_INT || t->kind == STY_UNTYPED_INT ||
+                         t->kind == STY_UNTYPED_CHAR);
 }
 
 static void format_type_name(const SemaType *t, char *buf, size_t cap, size_t *pos) {
@@ -149,7 +160,9 @@ static void format_type_name(const SemaType *t, char *buf, size_t cap, size_t *p
     case STY_BOOL: n = snprintf(buf + *pos, cap - *pos, "bool"); break;
     case STY_STR: n = snprintf(buf + *pos, cap - *pos, "str"); break;
     case STY_UNTYPED_INT: n = snprintf(buf + *pos, cap - *pos, "int-literal"); break;
+    case STY_UNTYPED_CHAR: n = snprintf(buf + *pos, cap - *pos, "char-literal"); break;
     case STY_UNTYPED_FLOAT: n = snprintf(buf + *pos, cap - *pos, "float-literal"); break;
+    case STY_NULL: n = snprintf(buf + *pos, cap - *pos, "null"); break;
     case STY_INT:
         if (t->as.int_ty.is_size) {
             n = snprintf(buf + *pos, cap - *pos, "%s", t->as.int_ty.is_signed ? "isize" : "usize");
@@ -208,7 +221,9 @@ static bool same_base_type(const SemaType *a, const SemaType *b, bool check_cons
     case STY_BOOL:
     case STY_STR:
     case STY_UNTYPED_INT:
+    case STY_UNTYPED_CHAR:
     case STY_UNTYPED_FLOAT:
+    case STY_NULL:
         return true;
     case STY_INT:
         return a->as.int_ty.bits == b->as.int_ty.bits &&
@@ -232,9 +247,17 @@ static bool same_base_type(const SemaType *a, const SemaType *b, bool check_cons
 static bool parse_u64_literal(CevStr text, uint64_t *out_val) {
     uint64_t base = 10u;
     size_t i = 0u;
-    if (text.len >= 2u && text.ptr[0] == '0' && (text.ptr[1] == 'x' || text.ptr[1] == 'X')) {
-        base = 16u;
-        i = 2u;
+    if (text.len >= 2u && text.ptr[0] == '0') {
+        if (text.ptr[1] == 'x' || text.ptr[1] == 'X') {
+            base = 16u;
+            i = 2u;
+        } else if (text.ptr[1] == 'b' || text.ptr[1] == 'B') {
+            base = 2u;
+            i = 2u;
+        } else if (text.ptr[1] == 'o' || text.ptr[1] == 'O') {
+            base = 8u;
+            i = 2u;
+        }
     }
     uint64_t val = 0u;
     for (; i < text.len; i++) {
@@ -246,7 +269,7 @@ static bool parse_u64_literal(CevStr text, uint64_t *out_val) {
         else if (c >= 'A' && c <= 'F') d = (uint64_t)(c - 'A' + 10);
         else return false;
 
-        if (val > (UINT64_MAX - d) / base) {
+        if (d >= base || val > (UINT64_MAX - d) / base) {
             return false;
         }
         val = val * base + d;
@@ -255,11 +278,7 @@ static bool parse_u64_literal(CevStr text, uint64_t *out_val) {
     return true;
 }
 
-static bool int_literal_fits(CevStr text, bool is_neg, const SemaType *target) {
-    uint64_t mag = 0u;
-    if (!parse_u64_literal(text, &mag)) {
-        return false;
-    }
+static bool uint64_fits_int(uint64_t mag, bool is_neg, const SemaType *target) {
     if (!target->as.int_ty.is_signed) {
         if (is_neg && mag != 0u) return false;
         if (target->as.int_ty.bits == 64u) return true;
@@ -274,6 +293,14 @@ static bool int_literal_fits(CevStr text, bool is_neg, const SemaType *target) {
     uint64_t max_s = (1ULL << (target->as.int_ty.bits - 1u)) - 1ULL;
     if (!is_neg) return mag <= max_s;
     return mag <= max_s + 1ULL;
+}
+
+static bool int_literal_fits(CevStr text, bool is_neg, const SemaType *target) {
+    uint64_t mag = 0u;
+    if (!parse_u64_literal(text, &mag)) {
+        return false;
+    }
+    return uint64_fits_int(mag, is_neg, target);
 }
 
 static bool check_ptr_compat(Sema *s,
@@ -412,7 +439,8 @@ static bool is_builtin_type_name(CevStr n) {
            cev_str_eq_cstr(n, "isize") || cev_str_eq_cstr(n, "u8") ||
            cev_str_eq_cstr(n, "u16") || cev_str_eq_cstr(n, "u32") ||
            cev_str_eq_cstr(n, "u64") || cev_str_eq_cstr(n, "usize") ||
-           cev_str_eq_cstr(n, "f32") || cev_str_eq_cstr(n, "f64");
+           cev_str_eq_cstr(n, "f32") || cev_str_eq_cstr(n, "f64") ||
+           cev_str_eq_cstr(n, "str");
 }
 
 static SemaType *resolve_type(Sema *s, const CevType *t);
@@ -455,6 +483,7 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
         if (cev_str_eq_cstr(n, "usize")) return s->ty_usize;
         if (cev_str_eq_cstr(n, "f32")) return s->ty_f32;
         if (cev_str_eq_cstr(n, "f64")) return s->ty_f64;
+        if (cev_str_eq_cstr(n, "str")) return s->ty_str;
         CevStructDecl *st = lookup_struct(s, n);
         if (st != NULL) {
             return st->resolved_type;
@@ -568,8 +597,7 @@ static bool coerce_expr(Sema *s, CevExpr *e, SemaType *target) {
     }
 
     if (e->kind == EXPR_ARRAY_LIT && e->sema_type->kind == STY_ARRAY &&
-        (e->sema_type->as.array.elem->kind == STY_UNTYPED_INT ||
-         e->sema_type->as.array.elem->kind == STY_UNTYPED_FLOAT)) {
+        is_untyped_kind(e->sema_type->as.array.elem->kind)) {
         if (target->kind != STY_ARRAY) {
             cev_diag_errorf(s->diags, e->span, "cannot assign array literal to '%s'",
                             type_str(s, target));
@@ -591,12 +619,44 @@ static bool coerce_expr(Sema *s, CevExpr *e, SemaType *target) {
         return true;
     }
 
-    if (e->sema_type->kind == STY_UNTYPED_INT) {
+    if (e->sema_type->kind == STY_NULL) {
+        if (target->kind == STY_PTR) {
+            if (e->kind == EXPR_IF) {
+                if (!coerce_expr(s, e->as.if_expr.then_branch, target) ||
+                    (e->as.if_expr.else_branch != NULL &&
+                     !coerce_expr(s, e->as.if_expr.else_branch, target))) {
+                    return false;
+                }
+            } else if (e->kind == EXPR_BLOCK) {
+                if (!coerce_block_breaks_in_expr(s, e, e->as.block.codegen_id, target)) {
+                    return false;
+                }
+            }
+            e->sema_type = target;
+            return true;
+        }
+        cev_diag_errorf(s->diags, e->span, "cannot assign 'null' to non-pointer type '%s'",
+                        type_str(s, target));
+        return false;
+    }
+
+    if (e->sema_type->kind == STY_UNTYPED_INT || e->sema_type->kind == STY_UNTYPED_CHAR) {
+        bool is_char = (e->sema_type->kind == STY_UNTYPED_CHAR);
         if (target->kind == STY_INT) {
             if (e->kind == EXPR_INT) {
                 if (!int_literal_fits(e->as.num_lit.text, e->as.num_lit.is_neg, target)) {
                     cev_diag_errorf(s->diags, e->span,
                                     "integer literal out of range for '%s'",
+                                    type_str(s, target));
+                    return false;
+                }
+                e->sema_type = target;
+                return true;
+            }
+            if (e->kind == EXPR_CHAR) {
+                if (!uint64_fits_int((uint64_t)e->as.char_lit.value, false, target)) {
+                    cev_diag_errorf(s->diags, e->span,
+                                    "character literal out of range for '%s'",
                                     type_str(s, target));
                     return false;
                 }
@@ -642,11 +702,21 @@ static bool coerce_expr(Sema *s, CevExpr *e, SemaType *target) {
                 e->sema_type = target;
                 return true;
             }
-        } else if (target->kind == STY_FLOAT) {
-            e->sema_type = target;
+        } else if (!is_char && target->kind == STY_FLOAT) {
+            if (e->kind == EXPR_CHAR) {
+                cev_diag_errorf(s->diags, e->span, "cannot assign character literal to '%s'",
+                                type_str(s, target));
+                return false;
+            }
             if (e->kind == EXPR_BINARY) {
                 if (!coerce_expr(s, e->as.binary.lhs, target) ||
                     !coerce_expr(s, e->as.binary.rhs, target)) {
+                    return false;
+                }
+            } else if (e->kind == EXPR_IF) {
+                if (!coerce_expr(s, e->as.if_expr.then_branch, target) ||
+                    (e->as.if_expr.else_branch != NULL &&
+                     !coerce_expr(s, e->as.if_expr.else_branch, target))) {
                     return false;
                 }
             } else if (e->kind == EXPR_BUILTIN_CALL && cev_str_eq_cstr(e->as.builtin.name, "@neg")) {
@@ -658,9 +728,12 @@ static bool coerce_expr(Sema *s, CevExpr *e, SemaType *target) {
                     return false;
                 }
             }
+            e->sema_type = target;
             return true;
         }
-        cev_diag_errorf(s->diags, e->span, "cannot assign integer literal to '%s'",
+        cev_diag_errorf(s->diags, e->span,
+                        is_char ? "cannot assign character literal to '%s'"
+                                : "cannot assign integer literal to '%s'",
                         type_str(s, target));
         return false;
     }
@@ -711,26 +784,35 @@ static bool coerce_expr(Sema *s, CevExpr *e, SemaType *target) {
 static bool finalize_default_type(Sema *s, CevExpr *e) {
     if (e == NULL || e->sema_type == NULL) return false;
     if (e->kind == EXPR_ARRAY_LIT && e->sema_type->kind == STY_ARRAY) {
-        if (e->sema_type->as.array.elem->kind == STY_UNTYPED_INT) {
+        SemaTypeKind ek = e->sema_type->as.array.elem->kind;
+        if (ek == STY_UNTYPED_INT || ek == STY_UNTYPED_CHAR || ek == STY_UNTYPED_FLOAT) {
             SemaType *arr = make_type(s, STY_ARRAY);
             if (arr == NULL) return false;
             arr->as.array.len = e->sema_type->as.array.len;
-            arr->as.array.elem = s->ty_i32;
+            arr->as.array.elem = (ek == STY_UNTYPED_CHAR)
+                                     ? s->ty_u8
+                                     : (ek == STY_UNTYPED_INT ? s->ty_i32 : s->ty_f64);
             return coerce_expr(s, e, arr);
         }
-        if (e->sema_type->as.array.elem->kind == STY_UNTYPED_FLOAT) {
-            SemaType *arr = make_type(s, STY_ARRAY);
-            if (arr == NULL) return false;
-            arr->as.array.len = e->sema_type->as.array.len;
-            arr->as.array.elem = s->ty_f64;
-            return coerce_expr(s, e, arr);
+        if (ek == STY_NULL) {
+            cev_diag_errorf(s->diags, e->span,
+                            "cannot infer pointer type for 'null'; add explicit type annotation");
+            return false;
         }
     }
     if (e->sema_type->kind == STY_UNTYPED_INT) {
         return coerce_expr(s, e, s->ty_i32);
     }
+    if (e->sema_type->kind == STY_UNTYPED_CHAR) {
+        return coerce_expr(s, e, s->ty_u8);
+    }
     if (e->sema_type->kind == STY_UNTYPED_FLOAT) {
         return coerce_expr(s, e, s->ty_f64);
+    }
+    if (e->sema_type->kind == STY_NULL) {
+        cev_diag_errorf(s->diags, e->span,
+                        "cannot infer pointer type for 'null'; add explicit type annotation");
+        return false;
     }
     return true;
 }
@@ -859,21 +941,42 @@ static SemaType *check_binary(Sema *s, CevExpr *e) {
         return s->ty_bool;
     }
 
-    if (lt->kind == STY_UNTYPED_INT && rt->kind != STY_UNTYPED_INT) {
+    if ((op == TOK_EQ_EQ || op == TOK_NEQ) &&
+        (lt->kind == STY_NULL || rt->kind == STY_NULL)) {
+        if (lt->kind == STY_NULL && rt->kind == STY_PTR) {
+            if (!coerce_expr(s, lhs, rt)) return NULL;
+            lt = lhs->sema_type;
+        } else if (rt->kind == STY_NULL && lt->kind == STY_PTR) {
+            if (!coerce_expr(s, rhs, lt)) return NULL;
+            rt = rhs->sema_type;
+        } else {
+            cev_diag_errorf(s->diags, e->span,
+                            "cannot compare '%s' and '%s' with '%s'",
+                            type_str(s, lt), type_str(s, rt), cev_token_kind_name(op));
+            return NULL;
+        }
+    }
+
+    if (is_untyped_kind(lt->kind) && !is_untyped_kind(rt->kind)) {
         if (!coerce_expr(s, lhs, rt)) return NULL;
         lt = lhs->sema_type;
-    } else if (rt->kind == STY_UNTYPED_INT && lt->kind != STY_UNTYPED_INT) {
-        if (!coerce_expr(s, rhs, lt)) return NULL;
-        rt = rhs->sema_type;
-    } else if (lt->kind == STY_UNTYPED_FLOAT && rt->kind != STY_UNTYPED_FLOAT) {
-        if (!coerce_expr(s, lhs, rt)) return NULL;
-        lt = lhs->sema_type;
-    } else if (rt->kind == STY_UNTYPED_FLOAT && lt->kind != STY_UNTYPED_FLOAT) {
+    } else if (is_untyped_kind(rt->kind) && !is_untyped_kind(lt->kind)) {
         if (!coerce_expr(s, rhs, lt)) return NULL;
         rt = rhs->sema_type;
     }
 
     if (is_cmp_op(op)) {
+        if ((lt->kind == STY_UNTYPED_INT && rt->kind == STY_UNTYPED_CHAR) ||
+            (lt->kind == STY_UNTYPED_CHAR && rt->kind == STY_UNTYPED_INT)) {
+            if (!coerce_expr(s, lhs, s->ty_i32) || !coerce_expr(s, rhs, s->ty_i32)) return NULL;
+            lt = lhs->sema_type;
+            rt = rhs->sema_type;
+        } else if (is_untyped_kind(lt->kind) && is_untyped_kind(rt->kind) &&
+                   lt->kind == rt->kind) {
+            if (!finalize_default_type(s, lhs) || !finalize_default_type(s, rhs)) return NULL;
+            lt = lhs->sema_type;
+            rt = rhs->sema_type;
+        }
         if (!same_base_type(lt, rt, false)) {
             cev_diag_errorf(s->diags, e->span,
                             "cannot compare incompatible types '%s' and '%s'",
@@ -895,6 +998,11 @@ static SemaType *check_binary(Sema *s, CevExpr *e) {
             return NULL;
         }
         return s->ty_bool;
+    }
+
+    if ((lt->kind == STY_UNTYPED_INT && rt->kind == STY_UNTYPED_CHAR) ||
+        (lt->kind == STY_UNTYPED_CHAR && rt->kind == STY_UNTYPED_INT)) {
+        return s->ty_untyped_int;
     }
 
     if (!same_base_type(lt, rt, false)) {
@@ -938,8 +1046,14 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
     case EXPR_STR:
         e->sema_type = s->ty_str;
         return e->sema_type;
+    case EXPR_CHAR:
+        e->sema_type = s->ty_untyped_char;
+        return e->sema_type;
     case EXPR_BOOL:
         e->sema_type = s->ty_bool;
+        return e->sema_type;
+    case EXPR_NULL:
+        e->sema_type = s->ty_null;
         return e->sema_type;
     case EXPR_IDENT: {
         SemaVar *v = lookup_var(s, e->as.ident.name);
@@ -1032,12 +1146,13 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             if (et == NULL) return NULL;
             if (elem_ty == NULL) {
                 elem_ty = et;
-            } else if ((elem_ty->kind == STY_UNTYPED_INT || elem_ty->kind == STY_UNTYPED_FLOAT) &&
-                       (et->kind != STY_UNTYPED_INT && et->kind != STY_UNTYPED_FLOAT)) {
+            } else if (is_untyped_kind(elem_ty->kind) && !is_untyped_kind(et->kind)) {
                 elem_ty = et;
+            } else if (elem_ty->kind == STY_UNTYPED_CHAR && et->kind == STY_UNTYPED_INT) {
+                elem_ty = s->ty_untyped_int;
             }
         }
-        if (elem_ty != NULL && elem_ty->kind != STY_UNTYPED_INT && elem_ty->kind != STY_UNTYPED_FLOAT) {
+        if (elem_ty != NULL && !is_untyped_kind(elem_ty->kind)) {
             for (size_t i = 0u; i < e->as.array_lit.elem_count; i++) {
                 if (!coerce_expr(s, e->as.array_lit.elems[i], elem_ty)) return NULL;
             }
@@ -1094,7 +1209,7 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         }
         if (!finalize_default_type(s, target)) return NULL;
         tt = target->sema_type;
-        if (it->kind == STY_UNTYPED_INT) {
+        if (it->kind == STY_UNTYPED_INT || it->kind == STY_UNTYPED_CHAR) {
             if (!coerce_expr(s, idx, s->ty_usize)) return NULL;
             it = idx->sema_type;
         } else if (!is_integer(it)) {
@@ -1127,6 +1242,20 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                 e->sema_type = s->ty_usize;
                 return e->sema_type;
             }
+            if (cev_str_eq_cstr(e->as.field.field, "ptr")) {
+                if (!target->is_lvalue) {
+                    cev_diag_errorf(s->diags, e->span, "cannot take '.ptr' of non-lvalue array");
+                    return NULL;
+                }
+                SemaType *elem = tt->as.array.elem;
+                bool mut = target->is_mutable && !elem->is_const;
+                SemaType *ptr = make_type(s, STY_PTR);
+                if (ptr == NULL) return NULL;
+                ptr->as.ptr.inner = mut ? elem : with_const(s, elem);
+                if (ptr->as.ptr.inner == NULL) return NULL;
+                e->sema_type = ptr;
+                return e->sema_type;
+            }
             cev_diag_errorf(s->diags, e->span, "array has no field '%.*s'",
                             (int)e->as.field.field.len, e->as.field.field.ptr);
             return NULL;
@@ -1134,6 +1263,14 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         if (tt->kind == STY_STR) {
             if (cev_str_eq_cstr(e->as.field.field, "len")) {
                 e->sema_type = s->ty_usize;
+                return e->sema_type;
+            }
+            if (cev_str_eq_cstr(e->as.field.field, "ptr")) {
+                SemaType *ptr = make_type(s, STY_PTR);
+                if (ptr == NULL) return NULL;
+                ptr->as.ptr.inner = with_const(s, s->ty_u8);
+                if (ptr->as.ptr.inner == NULL) return NULL;
+                e->sema_type = ptr;
                 return e->sema_type;
             }
             cev_diag_errorf(s->diags, e->span, "string has no field '%.*s'",
@@ -1166,14 +1303,24 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         SemaType *src_ty = check_expr(s, e->as.cast.target);
         SemaType *dst_ty = resolve_type(s, e->as.cast.type);
         if (src_ty == NULL || dst_ty == NULL) return NULL;
-        if (src_ty->kind == STY_UNTYPED_INT || src_ty->kind == STY_UNTYPED_FLOAT) {
-            if (dst_ty->kind == STY_INT || dst_ty->kind == STY_FLOAT) {
+        if (is_untyped_kind(src_ty->kind)) {
+            if (src_ty->kind == STY_NULL && dst_ty->kind == STY_PTR) {
                 if (!coerce_expr(s, e->as.cast.target, dst_ty)) return NULL;
                 e->as.cast.resolved_type = dst_ty;
                 e->sema_type = dst_ty;
                 return e->sema_type;
             }
-            if (src_ty->kind == STY_UNTYPED_INT && dst_ty->kind == STY_PTR) {
+            if ((src_ty->kind == STY_UNTYPED_INT &&
+                 (dst_ty->kind == STY_INT || dst_ty->kind == STY_FLOAT)) ||
+                (src_ty->kind == STY_UNTYPED_CHAR && dst_ty->kind == STY_INT) ||
+                (src_ty->kind == STY_UNTYPED_FLOAT && dst_ty->kind == STY_FLOAT)) {
+                if (!coerce_expr(s, e->as.cast.target, dst_ty)) return NULL;
+                e->as.cast.resolved_type = dst_ty;
+                e->sema_type = dst_ty;
+                return e->sema_type;
+            }
+            if ((src_ty->kind == STY_UNTYPED_INT || src_ty->kind == STY_UNTYPED_CHAR) &&
+                dst_ty->kind == STY_PTR) {
                 if (!coerce_expr(s, e->as.cast.target, s->ty_usize)) return NULL;
                 e->as.cast.resolved_type = dst_ty;
                 e->sema_type = dst_ty;
@@ -1323,18 +1470,16 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         }
         SemaType *et = check_expr(s, eb);
         if (et == NULL) return NULL;
-        if (tt->kind == STY_UNTYPED_INT && et->kind != STY_UNTYPED_INT) {
+        if (is_untyped_kind(tt->kind) && !is_untyped_kind(et->kind)) {
             if (!coerce_expr(s, tb, et)) return NULL;
             tt = tb->sema_type;
-        } else if (et->kind == STY_UNTYPED_INT && tt->kind != STY_UNTYPED_INT) {
+        } else if (is_untyped_kind(et->kind) && !is_untyped_kind(tt->kind)) {
             if (!coerce_expr(s, eb, tt)) return NULL;
             et = eb->sema_type;
-        } else if (tt->kind == STY_UNTYPED_FLOAT && et->kind != STY_UNTYPED_FLOAT) {
-            if (!coerce_expr(s, tb, et)) return NULL;
-            tt = tb->sema_type;
-        } else if (et->kind == STY_UNTYPED_FLOAT && tt->kind != STY_UNTYPED_FLOAT) {
-            if (!coerce_expr(s, eb, tt)) return NULL;
-            et = eb->sema_type;
+        } else if ((tt->kind == STY_UNTYPED_INT && et->kind == STY_UNTYPED_CHAR) ||
+                   (tt->kind == STY_UNTYPED_CHAR && et->kind == STY_UNTYPED_INT)) {
+            e->sema_type = s->ty_untyped_int;
+            return e->sema_type;
         }
         if (!same_base_type(tt, et, false)) {
             cev_diag_errorf(s->diags, e->span,
@@ -1414,6 +1559,22 @@ static bool check_stmt(Sema *s, CevStmt *st) {
         if (!lhs->is_mutable) {
             cev_diag_errorf(s->diags, lhs->span, "cannot assign to immutable const target");
             return false;
+        }
+        CevTokenKind op = st->as.assign.op;
+        if (op != TOK_ASSIGN) {
+            if (is_int_only_op(op)) {
+                if (lt->kind != STY_INT) {
+                    cev_diag_errorf(s->diags, st->span,
+                                    "compound assignment '%s=' requires integer target, got '%s'",
+                                    cev_token_kind_name(op), type_str(s, lt));
+                    return false;
+                }
+            } else if (lt->kind != STY_INT && lt->kind != STY_FLOAT) {
+                cev_diag_errorf(s->diags, st->span,
+                                "compound assignment '%s=' requires numeric target, got '%s'",
+                                cev_token_kind_name(op), type_str(s, lt));
+                return false;
+            }
         }
         return coerce_expr(s, rhs, lt);
     }
@@ -1534,9 +1695,7 @@ static bool check_stmt(Sema *s, CevStmt *st) {
                 target->has_value_break = true;
                 target->value_type = vt;
             } else {
-                if ((target->value_type->kind == STY_UNTYPED_INT ||
-                     target->value_type->kind == STY_UNTYPED_FLOAT) &&
-                    (vt->kind != STY_UNTYPED_INT && vt->kind != STY_UNTYPED_FLOAT)) {
+                if (is_untyped_kind(target->value_type->kind) && !is_untyped_kind(vt->kind)) {
                     if (!coerce_block_values(s, target, vt)) return false;
                     target->value_type = vt;
                 } else {

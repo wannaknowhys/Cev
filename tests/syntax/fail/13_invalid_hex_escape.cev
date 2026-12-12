@@ -1,0 +1,6 @@
+// EXPECT-ERROR: invalid hex escape sequence
+
+fn main() {
+    const c: u8 = '\x4G';
+    @println(c);
+}

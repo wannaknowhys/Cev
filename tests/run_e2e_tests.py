@@ -96,6 +96,26 @@ def main() -> int:
                 "sum: 4 rc: 1 2 picked: 104\n"
             ),
         },
+        {
+            "file": repo_root / "tests" / "e2e" / "09_null_char_escapes_radix_ptr.cev",
+            "expect_rc": 0,
+            "expect_stdout": (
+                "null_chk: true true true true\n"
+                "chars: 65 1 10 65 true\n"
+                "str: AB 3 97 0 98 0\n"
+                "radix: 165 493\n"
+                "ptr: 77 8\n"
+            ),
+        },
+        {
+            "file": repo_root / "tests" / "e2e" / "10_compound_assign_single_eval.cev",
+            "expect_rc": 0,
+            "expect_stdout": (
+                "single: 1 11 2\n"
+                "ops: 1 5\n"
+                "wrap_sat_f: 4 255 0 4\n"
+            ),
+        },
     ]
 
     failures = 0

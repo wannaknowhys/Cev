@@ -1,0 +1,6 @@
+// EXPECT-ERROR: unknown escape sequence
+
+fn main() {
+    const s: str = "bad\qescape";
+    @println(s);
+}
