@@ -818,6 +818,16 @@ CQE { result, userdata/frame }
   做 C11 式匿名成员提升，方便写 binding；提升隔离在 FFI 边界，
   永不进入 Cev 定义的类型。
 
+### 11.1 最小 Runtime 与 QE ABI 基线（2026-12-20 拍板）
+
+- **双层切分与一次性跨界**：`runtime/cev_os.c`（Pure ISO C11 `ccc`，负责跨平台 OS 线程启动、休眠唤醒、大块对齐内存与慢路径溢出队列）+ `runtime/cev_rt.ll`（平台无关文本 LLVM IR，全 `preserve_nonecc` 核心）。每个 OS Worker 线程在启动入口通过桥接函数一次性从 `ccc` 跨入 `preserve_nonecc @cev_worker_next`（避免 Win64 下每次跨界保存/恢复 17 个 callee-saved 寄存器的固定开销），内部调度循环与所有 Frame 步进函数统一签名 `preserve_nonecc void (ptr %w, ptr %frame)` 并通过 `musttail` 闭环尾跳（零栈增长、零 callee-saved 寄存器保存税）。
+- **64B `CevSqe` / 32B `CevCqe` / 64B `CevFrameHdr` 定长布局**：
+  - `CevSqe`（64B，1 cache line）：`opcode: u16`、`flags: u16`（含位置偏好位 `AUTO / LOCAL / SPREAD` 与 `DETACHED / ROOT / HAS_SRET`）、`slot: u16`、`kind: u16`、`target: u64`、`user_data: u64`、`aux: u64`、`args: [4 x u64]`（32B 内联参数区）。
+  - `CevCqe`（32B，1/2 cache line）：`user_data: u64`、`tag: u32`（`0` = Ok，非 `0` = error number）、`flags: u16`、`slot: u16`、`payload: [2 x u64]`（16B 内联载荷，原生装下 64 位标量/指针、`str` `{ptr, len}` 双字切片或双字错误上下文）。
+  - `CevFrameHdr`（64B，1 cache line）：`step_fn: ptr`（偏移 0）、`parent: ptr`、`next_ready: ptr`（空闲时复用为 slab freelist 链，饱和时复用为侵入式溢出就绪链）、`ip: u32`、`size_class: u8`、`flags: u8`、`parent_slot: u16`、以及偏移 32 处内嵌的 32B `CevCqe inbox`（可直接承接 Cev CQE 或 `<= 32B` 原始硬件 CQE）；用户局部变量从偏移 64 起步。
+- **实例级 `CevRt` 与无锁 MPMC 环**：遵守 Q24 零全局可变状态，首版单 `CevRt` 实例配一对基于平行 `u64 seqs[cap]` 序号数组的 Vyukov 无锁有界 MPMC 内联环（消除 64B/32B 多线程半写撕裂，默认 `CQ = 2 * SQ`）+ 每 Worker 本地 size-class（`64B..2048B`）侵入式 Frame freelist + `cq_budget = 32` 防饿死轮转 + 环满时零丢事件溢出队列兜底。
+- **内核/硬件直通与两级队列演进准则**：硬件环直通分两类——带 64 位 `user_data` 的队列（`io_uring`、RDMA）直接挂 `Frame*`，仅回传 `u16 cid` 的 PCIe DMA 队列（如 NVMe）通过队列侧定长 `pending[cid]` 表还原 `Frame*`（免疫 DMA 指针伪造），配合 `await all(start ...)` 挂起边界做门铃批处理；未来多核两级队列的位置偏好按 `Caller SQE flags > 目标资源/实例亲和 > Runtime 默认局域优先` 叠落，且 `Local SQ` 与 `Global SQ` 为非对称上下级（`Local -> Global` 满时批量上溢保单生产者零 CAS，`Global -> Local` 空时批量拉取回填；CQ 借信用或 `FrameHdr.next_ready` 侵入式备用链保证永不阻塞死锁）。
+
 ---
 
 ## 12. Static world 与 Dynamic world 共存
@@ -1047,7 +1057,7 @@ Language
       剩余：分配器策略（per-module arena？全局堆？frame 池化？）对性能的影响评估。
 - [ ] **Q6 调度器**：每个 module 自带 scheduler，还是全局 work-stealing 线程池？
       用户能否自定义调度策略（比如 affinity）？§15 要求的"控制旋钮"
-      具体是哪些？
+      具体是哪些？（2026-12-20 基线补充见 §11.1：首版单 `CevRt` 实例一对原子 MPMC SQ/CQ 环；未来两级队列位置偏好按 `Caller SQE flags > 目标资源/实例亲和 > Runtime 默认局域优先` 叠落，且 `Local SQ -> Global SQ` 单向批量上溢、`Global SQ -> Local SQ` 空时回填。）
 - [ ] **Q7 类型系统**：泛型要到什么程度？有 comptime / 宏吗？
       `struct` 布局是否完全 C 兼容（packed / align 可控）？
 - [ ] **Q8 错误语法**：`x = await foo()` 失败时具体怎么写？
@@ -1265,7 +1275,7 @@ Language
       any-frame 一个？④ 进入内 `await` 挂起时，frame 状态（局部变量）
       如何保存、mailbox 如何排队？⑤ 普通函数与可重入 frame 在类型
       系统里是否区分（两种函数类型，还是同一种函数加标记）？
-      ⑥ QE 的具体形状：子类型**不是 switch 的**——具体代码显式指定
+      ⑥ QE 的具体形状（2026-12-20 已定最小 Runtime 基线：64B `CevSqe` / 32B `CevCqe` / 64B `CevFrameHdr` 与硬件 `pending[cid]` 侧表策略，见 §11.1）：子类型**不是 switch 的**——具体代码显式指定
       子类型，不同类型的 QE 不能投递到一个地方；每种子类型有自己的
       投递点 / 等待点（Cev QE 进 mailbox、走唯一入口；io_uring CQE
       只在写明的等待点等，NVMe / RDMA 同理）。Cev 子类型的公共头
@@ -1509,3 +1519,4 @@ Language
 - 2026-12-12（续5）：拍板字符串规则（`.len` 为物理字节长度、字面量 `.rodata` 末尾隐式补 `\0`、普通切片不承诺）与 `struct` / 数组字面量 / `typedef` 语法，启动 Milestone 3 补齐 v0 同步子集（含具名 `break`/`continue`、具名块、未用标签检查）。
 - 2026-12-12（续6）：拍板 Milestone 3.5（pre-v1 打磨）五项细节并同步至 §13.1 与 Q12：`null` 无类型空指针字面量（仅匹配指针）、`'a'` 字符字面量（默认 `u8`）与 `cev_core` 前端转义解码（`\n \t \r \0 \\ \" \' \xHH`）、`0b`/`0o` 多进制整数字面量、全部 16 个复合赋值语句（右结合整体求值、`lhs` 单次求值）、以及数组与字符串的显式 `.ptr` 属性（数组永不隐式退化）。
 - 2026-12-20：拍板 Milestone 4 的 `enum` / tagged union 与现代无贯穿 `switch` 设计并同步至 §13.1 与 Q12：一统采用 `enum` 表达纯枚举与单类型载荷内联 tagged union（可选 `: IntType` 与 `=` 显式值、`x.@tag`、纯枚举支持 `==` 而带载荷不提供默认 `==`，不绑定 08-20 的 `malloc` 临时区方案）；`switch` 采用无 FP 箭头的 `case Pattern: Body` + `else: Body`（自动结束无 fallthrough、不劫持外层循环 `break`、既作语句也作表达式、支持 `.Variant` 简写、`switch (s.&)` 与 `.Variant(r.&)` 双入口指针解构、穷尽检查且满覆盖禁冗余 `else`、并支持整数/字符 `switch`；具名 `switch` 的 `continue :label val` 延后至块控制流完善阶段）。
+- 2026-12-20（续）：拍板并落地 §11.1 最小 Runtime 与 QE ABI 基线（`runtime/cev_rt.h` + `runtime/cev_os.c` + `runtime/cev_rt.ll`），同步交叉引用至 §18 Q6 与 Q29⑥：采用“薄 C11 `ccc` OS 适配层 + 平台无关手写文本 LLVM IR `preserve_nonecc` 核心”双层切分（每线程启动一次性跨界、`musttail` 闭环尾跳）、64B `CevSqe` / 32B `CevCqe`（`tag: u32` + `2 x u64 payload`）/ 64B `CevFrameHdr` 定长布局、单 `CevRt` 实例 Vyukov 无锁 MPMC 内联环（平行 `u64 seqs[]`）、Worker 本地 `64B..2048B` size-class freelist、`cq_budget = 32` 防饿死与零丢事件溢出兜底，并确立硬件环直通与非对称两级队列演进准则。

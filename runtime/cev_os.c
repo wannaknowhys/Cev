@@ -1,0 +1,612 @@
+#if defined(_WIN32)
+#define UNICODE
+#define _UNICODE
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <malloc.h>
+#include <process.h>
+#else
+#define _POSIX_C_SOURCE 200809L
+#include <pthread.h>
+#include <unistd.h>
+#endif
+
+#include "cev_rt.h"
+
+#include <stdatomic.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Verify ABI struct sizes and offsets match runtime/cev_rt.ll byte-for-byte. */
+_Static_assert(sizeof(void *) == 8, "cev_rt baseline requires 64-bit pointers");
+_Static_assert(sizeof(CevSqe) == 64, "CevSqe must be 64 bytes");
+_Static_assert(offsetof(CevSqe, target) == 8, "CevSqe.target offset");
+_Static_assert(offsetof(CevSqe, user_data) == 16, "CevSqe.user_data offset");
+_Static_assert(offsetof(CevSqe, aux) == 24, "CevSqe.aux offset");
+_Static_assert(offsetof(CevSqe, args) == 32, "CevSqe.args offset");
+
+_Static_assert(sizeof(CevCqe) == 32, "CevCqe must be 32 bytes");
+_Static_assert(offsetof(CevCqe, tag) == 8, "CevCqe.tag offset");
+_Static_assert(offsetof(CevCqe, flags) == 12, "CevCqe.flags offset");
+_Static_assert(offsetof(CevCqe, slot) == 14, "CevCqe.slot offset");
+_Static_assert(offsetof(CevCqe, payload) == 16, "CevCqe.payload offset");
+
+_Static_assert(sizeof(CevFrameHdr) == 64, "CevFrameHdr must be 64 bytes");
+_Static_assert(offsetof(CevFrameHdr, step_fn) == 0, "CevFrameHdr.step_fn offset");
+_Static_assert(offsetof(CevFrameHdr, parent) == 8, "CevFrameHdr.parent offset");
+_Static_assert(offsetof(CevFrameHdr, next_ready) == 16, "CevFrameHdr.next_ready offset");
+_Static_assert(offsetof(CevFrameHdr, ip) == 24, "CevFrameHdr.ip offset");
+_Static_assert(offsetof(CevFrameHdr, size_class) == 28, "CevFrameHdr.size_class offset");
+_Static_assert(offsetof(CevFrameHdr, flags) == 29, "CevFrameHdr.flags offset");
+_Static_assert(offsetof(CevFrameHdr, parent_slot) == 30, "CevFrameHdr.parent_slot offset");
+_Static_assert(offsetof(CevFrameHdr, inbox) == 32, "CevFrameHdr.inbox offset");
+
+_Static_assert(sizeof(CevRing) == 128, "CevRing must be 128 bytes");
+_Static_assert(offsetof(CevRing, slots) == 0, "CevRing.slots offset");
+_Static_assert(offsetof(CevRing, seqs) == 8, "CevRing.seqs offset");
+_Static_assert(offsetof(CevRing, mask) == 16, "CevRing.mask offset");
+_Static_assert(offsetof(CevRing, elem_size) == 24, "CevRing.elem_size offset");
+_Static_assert(offsetof(CevRing, enqueue_pos) == 32, "CevRing.enqueue_pos offset");
+_Static_assert(offsetof(CevRing, dequeue_pos) == 64, "CevRing.dequeue_pos offset");
+
+_Static_assert(sizeof(CevWorker) == 128, "CevWorker must be 128 bytes");
+_Static_assert(offsetof(CevWorker, rt) == 0, "CevWorker.rt offset");
+_Static_assert(offsetof(CevWorker, worker_id) == 8, "CevWorker.worker_id offset");
+_Static_assert(offsetof(CevWorker, cq_budget_rem) == 12, "CevWorker.cq_budget_rem offset");
+_Static_assert(offsetof(CevWorker, freelists) == 16, "CevWorker.freelists offset");
+_Static_assert(offsetof(CevWorker, frames_allocated) == 64, "CevWorker.frames_allocated offset");
+_Static_assert(offsetof(CevWorker, frames_freed) == 72, "CevWorker.frames_freed offset");
+_Static_assert(offsetof(CevWorker, steps_executed) == 80, "CevWorker.steps_executed offset");
+_Static_assert(offsetof(CevWorker, sqes_pushed) == 88, "CevWorker.sqes_pushed offset");
+_Static_assert(offsetof(CevWorker, cqes_pushed) == 96, "CevWorker.cqes_pushed offset");
+
+_Static_assert(sizeof(CevRt) == 384, "CevRt must be 384 bytes");
+_Static_assert(offsetof(CevRt, sq) == 0, "CevRt.sq offset");
+_Static_assert(offsetof(CevRt, cq) == 128, "CevRt.cq offset");
+_Static_assert(offsetof(CevRt, active_tasks) == 256, "CevRt.active_tasks offset");
+_Static_assert(offsetof(CevRt, parked_workers) == 264, "CevRt.parked_workers offset");
+_Static_assert(offsetof(CevRt, shutdown) == 268, "CevRt.shutdown offset");
+_Static_assert(offsetof(CevRt, overflow_count) == 272, "CevRt.overflow_count offset");
+_Static_assert(offsetof(CevRt, num_workers) == 276, "CevRt.num_workers offset");
+_Static_assert(offsetof(CevRt, workers) == 280, "CevRt.workers offset");
+_Static_assert(offsetof(CevRt, os_state) == 288, "CevRt.os_state offset");
+_Static_assert(offsetof(CevRt, root_done) == 296, "CevRt.root_done offset");
+_Static_assert(offsetof(CevRt, root_cqe) == 320, "CevRt.root_cqe offset");
+
+#define CEV_SLAB_CHUNK_BYTES 65536u
+#define CEV_DEFAULT_WORKERS 4u
+#define CEV_DEFAULT_SQ_CAP 1024u
+
+static const size_t k_slab_sizes[CEV_SLAB_CLASSES] = {
+    64u, 128u, 256u, 512u, 1024u, 2048u
+};
+
+typedef struct CevSlabChunk {
+    struct CevSlabChunk *next;
+    void *memory;
+} CevSlabChunk;
+
+#if defined(_WIN32)
+typedef SRWLOCK CevMutex;
+typedef CONDITION_VARIABLE CevCond;
+typedef HANDLE CevThread;
+
+static void cev_mutex_init(CevMutex *m) { InitializeSRWLock(m); }
+static void cev_mutex_destroy(CevMutex *m) { (void)m; }
+static void cev_mutex_lock(CevMutex *m) { AcquireSRWLockExclusive(m); }
+static void cev_mutex_unlock(CevMutex *m) { ReleaseSRWLockExclusive(m); }
+
+static void cev_cond_init(CevCond *c) { InitializeConditionVariable(c); }
+static void cev_cond_destroy(CevCond *c) { (void)c; }
+static void cev_cond_signal(CevCond *c) { WakeConditionVariable(c); }
+static void cev_cond_broadcast(CevCond *c) { WakeAllConditionVariable(c); }
+static void cev_cond_wait(CevCond *c, CevMutex *m) {
+    SleepConditionVariableSRW(c, m, INFINITE, 0);
+}
+#else
+typedef pthread_mutex_t CevMutex;
+typedef pthread_cond_t CevCond;
+typedef pthread_t CevThread;
+
+static void cev_mutex_init(CevMutex *m) { pthread_mutex_init(m, NULL); }
+static void cev_mutex_destroy(CevMutex *m) { pthread_mutex_destroy(m); }
+static void cev_mutex_lock(CevMutex *m) { pthread_mutex_lock(m); }
+static void cev_mutex_unlock(CevMutex *m) { pthread_mutex_unlock(m); }
+
+static void cev_cond_init(CevCond *c) { pthread_cond_init(c, NULL); }
+static void cev_cond_destroy(CevCond *c) { pthread_cond_destroy(c); }
+static void cev_cond_signal(CevCond *c) { pthread_cond_signal(c); }
+static void cev_cond_broadcast(CevCond *c) { pthread_cond_broadcast(c); }
+static void cev_cond_wait(CevCond *c, CevMutex *m) { pthread_cond_wait(c, m); }
+#endif
+
+typedef struct CevOsState {
+    CevMutex park_lock;
+    CevCond park_cv;
+    CevMutex aux_lock;
+
+    CevSlabChunk *chunks_head;
+    uint64_t slab_chunks_allocated;
+
+    CevFrameHdr *ov_head;
+    CevFrameHdr *ov_tail;
+    uint64_t overflow_pushes;
+
+    uint64_t host_frames_allocated;
+    uint64_t host_sqes_pushed;
+
+    CevThread *threads;
+} CevOsState;
+
+static void *cev_aligned_alloc(size_t alignment, size_t size) {
+    if (size == 0) {
+        size = alignment;
+    }
+#if defined(_WIN32)
+    return _aligned_malloc(size, alignment);
+#else
+    void *ptr = NULL;
+    if (posix_memalign(&ptr, alignment, size) != 0) {
+        return NULL;
+    }
+    return ptr;
+#endif
+}
+
+static void cev_aligned_free(void *ptr) {
+    if (ptr == NULL) {
+        return;
+    }
+#if defined(_WIN32)
+    _aligned_free(ptr);
+#else
+    free(ptr);
+#endif
+}
+
+static int cev_is_pow2(uint32_t v) {
+    return v >= 2u && (v & (v - 1u)) == 0u;
+}
+
+static int cev_ring_init(CevRing *ring, uint32_t cap, size_t elem_size) {
+    size_t slots_bytes = (size_t)cap * elem_size;
+    size_t seqs_bytes = (size_t)cap * sizeof(uint64_t);
+
+    memset(ring, 0, sizeof(*ring));
+    ring->slots = cev_aligned_alloc(64u, slots_bytes);
+    if (ring->slots == NULL) {
+        return CEV_RT_ERR_NOMEM;
+    }
+    ring->seqs = (uint64_t *)cev_aligned_alloc(64u, seqs_bytes);
+    if (ring->seqs == NULL) {
+        cev_aligned_free(ring->slots);
+        ring->slots = NULL;
+        return CEV_RT_ERR_NOMEM;
+    }
+
+    memset(ring->slots, 0, slots_bytes);
+    for (uint32_t i = 0; i < cap; ++i) {
+        ring->seqs[i] = (uint64_t)i;
+    }
+    ring->mask = (uint64_t)(cap - 1u);
+    ring->elem_size = (uint64_t)elem_size;
+    return CEV_RT_OK;
+}
+
+static void cev_ring_destroy(CevRing *ring) {
+    cev_aligned_free(ring->slots);
+    cev_aligned_free(ring->seqs);
+    memset(ring, 0, sizeof(*ring));
+}
+
+static int cev_ring_has_readable(const CevRing *ring) {
+    uint64_t deq = atomic_load_explicit(
+        (const _Atomic uint64_t *)&ring->dequeue_pos, memory_order_acquire);
+    uint64_t idx = deq & ring->mask;
+    uint64_t seq = atomic_load_explicit(
+        (const _Atomic uint64_t *)&ring->seqs[idx], memory_order_acquire);
+    return ((int64_t)(seq - (deq + 1u))) >= 0;
+}
+
+/* Slow-path slab refill invoked from cev_rt.ll when a worker freelist is empty. */
+void *cev_os_slab_refill(CevWorker *w, int32_t cls) {
+    if (w == NULL || w->rt == NULL || w->rt->os_state == NULL ||
+        cls < 0 || (uint32_t)cls >= CEV_SLAB_CLASSES) {
+        fprintf(stderr, "cev_rt: invalid slab refill request (cls=%d)\n", cls);
+        abort();
+    }
+
+    CevOsState *os = (CevOsState *)w->rt->os_state;
+    size_t item_size = k_slab_sizes[cls];
+    size_t count = CEV_SLAB_CHUNK_BYTES / item_size;
+    uint8_t *block = (uint8_t *)cev_aligned_alloc(64u, CEV_SLAB_CHUNK_BYTES);
+    CevSlabChunk *chunk = (CevSlabChunk *)malloc(sizeof(CevSlabChunk));
+    if (block == NULL || chunk == NULL) {
+        cev_aligned_free(block);
+        free(chunk);
+        fprintf(stderr, "cev_rt: out of memory refilling slab class %d\n", cls);
+        abort();
+    }
+
+    /* Link slots [1..count-1] onto the worker's intrusive freelist; return slot 0. */
+    void *tail = w->freelists[cls];
+    for (size_t i = count; i > 1u; --i) {
+        CevFrameHdr *node = (CevFrameHdr *)(block + (i - 1u) * item_size);
+        node->next_ready = tail;
+        tail = node;
+    }
+    w->freelists[cls] = tail;
+
+    chunk->memory = block;
+    cev_mutex_lock(&os->aux_lock);
+    chunk->next = os->chunks_head;
+    os->chunks_head = chunk;
+    os->slab_chunks_allocated += 1u;
+    cev_mutex_unlock(&os->aux_lock);
+
+    return block;
+}
+
+void *cev_os_oversize_alloc(CevWorker *w, int64_t bytes) {
+    (void)w;
+    if (bytes < 64) {
+        bytes = 64;
+    }
+    void *ptr = cev_aligned_alloc(64u, (size_t)bytes);
+    if (ptr == NULL) {
+        fprintf(stderr, "cev_rt: out of memory allocating oversize frame (%lld bytes)\n",
+                (long long)bytes);
+        abort();
+    }
+    return ptr;
+}
+
+void cev_os_oversize_free(CevWorker *w, void *frame) {
+    (void)w;
+    cev_aligned_free(frame);
+}
+
+void cev_os_wake_one(CevRt *rt) {
+    CevOsState *os = (CevOsState *)rt->os_state;
+    /* Lock/unlock fence ensures a parking worker cannot miss this wakeup. */
+    cev_mutex_lock(&os->park_lock);
+    cev_mutex_unlock(&os->park_lock);
+    cev_cond_signal(&os->park_cv);
+}
+
+void cev_os_wake_all(CevRt *rt) {
+    CevOsState *os = (CevOsState *)rt->os_state;
+    cev_mutex_lock(&os->park_lock);
+    cev_mutex_unlock(&os->park_lock);
+    cev_cond_broadcast(&os->park_cv);
+}
+
+void cev_os_overflow_push(CevRt *rt, void *frame) {
+    CevOsState *os = (CevOsState *)rt->os_state;
+    CevFrameHdr *f = (CevFrameHdr *)frame;
+    f->next_ready = NULL;
+
+    cev_mutex_lock(&os->aux_lock);
+    if (os->ov_tail != NULL) {
+        os->ov_tail->next_ready = f;
+        os->ov_tail = f;
+    } else {
+        os->ov_head = f;
+        os->ov_tail = f;
+    }
+    os->overflow_pushes += 1u;
+    atomic_fetch_add_explicit((_Atomic int32_t *)&rt->overflow_count, 1, memory_order_release);
+    cev_mutex_unlock(&os->aux_lock);
+
+    atomic_thread_fence(memory_order_seq_cst);
+    if (atomic_load_explicit((_Atomic int32_t *)&rt->parked_workers, memory_order_seq_cst) > 0) {
+        cev_os_wake_one(rt);
+    }
+}
+
+void *cev_os_overflow_pop(CevRt *rt) {
+    CevOsState *os = (CevOsState *)rt->os_state;
+    CevFrameHdr *f = NULL;
+
+    cev_mutex_lock(&os->aux_lock);
+    if (os->ov_head != NULL) {
+        f = os->ov_head;
+        os->ov_head = (CevFrameHdr *)f->next_ready;
+        if (os->ov_head == NULL) {
+            os->ov_tail = NULL;
+        }
+        f->next_ready = NULL;
+        atomic_fetch_sub_explicit((_Atomic int32_t *)&rt->overflow_count, 1, memory_order_acq_rel);
+    }
+    cev_mutex_unlock(&os->aux_lock);
+
+    return f;
+}
+
+void cev_os_worker_park(CevWorker *w) {
+    CevRt *rt = w->rt;
+    CevOsState *os = (CevOsState *)rt->os_state;
+
+    cev_mutex_lock(&os->park_lock);
+    atomic_fetch_add_explicit((_Atomic int32_t *)&rt->parked_workers, 1, memory_order_seq_cst);
+
+    if (atomic_load_explicit((_Atomic int32_t *)&rt->shutdown, memory_order_seq_cst) == 0 &&
+        atomic_load_explicit((_Atomic int64_t *)&rt->active_tasks, memory_order_seq_cst) > 0 &&
+        atomic_load_explicit((_Atomic int32_t *)&rt->overflow_count, memory_order_acquire) == 0 &&
+        !cev_ring_has_readable(&rt->cq) &&
+        !cev_ring_has_readable(&rt->sq)) {
+        cev_cond_wait(&os->park_cv, &os->park_lock);
+    }
+
+    atomic_fetch_sub_explicit((_Atomic int32_t *)&rt->parked_workers, 1, memory_order_seq_cst);
+    cev_mutex_unlock(&os->park_lock);
+}
+
+#if defined(_WIN32)
+static unsigned __stdcall cev_thread_proc(void *arg) {
+    cev_rt_worker_enter((CevWorker *)arg);
+    return 0u;
+}
+#else
+static void *cev_thread_proc(void *arg) {
+    cev_rt_worker_enter((CevWorker *)arg);
+    return NULL;
+}
+#endif
+
+static void cev_thread_join(CevThread t) {
+#if defined(_WIN32)
+    WaitForSingleObject(t, INFINITE);
+    CloseHandle(t);
+#else
+    pthread_join(t, NULL);
+#endif
+}
+
+int cev_rt_init(CevRt *rt, const CevRtConfig *cfg) {
+    if (rt == NULL) {
+        return CEV_RT_ERR_INVALID;
+    }
+
+    uint32_t num_workers = (cfg != NULL && cfg->num_workers != 0u)
+                               ? cfg->num_workers
+                               : CEV_DEFAULT_WORKERS;
+    uint32_t sq_cap = (cfg != NULL && cfg->sq_capacity != 0u)
+                          ? cfg->sq_capacity
+                          : CEV_DEFAULT_SQ_CAP;
+    uint32_t cq_cap = (cfg != NULL && cfg->cq_capacity != 0u)
+                          ? cfg->cq_capacity
+                          : (sq_cap * 2u);
+
+    if (!cev_is_pow2(sq_cap) || !cev_is_pow2(cq_cap)) {
+        return CEV_RT_ERR_INVALID;
+    }
+
+    memset(rt, 0, sizeof(*rt));
+
+    CevOsState *os = (CevOsState *)calloc(1u, sizeof(CevOsState));
+    if (os == NULL) {
+        return CEV_RT_ERR_NOMEM;
+    }
+    cev_mutex_init(&os->park_lock);
+    cev_cond_init(&os->park_cv);
+    cev_mutex_init(&os->aux_lock);
+
+    os->threads = (CevThread *)calloc((size_t)num_workers, sizeof(CevThread));
+    if (os->threads == NULL) {
+        cev_mutex_destroy(&os->aux_lock);
+        cev_cond_destroy(&os->park_cv);
+        cev_mutex_destroy(&os->park_lock);
+        free(os);
+        return CEV_RT_ERR_NOMEM;
+    }
+
+    CevWorker *workers = (CevWorker *)cev_aligned_alloc(64u, (size_t)num_workers * sizeof(CevWorker));
+    if (workers == NULL) {
+        free(os->threads);
+        cev_mutex_destroy(&os->aux_lock);
+        cev_cond_destroy(&os->park_cv);
+        cev_mutex_destroy(&os->park_lock);
+        free(os);
+        return CEV_RT_ERR_NOMEM;
+    }
+    memset(workers, 0, (size_t)num_workers * sizeof(CevWorker));
+
+    int err = cev_ring_init(&rt->sq, sq_cap, sizeof(CevSqe));
+    if (err != CEV_RT_OK) {
+        cev_aligned_free(workers);
+        free(os->threads);
+        cev_mutex_destroy(&os->aux_lock);
+        cev_cond_destroy(&os->park_cv);
+        cev_mutex_destroy(&os->park_lock);
+        free(os);
+        return err;
+    }
+
+    err = cev_ring_init(&rt->cq, cq_cap, sizeof(CevCqe));
+    if (err != CEV_RT_OK) {
+        cev_ring_destroy(&rt->sq);
+        cev_aligned_free(workers);
+        free(os->threads);
+        cev_mutex_destroy(&os->aux_lock);
+        cev_cond_destroy(&os->park_cv);
+        cev_mutex_destroy(&os->park_lock);
+        free(os);
+        return err;
+    }
+
+    for (uint32_t i = 0; i < num_workers; ++i) {
+        workers[i].rt = rt;
+        workers[i].worker_id = i;
+        workers[i].cq_budget_rem = CEV_CQ_BUDGET_DEFAULT;
+    }
+
+    rt->num_workers = num_workers;
+    rt->workers = workers;
+    rt->os_state = os;
+    return CEV_RT_OK;
+}
+
+int cev_rt_submit(CevRt *rt, const CevSqe *sqe) {
+    if (rt == NULL || rt->os_state == NULL || sqe == NULL) {
+        return CEV_RT_ERR_INVALID;
+    }
+    if (sqe->opcode != CEV_OP_CALL_FN && sqe->opcode != CEV_OP_RESUME_FRM) {
+        return CEV_RT_ERR_INVALID;
+    }
+
+    CevOsState *os = (CevOsState *)rt->os_state;
+    cev_mutex_lock(&os->aux_lock);
+    os->host_sqes_pushed += 1u;
+    cev_mutex_unlock(&os->aux_lock);
+
+    /* Fast path: lock-free push straight into the SQ MPMC ring. */
+    if (cev_rt_host_try_push_sq(rt, sqe) != 0) {
+        return CEV_RT_OK;
+    }
+
+    /* Ring saturated: materialize using oversize aligned alloc so we never race worker freelists. */
+    if (sqe->opcode == CEV_OP_CALL_FN) {
+        size_t alloc_size = sqe->aux < 128u ? 128u : (size_t)sqe->aux;
+        CevFrameHdr *f = (CevFrameHdr *)cev_aligned_alloc(64u, alloc_size);
+        if (f == NULL) {
+            return CEV_RT_ERR_NOMEM;
+        }
+        memset(f, 0, sizeof(*f));
+        f->step_fn = (void *)(uintptr_t)sqe->target;
+        f->parent = (void *)(uintptr_t)sqe->user_data;
+        f->size_class = (uint8_t)CEV_SLAB_OVERSIZE;
+        if ((sqe->flags & CEV_SQE_F_ROOT) != 0u) {
+            f->flags |= (uint8_t)CEV_FRM_F_ROOT;
+        }
+        if ((sqe->flags & CEV_SQE_F_DETACHED) != 0u) {
+            f->flags |= (uint8_t)CEV_FRM_F_DETACHED;
+        }
+        f->parent_slot = sqe->slot;
+        memcpy((uint8_t *)f + sizeof(*f), sqe->args, sizeof(sqe->args));
+
+        cev_mutex_lock(&os->aux_lock);
+        os->host_frames_allocated += 1u;
+        cev_mutex_unlock(&os->aux_lock);
+
+        atomic_fetch_add_explicit((_Atomic int64_t *)&rt->active_tasks, 1, memory_order_seq_cst);
+        cev_os_overflow_push(rt, f);
+        return CEV_RT_OK;
+    }
+
+    atomic_fetch_add_explicit((_Atomic int64_t *)&rt->active_tasks, 1, memory_order_seq_cst);
+    cev_os_overflow_push(rt, (void *)(uintptr_t)sqe->target);
+    return CEV_RT_OK;
+}
+
+int cev_rt_run(CevRt *rt, CevCqe *out_root_cqe) {
+    if (rt == NULL || rt->os_state == NULL) {
+        return CEV_RT_ERR_INVALID;
+    }
+    if (atomic_load_explicit((_Atomic int64_t *)&rt->active_tasks, memory_order_seq_cst) <= 0) {
+        return CEV_RT_OK;
+    }
+
+    CevOsState *os = (CevOsState *)rt->os_state;
+    atomic_store_explicit((_Atomic int32_t *)&rt->shutdown, 0, memory_order_seq_cst);
+
+    uint32_t spawned = 0u;
+    for (uint32_t i = 1u; i < rt->num_workers; ++i) {
+#if defined(_WIN32)
+        uintptr_t h = _beginthreadex(NULL, 0u, cev_thread_proc, &rt->workers[i], 0u, NULL);
+        if (h == 0u) {
+            atomic_store_explicit((_Atomic int32_t *)&rt->shutdown, 1, memory_order_seq_cst);
+            cev_os_wake_all(rt);
+            for (uint32_t j = 0u; j < spawned; ++j) {
+                cev_thread_join(os->threads[j + 1u]);
+            }
+            return CEV_RT_ERR_THREAD;
+        }
+        os->threads[i] = (HANDLE)h;
+#else
+        if (pthread_create(&os->threads[i], NULL, cev_thread_proc, &rt->workers[i]) != 0) {
+            atomic_store_explicit((_Atomic int32_t *)&rt->shutdown, 1, memory_order_seq_cst);
+            cev_os_wake_all(rt);
+            for (uint32_t j = 0u; j < spawned; ++j) {
+                cev_thread_join(os->threads[j + 1u]);
+            }
+            return CEV_RT_ERR_THREAD;
+        }
+#endif
+        spawned += 1u;
+    }
+
+    /* Run worker 0 directly on the calling thread; crosses ccc -> preserve_nonecc once. */
+    cev_rt_worker_enter(&rt->workers[0]);
+
+    cev_os_wake_all(rt);
+    for (uint32_t i = 1u; i < rt->num_workers; ++i) {
+        cev_thread_join(os->threads[i]);
+    }
+
+    if (out_root_cqe != NULL &&
+        atomic_load_explicit((_Atomic uint64_t *)&rt->root_done, memory_order_acquire) != 0u) {
+        *out_root_cqe = rt->root_cqe;
+    }
+    return CEV_RT_OK;
+}
+
+void cev_rt_get_stats(const CevRt *rt, CevRtStats *out_stats) {
+    if (rt == NULL || rt->os_state == NULL || out_stats == NULL) {
+        return;
+    }
+    const CevOsState *os = (const CevOsState *)rt->os_state;
+    memset(out_stats, 0, sizeof(*out_stats));
+
+    for (uint32_t i = 0u; i < rt->num_workers; ++i) {
+        out_stats->frames_allocated += rt->workers[i].frames_allocated;
+        out_stats->frames_freed += rt->workers[i].frames_freed;
+        out_stats->steps_executed += rt->workers[i].steps_executed;
+        out_stats->sqes_pushed += rt->workers[i].sqes_pushed;
+        out_stats->cqes_pushed += rt->workers[i].cqes_pushed;
+    }
+
+    out_stats->frames_allocated += os->host_frames_allocated;
+    out_stats->sqes_pushed += os->host_sqes_pushed;
+    out_stats->slab_chunks_allocated = os->slab_chunks_allocated;
+    out_stats->overflow_pushes = os->overflow_pushes;
+}
+
+void cev_rt_destroy(CevRt *rt) {
+    if (rt == NULL || rt->os_state == NULL) {
+        return;
+    }
+    CevOsState *os = (CevOsState *)rt->os_state;
+
+    /* Free any unconsumed frames left in the overflow queue. */
+    CevFrameHdr *ov = os->ov_head;
+    while (ov != NULL) {
+        CevFrameHdr *next = (CevFrameHdr *)ov->next_ready;
+        if (ov->size_class == (uint8_t)CEV_SLAB_OVERSIZE) {
+            cev_aligned_free(ov);
+        }
+        ov = next;
+    }
+
+    /* Release all slab backing chunks owned by this runtime instance. */
+    CevSlabChunk *chunk = os->chunks_head;
+    while (chunk != NULL) {
+        CevSlabChunk *next = chunk->next;
+        cev_aligned_free(chunk->memory);
+        free(chunk);
+        chunk = next;
+    }
+
+    cev_ring_destroy(&rt->cq);
+    cev_ring_destroy(&rt->sq);
+    cev_aligned_free(rt->workers);
+    free(os->threads);
+    cev_mutex_destroy(&os->aux_lock);
+    cev_cond_destroy(&os->park_cv);
+    cev_mutex_destroy(&os->park_lock);
+    free(os);
+    memset(rt, 0, sizeof(*rt));
+}

@@ -1,0 +1,182 @@
+#ifndef CEV_RT_H
+#define CEV_RT_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Size-class pool covers 64, 128, 256, 512, 1024, and 2048 byte frames. */
+#define CEV_SLAB_CLASSES 6u
+#define CEV_SLAB_OVERSIZE 0xFFu
+#define CEV_CQ_BUDGET_DEFAULT 32u
+
+/* Runtime API error codes. */
+enum CevRtErr {
+    CEV_RT_OK = 0,
+    CEV_RT_ERR_INVALID = 1,
+    CEV_RT_ERR_NOMEM = 2,
+    CEV_RT_ERR_THREAD = 3,
+    CEV_RT_ERR_STATE = 4
+};
+
+/* Baseline SQE opcodes. */
+enum CevSqeOp {
+    CEV_OP_NOP = 0,
+    /* Allocate a frame for step_fn (target), size >= aux (min 128), copy args[0..3] to frame + 64. */
+    CEV_OP_CALL_FN = 1,
+    /* Resume an existing heap frame pointed to by target. */
+    CEV_OP_RESUME_FRM = 2
+};
+
+/* SQE flags: bits 0..1 encode soft placement hints (reserved for multi-queue schedulers). */
+enum CevSqeFlags {
+    CEV_SQE_PLACE_MASK = 0x0003u,
+    CEV_SQE_PLACE_AUTO = 0x0000u,
+    CEV_SQE_PLACE_LOCAL = 0x0001u,
+    CEV_SQE_PLACE_SPREAD = 0x0002u,
+
+    CEV_SQE_F_DETACHED = 0x0010u,
+    CEV_SQE_F_ROOT = 0x0020u,
+    CEV_SQE_F_HAS_SRET = 0x0040u
+};
+
+/* CQE completion flags. */
+enum CevCqeFlags {
+    CEV_CQE_F_NONE = 0x0000u,
+    CEV_CQE_F_DETACHED = 0x0010u,
+    CEV_CQE_F_ROOT = 0x0020u,
+    CEV_CQE_F_MORE = 0x0040u
+};
+
+/* CevFrameHdr flags (uint8_t). */
+enum CevFrameFlags {
+    CEV_FRM_F_ROOT = 0x01u,
+    CEV_FRM_F_DETACHED = 0x02u,
+    CEV_FRM_F_REENTRANT = 0x04u,
+    CEV_FRM_F_ANY = 0x08u
+};
+
+/* 64-byte Submission Queue Entry (one cache line). */
+typedef struct CevSqe {
+    uint16_t opcode;     /* offset 0: CevSqeOp or reentrant frame fn_id */
+    uint16_t flags;      /* offset 2: CevSqeFlags (placement hints + lifecycle flags) */
+    uint16_t slot;       /* offset 4: caller wait slot index, echoed into CevCqe.slot */
+    uint16_t kind;       /* offset 6: QE domain / priority hint */
+    uint64_t target;     /* offset 8: step_fn pointer, existing frame pointer, or handle */
+    uint64_t user_data;  /* offset 16: waiting parent frame pointer (0 for root/spawn) */
+    uint64_t aux;        /* offset 24: frame byte size for CEV_OP_CALL_FN, sret ptr, or offset */
+    uint64_t args[4];    /* offset 32: 32-byte inline argument area */
+} CevSqe;
+
+/* 32-byte Completion Queue Entry (half cache line). */
+typedef struct CevCqe {
+    uint64_t user_data;  /* offset 0: echoed from CevSqe.user_data (waiting frame pointer) */
+    uint32_t tag;        /* offset 8: 0 = Ok, nonzero = error number / error variant tag */
+    uint16_t flags;      /* offset 12: CevCqeFlags */
+    uint16_t slot;       /* offset 14: echoed from CevSqe.slot */
+    uint64_t payload[2]; /* offset 16: 16-byte inline payload (scalar, str {ptr,len}, or error ctx) */
+} CevCqe;
+
+/* 64-byte Frame Header placed at offset 0 of every heap-allocated Cev frame. */
+typedef struct CevFrameHdr {
+    void *step_fn;       /* offset 0: preserve_nonecc void (*)(CevWorker *, CevFrameHdr *) */
+    void *parent;        /* offset 8: owning parent frame pointer, NULL for root/spawn */
+    void *next_ready;    /* offset 16: intrusive link for freelist or overflow ready queue */
+    uint32_t ip;         /* offset 24: resume state machine IP */
+    uint8_t size_class;  /* offset 28: 0..5 for slab pool, 0xFF for oversize aligned alloc */
+    uint8_t flags;       /* offset 29: CevFrameFlags */
+    uint16_t parent_slot;/* offset 30: echoed into CevCqe.slot on completion */
+    CevCqe inbox;        /* offset 32: 32-byte completion receiver (CevCqe or <=32B hw CQE) */
+} CevFrameHdr;
+
+/* 128-byte Vyukov bounded MPMC inline ring descriptor (separate cache lines for prod/cons). */
+typedef struct CevRing {
+    void *slots;         /* offset 0: contiguous array of inline elements */
+    uint64_t *seqs;      /* offset 8: parallel sequence numbers preventing torn reads/writes */
+    uint64_t mask;       /* offset 16: capacity - 1 (capacity must be a power of 2 >= 2) */
+    uint64_t elem_size;  /* offset 24: element byte size (64 for SQ, 32 for CQ) */
+    uint64_t enqueue_pos;/* offset 32: atomic producer cursor */
+    uint64_t pad0[3];    /* offset 40..64 */
+    uint64_t dequeue_pos;/* offset 64: atomic consumer cursor */
+    uint64_t pad1[7];    /* offset 72..128 */
+} CevRing;
+
+struct CevRt;
+
+/* 128-byte per-worker context passed as first arg (r12) inside preserve_nonecc. */
+typedef struct CevWorker {
+    struct CevRt *rt;          /* offset 0: owning runtime instance */
+    uint32_t worker_id;        /* offset 8: 0..num_workers-1 */
+    uint32_t cq_budget_rem;    /* offset 12: remaining CQ dispatches before forced SQ check */
+    void *freelists[CEV_SLAB_CLASSES]; /* offset 16: intrusive local slab freelists */
+    uint64_t frames_allocated; /* offset 64 */
+    uint64_t frames_freed;     /* offset 72 */
+    uint64_t steps_executed;   /* offset 80 */
+    uint64_t sqes_pushed;      /* offset 88 */
+    uint64_t cqes_pushed;      /* offset 96 */
+    uint64_t pad[3];           /* offset 104..128 */
+} CevWorker;
+
+/* 384-byte instance-scoped runtime state (zero global mutable state). */
+typedef struct CevRt {
+    CevRing sq;                /* offset 0..128 */
+    CevRing cq;                /* offset 128..256 */
+    int64_t active_tasks;      /* offset 256: atomic count of live tasks/frames */
+    int32_t parked_workers;    /* offset 264: atomic count of workers parked or parking */
+    int32_t shutdown;          /* offset 268: atomic nonzero when tearing down or aborting run */
+    int32_t overflow_count;    /* offset 272: atomic count of frames in OS overflow ready queue */
+    uint32_t num_workers;      /* offset 276: total worker count (including caller thread as 0) */
+    CevWorker *workers;        /* offset 280: array of num_workers CevWorker structs */
+    void *os_state;            /* offset 288: opaque platform synchronization & slab chunk list */
+    uint64_t root_done;        /* offset 296: atomic 1 once root_cqe has been published */
+    uint64_t pad_coord[2];     /* offset 304..320 */
+    CevCqe root_cqe;           /* offset 320..352: captured root task completion */
+    uint64_t pad_tail[4];      /* offset 352..384 */
+} CevRt;
+
+/* Configuration for cev_rt_init (0 selects defaults). */
+typedef struct CevRtConfig {
+    uint32_t num_workers;      /* 0 -> 4 */
+    uint32_t sq_capacity;      /* 0 -> 1024 (must be power of 2 >= 2) */
+    uint32_t cq_capacity;      /* 0 -> 2 * sq_capacity (must be power of 2 >= 2) */
+} CevRtConfig;
+
+/* Aggregated runtime statistics snapshot. */
+typedef struct CevRtStats {
+    uint64_t frames_allocated;
+    uint64_t frames_freed;
+    uint64_t steps_executed;
+    uint64_t sqes_pushed;
+    uint64_t cqes_pushed;
+    uint64_t slab_chunks_allocated;
+    uint64_t overflow_pushes;
+} CevRtStats;
+
+/* Host C ABI lifecycle API (ccc). */
+int cev_rt_init(CevRt *rt, const CevRtConfig *cfg);
+int cev_rt_submit(CevRt *rt, const CevSqe *sqe);
+int cev_rt_run(CevRt *rt, CevCqe *out_root_cqe);
+void cev_rt_get_stats(const CevRt *rt, CevRtStats *out_stats);
+void cev_rt_destroy(CevRt *rt);
+
+/* Bridge entrypoints implemented in runtime/cev_rt.ll (ccc). */
+void cev_rt_worker_enter(CevWorker *w);
+int32_t cev_rt_host_try_push_sq(CevRt *rt, const CevSqe *sqe);
+
+/* Slow-path OS helpers implemented in runtime/cev_os.c and called from cev_rt.ll (ccc). */
+void *cev_os_slab_refill(CevWorker *w, int32_t cls);
+void *cev_os_oversize_alloc(CevWorker *w, int64_t bytes);
+void cev_os_oversize_free(CevWorker *w, void *frame);
+void cev_os_overflow_push(CevRt *rt, void *frame);
+void *cev_os_overflow_pop(CevRt *rt);
+void cev_os_wake_one(CevRt *rt);
+void cev_os_wake_all(CevRt *rt);
+void cev_os_worker_park(CevWorker *w);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* CEV_RT_H */
