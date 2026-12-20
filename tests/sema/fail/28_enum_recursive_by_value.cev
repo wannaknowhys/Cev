@@ -1,0 +1,9 @@
+// EXPECT-ERROR: recursive enum
+
+enum Bad {
+    Next: Bad,
+    End,
+}
+
+fn main() {
+}

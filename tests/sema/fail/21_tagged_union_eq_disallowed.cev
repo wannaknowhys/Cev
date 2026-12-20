@@ -1,0 +1,12 @@
+// EXPECT-ERROR: equality comparison
+
+enum Value {
+    Int: i32,
+    Empty,
+}
+
+fn main() {
+    const a: Value = Value.Int(1);
+    const b: Value = Value.Int(1);
+    @println(a == b);
+}

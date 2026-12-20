@@ -1,0 +1,44 @@
+enum Event {
+    Tick: i32,
+    Stop,
+}
+
+fn classify_char(ch: u8) i32 {
+    return switch (ch) {
+        case 'a', 'e', 'i', 'o', 'u': 1,
+        case '0': 2,
+        else: 3,
+    };
+}
+
+fn classify_int(v: i32) i32 {
+    return switch (v) {
+        case -1: {
+            return 99;
+        }
+        case 0b1010: 10,
+        else: 0,
+    };
+}
+
+fn main() {
+    @println("ch:", classify_char('e'), classify_char('0'), classify_char('z'));
+    @println("int:", classify_int(-1), classify_int(10), classify_int(7));
+
+    var i: i32 = 0;
+    var acc: i32 = 0;
+    while (i < 5) {
+        const ev: Event = if (i == 3) Event.Stop else Event.Tick(i + 1);
+        switch (ev) {
+            case .Tick(n): {
+                acc += n;
+            }
+            case .Stop: {
+                defer @print("stop-defer ");
+                break;
+            }
+        }
+        i += 1;
+    }
+    @println("acc:", acc, "i:", i);
+}

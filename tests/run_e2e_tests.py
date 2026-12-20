@@ -116,6 +116,23 @@ def main() -> int:
                 "wrap_sat_f: 4 255 0 4\n"
             ),
         },
+        {
+            "file": repo_root / "tests" / "e2e" / "11_enum_tagged_union_switch.cev",
+            "expect_rc": 0,
+            "expect_stdout": (
+                "color: true true 2 1\n"
+                "shape: 48 75 40 10 1 1\n"
+            ),
+        },
+        {
+            "file": repo_root / "tests" / "e2e" / "12_switch_int_char_loop_break.cev",
+            "expect_rc": 0,
+            "expect_stdout": (
+                "ch: 1 2 3\n"
+                "int: 99 10 0\n"
+                "stop-defer acc: 6 i: 3\n"
+            ),
+        },
     ]
 
     failures = 0

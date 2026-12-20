@@ -1,0 +1,11 @@
+// EXPECT-ERROR: cannot access field
+
+enum Shape {
+    Circle: i32,
+    Empty,
+}
+
+fn main() {
+    const s: Shape = Shape.Circle(5);
+    @println(s.Circle);
+}

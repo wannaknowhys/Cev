@@ -1,0 +1,62 @@
+enum Color : u8 {
+    Red = 1,
+    Green = 2,
+    Blue = 4,
+}
+
+struct RectData {
+    w: i32,
+    h: i32,
+}
+
+enum Shape {
+    Circle: i32,
+    Rect: RectData,
+    Empty,
+}
+
+fn bump_shape(cnt: .* i32, s: .* Shape) .* Shape {
+    cnt.* += 1;
+    return s;
+}
+
+fn shape_area(s: Shape) i32 {
+    return switch (s) {
+        case Shape.Circle(r): r * r * 3,
+        case .Rect(rc): blk: {
+            break :blk rc.w * rc.h;
+        }
+        case .Empty: 0,
+    };
+}
+
+fn main() {
+    const c: Color = Color.Green;
+    @println("color:", c == Color.Green, c != Color.Blue, c.@tag, c.@size);
+
+    var s: Shape = Shape.Circle(4);
+    const a1: i32 = shape_area(s);
+
+    switch (s) {
+        case .Circle(r.&): {
+            r.* = 5;
+        }
+        case .Rect(_), .Empty: {}
+    }
+    const a2: i32 = shape_area(s);
+
+    var cnt: i32 = 0;
+    s = Shape.Rect(RectData{ w: 3, h: 4 });
+    switch (bump_shape(cnt.&, s.&)) {
+        case .Rect(rc): {
+            rc.*.w = 10;
+        }
+        case .Circle(_), .Empty: {}
+    }
+    const cs: Shape = s;
+    const ro_w: i32 = switch (cs.&) {
+        case .Rect(rc): rc.*.w,
+        else: 0,
+    };
+    @println("shape:", a1, a2, shape_area(s), ro_w, cnt, s.@tag);
+}

@@ -244,6 +244,13 @@ static void dump_expr(const CevExpr *e, CevBuf *out, int depth) {
         indent(out, depth);
         cev_buf_putc(out, ')');
         break;
+    case EXPR_POSTFIX_TAG:
+        cev_buf_puts(out, "(postfix .@tag\n");
+        dump_expr(e->as.unary.target, out, depth + 1);
+        cev_buf_putc(out, '\n');
+        indent(out, depth);
+        cev_buf_putc(out, ')');
+        break;
     case EXPR_POSTFIX_INDEX:
         cev_buf_puts(out, "(postfix []\n");
         dump_expr(e->as.index.target, out, depth + 1);
@@ -317,6 +324,52 @@ static void dump_expr(const CevExpr *e, CevBuf *out, int depth) {
         indent(out, depth);
         cev_buf_putc(out, ')');
         break;
+    case EXPR_SWITCH:
+        cev_buf_puts(out, "(switch\n");
+        dump_expr(e->as.switch_expr.cond, out, depth + 1);
+        for (size_t i = 0u; i < e->as.switch_expr.arm_count; i++) {
+            const CevSwitchArm *arm = &e->as.switch_expr.arms[i];
+            cev_buf_putc(out, '\n');
+            indent(out, depth + 1);
+            if (arm->is_else) {
+                cev_buf_puts(out, "(else\n");
+            } else {
+                cev_buf_puts(out, "(case");
+                for (size_t j = 0u; j < arm->pat_count; j++) {
+                    const CevSwitchPat *pat = &arm->pats[j];
+                    cev_buf_putc(out, ' ');
+                    if (pat->kind == SPAT_ENUM_VARIANT) {
+                        if (pat->has_type_name) {
+                            cev_buf_put_str(out, pat->type_name);
+                        }
+                        cev_buf_putc(out, '.');
+                        cev_buf_put_str(out, pat->variant_name);
+                        if (pat->bind_kind == SBIND_DISCARD) {
+                            cev_buf_puts(out, "(_)");
+                        } else if (pat->bind_kind == SBIND_VAL) {
+                            cev_buf_putc(out, '(');
+                            cev_buf_put_str(out, pat->bind_name);
+                            cev_buf_putc(out, ')');
+                        } else if (pat->bind_kind == SBIND_PTR) {
+                            cev_buf_putc(out, '(');
+                            cev_buf_put_str(out, pat->bind_name);
+                            cev_buf_puts(out, ".&)");
+                        }
+                    } else if (pat->lit_expr != NULL) {
+                        dump_expr(pat->lit_expr, out, 0);
+                    }
+                }
+                cev_buf_putc(out, '\n');
+            }
+            dump_expr(arm->body, out, depth + 2);
+            cev_buf_putc(out, '\n');
+            indent(out, depth + 1);
+            cev_buf_putc(out, ')');
+        }
+        cev_buf_putc(out, '\n');
+        indent(out, depth);
+        cev_buf_putc(out, ')');
+        break;
     case EXPR_BLOCK:
         cev_buf_puts(out, "(block");
         if (e->as.block.has_label) {
@@ -359,6 +412,37 @@ void cev_ast_dump_buf(const CevProgram *prog, CevBuf *out) {
             cev_buf_put_str(out, st->fields[j].name);
             cev_buf_puts(out, ": ");
             dump_type(st->fields[j].type, out);
+            cev_buf_puts(out, ")\n");
+        }
+        indent(out, 1);
+        cev_buf_puts(out, ")\n");
+    }
+    for (size_t i = 0u; i < prog->enum_count; i++) {
+        const CevEnumDecl *ed = prog->enums[i];
+        indent(out, 1);
+        cev_buf_puts(out, "(enum ");
+        cev_buf_put_str(out, ed->name);
+        if (ed->tag_type != NULL) {
+            cev_buf_puts(out, " : ");
+            dump_type(ed->tag_type, out);
+        }
+        cev_buf_putc(out, '\n');
+        for (size_t j = 0u; j < ed->variant_count; j++) {
+            const CevEnumVariant *v = &ed->variants[j];
+            indent(out, 2);
+            cev_buf_putc(out, '(');
+            cev_buf_put_str(out, v->name);
+            if (v->payload_type != NULL) {
+                cev_buf_puts(out, ": ");
+                dump_type(v->payload_type, out);
+            }
+            if (v->tag_expr != NULL) {
+                cev_buf_puts(out, " = ");
+                if (v->tag_expr->as.num_lit.is_neg) {
+                    cev_buf_putc(out, '-');
+                }
+                cev_buf_put_str(out, v->tag_expr->as.num_lit.text);
+            }
             cev_buf_puts(out, ")\n");
         }
         indent(out, 1);

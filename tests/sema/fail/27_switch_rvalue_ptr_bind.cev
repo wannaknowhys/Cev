@@ -1,0 +1,19 @@
+// EXPECT-ERROR: non-lvalue
+
+enum Shape {
+    Circle: i32,
+    Empty,
+}
+
+fn make_shape() Shape {
+    return Shape.Circle(3);
+}
+
+fn main() {
+    switch (make_shape()) {
+        case .Circle(r.&): {
+            r.* = 9;
+        }
+        case .Empty: {}
+    }
+}

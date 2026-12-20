@@ -1,0 +1,11 @@
+// EXPECT-ERROR: type mismatch
+
+enum Color {
+    Red,
+    Blue,
+}
+
+fn main() {
+    const x: i32 = Color.Red;
+    @println(x);
+}

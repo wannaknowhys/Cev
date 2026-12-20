@@ -1,0 +1,16 @@
+// EXPECT-ERROR: cannot assign to immutable const target
+
+enum Shape {
+    Circle: i32,
+    Empty,
+}
+
+fn main() {
+    var s: Shape = Shape.Circle(5);
+    switch (s) {
+        case .Circle(r): {
+            r = 10;
+        }
+        case .Empty: {}
+    }
+}

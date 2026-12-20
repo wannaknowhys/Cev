@@ -9,6 +9,7 @@
 typedef struct CevType CevType;
 typedef struct CevExpr CevExpr;
 typedef struct CevStmt CevStmt;
+typedef struct CevEnumDecl CevEnumDecl;
 typedef struct SemaType SemaType;
 
 typedef enum {
@@ -61,12 +62,51 @@ typedef enum {
     EXPR_POSTFIX_FIELD,  /* expr.field */
     EXPR_POSTFIX_CAST,   /* expr.@cast(type) */
     EXPR_POSTFIX_SIZE,   /* expr.@size */
+    EXPR_POSTFIX_TAG,    /* expr.@tag */
     EXPR_CALL,           /* callee(args...) */
     EXPR_BUILTIN_CALL,   /* @name(args...) */
     EXPR_BINARY,         /* lhs op rhs */
     EXPR_IF,             /* if (cond) then_expr [else else_expr] */
+    EXPR_SWITCH,         /* switch (cond) { case ...: body ... } */
     EXPR_BLOCK           /* [label:] { stmts... } */
 } CevExprKind;
+
+typedef enum {
+    SPAT_ENUM_VARIANT = 0,
+    SPAT_EXPR
+} CevSwitchPatKind;
+
+typedef enum {
+    SBIND_NONE = 0,
+    SBIND_DISCARD,
+    SBIND_VAL,
+    SBIND_PTR
+} CevSwitchBindKind;
+
+typedef struct {
+    CevSwitchPatKind kind;
+    CevSpan span;
+    bool has_type_name;
+    CevStr type_name;
+    CevStr variant_name;
+    CevSwitchBindKind bind_kind;
+    CevStr bind_name;
+    CevSpan bind_span;
+    size_t resolved_variant_idx;
+    SemaType *resolved_bind_type;
+    CevExpr *lit_expr;
+    int64_t resolved_i64;
+    uint64_t resolved_u64;
+} CevSwitchPat;
+
+typedef struct {
+    bool is_else;
+    CevSwitchPat *pats;
+    size_t pat_count;
+    CevExpr *body;
+    bool body_is_noreturn;
+    CevSpan span;
+} CevSwitchArm;
 
 struct CevExpr {
     CevExprKind kind;
@@ -113,6 +153,9 @@ struct CevExpr {
         struct {
             CevExpr *target;
             CevStr field;
+            bool is_enum_val;
+            CevEnumDecl *enum_decl;
+            size_t variant_idx;
         } field;
         struct {
             CevExpr *target;
@@ -123,6 +166,10 @@ struct CevExpr {
             CevExpr *callee;
             CevExpr **args;
             size_t arg_count;
+            bool is_enum_init;
+            CevEnumDecl *enum_decl;
+            size_t variant_idx;
+            size_t codegen_id;
         } call;
         struct {
             CevStr name; /* includes leading '@' */
@@ -139,6 +186,14 @@ struct CevExpr {
             CevExpr *then_branch;
             CevExpr *else_branch; /* optional, may be NULL */
         } if_expr;
+        struct {
+            CevExpr *cond;
+            CevSwitchArm *arms;
+            size_t arm_count;
+            bool is_value_switch;
+            bool cond_is_ptr;
+            size_t codegen_id;
+        } switch_expr;
         struct {
             CevStmt **stmts;
             size_t stmt_count;
@@ -254,8 +309,31 @@ typedef struct {
 } CevTypedefDecl;
 
 typedef struct {
+    CevStr name;
+    CevType *payload_type;       /* NULL if no payload */
+    SemaType *resolved_payload;  /* populated by sema */
+    CevExpr *tag_expr;           /* optional explicit '= [-]INT_LIT' */
+    int64_t tag_signed;
+    uint64_t tag_unsigned;
+    CevSpan span;
+} CevEnumVariant;
+
+struct CevEnumDecl {
+    CevStr name;
+    CevType *tag_type;           /* optional ': IntType', NULL -> u32 */
+    SemaType *resolved_tag_type; /* populated by sema */
+    CevEnumVariant *variants;
+    size_t variant_count;
+    bool has_payload;            /* true if >= 1 variant has payload */
+    SemaType *resolved_type;
+    CevSpan span;
+};
+
+typedef struct {
     CevStructDecl **structs;
     size_t struct_count;
+    CevEnumDecl **enums;
+    size_t enum_count;
     CevTypedefDecl **typedefs;
     size_t typedef_count;
     CevFnDecl **fns;

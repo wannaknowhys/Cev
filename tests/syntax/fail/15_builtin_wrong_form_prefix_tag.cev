@@ -1,0 +1,10 @@
+// EXPECT-ERROR: must be written in postfix form
+
+enum Color {
+    Red,
+}
+
+fn main() {
+    const c: Color = Color.Red;
+    @println(@tag(c));
+}

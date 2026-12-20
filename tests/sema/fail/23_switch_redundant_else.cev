@@ -1,0 +1,15 @@
+// EXPECT-ERROR: redundant 'else' branch in exhaustive switch
+
+enum Color {
+    Red,
+    Green,
+}
+
+fn main() {
+    const c: Color = Color.Red;
+    switch (c) {
+        case .Red: { @println(1); }
+        case .Green: { @println(2); }
+        else: { @println(0); }
+    }
+}

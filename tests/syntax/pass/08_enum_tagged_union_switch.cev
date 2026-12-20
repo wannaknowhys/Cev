@@ -1,0 +1,33 @@
+enum Color : u8 {
+    Red = 1,
+    Green = 2,
+    Blue = 4,
+}
+
+struct RectData {
+    w: i32,
+    h: i32,
+}
+
+enum Shape {
+    Circle: i32,
+    Rect: RectData,
+    Empty,
+}
+
+fn demo(c: Color, s: .* Shape) i32 {
+    const tag: u8 = c.@tag;
+    const area: i32 = switch (s) {
+        case Shape.Circle(r): blk: {
+            r.* += 1;
+            break :blk r.* * r.*;
+        }
+        case .Rect(rc): rc.*.w * rc.*.h,
+        case .Empty: 0,
+    };
+    const cls: i32 = switch (tag) {
+        case 1, 2: 10,
+        else: 20,
+    };
+    return area + cls;
+}

@@ -1,0 +1,6 @@
+// EXPECT-ERROR: must declare at least one variant
+
+enum Empty {}
+
+fn main() {
+}
