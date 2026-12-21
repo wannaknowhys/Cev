@@ -1,4 +1,5 @@
 #include "codegen_ll.h"
+#include "frame_plan.h"
 #include "sema.h"
 
 #include <limits.h>
@@ -6,10 +7,20 @@
 #include <stdlib.h>
 #include <string.h>
 
+typedef enum {
+    LL_SLOT_ALLOCA = 0,
+    LL_SLOT_FRAME_FIXED = 1,
+    LL_SLOT_SHADOW = 2
+} LlSlotKind;
+
 typedef struct {
+    LlSlotKind kind;
+    const char *ll_ty;
     uint64_t size;
     uint64_t align;
-} LlLayout;
+    size_t frame_field_idx; /* valid for LL_SLOT_FRAME_FIXED */
+    uint64_t pool_offset;   /* valid for LL_SLOT_SHADOW */
+} LlSlotInfo;
 
 typedef struct LlDeferScope LlDeferScope;
 struct LlDeferScope {
@@ -45,11 +56,15 @@ typedef struct {
     bool ret_uses_sret;
     size_t sret_slot;
 
+    CevFramePlan frame_plan;
+    bool has_shadow_pool;
+    bool addr_crosses_cut;
+
     const char **frame_fields;
     size_t frame_field_count;
     size_t frame_field_cap;
 
-    const char **slot_ll_types;
+    LlSlotInfo *slots;
     size_t slot_count;
     size_t slot_cap;
 
@@ -179,99 +194,8 @@ static const char *ll_type(LlCg *cg, const SemaType *t) {
     return arena_dup_buf(cg, &b);
 }
 
-static LlLayout type_layout(const SemaType *t) {
-    LlLayout res = {0u, 1u};
-    if (t == NULL) return res;
-    switch (t->kind) {
-    case STY_VOID:
-        res.size = 0u;
-        res.align = 1u;
-        return res;
-    case STY_BOOL:
-        res.size = 1u;
-        res.align = 1u;
-        return res;
-    case STY_INT:
-        if (t->as.int_ty.is_size) {
-            res.size = 8u;
-            res.align = 8u;
-        } else {
-            uint64_t bytes = (uint64_t)t->as.int_ty.bits / 8u;
-            res.size = bytes;
-            res.align = bytes;
-        }
-        return res;
-    case STY_FLOAT:
-        res.size = t->as.float_ty.bits == 32u ? 4u : 8u;
-        res.align = res.size;
-        return res;
-    case STY_PTR:
-    case STY_FN:
-    case STY_NULL:
-        res.size = 8u;
-        res.align = 8u;
-        return res;
-    case STY_STR:
-        res.size = 16u;
-        res.align = 8u;
-        return res;
-    case STY_ARRAY: {
-        LlLayout el = type_layout(t->as.array.elem);
-        res.size = t->as.array.len * el.size;
-        res.align = el.align;
-        return res;
-    }
-    case STY_STRUCT: {
-        const CevStructDecl *sd = t->as.strct.decl;
-        if (sd->field_count == 0u) {
-            res.size = 1u;
-            res.align = 1u;
-            return res;
-        }
-        uint64_t off = 0u;
-        uint64_t max_a = 1u;
-        for (size_t i = 0u; i < sd->field_count; i++) {
-            LlLayout fl = type_layout(sd->fields[i].resolved_type);
-            off = align_up(off, fl.align);
-            off += fl.size;
-            if (fl.align > max_a) max_a = fl.align;
-        }
-        res.size = align_up(off, max_a);
-        res.align = max_a;
-        return res;
-    }
-    case STY_ENUM: {
-        const CevEnumDecl *ed = t->as.enm.decl;
-        LlLayout tl = type_layout(ed->resolved_tag_type);
-        if (!ed->has_payload) return tl;
-        uint64_t max_sz = 0u;
-        uint64_t max_a = 1u;
-        for (size_t i = 0u; i < ed->variant_count; i++) {
-            if (ed->variants[i].resolved_payload != NULL) {
-                LlLayout pl = type_layout(ed->variants[i].resolved_payload);
-                if (pl.size > max_sz) max_sz = pl.size;
-                if (pl.align > max_a) max_a = pl.align;
-            }
-        }
-        if (max_a > 8u) max_a = 8u;
-        uint64_t count = (max_sz + max_a - 1u) / max_a;
-        if (count == 0u) count = 1u;
-        uint64_t pay_sz = count * max_a;
-        uint64_t off = align_up(tl.size, max_a) + pay_sz;
-        uint64_t total_a = tl.align > max_a ? tl.align : max_a;
-        res.size = align_up(off, total_a);
-        res.align = total_a;
-        return res;
-    }
-    default:
-        res.size = 8u;
-        res.align = 8u;
-        return res;
-    }
-}
-
 static uint64_t fn_args_layout_size(const SemaType *fn_ty, bool *out_uses_sret) {
-    LlLayout rl = type_layout(fn_ty->as.fn.ret_type);
+    CevLlLayout rl = cev_ll_type_layout(fn_ty->as.fn.ret_type);
     bool sret = rl.size > 16u;
     if (out_uses_sret != NULL) *out_uses_sret = sret;
 
@@ -284,7 +208,7 @@ static uint64_t fn_args_layout_size(const SemaType *fn_ty, bool *out_uses_sret) 
         any = true;
     }
     for (size_t i = 0u; i < fn_ty->as.fn.param_count; i++) {
-        LlLayout pl = type_layout(fn_ty->as.fn.param_types[i]);
+        CevLlLayout pl = cev_ll_type_layout(fn_ty->as.fn.param_types[i]);
         off = align_up(off, pl.align);
         off += pl.size;
         if (pl.align > max_a) max_a = pl.align;
@@ -295,7 +219,7 @@ static uint64_t fn_args_layout_size(const SemaType *fn_ty, bool *out_uses_sret) 
 }
 
 static const char *build_args_ll_type(LlCg *cg, const SemaType *fn_ty) {
-    bool sret = type_layout(fn_ty->as.fn.ret_type).size > 16u;
+    bool sret = cev_ll_type_layout(fn_ty->as.fn.ret_type).size > 16u;
     if (!sret && fn_ty->as.fn.param_count == 0u) {
         return "{ i8 }";
     }
@@ -320,7 +244,7 @@ static uint64_t emit_enum_pay_unit_bytes(const CevEnumDecl *ed) {
     uint64_t max_a = 1u;
     for (size_t i = 0u; i < ed->variant_count; i++) {
         if (ed->variants[i].resolved_payload != NULL) {
-            LlLayout pl = type_layout(ed->variants[i].resolved_payload);
+            CevLlLayout pl = cev_ll_type_layout(ed->variants[i].resolved_payload);
             if (pl.align > max_a) max_a = pl.align;
         }
     }
@@ -328,65 +252,140 @@ static uint64_t emit_enum_pay_unit_bytes(const CevEnumDecl *ed) {
     return max_a;
 }
 
-static void record_slot_type(LlCg *cg, size_t slot, const char *lty) {
-    while (slot >= cg->slot_cap) {
-        size_t new_cap = cg->slot_cap == 0u ? 16u : cg->slot_cap * 2u;
-        const char **nt = cev_arena_alloc(cg->arena, new_cap * sizeof(const char *), sizeof(void *));
-        if (nt == NULL) {
+static size_t append_frame_field(LlCg *cg, const char *lty) {
+    if (cg->frame_field_count == cg->frame_field_cap) {
+        size_t new_cap = cg->frame_field_cap == 0u ? 16u : cg->frame_field_cap * 2u;
+        const char **nf = cev_arena_alloc(cg->arena, new_cap * sizeof(const char *), sizeof(void *));
+        if (nf == NULL) {
             cg->diags->oom = true;
-            return;
+            return cg->has_shadow_pool ? 3u : 2u;
         }
-        if (cg->slot_count > 0u) {
-            memcpy(nt, cg->slot_ll_types, cg->slot_count * sizeof(const char *));
+        if (cg->frame_field_count > 0u) {
+            memcpy(nf, cg->frame_fields, cg->frame_field_count * sizeof(const char *));
         }
-        cg->slot_ll_types = nt;
-        cg->slot_cap = new_cap;
+        cg->frame_fields = nf;
+        cg->frame_field_cap = new_cap;
     }
-    cg->slot_ll_types[slot] = lty;
-    if (slot + 1u > cg->slot_count) cg->slot_count = slot + 1u;
+    size_t idx = cg->frame_field_count++;
+    cg->frame_fields[idx] = lty;
+    /* Field 0 = %CevFrameHdr, field 1 = [4 x i64], optional field 2 = shadow pool. */
+    return (cg->has_shadow_pool ? 3u : 2u) + idx;
 }
 
-static size_t alloc_slot_ll(LlCg *cg, const char *lty, uint64_t align) {
-    size_t slot = cg->slot_count;
-    record_slot_type(cg, slot, lty);
-    if (cg->is_frame_fn) {
-        if (cg->frame_field_count == cg->frame_field_cap) {
-            size_t new_cap = cg->frame_field_cap == 0u ? 16u : cg->frame_field_cap * 2u;
-            const char **nf = cev_arena_alloc(cg->arena, new_cap * sizeof(const char *), sizeof(void *));
-            if (nf == NULL) {
-                cg->diags->oom = true;
-                return slot;
-            }
-            if (cg->frame_field_count > 0u) {
-                memcpy(nf, cg->frame_fields, cg->frame_field_count * sizeof(const char *));
-            }
-            cg->frame_fields = nf;
-            cg->frame_field_cap = new_cap;
+static LlSlotInfo *ensure_slot(LlCg *cg, size_t slot) {
+    while (slot >= cg->slot_cap) {
+        size_t new_cap = cg->slot_cap == 0u ? 16u : cg->slot_cap * 2u;
+        LlSlotInfo *ns = cev_arena_alloc(cg->arena, new_cap * sizeof(LlSlotInfo), sizeof(void *));
+        if (ns == NULL) {
+            cg->diags->oom = true;
+            return NULL;
         }
-        cg->frame_fields[cg->frame_field_count++] = lty;
-    } else {
-        cev_buf_printf(&cg->prolog_buf, "  %%slot_%zu = alloca %s, align %llu\n",
-                       slot, lty, (unsigned long long)(align > 0u ? align : 8u));
+        memset(ns, 0, new_cap * sizeof(LlSlotInfo));
+        if (cg->slot_count > 0u) {
+            memcpy(ns, cg->slots, cg->slot_count * sizeof(LlSlotInfo));
+        }
+        cg->slots = ns;
+        cg->slot_cap = new_cap;
     }
+    if (slot + 1u > cg->slot_count) cg->slot_count = slot + 1u;
+    return &cg->slots[slot];
+}
+
+static size_t alloc_alloca_slot_ll(LlCg *cg, const char *lty, uint64_t size, uint64_t align) {
+    size_t slot = cg->slot_count;
+    LlSlotInfo *info = ensure_slot(cg, slot);
+    if (info == NULL) return slot;
+    info->kind = LL_SLOT_ALLOCA;
+    info->ll_ty = lty;
+    info->size = size;
+    info->align = align > 0u ? align : 8u;
+    cev_buf_printf(&cg->prolog_buf, "  %%slot_%zu = alloca %s, align %llu\n",
+                   slot, lty, (unsigned long long)info->align);
     return slot;
 }
 
-static size_t alloc_slot(LlCg *cg, const SemaType *ty) {
-    LlLayout lo = type_layout(ty);
-    return alloc_slot_ll(cg, ll_type(cg, ty), lo.align);
+static size_t alloc_frame_fixed_slot_ll(LlCg *cg, const char *lty, uint64_t size, uint64_t align) {
+    if (!cg->is_frame_fn) {
+        return alloc_alloca_slot_ll(cg, lty, size, align);
+    }
+    size_t slot = cg->slot_count;
+    LlSlotInfo *info = ensure_slot(cg, slot);
+    if (info == NULL) return slot;
+    info->kind = LL_SLOT_FRAME_FIXED;
+    info->ll_ty = lty;
+    info->size = size;
+    info->align = align > 0u ? align : 8u;
+    info->frame_field_idx = append_frame_field(cg, lty);
+    return slot;
+}
+
+static size_t alloc_frame_fixed_slot(LlCg *cg, const SemaType *ty) {
+    CevLlLayout lo = cev_ll_type_layout(ty);
+    return alloc_frame_fixed_slot_ll(cg, ll_type(cg, ty), lo.size, lo.align);
+}
+
+static size_t alloc_temp_slot(LlCg *cg, const SemaType *ty, bool crosses_cut) {
+    CevLlLayout lo = cev_ll_type_layout(ty);
+    const char *lty = ll_type(cg, ty);
+    if (!cg->is_frame_fn || (!crosses_cut && lo.size <= 32u)) {
+        return alloc_alloca_slot_ll(cg, lty, lo.size, lo.align);
+    }
+    return alloc_frame_fixed_slot_ll(cg, lty, lo.size, lo.align);
+}
+
+static void alloc_local_slot(LlCg *cg, size_t local_id, const SemaType *ty) {
+    CevLlLayout lo = cev_ll_type_layout(ty);
+    const char *lty = ll_type(cg, ty);
+    uint64_t al = lo.align > 0u ? lo.align : 1u;
+    LlSlotInfo *info = ensure_slot(cg, local_id);
+    if (info == NULL) return;
+    info->ll_ty = lty;
+    info->size = lo.size;
+    info->align = al;
+
+    if (!cg->is_frame_fn || cg->frame_plan.local_kinds[local_id] == CEV_SLOT_ALLOCA_ONLY) {
+        info->kind = LL_SLOT_ALLOCA;
+        cev_buf_printf(&cg->prolog_buf, "  %%slot_%zu = alloca %s, align %llu\n",
+                       local_id, lty, (unsigned long long)al);
+    } else if (cg->frame_plan.local_kinds[local_id] == CEV_SLOT_FRAME_ONLY) {
+        info->kind = LL_SLOT_FRAME_FIXED;
+        info->frame_field_idx = append_frame_field(cg, lty);
+    } else {
+        info->kind = LL_SLOT_SHADOW;
+        info->pool_offset = cg->frame_plan.local_pool_offsets[local_id];
+        cev_buf_printf(&cg->prolog_buf, "  %%slot_%zu = alloca %s, align %llu\n",
+                       local_id, lty, (unsigned long long)al);
+    }
 }
 
 static const char *slot_ptr(LlCg *cg, size_t slot) {
-    if (cg->is_frame_fn) {
+    const LlSlotInfo *info = &cg->slots[slot];
+    if (info->kind == LL_SLOT_FRAME_FIXED) {
         const char *p = fresh_tmp(cg);
         cev_buf_printf(&cg->body_buf,
                        "  %s = getelementptr inbounds %%Frame_%.*s, ptr %%frame, i32 0, i32 %zu\n",
-                       p, (int)cg->cur_fn->name.len, cg->cur_fn->name.ptr, 2u + slot);
+                       p, (int)cg->cur_fn->name.len, cg->cur_fn->name.ptr, info->frame_field_idx);
         return p;
     }
     char buf[32];
     snprintf(buf, sizeof(buf), "%%slot_%zu", slot);
     return arena_strdup(cg, buf);
+}
+
+static const char *shadow_frame_ptr(LlCg *cg, size_t local_id) {
+    const char *pool_p = fresh_tmp(cg);
+    cev_buf_printf(&cg->body_buf,
+                   "  %s = getelementptr inbounds %%Frame_%.*s, ptr %%frame, i32 0, i32 2\n",
+                   pool_p, (int)cg->cur_fn->name.len, cg->cur_fn->name.ptr);
+    uint64_t off = cg->slots[local_id].pool_offset;
+    if (off == 0u) {
+        return pool_p;
+    }
+    const char *byte_p = fresh_tmp(cg);
+    cev_buf_printf(&cg->body_buf,
+                   "  %s = getelementptr inbounds i8, ptr %s, i64 %llu\n",
+                   byte_p, pool_p, (unsigned long long)off);
+    return byte_p;
 }
 
 static size_t alloc_resume_ip(LlCg *cg) {
@@ -501,6 +500,81 @@ static void emit_trap_bb(LlCg *cg, const char *trap_sym) {
     cg->terminated = true;
 }
 
+static bool expr_may_suspend(const LlCg *cg, const CevExpr *e);
+
+static bool stmt_may_suspend(const LlCg *cg, const CevStmt *st) {
+    if (!cg->is_frame_fn || st == NULL) return false;
+    switch (st->kind) {
+    case STMT_VAR:
+        return expr_may_suspend(cg, st->as.var_decl.init);
+    case STMT_ASSIGN:
+        return expr_may_suspend(cg, st->as.assign.lhs) ||
+               expr_may_suspend(cg, st->as.assign.rhs);
+    case STMT_RETURN:
+        return expr_may_suspend(cg, st->as.ret.value);
+    case STMT_DEFER:
+        return stmt_may_suspend(cg, st->as.defer_stmt.stmt);
+    case STMT_WHILE:
+        return expr_may_suspend(cg, st->as.while_stmt.cond) ||
+               expr_may_suspend(cg, st->as.while_stmt.body);
+    case STMT_BREAK:
+        return expr_may_suspend(cg, st->as.brk.value);
+    case STMT_CONTINUE:
+        return false;
+    case STMT_EXPR:
+        return expr_may_suspend(cg, st->as.expr_stmt.expr);
+    }
+    return false;
+}
+
+static bool block_has_suspending_defer(const LlCg *cg, const CevExpr *e) {
+    if (!cg->is_frame_fn || e == NULL) return false;
+    switch (e->kind) {
+    case EXPR_BLOCK:
+        for (size_t i = 0u; i < e->as.block.stmt_count; i++) {
+            const CevStmt *st = e->as.block.stmts[i];
+            if (st->kind == STMT_DEFER && stmt_may_suspend(cg, st->as.defer_stmt.stmt)) {
+                return true;
+            }
+            if (st->kind == STMT_WHILE && block_has_suspending_defer(cg, st->as.while_stmt.body)) {
+                return true;
+            }
+            if (st->kind == STMT_EXPR && block_has_suspending_defer(cg, st->as.expr_stmt.expr)) {
+                return true;
+            }
+            if (st->kind == STMT_VAR && block_has_suspending_defer(cg, st->as.var_decl.init)) {
+                return true;
+            }
+            if (st->kind == STMT_ASSIGN &&
+                (block_has_suspending_defer(cg, st->as.assign.lhs) ||
+                 block_has_suspending_defer(cg, st->as.assign.rhs))) {
+                return true;
+            }
+        }
+        return false;
+    case EXPR_IF:
+        return block_has_suspending_defer(cg, e->as.if_expr.then_branch) ||
+               block_has_suspending_defer(cg, e->as.if_expr.else_branch);
+    case EXPR_SWITCH:
+        for (size_t i = 0u; i < e->as.switch_expr.arm_count; i++) {
+            if (block_has_suspending_defer(cg, e->as.switch_expr.arms[i].body)) return true;
+        }
+        return false;
+    default:
+        return false;
+    }
+}
+
+static bool active_defers_may_suspend(const LlCg *cg) {
+    if (!cg->is_frame_fn) return false;
+    for (const LlDeferScope *sc = cg->defers; sc != NULL; sc = sc->parent) {
+        for (size_t i = 0u; i < sc->count; i++) {
+            if (stmt_may_suspend(cg, sc->stmts[i])) return true;
+        }
+    }
+    return false;
+}
+
 static bool expr_may_suspend(const LlCg *cg, const CevExpr *e) {
     if (!cg->is_frame_fn || e == NULL) return false;
     switch (e->kind) {
@@ -579,38 +653,7 @@ static bool expr_may_suspend(const LlCg *cg, const CevExpr *e) {
         return false;
     case EXPR_BLOCK:
         for (size_t i = 0u; i < e->as.block.stmt_count; i++) {
-            const CevStmt *st = e->as.block.stmts[i];
-            switch (st->kind) {
-            case STMT_VAR:
-                if (expr_may_suspend(cg, st->as.var_decl.init)) return true;
-                break;
-            case STMT_ASSIGN:
-                if (expr_may_suspend(cg, st->as.assign.lhs) ||
-                    expr_may_suspend(cg, st->as.assign.rhs)) return true;
-                break;
-            case STMT_RETURN:
-                if (expr_may_suspend(cg, st->as.ret.value)) return true;
-                break;
-            case STMT_DEFER:
-                if (st->as.defer_stmt.stmt->kind == STMT_EXPR &&
-                    expr_may_suspend(cg, st->as.defer_stmt.stmt->as.expr_stmt.expr)) return true;
-                if (st->as.defer_stmt.stmt->kind == STMT_ASSIGN &&
-                    (expr_may_suspend(cg, st->as.defer_stmt.stmt->as.assign.lhs) ||
-                     expr_may_suspend(cg, st->as.defer_stmt.stmt->as.assign.rhs))) return true;
-                break;
-            case STMT_WHILE:
-                if (expr_may_suspend(cg, st->as.while_stmt.cond) ||
-                    expr_may_suspend(cg, st->as.while_stmt.body)) return true;
-                break;
-            case STMT_BREAK:
-                if (expr_may_suspend(cg, st->as.brk.value)) return true;
-                break;
-            case STMT_CONTINUE:
-                break;
-            case STMT_EXPR:
-                if (expr_may_suspend(cg, st->as.expr_stmt.expr)) return true;
-                break;
-            }
+            if (stmt_may_suspend(cg, e->as.block.stmts[i])) return true;
         }
         return false;
     }
@@ -992,6 +1035,44 @@ static void emit_defers_up_to(LlCg *cg, const LlDeferScope *stop) {
     }
 }
 
+static void emit_cut_spills(LlCg *cg, size_t cut_idx) {
+    if (!cg->is_frame_fn || cg->terminated) return;
+    for (size_t u = 0u; u < cg->cur_fn->local_count; u++) {
+        if (!cev_frame_plan_should_spill(&cg->frame_plan, cut_idx, u)) continue;
+        const LlSlotInfo *sl = &cg->slots[u];
+        const char *dst = shadow_frame_ptr(cg, u);
+        const char *src = slot_ptr(cg, u);
+        if (sl->size <= 8u) {
+            const char *v = fresh_tmp(cg);
+            cev_buf_printf(&cg->body_buf, "  %s = load %s, ptr %s, align 1\n",
+                           v, sl->ll_ty, src);
+            cev_buf_printf(&cg->body_buf, "  store %s %s, ptr %s, align 1\n",
+                           sl->ll_ty, v, dst);
+        } else {
+            emit_memcpy_bytes(cg, dst, src, sl->size);
+        }
+    }
+}
+
+static void emit_cut_reloads(LlCg *cg, size_t cut_idx) {
+    if (!cg->is_frame_fn) return;
+    for (size_t u = 0u; u < cg->cur_fn->local_count; u++) {
+        if (!cev_frame_plan_should_reload(&cg->frame_plan, cut_idx, u)) continue;
+        const LlSlotInfo *sl = &cg->slots[u];
+        const char *src = shadow_frame_ptr(cg, u);
+        const char *dst = slot_ptr(cg, u);
+        if (sl->size <= 8u) {
+            const char *v = fresh_tmp(cg);
+            cev_buf_printf(&cg->body_buf, "  %s = load %s, ptr %s, align 1\n",
+                           v, sl->ll_ty, src);
+            cev_buf_printf(&cg->body_buf, "  store %s %s, ptr %s, align 1\n",
+                           sl->ll_ty, v, dst);
+        } else {
+            emit_memcpy_bytes(cg, dst, src, sl->size);
+        }
+    }
+}
+
 static void emit_fn_return(LlCg *cg, bool has_val, size_t ret_val_slot) {
     if (cg->terminated) return;
     if (!cg->is_frame_fn) {
@@ -1022,7 +1103,7 @@ static void emit_fn_return(LlCg *cg, bool has_val, size_t ret_val_slot) {
     cev_buf_printf(&cg->body_buf, "  store i64 0, ptr %s, align 8\n", p1_p);
 
     if (has_val && cg->cur_ret_type->kind != STY_VOID) {
-        LlLayout rl = type_layout(cg->cur_ret_type);
+        CevLlLayout rl = cev_ll_type_layout(cg->cur_ret_type);
         const char *rv_p = slot_ptr(cg, ret_val_slot);
         if (rl.size <= 16u) {
             emit_memcpy_bytes(cg, p0_p, rv_p, rl.size);
@@ -1042,6 +1123,7 @@ static void emit_fn_return(LlCg *cg, bool has_val, size_t ret_val_slot) {
 static void emit_yield_call(LlCg *cg) {
     if (cg->terminated || !cg->is_frame_fn) return;
     size_t nip = alloc_resume_ip(cg);
+    emit_cut_spills(cg, nip - 1u);
     const char *ip_p = fresh_tmp(cg);
     cev_buf_printf(&cg->body_buf,
                    "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 3\n", ip_p);
@@ -1052,6 +1134,7 @@ static void emit_yield_call(LlCg *cg) {
     char rlbl[32];
     snprintf(rlbl, sizeof(rlbl), "resume_%zu", nip);
     emit_label(cg, rlbl);
+    emit_cut_reloads(cg, nip - 1u);
 }
 
 static const char *emit_call_expr(LlCg *cg, const CevExpr *e) {
@@ -1060,9 +1143,9 @@ static const char *emit_call_expr(LlCg *cg, const CevExpr *e) {
         const CevEnumVariant *v = &ed->variants[e->as.call.variant_idx];
         const char *av = emit_expr(cg, e->as.call.args[0]);
         if (cg->terminated) return NULL;
-        size_t eslot = alloc_slot(cg, ed->resolved_type);
+        size_t eslot = alloc_temp_slot(cg, ed->resolved_type, expr_may_suspend(cg, e->as.call.args[0]));
         const char *ep = slot_ptr(cg, eslot);
-        emit_memset_zero(cg, ep, type_layout(ed->resolved_type).size);
+        emit_memset_zero(cg, ep, cev_ll_type_layout(ed->resolved_type).size);
         const char *tag_p = fresh_tmp(cg);
         cev_buf_printf(&cg->body_buf,
                        "  %s = getelementptr inbounds %%cev_e_%.*s, ptr %s, i32 0, i32 0\n",
@@ -1086,7 +1169,6 @@ static const char *emit_call_expr(LlCg *cg, const CevExpr *e) {
     bool is_direct = (callee->kind == EXPR_IDENT && !callee->as.ident.is_local && decl != NULL);
     bool target_is_frame = is_extern ? false : ((decl != NULL) ? decl->lower_as_frame : !ft->as.fn.is_sync);
     bool needs_offload_dispatch = is_offloaded || (is_extern && !ft->as.fn.is_sync);
-    bool needs_spill = needs_offload_dispatch || target_is_frame;
 
     /* Evaluate callee expression first if indirect (left-to-right). */
     size_t callee_slot = 0u;
@@ -1094,15 +1176,15 @@ static const char *emit_call_expr(LlCg *cg, const CevExpr *e) {
     if (!is_direct) {
         callee_val = emit_expr(cg, callee);
         if (cg->terminated) return NULL;
-        if (needs_spill || any_expr_after_suspends(cg, e->as.call.args, e->as.call.arg_count, (size_t)-1)) {
+        if (any_expr_after_suspends(cg, e->as.call.args, e->as.call.arg_count, (size_t)-1)) {
             SemaType ptr_ty = { .kind = STY_PTR };
-            callee_slot = alloc_slot(cg, &ptr_ty);
+            callee_slot = alloc_frame_fixed_slot(cg, &ptr_ty);
             emit_store_val(cg, slot_ptr(cg, callee_slot), &ptr_ty, callee_val);
             callee_val = NULL;
         }
     }
 
-    /* Evaluate all arguments strictly left-to-right; spill into slots when crossing suspend points. */
+    /* Evaluate all arguments strictly left-to-right; spill into fixed frame slots only when a later arg suspends. */
     size_t argc = e->as.call.arg_count;
     size_t *arg_slots = NULL;
     const char **arg_vals = NULL;
@@ -1118,8 +1200,8 @@ static const char *emit_call_expr(LlCg *cg, const CevExpr *e) {
         for (size_t i = 0u; i < argc; i++) {
             const char *v = emit_expr(cg, e->as.call.args[i]);
             if (cg->terminated) return NULL;
-            if (needs_spill || any_expr_after_suspends(cg, e->as.call.args, argc, i)) {
-                size_t sl = alloc_slot(cg, ft->as.fn.param_types[i]);
+            if (any_expr_after_suspends(cg, e->as.call.args, argc, i)) {
+                size_t sl = alloc_frame_fixed_slot(cg, ft->as.fn.param_types[i]);
                 emit_store_val(cg, slot_ptr(cg, sl), ft->as.fn.param_types[i], v);
                 arg_slots[i] = sl;
             } else {
@@ -1194,9 +1276,9 @@ static const char *emit_call_expr(LlCg *cg, const CevExpr *e) {
     if (needs_offload_dispatch && (is_extern || !target_is_frame)) {
         const SemaType *ret_ty = ft->as.fn.ret_type;
         bool has_ret = (ret_ty->kind != STY_VOID);
-        LlLayout rl = type_layout(ret_ty);
+        CevLlLayout rl = cev_ll_type_layout(ret_ty);
         bool uses_sret = has_ret && (rl.size > 16u);
-        size_t res_slot = has_ret ? alloc_slot(cg, ret_ty) : 0u;
+        size_t res_slot = has_ret ? alloc_frame_fixed_slot(cg, ret_ty) : 0u;
 
         const char *fn_ref = NULL;
         if (is_direct) {
@@ -1225,15 +1307,21 @@ static const char *emit_call_expr(LlCg *cg, const CevExpr *e) {
         {
             const char *cal_use = fn_ref;
             if (!is_direct) {
-                SemaType ptr_ty = { .kind = STY_PTR };
-                cal_use = emit_load_val(cg, slot_ptr(cg, callee_slot), &ptr_ty);
+                if (callee_val != NULL) {
+                    cal_use = callee_val;
+                } else {
+                    SemaType ptr_ty = { .kind = STY_PTR };
+                    cal_use = emit_load_val(cg, slot_ptr(cg, callee_slot), &ptr_ty);
+                }
             }
             const char **dargs = NULL;
             if (argc > 0u) {
                 dargs = cev_arena_alloc(cg->arena, argc * sizeof(const char *), sizeof(void *));
                 if (dargs == NULL) { cg->diags->oom = true; return NULL; }
                 for (size_t i = 0u; i < argc; i++) {
-                    dargs[i] = emit_load_val(cg, slot_ptr(cg, arg_slots[i]), ft->as.fn.param_types[i]);
+                    dargs[i] = (arg_vals[i] != NULL)
+                                   ? arg_vals[i]
+                                   : emit_load_val(cg, slot_ptr(cg, arg_slots[i]), ft->as.fn.param_types[i]);
                 }
             }
             const char *rty = ll_type(cg, ret_ty);
@@ -1275,32 +1363,41 @@ static const char *emit_call_expr(LlCg *cg, const CevExpr *e) {
             cev_buf_init(&aty, cg->arena);
             cev_buf_puts(&aty, "{ ");
             bool first_f = true;
+            uint64_t blk_sz = 0u;
             if (!is_direct) {
                 cev_buf_puts(&aty, "ptr");
+                blk_sz = 8u;
                 first_f = false;
             }
             if (uses_sret) {
                 if (!first_f) cev_buf_puts(&aty, ", ");
                 cev_buf_puts(&aty, "ptr");
+                blk_sz = align_up(blk_sz, 8u) + 8u;
                 first_f = false;
             }
             for (size_t i = 0u; i < argc; i++) {
                 if (!first_f) cev_buf_puts(&aty, ", ");
+                CevLlLayout pl = cev_ll_type_layout(ft->as.fn.param_types[i]);
+                blk_sz = align_up(blk_sz, pl.align) + pl.size;
                 emit_ll_type_to(&aty, ft->as.fn.param_types[i]);
                 first_f = false;
             }
             if (first_f) {
                 cev_buf_puts(&aty, "i8");
+                blk_sz = 1u;
             }
             cev_buf_puts(&aty, " }");
             const char *blk_args_ll = arena_dup_buf(cg, &aty);
 
-            size_t blk_args_slot = alloc_slot_ll(cg, blk_args_ll, 8u);
+            /* Escaping parameter packet read asynchronously by dedicated OS thread. */
+            size_t blk_args_slot = alloc_frame_fixed_slot_ll(cg, blk_args_ll, blk_sz, 8u);
             const char *ap_ptr = slot_ptr(cg, blk_args_slot);
             size_t fi = 0u;
             if (!is_direct) {
                 SemaType ptr_ty = { .kind = STY_PTR };
-                const char *cv = emit_load_val(cg, slot_ptr(cg, callee_slot), &ptr_ty);
+                const char *cv = (callee_val != NULL)
+                                     ? callee_val
+                                     : emit_load_val(cg, slot_ptr(cg, callee_slot), &ptr_ty);
                 const char *fp = fresh_tmp(cg);
                 cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %s, ptr %s, i32 0, i32 %zu\n",
                                fp, blk_args_ll, ap_ptr, fi++);
@@ -1314,7 +1411,9 @@ static const char *emit_call_expr(LlCg *cg, const CevExpr *e) {
                                slot_ptr(cg, res_slot), fp);
             }
             for (size_t i = 0u; i < argc; i++) {
-                const char *av = emit_load_val(cg, slot_ptr(cg, arg_slots[i]), ft->as.fn.param_types[i]);
+                const char *av = (arg_vals[i] != NULL)
+                                     ? arg_vals[i]
+                                     : emit_load_val(cg, slot_ptr(cg, arg_slots[i]), ft->as.fn.param_types[i]);
                 const char *fp = fresh_tmp(cg);
                 cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %s, ptr %s, i32 0, i32 %zu\n",
                                fp, blk_args_ll, ap_ptr, fi++);
@@ -1382,6 +1481,7 @@ static const char *emit_call_expr(LlCg *cg, const CevExpr *e) {
             cev_buf_puts(&cg->thunks_buf, "  ret void\n}\n\n");
 
             size_t nip = alloc_resume_ip(cg);
+            emit_cut_spills(cg, nip - 1u);
             const char *ip_p = fresh_tmp(cg);
             cev_buf_printf(&cg->body_buf,
                            "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 3\n", ip_p);
@@ -1395,6 +1495,7 @@ static const char *emit_call_expr(LlCg *cg, const CevExpr *e) {
             char rlbl[32];
             snprintf(rlbl, sizeof(rlbl), "resume_%zu", nip);
             emit_label(cg, rlbl);
+            emit_cut_reloads(cg, nip - 1u);
             if (has_ret && !uses_sret) {
                 const char *in_p = fresh_tmp(cg);
                 cev_buf_printf(&cg->body_buf,
@@ -1417,7 +1518,7 @@ static const char *emit_call_expr(LlCg *cg, const CevExpr *e) {
     const char *args_ll = build_args_ll_type(cg, ft);
     size_t ret_slot = 0u;
     if (uses_sret) {
-        ret_slot = alloc_slot(cg, ft->as.fn.ret_type);
+        ret_slot = alloc_frame_fixed_slot(cg, ft->as.fn.ret_type);
     }
 
     const char *sqe_p = fresh_tmp(cg);
@@ -1430,7 +1531,7 @@ static const char *emit_call_expr(LlCg *cg, const CevExpr *e) {
 
     const char *pack_dst = sqe_args_p;
     if (abytes > 32u) {
-        size_t out_args_slot = alloc_slot_ll(cg, args_ll, 8u);
+        size_t out_args_slot = alloc_frame_fixed_slot_ll(cg, args_ll, abytes, 8u);
         pack_dst = slot_ptr(cg, out_args_slot);
         emit_memset_zero(cg, pack_dst, abytes);
         const char *ap_i = fresh_tmp(cg);
@@ -1447,7 +1548,9 @@ static const char *emit_call_expr(LlCg *cg, const CevExpr *e) {
         cev_buf_printf(&cg->body_buf, "  store ptr %s, ptr %s, align 1\n", srp, fp);
     }
     for (size_t i = 0u; i < argc; i++) {
-        const char *av = emit_load_val(cg, slot_ptr(cg, arg_slots[i]), ft->as.fn.param_types[i]);
+        const char *av = (arg_vals[i] != NULL)
+                             ? arg_vals[i]
+                             : emit_load_val(cg, slot_ptr(cg, arg_slots[i]), ft->as.fn.param_types[i]);
         const char *fp = fresh_tmp(cg);
         cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %s, ptr %s, i32 0, i32 %zu\n",
                        fp, args_ll, pack_dst, field_idx++);
@@ -1500,6 +1603,7 @@ static const char *emit_call_expr(LlCg *cg, const CevExpr *e) {
     }
 
     size_t nip = alloc_resume_ip(cg);
+    emit_cut_spills(cg, nip - 1u);
     const char *ip_p = fresh_tmp(cg);
     cev_buf_printf(&cg->body_buf,
                    "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 3\n", ip_p);
@@ -1532,6 +1636,7 @@ static const char *emit_call_expr(LlCg *cg, const CevExpr *e) {
     char rlbl[32];
     snprintf(rlbl, sizeof(rlbl), "resume_%zu", nip);
     emit_label(cg, rlbl);
+    emit_cut_reloads(cg, nip - 1u);
 
     if (ft->as.fn.ret_type->kind == STY_VOID) return NULL;
     if (uses_sret) {
@@ -1594,6 +1699,69 @@ static void emit_print_builtin(LlCg *cg, const CevExpr *e, bool newline) {
     }
 }
 
+static const char *emit_local_lvalue_offset(LlCg *cg, const CevExpr *e, size_t *out_root_lid) {
+    if (e->kind == EXPR_IDENT) {
+        *out_root_lid = e->as.ident.local_id;
+        return "0";
+    }
+    if (e->kind == EXPR_POSTFIX_FIELD) {
+        const char *base_off = emit_local_lvalue_offset(cg, e->as.field.target, out_root_lid);
+        if (cg->terminated) return NULL;
+        const CevStructDecl *sd = e->as.field.target->sema_type->as.strct.decl;
+        size_t fi = 0u;
+        for (size_t i = 0u; i < sd->field_count; i++) {
+            if (cev_str_eq(sd->fields[i].name, e->as.field.field)) { fi = i; break; }
+        }
+        const char *fp = fresh_tmp(cg);
+        const char *foff = fresh_tmp(cg);
+        cev_buf_printf(&cg->body_buf,
+                       "  %s = getelementptr %%cev_s_%.*s, ptr null, i32 0, i32 %zu\n",
+                       fp, (int)sd->name.len, sd->name.ptr, fi);
+        cev_buf_printf(&cg->body_buf, "  %s = ptrtoint ptr %s to i64\n", foff, fp);
+        if (strcmp(base_off, "0") == 0) return foff;
+        const char *sum = fresh_tmp(cg);
+        cev_buf_printf(&cg->body_buf, "  %s = add i64 %s, %s\n", sum, base_off, foff);
+        return sum;
+    }
+    /* EXPR_POSTFIX_INDEX */
+    const char *base_off = emit_local_lvalue_offset(cg, e->as.index.target, out_root_lid);
+    if (cg->terminated) return NULL;
+    bool spill_base = (strcmp(base_off, "0") != 0) && expr_may_suspend(cg, e->as.index.index);
+    size_t bslot = 0u;
+    SemaType i64_ty;
+    memset(&i64_ty, 0, sizeof(i64_ty));
+    i64_ty.kind = STY_INT;
+    i64_ty.as.int_ty.bits = 64u;
+    if (spill_base) {
+        bslot = alloc_frame_fixed_slot(cg, &i64_ty);
+        emit_store_val(cg, slot_ptr(cg, bslot), &i64_ty, base_off);
+    }
+    const char *iv = emit_expr(cg, e->as.index.index);
+    if (cg->terminated) return NULL;
+    if (spill_base) {
+        base_off = emit_load_val(cg, slot_ptr(cg, bslot), &i64_ty);
+    }
+    const SemaType *it = e->as.index.index->sema_type;
+    const char *i64v = iv;
+    uint8_t bits = it->as.int_ty.is_size ? 64u : it->as.int_ty.bits;
+    if (bits < 64u) {
+        const char *ext = fresh_tmp(cg);
+        cev_buf_printf(&cg->body_buf, "  %s = %s %s %s to i64\n",
+                       ext, it->as.int_ty.is_signed ? "sext" : "zext", ll_type(cg, it), iv);
+        i64v = ext;
+    }
+    const char *ep = fresh_tmp(cg);
+    const char *eoff = fresh_tmp(cg);
+    cev_buf_printf(&cg->body_buf,
+                   "  %s = getelementptr %s, ptr null, i64 0, i64 %s\n",
+                   ep, ll_type(cg, e->as.index.target->sema_type), i64v);
+    cev_buf_printf(&cg->body_buf, "  %s = ptrtoint ptr %s to i64\n", eoff, ep);
+    if (strcmp(base_off, "0") == 0) return eoff;
+    const char *sum = fresh_tmp(cg);
+    cev_buf_printf(&cg->body_buf, "  %s = add i64 %s, %s\n", sum, base_off, eoff);
+    return sum;
+}
+
 static const char *emit_addr(LlCg *cg, const CevExpr *e) {
     if (e == NULL || cg->terminated) return NULL;
     switch (e->kind) {
@@ -1605,13 +1773,27 @@ static const char *emit_addr(LlCg *cg, const CevExpr *e) {
     case EXPR_POSTFIX_DEREF:
         return emit_expr(cg, e->as.unary.target);
     case EXPR_POSTFIX_INDEX: {
+        bool has_idx = false;
+        size_t root_lid = 0u;
+        if (cg->is_frame_fn && cev_is_local_rooted_lvalue(e, &has_idx, &root_lid) &&
+            expr_may_suspend(cg, e)) {
+            const char *off_v = emit_local_lvalue_offset(cg, e, &root_lid);
+            if (cg->terminated) return NULL;
+            const char *el_p = fresh_tmp(cg);
+            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds i8, ptr %s, i64 %s\n",
+                           el_p, slot_ptr(cg, root_lid), off_v);
+            return el_p;
+        }
+        bool spilled = cg->is_frame_fn && expr_may_suspend(cg, e->as.index.index);
+        bool prev_cross = cg->addr_crosses_cut;
+        if (spilled) cg->addr_crosses_cut = true;
         const char *arr_p = emit_addr(cg, e->as.index.target);
+        cg->addr_crosses_cut = prev_cross;
         if (cg->terminated) return NULL;
         size_t p_slot = 0u;
-        bool spilled = cg->is_frame_fn && expr_may_suspend(cg, e->as.index.index);
         if (spilled) {
             SemaType ptr_ty = { .kind = STY_PTR };
-            p_slot = alloc_slot(cg, &ptr_ty);
+            p_slot = alloc_frame_fixed_slot(cg, &ptr_ty);
             emit_store_val(cg, slot_ptr(cg, p_slot), &ptr_ty, arr_p);
         }
         const char *iv = emit_expr(cg, e->as.index.index);
@@ -1659,7 +1841,7 @@ static const char *emit_addr(LlCg *cg, const CevExpr *e) {
     /* Fallback for rvalue aggregate/enum/array whose address is required. */
     const char *v = emit_expr(cg, e);
     if (cg->terminated || v == NULL) return NULL;
-    size_t sl = alloc_slot(cg, e->sema_type);
+    size_t sl = alloc_temp_slot(cg, e->sema_type, cg->addr_crosses_cut);
     const char *sp = slot_ptr(cg, sl);
     emit_store_val(cg, sp, e->sema_type, v);
     return sp;
@@ -1686,7 +1868,7 @@ static void emit_switch_node(LlCg *cg,
         SemaType ptr_ty = { .kind = STY_PTR };
         const char *ep = cond_is_ptr ? emit_expr(cg, cond) : emit_addr(cg, cond);
         if (cg->terminated) return;
-        ptr_slot = alloc_slot(cg, &ptr_ty);
+        ptr_slot = alloc_temp_slot(cg, &ptr_ty, false);
         emit_store_val(cg, slot_ptr(cg, ptr_slot), &ptr_ty, ep);
         const char *tag_p = fresh_tmp(cg);
         cev_buf_printf(&cg->body_buf,
@@ -1747,7 +1929,7 @@ static void emit_switch_node(LlCg *cg,
                 if (pat->bind_kind == SBIND_PTR || cond_is_ptr) {
                     emit_store_val(cg, bp, &ptr_ty, pay_p);
                 } else {
-                    emit_memcpy_bytes(cg, bp, pay_p, type_layout(pat->resolved_bind_type).size);
+                    emit_memcpy_bytes(cg, bp, pay_p, cev_ll_type_layout(pat->resolved_bind_type).size);
                 }
             }
         }
@@ -1849,8 +2031,8 @@ static const char *emit_expr(LlCg *cg, const CevExpr *e) {
         return "null";
     case EXPR_STRUCT_LIT: {
         const CevStructDecl *sd = e->sema_type->as.strct.decl;
-        size_t sl = alloc_slot(cg, e->sema_type);
-        emit_memset_zero(cg, slot_ptr(cg, sl), type_layout(e->sema_type).size);
+        size_t sl = alloc_temp_slot(cg, e->sema_type, expr_may_suspend(cg, e));
+        emit_memset_zero(cg, slot_ptr(cg, sl), cev_ll_type_layout(e->sema_type).size);
         for (size_t i = 0u; i < e->as.struct_lit.field_count; i++) {
             const CevStructInitField *inf = &e->as.struct_lit.fields[i];
             size_t fi = 0u;
@@ -1869,7 +2051,7 @@ static const char *emit_expr(LlCg *cg, const CevExpr *e) {
         return emit_load_val(cg, slot_ptr(cg, sl), e->sema_type);
     }
     case EXPR_ARRAY_LIT: {
-        size_t sl = alloc_slot(cg, e->sema_type);
+        size_t sl = alloc_temp_slot(cg, e->sema_type, expr_may_suspend(cg, e));
         for (size_t i = 0u; i < e->as.array_lit.elem_count; i++) {
             const char *ev = emit_expr(cg, e->as.array_lit.elems[i]);
             if (cg->terminated) return NULL;
@@ -1902,9 +2084,9 @@ static const char *emit_expr(LlCg *cg, const CevExpr *e) {
             if (!ed->has_payload) {
                 return format_enum_tag_imm(cg, ed, e->as.field.variant_idx);
             }
-            size_t sl = alloc_slot(cg, ed->resolved_type);
+            size_t sl = alloc_temp_slot(cg, ed->resolved_type, false);
             const char *ep = slot_ptr(cg, sl);
-            emit_memset_zero(cg, ep, type_layout(ed->resolved_type).size);
+            emit_memset_zero(cg, ep, cev_ll_type_layout(ed->resolved_type).size);
             const char *tp = fresh_tmp(cg);
             cev_buf_printf(&cg->body_buf,
                            "  %s = getelementptr inbounds %%cev_e_%.*s, ptr %s, i32 0, i32 0\n",
@@ -2036,7 +2218,7 @@ static const char *emit_expr(LlCg *cg, const CevExpr *e) {
     case EXPR_BINARY: {
         CevTokenKind op = e->as.binary.op;
         if (op == TOK_AND_AND || op == TOK_OR_OR) {
-            size_t rs = alloc_slot(cg, e->sema_type);
+            size_t rs = alloc_temp_slot(cg, e->sema_type, false);
             const char *lv = emit_expr(cg, e->as.binary.lhs);
             if (cg->terminated) return NULL;
             const char *lcond = fresh_tmp(cg);
@@ -2064,7 +2246,7 @@ static const char *emit_expr(LlCg *cg, const CevExpr *e) {
         bool spill = cg->is_frame_fn && expr_may_suspend(cg, e->as.binary.rhs);
         size_t lslot = 0u;
         if (spill) {
-            lslot = alloc_slot(cg, e->as.binary.lhs->sema_type);
+            lslot = alloc_frame_fixed_slot(cg, e->as.binary.lhs->sema_type);
             emit_store_val(cg, slot_ptr(cg, lslot), e->as.binary.lhs->sema_type, lv);
         }
         const char *rv = emit_expr(cg, e->as.binary.rhs);
@@ -2116,7 +2298,7 @@ static const char *emit_expr(LlCg *cg, const CevExpr *e) {
     case EXPR_IF: {
         bool is_val = (e->sema_type != NULL && e->sema_type->kind != STY_VOID &&
                        e->as.if_expr.else_branch != NULL);
-        size_t rs = is_val ? alloc_slot(cg, e->sema_type) : 0u;
+        size_t rs = is_val ? alloc_temp_slot(cg, e->sema_type, false) : 0u;
         const char *cv = emit_expr(cg, e->as.if_expr.cond);
         if (cg->terminated) return NULL;
         const char *c1 = fresh_tmp(cg);
@@ -2162,14 +2344,14 @@ static const char *emit_expr(LlCg *cg, const CevExpr *e) {
     }
     case EXPR_SWITCH: {
         bool is_val = e->as.switch_expr.is_value_switch;
-        size_t rs = is_val ? alloc_slot(cg, e->sema_type) : 0u;
+        size_t rs = is_val ? alloc_temp_slot(cg, e->sema_type, false) : 0u;
         emit_switch_node(cg, e, is_val, rs, e->sema_type);
         if (cg->terminated || !is_val) return NULL;
         return emit_load_val(cg, slot_ptr(cg, rs), e->sema_type);
     }
     case EXPR_BLOCK: {
         bool is_val = e->as.block.is_value_block;
-        size_t rs = is_val ? alloc_slot(cg, e->sema_type) : 0u;
+        size_t rs = is_val ? alloc_temp_slot(cg, e->sema_type, block_has_suspending_defer(cg, e)) : 0u;
         const char *end_bb = fresh_lbl(cg, "blk_end");
         emit_block(cg, e, false, e->as.block.codegen_id, is_val, rs, e->sema_type, end_bb, NULL);
         if (!cg->terminated) emit_br(cg, end_bb);
@@ -2214,7 +2396,7 @@ static void emit_stmt(LlCg *cg, const CevStmt *st) {
             }
         } else if (vt->kind == STY_ENUM) {
             const CevEnumDecl *ed = vt->as.enm.decl;
-            emit_memset_zero(cg, vp, type_layout(vt).size);
+            emit_memset_zero(cg, vp, cev_ll_type_layout(vt).size);
             if (ed->has_payload) {
                 const char *tp = fresh_tmp(cg);
                 cev_buf_printf(&cg->body_buf,
@@ -2227,7 +2409,7 @@ static void emit_stmt(LlCg *cg, const CevStmt *st) {
                                ll_type(cg, ed->resolved_tag_type), format_enum_tag_imm(cg, ed, 0u), vp);
             }
         } else {
-            emit_memset_zero(cg, vp, type_layout(vt).size);
+            emit_memset_zero(cg, vp, cev_ll_type_layout(vt).size);
         }
         break;
     }
@@ -2235,18 +2417,58 @@ static void emit_stmt(LlCg *cg, const CevStmt *st) {
         const CevExpr *lhs = st->as.assign.lhs;
         const CevExpr *rhs = st->as.assign.rhs;
         SemaType ptr_ty = { .kind = STY_PTR };
-        const char *lp = emit_addr(cg, lhs);
-        if (cg->terminated) return;
-        bool spill = cg->is_frame_fn && expr_may_suspend(cg, rhs);
-        size_t lp_slot = 0u;
-        if (spill) {
-            lp_slot = alloc_slot(cg, &ptr_ty);
-            emit_store_val(cg, slot_ptr(cg, lp_slot), &ptr_ty, lp);
-        }
-        const char *rv = emit_expr(cg, rhs);
-        if (cg->terminated) return;
-        if (spill) {
-            lp = emit_load_val(cg, slot_ptr(cg, lp_slot), &ptr_ty);
+        const char *lp = NULL;
+        const char *rv = NULL;
+        bool has_idx = false;
+        size_t root_lid = 0u;
+        if (cg->is_frame_fn && cev_is_local_rooted_lvalue(lhs, &has_idx, &root_lid)) {
+            if (!has_idx) {
+                /* Evaluate rhs before taking local alloca address so it cannot dangle across cuts. */
+                rv = emit_expr(cg, rhs);
+                if (cg->terminated) return;
+                lp = emit_addr(cg, lhs);
+                if (cg->terminated) return;
+            } else {
+                /* Spill relative byte offset instead of an alloca-derived pointer. */
+                const char *off_v = emit_local_lvalue_offset(cg, lhs, &root_lid);
+                if (cg->terminated) return;
+                bool spill_off = expr_may_suspend(cg, rhs);
+                size_t off_slot = 0u;
+                SemaType i64_ty;
+                memset(&i64_ty, 0, sizeof(i64_ty));
+                i64_ty.kind = STY_INT;
+                i64_ty.as.int_ty.bits = 64u;
+                if (spill_off) {
+                    off_slot = alloc_frame_fixed_slot(cg, &i64_ty);
+                    emit_store_val(cg, slot_ptr(cg, off_slot), &i64_ty, off_v);
+                }
+                rv = emit_expr(cg, rhs);
+                if (cg->terminated) return;
+                if (spill_off) {
+                    off_v = emit_load_val(cg, slot_ptr(cg, off_slot), &i64_ty);
+                }
+                const char *el_p = fresh_tmp(cg);
+                cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds i8, ptr %s, i64 %s\n",
+                               el_p, slot_ptr(cg, root_lid), off_v);
+                lp = el_p;
+            }
+        } else {
+            bool spill = cg->is_frame_fn && expr_may_suspend(cg, rhs);
+            bool prev_cross = cg->addr_crosses_cut;
+            if (spill) cg->addr_crosses_cut = true;
+            lp = emit_addr(cg, lhs);
+            cg->addr_crosses_cut = prev_cross;
+            if (cg->terminated) return;
+            size_t lp_slot = 0u;
+            if (spill) {
+                lp_slot = alloc_frame_fixed_slot(cg, &ptr_ty);
+                emit_store_val(cg, slot_ptr(cg, lp_slot), &ptr_ty, lp);
+            }
+            rv = emit_expr(cg, rhs);
+            if (cg->terminated) return;
+            if (spill) {
+                lp = emit_load_val(cg, slot_ptr(cg, lp_slot), &ptr_ty);
+            }
         }
         if (st->as.assign.op == TOK_ASSIGN) {
             emit_store_val(cg, lp, lhs->sema_type, rv);
@@ -2273,7 +2495,7 @@ static void emit_stmt(LlCg *cg, const CevStmt *st) {
         bool has_val = (st->as.ret.value != NULL);
         size_t rslot = 0u;
         if (has_val) {
-            rslot = alloc_slot(cg, cg->cur_ret_type);
+            rslot = alloc_temp_slot(cg, cg->cur_ret_type, active_defers_may_suspend(cg));
             const char *rv = emit_expr(cg, st->as.ret.value);
             if (cg->terminated) return;
             emit_store_val(cg, slot_ptr(cg, rslot), cg->cur_ret_type, rv);
@@ -2423,7 +2645,7 @@ static void emit_user_types(LlCg *cg, const CevProgram *prog) {
         uint64_t max_sz = 0u;
         for (size_t j = 0u; j < ed->variant_count; j++) {
             if (ed->variants[j].resolved_payload != NULL) {
-                LlLayout pl = type_layout(ed->variants[j].resolved_payload);
+                CevLlLayout pl = cev_ll_type_layout(ed->variants[j].resolved_payload);
                 if (pl.size > max_sz) max_sz = pl.size;
             }
         }
@@ -2464,10 +2686,13 @@ static void emit_function(LlCg *cg, const CevFnDecl *fn) {
     cg->in_extern_ccc_fn = fn->is_extern;
     cg->ret_uses_sret = false;
     cg->sret_slot = 0u;
+    memset(&cg->frame_plan, 0, sizeof(cg->frame_plan));
+    cg->has_shadow_pool = false;
+    cg->addr_crosses_cut = false;
     cg->frame_fields = NULL;
     cg->frame_field_count = 0u;
     cg->frame_field_cap = 0u;
-    cg->slot_ll_types = NULL;
+    cg->slots = NULL;
     cg->slot_count = 0u;
     cg->slot_cap = 0u;
     cg->resume_ips = NULL;
@@ -2481,9 +2706,16 @@ static void emit_function(LlCg *cg, const CevFnDecl *fn) {
     cev_buf_init(&cg->prolog_buf, cg->arena);
     cev_buf_init(&cg->body_buf, cg->arena);
 
+    if (cg->is_frame_fn) {
+        if (!cev_frame_plan_build(fn, cg->arena, cg->diags, &cg->frame_plan)) {
+            return;
+        }
+        cg->has_shadow_pool = (cg->frame_plan.pool_i64_count > 0u);
+    }
+
     /* Pre-allocate slots for all sema-indexed user locals [0..fn->local_count-1]. */
     for (size_t i = 0u; i < fn->local_count; i++) {
-        (void)alloc_slot(cg, fn->local_types[i]);
+        alloc_local_slot(cg, i, fn->local_types[i]);
     }
 
     if (fn->is_extern) {
@@ -2574,7 +2806,7 @@ static void emit_function(LlCg *cg, const CevFnDecl *fn) {
     cg->ret_uses_sret = uses_sret;
     if (uses_sret) {
         SemaType ptr_ty = { .kind = STY_PTR };
-        cg->sret_slot = alloc_slot(cg, &ptr_ty);
+        cg->sret_slot = alloc_frame_fixed_slot(cg, &ptr_ty);
     }
 
     emit_label(cg, "state_0");
@@ -2617,9 +2849,21 @@ static void emit_function(LlCg *cg, const CevFnDecl *fn) {
         emit_fn_return(cg, false, 0u);
     }
 
-    /* Emit %Frame_<name> definition into top-level types_buf (field 1 is always 32B [4 x i64]). */
+    if (cg->resume_count != cg->frame_plan.cut_count) {
+        cev_diag_errorf(cg->diags, fn->span,
+                        "internal frame planner error in '%.*s': cut count mismatch (%zu vs %zu)",
+                        (int)fn->name.len, fn->name.ptr,
+                        cg->resume_count, cg->frame_plan.cut_count);
+        return;
+    }
+
+    /* Emit %Frame_<name> definition: hdr, [4 x i64] args, optional [W x i64] shadow pool, fixed fields. */
     cev_buf_printf(&cg->types_buf, "%%Frame_%.*s = type { %%CevFrameHdr, [4 x i64]",
                    (int)fn->name.len, fn->name.ptr);
+    if (cg->has_shadow_pool) {
+        cev_buf_printf(&cg->types_buf, ", [%llu x i64]",
+                       (unsigned long long)cg->frame_plan.pool_i64_count);
+    }
     for (size_t i = 0u; i < cg->frame_field_count; i++) {
         cev_buf_printf(&cg->types_buf, ", %s", cg->frame_fields[i]);
     }
@@ -2627,12 +2871,15 @@ static void emit_function(LlCg *cg, const CevFnDecl *fn) {
 
     cev_buf_printf(&cg->fns_buf,
                    "define preserve_nonecc void @cev_fn_%.*s_step(ptr %%w, ptr %%frame) {\n"
-                   "entry:\n"
-                   "  %%ip_p = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 3\n"
-                   "  %%ip = load i32, ptr %%ip_p, align 8\n"
-                   "  switch i32 %%ip, label %%ip_bad [\n"
-                   "    i32 0, label %%state_0\n",
+                   "entry:\n",
                    (int)fn->name.len, fn->name.ptr);
+    CevStr p = cev_buf_finish(&cg->prolog_buf);
+    cev_buf_put_str(&cg->fns_buf, p);
+    cev_buf_puts(&cg->fns_buf,
+                 "  %ip_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 3\n"
+                 "  %ip = load i32, ptr %ip_p, align 8\n"
+                 "  switch i32 %ip, label %ip_bad [\n"
+                 "    i32 0, label %state_0\n");
     for (size_t i = 0u; i < cg->resume_count; i++) {
         cev_buf_printf(&cg->fns_buf, "    i32 %zu, label %%resume_%zu\n",
                        cg->resume_ips[i], cg->resume_ips[i]);

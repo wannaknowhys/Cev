@@ -456,16 +456,20 @@ static bool declare_var(Sema *s,
         if (lid == 0u || new_count > old_cap) {
             size_t new_cap = lid == 0u ? 8u : old_cap * 2u;
             SemaType **nt = cev_arena_alloc(s->arena, new_cap * sizeof(SemaType *), sizeof(void *));
-            if (nt == NULL) {
+            uint8_t *nf = cev_arena_alloc(s->arena, new_cap * sizeof(uint8_t), 1u);
+            if (nt == NULL || nf == NULL) {
                 s->diags->oom = true;
                 return false;
             }
             if (lid > 0u) {
                 memcpy(nt, s->cur_fn->local_types, lid * sizeof(SemaType *));
+                memcpy(nf, s->cur_fn->local_flags, lid * sizeof(uint8_t));
             }
             s->cur_fn->local_types = nt;
+            s->cur_fn->local_flags = nf;
         }
         s->cur_fn->local_types[lid] = type;
+        s->cur_fn->local_flags[lid] = 0u;
         s->cur_fn->local_count = new_count;
     }
 
@@ -479,6 +483,36 @@ static bool declare_var(Sema *s,
         *out_local_id = lid;
     }
     return true;
+}
+
+static void mark_lvalue_root_addr_taken(Sema *s, const CevExpr *e) {
+    if (s->cur_fn == NULL || s->cur_fn->local_flags == NULL) {
+        return;
+    }
+    const CevExpr *cur = e;
+    while (cur != NULL) {
+        if (cur->kind == EXPR_POSTFIX_FIELD) {
+            if (cur->as.field.is_enum_val) {
+                return;
+            }
+            const CevExpr *target = cur->as.field.target;
+            if (target == NULL || target->sema_type == NULL ||
+                target->sema_type->kind != STY_STRUCT) {
+                return;
+            }
+            cur = target;
+        } else if (cur->kind == EXPR_POSTFIX_INDEX) {
+            cur = cur->as.index.target;
+        } else if (cur->kind == EXPR_IDENT) {
+            if (cur->as.ident.is_local && cur->as.ident.local_id < s->cur_fn->local_count) {
+                s->cur_fn->local_flags[cur->as.ident.local_id] |= (uint8_t)CEV_LOCAL_ADDR_TAKEN;
+            }
+            return;
+        } else {
+            /* Stop at EXPR_POSTFIX_DEREF and all non-local-rooted expressions. */
+            return;
+        }
+    }
 }
 
 static SemaVar *lookup_var(Sema *s, CevStr name) {
@@ -1504,6 +1538,7 @@ static SemaType *check_switch_expr(Sema *s, CevExpr *e) {
                                             "cannot take pointer binding '.&' on non-lvalue switch target");
                             return NULL;
                         }
+                        mark_lvalue_root_addr_taken(s, cond);
                         bool mut = cond->is_mutable && !enum_ty->is_const && !pay->is_const;
                         SemaType *ptr_ty = make_type(s, STY_PTR);
                         if (ptr_ty == NULL) return NULL;
@@ -1820,6 +1855,7 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             cev_diag_errorf(s->diags, e->span, "cannot take address '.&' of non-lvalue");
             return NULL;
         }
+        mark_lvalue_root_addr_taken(s, target);
         SemaType *ptr = make_type(s, STY_PTR);
         if (ptr == NULL) return NULL;
         ptr->as.ptr.inner = target->is_mutable ? tt : with_const(s, tt);
@@ -1918,6 +1954,7 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                     cev_diag_errorf(s->diags, e->span, "cannot take '.ptr' of non-lvalue array");
                     return NULL;
                 }
+                mark_lvalue_root_addr_taken(s, target);
                 SemaType *elem = tt->as.array.elem;
                 bool mut = target->is_mutable && !elem->is_const;
                 SemaType *ptr = make_type(s, STY_PTR);

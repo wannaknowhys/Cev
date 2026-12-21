@@ -188,6 +188,50 @@ def main() -> int:
             "expect_rc": 0,
             "expect_stdout": "val: 77\n",
         },
+        {
+            "name": "16_track2_frame_shadow_and_compact (Debug)",
+            "file": repo_root / "tests" / "e2e" / "16_track2_frame_shadow_and_compact.cev",
+            "extra_args": ["-O", "Debug", "--c-src", str(repo_root / "tests" / "e2e" / "14_ffi_helpers.c")],
+            "expect_rc": 0,
+            "expect_stdout": (
+                "defer: 7\n"
+                "phased: 53 61 363 ret: 63\n"
+                "check: 174 25 37 100 72 196 173 15 1434\n"
+            ),
+        },
+        {
+            "name": "16_track2_frame_shadow_and_compact (ReleaseSafe)",
+            "file": repo_root / "tests" / "e2e" / "16_track2_frame_shadow_and_compact.cev",
+            "extra_args": ["-O", "ReleaseSafe", "--c-src", str(repo_root / "tests" / "e2e" / "14_ffi_helpers.c")],
+            "expect_rc": 0,
+            "expect_stdout": (
+                "defer: 7\n"
+                "phased: 53 61 363 ret: 63\n"
+                "check: 174 25 37 100 72 196 173 15 1434\n"
+            ),
+        },
+        {
+            "name": "16_track2_frame_shadow_and_compact (ReleaseFast)",
+            "file": repo_root / "tests" / "e2e" / "16_track2_frame_shadow_and_compact.cev",
+            "extra_args": ["-O", "ReleaseFast", "--c-src", str(repo_root / "tests" / "e2e" / "14_ffi_helpers.c")],
+            "expect_rc": 0,
+            "expect_stdout": (
+                "defer: 7\n"
+                "phased: 53 61 363 ret: 63\n"
+                "check: 174 25 37 100 72 196 173 15 1434\n"
+            ),
+        },
+        {
+            "name": "16_track2_frame_shadow_and_compact (ReleaseSmall)",
+            "file": repo_root / "tests" / "e2e" / "16_track2_frame_shadow_and_compact.cev",
+            "extra_args": ["-O", "ReleaseSmall", "--c-src", str(repo_root / "tests" / "e2e" / "14_ffi_helpers.c")],
+            "expect_rc": 0,
+            "expect_stdout": (
+                "defer: 7\n"
+                "phased: 53 61 363 ret: 63\n"
+                "check: 174 25 37 100 72 196 173 15 1434\n"
+            ),
+        },
     ]
 
     failures = 0
@@ -234,7 +278,34 @@ def main() -> int:
         else:
             print(f"[PASS] {label}")
 
-    total = len(cases)
+    # Verify Track 2 IR compaction & entry alloca shadow layout on 16_track2_frame_shadow_and_compact.cev.
+    ir_src = repo_root / "tests" / "e2e" / "16_track2_frame_shadow_and_compact.cev"
+    ir_proc = subprocess.run(
+        [str(cevc_path), "--emit-ll", str(ir_src)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    ir_ok = (
+        ir_proc.returncode == 0
+        and "%Frame_phased_reuse = type { %CevFrameHdr, [4 x i64], [2 x i64] }" in ir_proc.stdout
+        and "define preserve_nonecc void @cev_fn_phased_reuse_step(ptr %w, ptr %frame) {\nentry:\n  %slot_"
+        in ir_proc.stdout
+    )
+    ir_total = 1
+    if ir_ok:
+        print("[PASS] IR layout: phased_reuse compacted to [2 x i64] with entry alloca shadows")
+    else:
+        print(f"[FAIL] IR layout check failed (rc={ir_proc.returncode})")
+        for line in ir_proc.stdout.splitlines():
+            if "Frame_phased_reuse" in line or "cev_fn_phased_reuse_step" in line:
+                print("  ", line)
+        if ir_proc.stderr:
+            print(ir_proc.stderr.rstrip())
+        failures += 1
+
+    total = len(cases) + ir_total
     print(f"\nSummary: {total - failures}/{total} e2e tests passed")
     return 0 if failures == 0 else 1
 

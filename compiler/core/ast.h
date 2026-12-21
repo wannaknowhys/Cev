@@ -290,6 +290,10 @@ typedef struct {
     CevSpan span;
 } CevParam;
 
+enum {
+    CEV_LOCAL_ADDR_TAKEN = 1u << 0
+};
+
 typedef struct {
     CevStr name;
     bool is_sync;
@@ -302,6 +306,7 @@ typedef struct {
     SemaType *resolved_ret_type;  /* populated by sema */
     size_t local_count;
     SemaType **local_types;       /* [local_count] resolved types populated by sema */
+    uint8_t *local_flags;         /* [local_count] CEV_LOCAL_* bitmask populated by sema */
     CevExpr *body;                /* EXPR_BLOCK, or NULL for bodyless extern declarations */
     CevSpan span;
 } CevFnDecl;
