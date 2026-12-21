@@ -167,6 +167,28 @@ fn cold_loop(n: i32) i64 {
     return acc + cold1 + cold2;
 }
 
+fn nested_and_cond_preloop(flag: bool) i64 {
+    var outer_cold: i64 = 500;
+    @yield();
+    if (flag) {
+        outer_cold = 900;
+    }
+    var acc: i64 = 0;
+    var o: i32 = 0;
+    while (o < 3) {
+        var mid_inv: i64 = o.@cast(i64) + 10;
+        var j: i32 = 0;
+        while (j < 2) {
+            acc += 1;
+            @yield();
+            j += 1;
+        }
+        acc += mid_inv;
+        o += 1;
+    }
+    return acc + outer_cold;
+}
+
 fn main() {
     const e: i32 = escape_check();
     const q: BigQuad = sret_and_big_args(1, 2, 3, 4, 5);
@@ -179,5 +201,8 @@ fn main() {
     const pr: i64 = phased_reuse(10);
     @println("ret:", pr);
     const cl: i64 = cold_loop(200);
-    @println("check:", e, q.a, q.d, ai, cf, ct, od, ld, cl);
+    const cl0: i64 = cold_loop(0);
+    const nf: i64 = nested_and_cond_preloop(false);
+    const nt: i64 = nested_and_cond_preloop(true);
+    @println("check:", e, q.a, q.d, ai, cf, ct, od, ld, cl, cl0, nf, nt);
 }

@@ -71,6 +71,7 @@ typedef struct {
     size_t *resume_ips;
     size_t resume_count;
     size_t resume_cap;
+    size_t while_emit_count;
 
     LlDeferScope *defers;
     bool terminated;
@@ -1035,21 +1036,41 @@ static void emit_defers_up_to(LlCg *cg, const LlDeferScope *stop) {
     }
 }
 
+static void emit_shadow_spill_one(LlCg *cg, size_t u) {
+    const LlSlotInfo *sl = &cg->slots[u];
+    const char *dst = shadow_frame_ptr(cg, u);
+    const char *src = slot_ptr(cg, u);
+    if (sl->size <= 8u) {
+        const char *v = fresh_tmp(cg);
+        cev_buf_printf(&cg->body_buf, "  %s = load %s, ptr %s, align 1\n",
+                       v, sl->ll_ty, src);
+        cev_buf_printf(&cg->body_buf, "  store %s %s, ptr %s, align 1\n",
+                       sl->ll_ty, v, dst);
+    } else {
+        emit_memcpy_bytes(cg, dst, src, sl->size);
+    }
+}
+
+static void emit_shadow_reload_one(LlCg *cg, size_t u) {
+    const LlSlotInfo *sl = &cg->slots[u];
+    const char *src = shadow_frame_ptr(cg, u);
+    const char *dst = slot_ptr(cg, u);
+    if (sl->size <= 8u) {
+        const char *v = fresh_tmp(cg);
+        cev_buf_printf(&cg->body_buf, "  %s = load %s, ptr %s, align 1\n",
+                       v, sl->ll_ty, src);
+        cev_buf_printf(&cg->body_buf, "  store %s %s, ptr %s, align 1\n",
+                       sl->ll_ty, v, dst);
+    } else {
+        emit_memcpy_bytes(cg, dst, src, sl->size);
+    }
+}
+
 static void emit_cut_spills(LlCg *cg, size_t cut_idx) {
     if (!cg->is_frame_fn || cg->terminated) return;
     for (size_t u = 0u; u < cg->cur_fn->local_count; u++) {
-        if (!cev_frame_plan_should_spill(&cg->frame_plan, cut_idx, u)) continue;
-        const LlSlotInfo *sl = &cg->slots[u];
-        const char *dst = shadow_frame_ptr(cg, u);
-        const char *src = slot_ptr(cg, u);
-        if (sl->size <= 8u) {
-            const char *v = fresh_tmp(cg);
-            cev_buf_printf(&cg->body_buf, "  %s = load %s, ptr %s, align 1\n",
-                           v, sl->ll_ty, src);
-            cev_buf_printf(&cg->body_buf, "  store %s %s, ptr %s, align 1\n",
-                           sl->ll_ty, v, dst);
-        } else {
-            emit_memcpy_bytes(cg, dst, src, sl->size);
+        if (cev_frame_plan_should_spill(&cg->frame_plan, cut_idx, u)) {
+            emit_shadow_spill_one(cg, u);
         }
     }
 }
@@ -1057,18 +1078,26 @@ static void emit_cut_spills(LlCg *cg, size_t cut_idx) {
 static void emit_cut_reloads(LlCg *cg, size_t cut_idx) {
     if (!cg->is_frame_fn) return;
     for (size_t u = 0u; u < cg->cur_fn->local_count; u++) {
-        if (!cev_frame_plan_should_reload(&cg->frame_plan, cut_idx, u)) continue;
-        const LlSlotInfo *sl = &cg->slots[u];
-        const char *src = shadow_frame_ptr(cg, u);
-        const char *dst = slot_ptr(cg, u);
-        if (sl->size <= 8u) {
-            const char *v = fresh_tmp(cg);
-            cev_buf_printf(&cg->body_buf, "  %s = load %s, ptr %s, align 1\n",
-                           v, sl->ll_ty, src);
-            cev_buf_printf(&cg->body_buf, "  store %s %s, ptr %s, align 1\n",
-                           sl->ll_ty, v, dst);
-        } else {
-            emit_memcpy_bytes(cg, dst, src, sl->size);
+        if (cev_frame_plan_should_reload(&cg->frame_plan, cut_idx, u)) {
+            emit_shadow_reload_one(cg, u);
+        }
+    }
+}
+
+static void emit_loop_preheader_spills(LlCg *cg, size_t loop_idx) {
+    if (!cg->is_frame_fn || cg->terminated) return;
+    for (size_t u = 0u; u < cg->cur_fn->local_count; u++) {
+        if (cev_frame_plan_should_loop_pre_spill(&cg->frame_plan, loop_idx, u)) {
+            emit_shadow_spill_one(cg, u);
+        }
+    }
+}
+
+static void emit_loop_exit_reloads(LlCg *cg, size_t loop_idx) {
+    if (!cg->is_frame_fn) return;
+    for (size_t u = 0u; u < cg->cur_fn->local_count; u++) {
+        if (cev_frame_plan_should_loop_exit_reload(&cg->frame_plan, loop_idx, u)) {
+            emit_shadow_reload_one(cg, u);
         }
     }
 }
@@ -2510,10 +2539,12 @@ static void emit_stmt(LlCg *cg, const CevStmt *st) {
         record_defer(cg, st->as.defer_stmt.stmt);
         break;
     case STMT_WHILE: {
+        size_t loop_idx = cg->while_emit_count++;
         const char *hdr_bb = fresh_lbl(cg, "while_cond");
         const char *body_bb = fresh_lbl(cg, "while_body");
         const char *cont_bb = fresh_lbl(cg, "while_cont");
         const char *end_bb = fresh_lbl(cg, "while_end");
+        emit_loop_preheader_spills(cg, loop_idx);
         emit_br(cg, hdr_bb);
         emit_label(cg, hdr_bb);
         const char *cv = emit_expr(cg, st->as.while_stmt.cond);
@@ -2529,6 +2560,7 @@ static void emit_stmt(LlCg *cg, const CevStmt *st) {
         emit_label(cg, cont_bb);
         emit_br(cg, hdr_bb);
         emit_label(cg, end_bb);
+        emit_loop_exit_reloads(cg, loop_idx);
         break;
     }
     case STMT_BREAK: {
@@ -2698,6 +2730,7 @@ static void emit_function(LlCg *cg, const CevFnDecl *fn) {
     cg->resume_ips = NULL;
     cg->resume_count = 0u;
     cg->resume_cap = 0u;
+    cg->while_emit_count = 0u;
     cg->defers = NULL;
     cg->terminated = false;
     cg->tmp_id = 0u;
@@ -2854,6 +2887,13 @@ static void emit_function(LlCg *cg, const CevFnDecl *fn) {
                         "internal frame planner error in '%.*s': cut count mismatch (%zu vs %zu)",
                         (int)fn->name.len, fn->name.ptr,
                         cg->resume_count, cg->frame_plan.cut_count);
+        return;
+    }
+    if (cg->while_emit_count != cg->frame_plan.loop_count) {
+        cev_diag_errorf(cg->diags, fn->span,
+                        "internal frame planner error in '%.*s': loop count mismatch (%zu vs %zu)",
+                        (int)fn->name.len, fn->name.ptr,
+                        cg->while_emit_count, cg->frame_plan.loop_count);
         return;
     }
 

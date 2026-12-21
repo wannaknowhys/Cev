@@ -22,12 +22,15 @@ typedef struct {
     size_t local_count;
     size_t word_count;
     size_t cut_count;
-    CevLocalSlotKind *local_kinds; /* [local_count] */
-    uint64_t *local_pool_offsets;  /* [local_count], valid for CEV_SLOT_SHADOW */
+    size_t loop_count;
+    CevLocalSlotKind *local_kinds;   /* [local_count] */
+    uint64_t *local_pool_offsets;    /* [local_count], valid for CEV_SLOT_SHADOW */
     uint64_t pool_bytes;
     uint64_t pool_i64_count;
-    uint64_t *spill_bits;          /* [cut_count * word_count] */
-    uint64_t *reload_bits;         /* [cut_count * word_count] */
+    uint64_t *spill_bits;            /* [cut_count * word_count] */
+    uint64_t *reload_bits;           /* [cut_count * word_count] */
+    uint64_t *loop_pre_spill_bits;   /* [loop_count * word_count] */
+    uint64_t *loop_exit_reload_bits; /* [loop_count * word_count] */
 } CevFramePlan;
 
 /* Compute C-compatible byte size and alignment for a resolved Cev type. */
@@ -52,5 +55,7 @@ bool cev_frame_plan_build(const CevFnDecl *fn,
 
 bool cev_frame_plan_should_spill(const CevFramePlan *plan, size_t cut_idx, size_t local_id);
 bool cev_frame_plan_should_reload(const CevFramePlan *plan, size_t cut_idx, size_t local_id);
+bool cev_frame_plan_should_loop_pre_spill(const CevFramePlan *plan, size_t loop_idx, size_t local_id);
+bool cev_frame_plan_should_loop_exit_reload(const CevFramePlan *plan, size_t loop_idx, size_t local_id);
 
 #endif /* CEV_FRAME_PLAN_H */

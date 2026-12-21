@@ -196,7 +196,7 @@ def main() -> int:
             "expect_stdout": (
                 "defer: 7\n"
                 "phased: 53 61 363 ret: 63\n"
-                "check: 174 25 37 100 72 196 173 15 1434\n"
+                "check: 174 25 37 100 72 196 173 15 1434 1234 539 939\n"
             ),
         },
         {
@@ -207,7 +207,7 @@ def main() -> int:
             "expect_stdout": (
                 "defer: 7\n"
                 "phased: 53 61 363 ret: 63\n"
-                "check: 174 25 37 100 72 196 173 15 1434\n"
+                "check: 174 25 37 100 72 196 173 15 1434 1234 539 939\n"
             ),
         },
         {
@@ -218,7 +218,7 @@ def main() -> int:
             "expect_stdout": (
                 "defer: 7\n"
                 "phased: 53 61 363 ret: 63\n"
-                "check: 174 25 37 100 72 196 173 15 1434\n"
+                "check: 174 25 37 100 72 196 173 15 1434 1234 539 939\n"
             ),
         },
         {
@@ -229,7 +229,7 @@ def main() -> int:
             "expect_stdout": (
                 "defer: 7\n"
                 "phased: 53 61 363 ret: 63\n"
-                "check: 174 25 37 100 72 196 173 15 1434\n"
+                "check: 174 25 37 100 72 196 173 15 1434 1234 539 939\n"
             ),
         },
     ]
@@ -293,7 +293,30 @@ def main() -> int:
         and "define preserve_nonecc void @cev_fn_phased_reuse_step(ptr %w, ptr %frame) {\nentry:\n  %slot_"
         in ir_proc.stdout
     )
-    ir_total = 1
+    cl_start = ir_proc.stdout.find("define preserve_nonecc void @cev_fn_cold_loop_step(")
+    cl_end = ir_proc.stdout.find("\n}\n", cl_start) if cl_start >= 0 else -1
+    cl_ir = ir_proc.stdout[cl_start:cl_end] if (cl_start >= 0 and cl_end > cl_start) else ""
+    body_start = cl_ir.find("\nwhile_body_")
+    yield_pos = cl_ir.find("@cev_fast_yield", body_start) if body_start >= 0 else -1
+    resume_pos = cl_ir.find("\nresume_1:\n", yield_pos) if yield_pos >= 0 else -1
+    cont_pos = cl_ir.find("while_cont_", resume_pos) if resume_pos >= 0 else -1
+    cl_body_spill = cl_ir[body_start:yield_pos] if (body_start >= 0 and yield_pos > body_start) else ""
+    cl_resume_reload = cl_ir[resume_pos:cont_pos] if (resume_pos >= 0 and cont_pos > resume_pos) else ""
+    cl_ok = (
+        bool(cl_body_spill)
+        and bool(cl_resume_reload)
+        and "ptr %slot_0," not in cl_body_spill
+        and "ptr %slot_1," not in cl_body_spill
+        and "ptr %slot_2," not in cl_body_spill
+        and "ptr %slot_3," in cl_body_spill
+        and "ptr %slot_4," in cl_body_spill
+        and "ptr %slot_1," not in cl_resume_reload
+        and "ptr %slot_2," not in cl_resume_reload
+        and "ptr %slot_0," in cl_resume_reload
+        and "ptr %slot_3," in cl_resume_reload
+        and "ptr %slot_4," in cl_resume_reload
+    )
+    ir_total = 2
     if ir_ok:
         print("[PASS] IR layout: phased_reuse compacted to [2 x i64] with entry alloca shadows")
     else:
@@ -303,6 +326,15 @@ def main() -> int:
                 print("  ", line)
         if ir_proc.stderr:
             print(ir_proc.stderr.rstrip())
+        failures += 1
+    if cl_ok:
+        print("[PASS] IR loop hoist: cold_loop spills n/cold1/cold2 once and skips cold reloads per iteration")
+    else:
+        print("[FAIL] IR loop hoist check failed for cold_loop")
+        if cl_body_spill:
+            print("--- body_spill ---\n" + cl_body_spill)
+        if cl_resume_reload:
+            print("--- resume_reload ---\n" + cl_resume_reload)
         failures += 1
 
     total = len(cases) + ir_total

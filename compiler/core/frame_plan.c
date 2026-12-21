@@ -158,7 +158,19 @@ typedef struct {
     bool ends_at_cut;
     size_t cut_idx;
     size_t cut_resume_node;
+    bool is_loop_pre;
+    bool is_loop_exit;
+    size_t loop_idx;
 } FpNode;
+
+typedef struct {
+    size_t pre_node;
+    size_t exit_node;
+    size_t node_begin;
+    size_t node_end;
+    size_t cut_begin;
+    size_t cut_end;
+} FpLoop;
 
 typedef struct FpDeferScope FpDeferScope;
 struct FpDeferScope {
@@ -188,10 +200,33 @@ typedef struct {
     size_t cut_count;
     size_t cut_cap;
 
+    FpLoop *loops;
+    size_t loop_count;
+    size_t loop_cap;
+
     size_t cur;
     bool terminated;
     FpDeferScope *defers;
 } FpBuilder;
+
+static size_t fp_alloc_loop(FpBuilder *b) {
+    if (b->loop_count == b->loop_cap) {
+        size_t new_cap = b->loop_cap == 0u ? 4u : b->loop_cap * 2u;
+        FpLoop *nl = cev_arena_alloc(b->arena, new_cap * sizeof(FpLoop), sizeof(void *));
+        if (nl == NULL) {
+            b->diags->oom = true;
+            return 0u;
+        }
+        if (b->loop_count > 0u) {
+            memcpy(nl, b->loops, b->loop_count * sizeof(FpLoop));
+        }
+        b->loops = nl;
+        b->loop_cap = new_cap;
+    }
+    size_t id = b->loop_count++;
+    memset(&b->loops[id], 0, sizeof(FpLoop));
+    return id;
+}
 
 static uint64_t *fp_alloc_bits(FpBuilder *b) {
     if (b->wc == 0u) return NULL;
@@ -769,31 +804,57 @@ static void fp_walk_stmt(FpBuilder *b, const CevStmt *st) {
         fp_record_defer(b, st->as.defer_stmt.stmt);
         return;
     case STMT_WHILE: {
+        size_t loop_idx = fp_alloc_loop(b);
+        size_t pre_node = fp_new_node(b);
+        size_t exit_node = fp_new_node(b);
+        size_t after_node = fp_new_node(b);
+        if (pre_node < b->node_count) {
+            b->nodes[pre_node].is_loop_pre = true;
+            b->nodes[pre_node].loop_idx = loop_idx;
+        }
+        if (exit_node < b->node_count) {
+            b->nodes[exit_node].is_loop_exit = true;
+            b->nodes[exit_node].loop_idx = loop_idx;
+        }
+        fp_add_epoch_edge(b, b->cur, pre_node);
+        fp_add_epoch_edge(b, exit_node, after_node);
+
+        size_t node_begin = b->node_count;
+        size_t cut_begin = b->cut_count;
+
         size_t hdr = fp_new_node(b);
         size_t body_node = fp_new_node(b);
         size_t cont_node = fp_new_node(b);
-        size_t end_node = fp_new_node(b);
-        fp_add_epoch_edge(b, b->cur, hdr);
+        fp_add_epoch_edge(b, pre_node, hdr);
 
         b->cur = hdr;
         b->terminated = false;
         fp_walk_expr(b, st->as.while_stmt.cond);
         if (!b->terminated) {
             fp_add_epoch_edge(b, b->cur, body_node);
-            fp_add_epoch_edge(b, b->cur, end_node);
+            fp_add_epoch_edge(b, b->cur, exit_node);
         }
 
         /* Always walk body to mirror codegen_ll emit_label(body_bb). */
         b->cur = body_node;
         b->terminated = false;
         fp_walk_block(b, st->as.while_stmt.body, true, st->as.while_stmt.codegen_id,
-                      end_node, cont_node);
+                      exit_node, cont_node);
         if (!b->terminated) {
             fp_add_epoch_edge(b, b->cur, cont_node);
         }
         fp_add_epoch_edge(b, cont_node, hdr);
 
-        b->cur = end_node;
+        if (loop_idx < b->loop_count) {
+            b->loops[loop_idx].pre_node = pre_node;
+            b->loops[loop_idx].exit_node = exit_node;
+            b->loops[loop_idx].node_begin = node_begin;
+            b->loops[loop_idx].node_end = b->node_count;
+            b->loops[loop_idx].cut_begin = cut_begin;
+            b->loops[loop_idx].cut_end = b->cut_count;
+        }
+
+        b->cur = after_node;
         b->terminated = false;
         return;
     }
@@ -885,6 +946,7 @@ bool cev_frame_plan_build(const CevFnDecl *fn,
     if (diags->oom) return false;
 
     out->cut_count = b.cut_count;
+    out->loop_count = b.loop_count;
     if (n == 0u || b.cut_count == 0u) {
         /* No locals or no cuts: every local without address-taken stays ALLOCA_ONLY. */
         for (size_t u = 0u; u < n; u++) {
@@ -975,7 +1037,51 @@ bool cev_frame_plan_build(const CevFnDecl *fn,
         }
     }
 
-    /* Pass 2: Forward may_dirty on G_epoch (stops at cut edges). */
+    size_t lc = b.loop_count;
+    uint64_t *inv_live_masks = NULL;
+    uint64_t *pure_cold_masks = NULL;
+    uint64_t *loop_pre_spill_bits = NULL;
+    uint64_t *loop_exit_reload_bits = NULL;
+    if (lc > 0u) {
+        inv_live_masks = cev_arena_alloc(arena, lc * wc * sizeof(uint64_t), sizeof(uint64_t));
+        pure_cold_masks = cev_arena_alloc(arena, lc * wc * sizeof(uint64_t), sizeof(uint64_t));
+        loop_pre_spill_bits = cev_arena_alloc(arena, lc * wc * sizeof(uint64_t), sizeof(uint64_t));
+        loop_exit_reload_bits = cev_arena_alloc(arena, lc * wc * sizeof(uint64_t), sizeof(uint64_t));
+        uint64_t *mod_in_loop = cev_arena_alloc(arena, wc * sizeof(uint64_t), sizeof(uint64_t));
+        uint64_t *use_in_loop = cev_arena_alloc(arena, wc * sizeof(uint64_t), sizeof(uint64_t));
+        uint64_t *live_at_cuts = cev_arena_alloc(arena, wc * sizeof(uint64_t), sizeof(uint64_t));
+        if (!inv_live_masks || !pure_cold_masks || !loop_pre_spill_bits ||
+            !loop_exit_reload_bits || !mod_in_loop || !use_in_loop || !live_at_cuts) {
+            diags->oom = true;
+            return false;
+        }
+        memset(inv_live_masks, 0, lc * wc * sizeof(uint64_t));
+        memset(pure_cold_masks, 0, lc * wc * sizeof(uint64_t));
+        memset(loop_pre_spill_bits, 0, lc * wc * sizeof(uint64_t));
+        memset(loop_exit_reload_bits, 0, lc * wc * sizeof(uint64_t));
+        for (size_t l = 0u; l < lc; l++) {
+            const FpLoop *lp = &b.loops[l];
+            if (lp->cut_end <= lp->cut_begin) continue;
+            memset(mod_in_loop, 0, wc * sizeof(uint64_t));
+            memset(use_in_loop, 0, wc * sizeof(uint64_t));
+            memset(live_at_cuts, 0, wc * sizeof(uint64_t));
+            for (size_t id = lp->node_begin; id < lp->node_end; id++) {
+                (void)bs_or_changed(mod_in_loop, b.nodes[id].mod, wc);
+                (void)bs_or_changed(use_in_loop, b.nodes[id].use, wc);
+            }
+            for (size_t k = lp->cut_begin; k < lp->cut_end; k++) {
+                (void)bs_or_changed(live_at_cuts, live_in + b.cut_resume_nodes[k] * wc, wc);
+            }
+            uint64_t *inv = inv_live_masks + l * wc;
+            uint64_t *cold = pure_cold_masks + l * wc;
+            for (size_t w = 0u; w < wc; w++) {
+                inv[w] = shadow_mask[w] & live_at_cuts[w] & ~mod_in_loop[w];
+                cold[w] = inv[w] & ~use_in_loop[w];
+            }
+        }
+    }
+
+    /* Pass 2: Forward may_dirty on G_epoch (hoists loop-invariant spills to loop preheaders). */
     changed = true;
     while (changed) {
         changed = false;
@@ -984,7 +1090,9 @@ bool cev_frame_plan_build(const CevFnDecl *fn,
             const uint64_t *di = dirty_in + id * wc;
             uint64_t *dout = dirty_out + id * wc;
             for (size_t w = 0u; w < wc; w++) {
-                uint64_t next_do = di[w] | nd->mod[w];
+                uint64_t next_do = nd->is_loop_pre
+                                       ? (di[w] & ~inv_live_masks[nd->loop_idx * wc + w])
+                                       : (di[w] | nd->mod[w]);
                 if (next_do != dout[w]) {
                     dout[w] = next_do;
                     changed = true;
@@ -994,6 +1102,15 @@ bool cev_frame_plan_build(const CevFnDecl *fn,
                 size_t s = nd->epoch_succs[e];
                 if (bs_or_changed(dirty_in + s * wc, dout, wc)) changed = true;
             }
+        }
+    }
+
+    for (size_t l = 0u; l < lc; l++) {
+        const uint64_t *pdi = dirty_in + b.loops[l].pre_node * wc;
+        const uint64_t *inv = inv_live_masks + l * wc;
+        uint64_t *lps = loop_pre_spill_bits + l * wc;
+        for (size_t w = 0u; w < wc; w++) {
+            lps[w] = pdi[w] & inv[w];
         }
     }
 
@@ -1010,9 +1127,10 @@ bool cev_frame_plan_build(const CevFnDecl *fn,
 
     /*
      * Pass 3: Backward need_valid on G_epoch.
-     * Treating spill_bits[k] as an implicit use at pre_node guarantees that any
-     * shadow local conditionally written (may_mod \ must_def) before a spill
-     * is reloaded at resume_k, preventing undef stack garbage from overwriting %Frame.
+     * Treating spill_bits[k] and loop_pre_spill_bits[l] as implicit uses guarantees that any
+     * shadow local conditionally written (may_mod \ must_def) before a spill is reloaded
+     * beforehand, preventing undef stack garbage from overwriting %Frame.
+     * Pure-cold loop invariants are sunk to loop_exit so they are not reloaded per iteration.
      */
     changed = true;
     while (changed) {
@@ -1029,13 +1147,29 @@ bool cev_frame_plan_build(const CevFnDecl *fn,
             if (nd->ends_at_cut) {
                 if (bs_or_changed(vo, spill_bits + nd->cut_idx * wc, wc)) changed = true;
             }
+            if (nd->is_loop_pre) {
+                if (bs_or_changed(vo, loop_pre_spill_bits + nd->loop_idx * wc, wc)) changed = true;
+            }
             for (size_t w = 0u; w < wc; w++) {
-                uint64_t next_vi = nd->use[w] | (vo[w] & ~nd->def[w]);
+                uint64_t next_vi = nd->is_loop_exit
+                                       ? (vo[w] & ~pure_cold_masks[nd->loop_idx * wc + w])
+                                       : (nd->use[w] | (vo[w] & ~nd->def[w]));
                 if (next_vi != vi[w]) {
                     vi[w] = next_vi;
                     changed = true;
                 }
             }
+        }
+    }
+
+    for (size_t l = 0u; l < lc; l++) {
+        size_t ex = b.loops[l].exit_node;
+        const uint64_t *evo = valid_out + ex * wc;
+        const uint64_t *eli = live_in + ex * wc;
+        const uint64_t *cold = pure_cold_masks + l * wc;
+        uint64_t *ler = loop_exit_reload_bits + l * wc;
+        for (size_t w = 0u; w < wc; w++) {
+            ler[w] = shadow_mask[w] & eli[w] & evo[w] & cold[w];
         }
     }
 
@@ -1121,6 +1255,8 @@ bool cev_frame_plan_build(const CevFnDecl *fn,
 
     out->spill_bits = spill_bits;
     out->reload_bits = reload_bits;
+    out->loop_pre_spill_bits = loop_pre_spill_bits;
+    out->loop_exit_reload_bits = loop_exit_reload_bits;
     return true;
 }
 
@@ -1138,4 +1274,20 @@ bool cev_frame_plan_should_reload(const CevFramePlan *plan, size_t cut_idx, size
         return false;
     }
     return bs_test(plan->reload_bits + cut_idx * plan->word_count, local_id);
+}
+
+bool cev_frame_plan_should_loop_pre_spill(const CevFramePlan *plan, size_t loop_idx, size_t local_id) {
+    if (plan == NULL || plan->loop_pre_spill_bits == NULL ||
+        loop_idx >= plan->loop_count || local_id >= plan->local_count) {
+        return false;
+    }
+    return bs_test(plan->loop_pre_spill_bits + loop_idx * plan->word_count, local_id);
+}
+
+bool cev_frame_plan_should_loop_exit_reload(const CevFramePlan *plan, size_t loop_idx, size_t local_id) {
+    if (plan == NULL || plan->loop_exit_reload_bits == NULL ||
+        loop_idx >= plan->loop_count || local_id >= plan->local_count) {
+        return false;
+    }
+    return bs_test(plan->loop_exit_reload_bits + loop_idx * plan->word_count, local_id);
 }
