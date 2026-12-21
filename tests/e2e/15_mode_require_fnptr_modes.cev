@@ -1,0 +1,10 @@
+fn must_be_offloaded() i32 {
+    @mode_require(offload);
+    return 77;
+}
+
+fn main() {
+    const fp: fn() i32 = must_be_offloaded;
+    const v: i32 = fp();
+    @println("val:", v);
+}

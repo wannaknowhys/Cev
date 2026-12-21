@@ -47,6 +47,9 @@ static void dump_type(const CevType *t, CevBuf *out) {
         dump_type(t->as.const_qual.inner, out);
         break;
     case TY_FN:
+        if (t->as.fn_type.is_extern) {
+            cev_buf_puts(out, "extern ");
+        }
         if (t->as.fn_type.is_sync) {
             cev_buf_puts(out, "sync ");
         }
@@ -466,23 +469,31 @@ void cev_ast_dump_buf(const CevProgram *prog, CevBuf *out) {
     for (size_t i = 0u; i < prog->fn_count; i++) {
         const CevFnDecl *fn = prog->fns[i];
         indent(out, 1);
-        cev_buf_puts(out, fn->is_sync ? "(sync-fn " : "(fn ");
+        if (fn->is_extern) {
+            cev_buf_puts(out, fn->is_sync ? "(extern-sync-fn " : "(extern-fn ");
+        } else {
+            cev_buf_puts(out, fn->is_sync ? "(sync-fn " : "(fn ");
+        }
         cev_buf_put_str(out, fn->name);
         cev_buf_puts(out, " (");
         for (size_t j = 0u; j < fn->param_count; j++) {
             if (j > 0u) {
                 cev_buf_puts(out, ", ");
             }
-            cev_buf_put_str(out, fn->params[j].name);
-            cev_buf_puts(out, ": ");
+            if (fn->params[j].name.len > 0u) {
+                cev_buf_put_str(out, fn->params[j].name);
+                cev_buf_puts(out, ": ");
+            }
             dump_type(fn->params[j].type, out);
         }
         cev_buf_puts(out, ") ");
         dump_type(fn->return_type, out);
-        cev_buf_putc(out, '\n');
-        dump_expr(fn->body, out, 2);
-        cev_buf_putc(out, '\n');
-        indent(out, 1);
+        if (fn->body != NULL) {
+            cev_buf_putc(out, '\n');
+            dump_expr(fn->body, out, 2);
+            cev_buf_putc(out, '\n');
+            indent(out, 1);
+        }
         cev_buf_puts(out, ")\n");
     }
     cev_buf_puts(out, ")\n");

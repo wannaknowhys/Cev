@@ -1,0 +1,22 @@
+extern sync fn abs(x: i32) i32;
+extern sync fn strlen(.* const u8) usize;
+extern fn blocking_work(a: i32, b: i32) i32;
+
+extern sync fn my_cmp(a: .* const u8, b: .* const u8) i32 {
+    const pa = a.@cast(.* const i32);
+    const pb = b.@cast(.* const i32);
+    if (pa.* < pb.*) { return -1; }
+    if (pa.* > pb.*) { return 1; }
+    return 0;
+}
+
+fn batch_job() i32 {
+    @mode_require(offload);
+    return blocking_work(1, 2);
+}
+
+fn main() {
+    const cb: extern sync fn(.* const u8, .* const u8) i32 = my_cmp;
+    const v = @offload(batch_job());
+    @println(abs(-3), strlen("hi".ptr), v, cb);
+}

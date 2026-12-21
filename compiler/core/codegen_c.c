@@ -638,6 +638,9 @@ static void emit_expr(Codegen *cg, const CevExpr *e) {
     case EXPR_IDENT:
         if (e->as.ident.is_local) {
             cev_buf_puts(cg->out, "cev_v_");
+        } else if (e->sema_type != NULL && e->sema_type->kind == STY_FN &&
+                   e->sema_type->as.fn.decl != NULL && e->sema_type->as.fn.decl->is_extern) {
+            /* Emit bare C symbol name for extern functions. */
         } else {
             cev_buf_puts(cg->out, "cev_fn_");
         }
@@ -790,8 +793,13 @@ static void emit_expr(Codegen *cg, const CevExpr *e) {
         }
         const SemaType *ct = e->as.call.callee->sema_type;
         if (e->as.call.callee->kind == EXPR_IDENT && !e->as.call.callee->as.ident.is_local) {
-            cev_buf_puts(cg->out, "cev_fn_");
-            cev_buf_put_str(cg->out, e->as.call.callee->as.ident.name);
+            if (ct != NULL && ct->kind == STY_FN && ct->as.fn.decl != NULL &&
+                ct->as.fn.decl->is_extern) {
+                cev_buf_put_str(cg->out, e->as.call.callee->as.ident.name);
+            } else {
+                cev_buf_puts(cg->out, "cev_fn_");
+                cev_buf_put_str(cg->out, e->as.call.callee->as.ident.name);
+            }
         } else {
             cev_buf_putc(cg->out, '(');
             emit_expr(cg, e->as.call.callee);
@@ -830,8 +838,10 @@ static void emit_expr(Codegen *cg, const CevExpr *e) {
             cev_buf_puts(cg->out, ")(~(");
             emit_expr(cg, e->as.builtin.args[0]);
             cev_buf_puts(cg->out, "))");
-        } else if (cev_str_eq_cstr(n, "@yield")) {
+        } else if (cev_str_eq_cstr(n, "@yield") || cev_str_eq_cstr(n, "@mode_require")) {
             cev_buf_puts(cg->out, "((void)0)");
+        } else if (cev_str_eq_cstr(n, "@offload")) {
+            emit_expr(cg, e->as.builtin.args[0]);
         }
         break;
     }
@@ -1566,8 +1576,12 @@ static void emit_enum_def_dfs(Codegen *cg,
 
 static void emit_fn_signature(Codegen *cg, const CevFnDecl *fn) {
     char fn_name[256];
-    snprintf(fn_name, sizeof(fn_name), "cev_fn_%.*s",
-             (int)fn->name.len, fn->name.ptr);
+    if (fn->is_extern) {
+        snprintf(fn_name, sizeof(fn_name), "%.*s", (int)fn->name.len, fn->name.ptr);
+    } else {
+        snprintf(fn_name, sizeof(fn_name), "cev_fn_%.*s",
+                 (int)fn->name.len, fn->name.ptr);
+    }
 
     CevBuf inner;
     cev_buf_init(&inner, cg->arena);
@@ -1579,8 +1593,12 @@ static void emit_fn_signature(Codegen *cg, const CevFnDecl *fn) {
         for (size_t i = 0u; i < fn->param_count; i++) {
             if (i > 0u) cev_buf_puts(&inner, ", ");
             char pname[256];
-            snprintf(pname, sizeof(pname), "cev_v_%.*s",
-                     (int)fn->params[i].name.len, fn->params[i].name.ptr);
+            if (fn->params[i].name.len > 0u) {
+                snprintf(pname, sizeof(pname), "cev_v_%.*s",
+                         (int)fn->params[i].name.len, fn->params[i].name.ptr);
+            } else {
+                pname[0] = '\0';
+            }
             emit_c_declarator(&inner, fn->params[i].resolved_type, pname, false);
         }
     }
@@ -1657,6 +1675,9 @@ bool cev_codegen_c(const CevProgram *prog, CevArena *arena, CevDiagList *diags, 
 
     /* Forward declarations for functions */
     for (size_t i = 0u; i < prog->fn_count; i++) {
+        if (prog->fns[i]->is_extern && prog->fns[i]->body == NULL) {
+            cev_buf_puts(out, "extern ");
+        }
         emit_fn_signature(&cg, prog->fns[i]);
         cev_buf_puts(out, ";\n");
     }
@@ -1667,6 +1688,9 @@ bool cev_codegen_c(const CevProgram *prog, CevArena *arena, CevDiagList *diags, 
     const CevFnDecl *main_fn = NULL;
     for (size_t i = 0u; i < prog->fn_count; i++) {
         const CevFnDecl *fn = prog->fns[i];
+        if (fn->is_extern && fn->body == NULL) {
+            continue;
+        }
         if (cev_str_eq_cstr(fn->name, "main")) {
             main_fn = fn;
         }

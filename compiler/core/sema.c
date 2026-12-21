@@ -47,6 +47,7 @@ typedef struct {
     size_t next_target_id;
     CevFnDecl *cur_fn;
     SemaType *cur_ret_type;
+    const CevExpr *allow_mode_require_expr;
     uint8_t *typedef_state; /* 0 = unvisited, 1 = visiting, 2 = done */
 
     SemaType *ty_void;
@@ -194,7 +195,13 @@ static void format_type_name(const SemaType *t, char *buf, size_t cap, size_t *p
                      (int)t->as.enm.decl->name.len, t->as.enm.decl->name.ptr);
         break;
     case STY_FN:
-        n = snprintf(buf + *pos, cap - *pos, "%s", t->as.fn.is_sync ? "sync fn(...)" : "fn(...)");
+        if (t->as.fn.is_extern) {
+            n = snprintf(buf + *pos, cap - *pos, "%s",
+                         t->as.fn.is_sync ? "extern sync fn(...)" : "extern fn(...)");
+        } else {
+            n = snprintf(buf + *pos, cap - *pos, "%s",
+                         t->as.fn.is_sync ? "sync fn(...)" : "fn(...)");
+        }
         break;
     }
     if (n > 0) {
@@ -248,6 +255,7 @@ static bool same_base_type(const SemaType *a, const SemaType *b, bool check_cons
         return a->as.enm.decl == b->as.enm.decl;
     case STY_FN:
         if (a->as.fn.is_sync != b->as.fn.is_sync) return false;
+        if (a->as.fn.is_extern != b->as.fn.is_extern) return false;
         if (a->as.fn.param_count != b->as.fn.param_count) return false;
         for (size_t i = 0u; i < a->as.fn.param_count; i++) {
             if (!same_base_type(a->as.fn.param_types[i], b->as.fn.param_types[i], true)) {
@@ -390,6 +398,7 @@ static SemaType *make_fn_decl_type(Sema *s, CevFnDecl *fn) {
     SemaType *ft = make_type(s, STY_FN);
     if (ft == NULL) return NULL;
     ft->as.fn.is_sync = fn->is_sync;
+    ft->as.fn.is_extern = fn->is_extern;
     ft->as.fn.param_count = fn->param_count;
     ft->as.fn.param_types = NULL;
     ft->as.fn.ret_type = fn->resolved_ret_type;
@@ -549,6 +558,7 @@ static bool is_builtin_type_name(CevStr n) {
 }
 
 static SemaType *resolve_type(Sema *s, const CevType *t);
+static bool check_c_abi_type(Sema *s, const SemaType *t, bool allow_void, CevSpan span);
 
 static SemaType *resolve_typedef_idx(Sema *s, size_t idx) {
     CevTypedefDecl *td = s->prog->typedefs[idx];
@@ -656,6 +666,7 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
         SemaType *ft = make_type(s, STY_FN);
         if (ft == NULL) return NULL;
         ft->as.fn.is_sync = t->as.fn_type.is_sync;
+        ft->as.fn.is_extern = t->as.fn_type.is_extern;
         ft->as.fn.param_count = t->as.fn_type.param_count;
         ft->as.fn.param_types = NULL;
         ft->as.fn.decl = NULL;
@@ -674,15 +685,74 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
                                     "function parameter type cannot be 'void'");
                     return NULL;
                 }
+                if (ft->as.fn.is_extern &&
+                    !check_c_abi_type(s, pt, false, t->as.fn_type.param_types[i]->span)) {
+                    return NULL;
+                }
                 ft->as.fn.param_types[i] = pt;
             }
         }
         ft->as.fn.ret_type = resolve_type(s, t->as.fn_type.ret_type);
         if (ft->as.fn.ret_type == NULL) return NULL;
+        if (ft->as.fn.is_extern &&
+            !check_c_abi_type(s, ft->as.fn.ret_type, true,
+                              t->as.fn_type.ret_type != NULL ? t->as.fn_type.ret_type->span : t->span)) {
+            return NULL;
+        }
         return ft;
     }
     }
     return NULL;
+}
+
+static bool check_c_abi_type(Sema *s, const SemaType *t, bool allow_void, CevSpan span) {
+    if (t == NULL) return false;
+    switch (t->kind) {
+    case STY_VOID:
+        if (!allow_void) {
+            cev_diag_errorf(s->diags, span, "C ABI 'extern' parameter cannot have type 'void'");
+            return false;
+        }
+        return true;
+    case STY_BOOL:
+    case STY_INT:
+    case STY_FLOAT:
+    case STY_PTR:
+        return true;
+    case STY_ENUM:
+        if (t->as.enm.decl->has_payload) {
+            cev_diag_errorf(
+                s->diags, span,
+                "passing aggregate '%s' by value across C ABI 'extern' boundary is not supported; pass a pointer '.* ...' instead",
+                type_str(s, t));
+            return false;
+        }
+        return true;
+    case STY_STR:
+    case STY_ARRAY:
+        cev_diag_errorf(
+            s->diags, span,
+            "cannot pass '%s' by value across C ABI 'extern' boundary; pass '.ptr' and '.len' explicitly",
+            type_str(s, t));
+        return false;
+    case STY_STRUCT:
+        cev_diag_errorf(
+            s->diags, span,
+            "passing aggregate '%s' by value across C ABI 'extern' boundary is not supported; pass a pointer '.* ...' instead",
+            type_str(s, t));
+        return false;
+    case STY_FN:
+        if (!t->as.fn.is_extern) {
+            cev_diag_errorf(
+                s->diags, span,
+                "cannot pass internal Cev function pointer '%s' across C ABI 'extern' boundary; use 'extern sync fn(...)'",
+                type_str(s, t));
+            return false;
+        }
+        return true;
+    default:
+        return false;
+    }
 }
 
 static bool coerce_expr(Sema *s, CevExpr *e, SemaType *target);
@@ -1628,7 +1698,7 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         if (fn != NULL) {
             e->as.ident.is_local = false;
             /* Function identifier used as a value: async functions must lower as Track 2 frames. */
-            if (!fn->is_sync) {
+            if (!fn->is_sync && !fn->is_extern) {
                 fn->lower_as_frame = true;
             }
             SemaType *ft = make_fn_decl_type(s, fn);
@@ -2109,6 +2179,66 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             e->sema_type = s->ty_void;
             return e->sema_type;
         }
+        if (cev_str_eq_cstr(name, "@mode_require")) {
+            if (e != s->allow_mode_require_expr) {
+                cev_diag_errorf(s->diags, e->span,
+                                "'@mode_require' must be the first statement of a function body");
+                return NULL;
+            }
+            if (e->as.builtin.arg_count != 1u) {
+                cev_diag_errorf(s->diags, e->span,
+                                "builtin '@mode_require' expects 1 argument, got %zu",
+                                e->as.builtin.arg_count);
+                return NULL;
+            }
+            const CevExpr *marg = e->as.builtin.args[0];
+            if (marg->kind != EXPR_IDENT || !cev_str_eq_cstr(marg->as.ident.name, "offload")) {
+                cev_diag_errorf(s->diags, marg->span,
+                                "unsupported '@mode_require' mode (expected 'offload')");
+                return NULL;
+            }
+            if (s->cur_fn != NULL && s->cur_fn->is_sync) {
+                cev_diag_errorf(s->diags, e->span,
+                                "cannot use '@mode_require(offload)' inside 'sync fn' '%.*s'",
+                                (int)s->cur_fn->name.len, s->cur_fn->name.ptr);
+                return NULL;
+            }
+            if (s->cur_fn != NULL) {
+                s->cur_fn->requires_offload = true;
+            }
+            e->sema_type = s->ty_void;
+            return e->sema_type;
+        }
+        if (cev_str_eq_cstr(name, "@offload")) {
+            if (e->as.builtin.arg_count != 1u) {
+                cev_diag_errorf(s->diags, e->span,
+                                "builtin '@offload' expects 1 call expression argument, got %zu",
+                                e->as.builtin.arg_count);
+                return NULL;
+            }
+            if (s->cur_fn != NULL && s->cur_fn->is_sync) {
+                cev_diag_errorf(s->diags, e->span,
+                                "cannot use '@offload' inside 'sync fn' '%.*s'",
+                                (int)s->cur_fn->name.len, s->cur_fn->name.ptr);
+                return NULL;
+            }
+            CevExpr *carg = e->as.builtin.args[0];
+            if (carg->kind != EXPR_CALL) {
+                cev_diag_errorf(s->diags, carg->span,
+                                "'@offload' requires a function call expression");
+                return NULL;
+            }
+            SemaType *rt = check_expr(s, carg);
+            if (rt == NULL) return NULL;
+            if (carg->as.call.is_enum_init) {
+                cev_diag_errorf(s->diags, carg->span,
+                                "'@offload' requires a function call, not an enum constructor");
+                return NULL;
+            }
+            carg->as.call.is_offloaded = true;
+            e->sema_type = rt;
+            return e->sema_type;
+        }
         if (e->as.builtin.arg_count != 1u) {
             cev_diag_errorf(s->diags, e->span, "builtin '%.*s' expects 1 argument, got %zu",
                             (int)name.len, name.ptr, e->as.builtin.arg_count);
@@ -2578,13 +2708,46 @@ static bool int_type_bounds(const SemaType *ty,
 enum { CEV_COLOR_COST_LIMIT = 256 };
 
 typedef struct {
+    size_t callee_idx;
+    CevSpan call_span;
+} NonOffloadEdge;
+
+typedef struct {
     size_t own_ops;
     bool has_loop;
     bool has_async_op;
     size_t *callees;
     size_t callee_count;
     size_t callee_cap;
+    NonOffloadEdge *non_offload_edges;
+    size_t non_offload_count;
+    size_t non_offload_cap;
 } FnColorInfo;
+
+static void color_add_non_offload_edge(FnColorInfo *info,
+                                       size_t idx,
+                                       CevSpan span,
+                                       CevArena *arena,
+                                       CevDiagList *diags) {
+    if (info->non_offload_count == info->non_offload_cap) {
+        size_t new_cap = info->non_offload_cap == 0u ? 8u : info->non_offload_cap * 2u;
+        NonOffloadEdge *next = cev_arena_alloc(
+            arena, new_cap * sizeof(NonOffloadEdge), sizeof(void *));
+        if (next == NULL) {
+            diags->oom = true;
+            return;
+        }
+        if (info->non_offload_count > 0u) {
+            memcpy(next, info->non_offload_edges,
+                   info->non_offload_count * sizeof(NonOffloadEdge));
+        }
+        info->non_offload_edges = next;
+        info->non_offload_cap = new_cap;
+    }
+    info->non_offload_edges[info->non_offload_count].callee_idx = idx;
+    info->non_offload_edges[info->non_offload_count].call_span = span;
+    info->non_offload_count++;
+}
 
 static size_t find_fn_index(const CevProgram *prog, const CevFnDecl *fn) {
     for (size_t i = 0u; i < prog->fn_count; i++) {
@@ -2676,13 +2839,25 @@ static void color_walk_expr(const CevProgram *prog,
             color_walk_expr(prog, info, e->as.call.args[i], arena, diags);
         }
         color_walk_expr(prog, info, e->as.call.callee, arena, diags);
+        if (e->as.call.is_offloaded) {
+            info->has_async_op = true;
+        }
         if (e->as.call.callee->sema_type != NULL &&
             e->as.call.callee->sema_type->kind == STY_FN) {
             const CevFnDecl *callee = e->as.call.callee->sema_type->as.fn.decl;
             if (callee != NULL) {
-                size_t cidx = find_fn_index(prog, callee);
-                if (cidx < prog->fn_count) {
-                    color_add_callee(info, cidx, arena, diags);
+                if (callee->is_extern) {
+                    if (!callee->is_sync) {
+                        info->has_async_op = true;
+                    }
+                } else {
+                    size_t cidx = find_fn_index(prog, callee);
+                    if (cidx < prog->fn_count) {
+                        color_add_callee(info, cidx, arena, diags);
+                        if (!e->as.call.is_offloaded) {
+                            color_add_non_offload_edge(info, cidx, e->span, arena, diags);
+                        }
+                    }
                 }
             } else if (!e->as.call.callee->sema_type->as.fn.is_sync) {
                 info->has_async_op = true;
@@ -2691,7 +2866,8 @@ static void color_walk_expr(const CevProgram *prog,
         break;
     case EXPR_BUILTIN_CALL:
         info->own_ops++;
-        if (cev_str_eq_cstr(e->as.builtin.name, "@yield")) {
+        if (cev_str_eq_cstr(e->as.builtin.name, "@yield") ||
+            cev_str_eq_cstr(e->as.builtin.name, "@offload")) {
             info->has_async_op = true;
         }
         for (size_t i = 0u; i < e->as.builtin.arg_count; i++) {
@@ -2837,12 +3013,19 @@ static void run_coloring_pass(CevProgram *prog, CevArena *arena, CevDiagList *di
 
     for (size_t i = 0u; i < prog->fn_count; i++) {
         CevFnDecl *fn = prog->fns[i];
-        if (fn->is_sync) {
+        if (fn->is_extern || fn->is_sync) {
             fn->lower_as_frame = false;
             continue;
         }
         if (cev_str_eq_cstr(fn->name, "main")) {
             fn->lower_as_frame = true;
+            if (fn->requires_offload) {
+                cev_diag_errorf(diags, fn->span,
+                                "entry function 'main' cannot require '@offload' mode");
+                return;
+            }
+            color_walk_expr(prog, &infos[i], fn->body, arena, diags);
+            if (diags->oom) return;
             continue;
         }
         color_walk_expr(prog, &infos[i], fn->body, arena, diags);
@@ -2850,6 +3033,49 @@ static void run_coloring_pass(CevProgram *prog, CevArena *arena, CevDiagList *di
         if (infos[i].has_loop || infos[i].has_async_op ||
             infos[i].own_ops > (size_t)CEV_COLOR_COST_LIMIT) {
             fn->lower_as_frame = true;
+        }
+    }
+
+    /* Static verification: reject direct non-offloaded call chains from main to @mode_require(offload). */
+    size_t main_idx = prog->fn_count;
+    for (size_t i = 0u; i < prog->fn_count; i++) {
+        if (cev_str_eq_cstr(prog->fns[i]->name, "main")) {
+            main_idx = i;
+            break;
+        }
+    }
+    if (main_idx < prog->fn_count) {
+        uint8_t *visited = cev_arena_alloc(arena, prog->fn_count * sizeof(uint8_t), 1u);
+        size_t *queue = cev_arena_alloc(arena, prog->fn_count * sizeof(size_t), sizeof(void *));
+        if (visited == NULL || queue == NULL) {
+            diags->oom = true;
+            return;
+        }
+        memset(visited, 0, prog->fn_count * sizeof(uint8_t));
+        size_t qh = 0u, qt = 0u;
+        visited[main_idx] = 1u;
+        queue[qt++] = main_idx;
+        while (qh < qt) {
+            size_t u = queue[qh++];
+            const FnColorInfo *ui = &infos[u];
+            for (size_t e_i = 0u; e_i < ui->non_offload_count; e_i++) {
+                size_t v = ui->non_offload_edges[e_i].callee_idx;
+                CevFnDecl *target = prog->fns[v];
+                if (target->requires_offload) {
+                    cev_diag_errorf_note(
+                        diags,
+                        ui->non_offload_edges[e_i].call_span,
+                        target->span,
+                        "function declares '@mode_require(offload)' here",
+                        "function '%.*s' requires '@offload' mode; wrap call in '@offload(...)'",
+                        (int)target->name.len, target->name.ptr);
+                    continue;
+                }
+                if (!visited[v]) {
+                    visited[v] = 1u;
+                    queue[qt++] = v;
+                }
+            }
         }
     }
 
@@ -3150,14 +3376,24 @@ bool cev_sema_check(CevProgram *prog, CevArena *arena, CevDiagList *diags) {
             }
         }
         fn->resolved_ret_type = resolve_type(&s, fn->return_type);
+        if (fn->is_extern && fn->resolved_ret_type != NULL) {
+            check_c_abi_type(&s, fn->resolved_ret_type, true,
+                             fn->return_type != NULL ? fn->return_type->span : fn->span);
+        }
         for (size_t k = 0u; k < fn->param_count; k++) {
             fn->params[k].resolved_type = resolve_type(&s, fn->params[k].type);
             if (fn->params[k].resolved_type != NULL &&
                 fn->params[k].resolved_type->kind == STY_VOID) {
                 cev_diag_errorf(diags, fn->params[k].span, "parameter cannot have type 'void'");
+            } else if (fn->is_extern && fn->params[k].resolved_type != NULL) {
+                check_c_abi_type(&s, fn->params[k].resolved_type, false, fn->params[k].span);
             }
         }
         if (cev_str_eq_cstr(fn->name, "main")) {
+            if (fn->is_extern) {
+                cev_diag_errorf(diags, fn->span,
+                                "entry function 'main' cannot be declared 'extern'");
+            }
             if (fn->is_sync) {
                 cev_diag_errorf(diags, fn->span,
                                 "entry function 'main' cannot be declared 'sync'");
@@ -3178,7 +3414,7 @@ bool cev_sema_check(CevProgram *prog, CevArena *arena, CevDiagList *diags) {
     /* Pass 2: check function bodies */
     for (size_t i = 0u; i < prog->fn_count; i++) {
         CevFnDecl *fn = prog->fns[i];
-        if (fn->resolved_ret_type == NULL) continue;
+        if (fn->resolved_ret_type == NULL || (fn->is_extern && fn->body == NULL)) continue;
         s.cur_fn = fn;
         s.cur_ret_type = fn->resolved_ret_type;
         if (!push_scope(&s)) return false;
@@ -3190,7 +3426,15 @@ bool cev_sema_check(CevProgram *prog, CevArena *arena, CevDiagList *diags) {
         }
         if (fn->body != NULL) {
             for (size_t st_i = 0u; st_i < fn->body->as.block.stmt_count; st_i++) {
-                check_stmt(&s, fn->body->as.block.stmts[st_i]);
+                CevStmt *st = fn->body->as.block.stmts[st_i];
+                s.allow_mode_require_expr = NULL;
+                if (st_i == 0u && st->kind == STMT_EXPR &&
+                    st->as.expr_stmt.expr->kind == EXPR_BUILTIN_CALL &&
+                    cev_str_eq_cstr(st->as.expr_stmt.expr->as.builtin.name, "@mode_require")) {
+                    s.allow_mode_require_expr = st->as.expr_stmt.expr;
+                }
+                check_stmt(&s, st);
+                s.allow_mode_require_expr = NULL;
             }
             if (fn->resolved_ret_type->kind != STY_VOID && !block_always_returns(fn->body)) {
                 cev_diag_errorf(diags, fn->span,

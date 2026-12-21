@@ -1,0 +1,6 @@
+// EXPECT-ERROR: cannot pass 'str' by value across C ABI 'extern' boundary
+extern sync fn take_str(s: str) i32;
+
+fn main() {
+    @println(take_str("abc"));
+}

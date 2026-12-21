@@ -1,0 +1,4 @@
+// EXPECT-ERROR: non-extern function 'decl_only' must have a body
+fn decl_only(x: i32) i32;
+
+fn main() {}

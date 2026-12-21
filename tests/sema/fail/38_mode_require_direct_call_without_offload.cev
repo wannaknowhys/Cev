@@ -1,0 +1,13 @@
+// EXPECT-ERROR: requires '@offload' mode; wrap call in '@offload(...)'
+fn need_dedicated() i32 {
+    @mode_require(offload);
+    return 1;
+}
+
+fn helper() i32 {
+    return need_dedicated();
+}
+
+fn main() {
+    @println(helper());
+}

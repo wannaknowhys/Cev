@@ -225,9 +225,22 @@ static bool resolve_runtime_dir(const char *override,
     return false;
 }
 
+static const char *opt_mode_cc_flag(CevOptMode mode) {
+    switch (mode) {
+    case CEV_OPT_DEBUG: return "-O0";
+    case CEV_OPT_RELEASE_SAFE: return "-O2";
+    case CEV_OPT_RELEASE_FAST: return "-O3";
+    case CEV_OPT_RELEASE_SMALL: return "-Os";
+    }
+    return "-O0";
+}
+
 bool cev_driver_compile_c(const char *c_path,
                           const char *exe_path,
-                          const char *cc_override) {
+                          const char *cc_override,
+                          CevOptMode opt_mode,
+                          const char *const *extra_c_srcs,
+                          size_t extra_c_count) {
     if (c_path == NULL || exe_path == NULL) {
         return false;
     }
@@ -239,13 +252,19 @@ bool cev_driver_compile_c(const char *c_path,
         return false;
     }
 
-    char inner[2048];
+    char inner[4096];
     size_t pos = 0u;
     inner[0] = '\0';
 
     append_arg(inner, sizeof(inner), &pos, cc, true);
-    append_raw(inner, sizeof(inner), &pos, " -std=c11 -O1 ");
+    append_raw(inner, sizeof(inner), &pos, " -std=c11 ");
+    append_raw(inner, sizeof(inner), &pos, opt_mode_cc_flag(opt_mode));
+    append_raw(inner, sizeof(inner), &pos, " ");
     append_arg(inner, sizeof(inner), &pos, c_path, false);
+    for (size_t i = 0u; i < extra_c_count; i++) {
+        append_raw(inner, sizeof(inner), &pos, " ");
+        append_arg(inner, sizeof(inner), &pos, extra_c_srcs[i], false);
+    }
     append_raw(inner, sizeof(inner), &pos, " -o ");
     append_arg(inner, sizeof(inner), &pos, exe_path, false);
     if (pos >= sizeof(inner)) {
@@ -301,11 +320,35 @@ static bool compile_rt_os_obj(const char *cc,
     return run_cmd_line(inner);
 }
 
+static bool compile_c_obj(const char *cc,
+                          const char *c_path,
+                          const char *obj_path,
+                          const char *opt_flag) {
+    char inner[4096];
+    size_t pos = 0u;
+    inner[0] = '\0';
+    append_arg(inner, sizeof(inner), &pos, cc, true);
+    append_raw(inner, sizeof(inner), &pos, " -c -std=c11 ");
+    append_raw(inner, sizeof(inner), &pos, opt_flag);
+    append_raw(inner, sizeof(inner), &pos, " ");
+    append_arg(inner, sizeof(inner), &pos, c_path, false);
+    append_raw(inner, sizeof(inner), &pos, " -o ");
+    append_arg(inner, sizeof(inner), &pos, obj_path, false);
+    if (pos >= sizeof(inner)) {
+        fprintf(stderr, "cevc: compiler command line too long\n");
+        return false;
+    }
+    return run_cmd_line(inner);
+}
+
 bool cev_driver_compile_ll(const char *ll_path,
                            const char *exe_path,
                            const char *cc_override,
                            const char *runtime_dir_override,
-                           const char *argv0) {
+                           const char *argv0,
+                           CevOptMode opt_mode,
+                           const char *const *extra_c_srcs,
+                           size_t extra_c_count) {
     if (ll_path == NULL || exe_path == NULL) {
         return false;
     }
@@ -342,21 +385,51 @@ bool cev_driver_compile_ll(const char *ll_path,
         return false;
     }
 
-    bool ok = compile_ll_obj(cc, ll_path, obj_prog, "-O1") &&
+    const char *opt_flag = opt_mode_cc_flag(opt_mode);
+    char extra_objs[16][1088];
+    if (extra_c_count > 16u) {
+        fprintf(stderr, "cevc: too many '--c-src' inputs (max 16)\n");
+        return false;
+    }
+    size_t built_extras = 0u;
+
+    bool ok = compile_ll_obj(cc, ll_path, obj_prog, opt_flag) &&
               compile_ll_obj(cc, rt_ll, obj_rt, "-O2") &&
               compile_rt_os_obj(cc, rt_dir, rt_os, obj_os);
+
+    for (size_t i = 0u; ok && i < extra_c_count; i++) {
+        int ne = snprintf(extra_objs[i], sizeof(extra_objs[i]),
+                          "%s.csrc.%zu.tmp.o", exe_path, i);
+        if (ne < 0 || (size_t)ne >= sizeof(extra_objs[i])) {
+            fprintf(stderr, "cevc: path too long\n");
+            ok = false;
+            break;
+        }
+        ok = compile_c_obj(cc, extra_c_srcs[i], extra_objs[i], opt_flag);
+        if (ok) {
+            built_extras = i + 1u;
+        } else {
+            remove(extra_objs[i]);
+        }
+    }
 
     if (ok) {
         char inner[4096];
         size_t pos = 0u;
         inner[0] = '\0';
         append_arg(inner, sizeof(inner), &pos, cc, true);
-        append_raw(inner, sizeof(inner), &pos, " -O2 ");
+        append_raw(inner, sizeof(inner), &pos, " ");
+        append_raw(inner, sizeof(inner), &pos, opt_flag);
+        append_raw(inner, sizeof(inner), &pos, " ");
         append_arg(inner, sizeof(inner), &pos, obj_prog, false);
         append_raw(inner, sizeof(inner), &pos, " ");
         append_arg(inner, sizeof(inner), &pos, obj_rt, false);
         append_raw(inner, sizeof(inner), &pos, " ");
         append_arg(inner, sizeof(inner), &pos, obj_os, false);
+        for (size_t i = 0u; i < built_extras; i++) {
+            append_raw(inner, sizeof(inner), &pos, " ");
+            append_arg(inner, sizeof(inner), &pos, extra_objs[i], false);
+        }
 #ifndef _WIN32
         append_raw(inner, sizeof(inner), &pos, " -pthread");
 #endif
@@ -370,6 +443,9 @@ bool cev_driver_compile_ll(const char *ll_path,
         }
     }
 
+    for (size_t i = 0u; i < built_extras; i++) {
+        remove(extra_objs[i]);
+    }
     remove(obj_prog);
     remove(obj_rt);
     remove(obj_os);

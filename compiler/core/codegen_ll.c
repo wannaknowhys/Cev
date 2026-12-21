@@ -32,13 +32,16 @@ typedef struct {
     CevBuf types_buf;
     CevBuf globals_buf;
     CevBuf fns_buf;
+    CevBuf thunks_buf;
     CevBuf prolog_buf;
     CevBuf body_buf;
 
     const CevProgram *prog;
     const CevFnDecl *cur_fn;
     const SemaType *cur_ret_type;
+    bool safety_checks;
     bool is_frame_fn;
+    bool in_extern_ccc_fn;
     bool ret_uses_sret;
     size_t sret_slot;
 
@@ -59,6 +62,7 @@ typedef struct {
     size_t tmp_id;
     size_t lbl_id;
     size_t str_id;
+    size_t thunk_id;
 } LlCg;
 
 static uint64_t align_up(uint64_t v, uint64_t a) {
@@ -535,11 +539,16 @@ static bool expr_may_suspend(const LlCg *cg, const CevExpr *e) {
         if (e->as.call.is_enum_init) {
             return expr_may_suspend(cg, e->as.call.args[0]);
         }
+        if (e->as.call.is_offloaded) return true;
         if (e->as.call.callee->sema_type != NULL &&
             e->as.call.callee->sema_type->kind == STY_FN) {
             const CevFnDecl *d = e->as.call.callee->sema_type->as.fn.decl;
-            if (d != NULL && d->lower_as_frame) return true;
-            if (d == NULL && !e->as.call.callee->sema_type->as.fn.is_sync) return true;
+            if (d != NULL) {
+                if (d->is_extern && !d->is_sync) return true;
+                if (!d->is_extern && d->lower_as_frame) return true;
+            } else if (!e->as.call.callee->sema_type->as.fn.is_sync) {
+                return true;
+            }
         }
         if (expr_may_suspend(cg, e->as.call.callee)) return true;
         for (size_t i = 0u; i < e->as.call.arg_count; i++) {
@@ -547,7 +556,10 @@ static bool expr_may_suspend(const LlCg *cg, const CevExpr *e) {
         }
         return false;
     case EXPR_BUILTIN_CALL:
-        if (cev_str_eq_cstr(e->as.builtin.name, "@yield")) return true;
+        if (cev_str_eq_cstr(e->as.builtin.name, "@yield") ||
+            cev_str_eq_cstr(e->as.builtin.name, "@offload")) {
+            return true;
+        }
         for (size_t i = 0u; i < e->as.builtin.arg_count; i++) {
             if (expr_may_suspend(cg, e->as.builtin.args[i])) return true;
         }
@@ -674,6 +686,14 @@ static const char *emit_int_binop(LlCg *cg,
     case TOK_PLUS:
     case TOK_MINUS:
     case TOK_STAR: {
+        if (!cg->safety_checks) {
+            const char *ins = (op == TOK_PLUS) ? "add" : (op == TOK_MINUS ? "sub" : "mul");
+            const char *flag = is_signed ? "nsw" : "nuw";
+            const char *res = fresh_tmp(cg);
+            cev_buf_printf(&cg->body_buf, "  %s = %s %s %s %s, %s\n",
+                           res, ins, flag, lty, lv, rv);
+            return res;
+        }
         const char *intr = NULL;
         if (op == TOK_PLUS) intr = is_signed ? "sadd" : "uadd";
         else if (op == TOK_MINUS) intr = is_signed ? "ssub" : "usub";
@@ -696,6 +716,13 @@ static const char *emit_int_binop(LlCg *cg,
     }
     case TOK_SLASH:
     case TOK_PERCENT: {
+        if (!cg->safety_checks) {
+            const char *res = fresh_tmp(cg);
+            const char *ins = (op == TOK_SLASH) ? (is_signed ? "sdiv" : "udiv")
+                                                : (is_signed ? "srem" : "urem");
+            cev_buf_printf(&cg->body_buf, "  %s = %s %s %s, %s\n", res, ins, lty, lv, rv);
+            return res;
+        }
         const char *is_zero = fresh_tmp(cg);
         const char *trap_bb = fresh_lbl(cg, "div_trap");
         const char *chk_ok = fresh_lbl(cg, "div_ok");
@@ -1054,8 +1081,12 @@ static const char *emit_call_expr(LlCg *cg, const CevExpr *e) {
     const CevExpr *callee = e->as.call.callee;
     const SemaType *ft = callee->sema_type;
     const CevFnDecl *decl = ft->as.fn.decl;
+    bool is_extern = ft->as.fn.is_extern;
+    bool is_offloaded = e->as.call.is_offloaded;
     bool is_direct = (callee->kind == EXPR_IDENT && !callee->as.ident.is_local && decl != NULL);
-    bool target_is_frame = (decl != NULL) ? decl->lower_as_frame : !ft->as.fn.is_sync;
+    bool target_is_frame = is_extern ? false : ((decl != NULL) ? decl->lower_as_frame : !ft->as.fn.is_sync);
+    bool needs_offload_dispatch = is_offloaded || (is_extern && !ft->as.fn.is_sync);
+    bool needs_spill = needs_offload_dispatch || target_is_frame;
 
     /* Evaluate callee expression first if indirect (left-to-right). */
     size_t callee_slot = 0u;
@@ -1063,7 +1094,7 @@ static const char *emit_call_expr(LlCg *cg, const CevExpr *e) {
     if (!is_direct) {
         callee_val = emit_expr(cg, callee);
         if (cg->terminated) return NULL;
-        if (target_is_frame || any_expr_after_suspends(cg, e->as.call.args, e->as.call.arg_count, (size_t)-1)) {
+        if (needs_spill || any_expr_after_suspends(cg, e->as.call.args, e->as.call.arg_count, (size_t)-1)) {
             SemaType ptr_ty = { .kind = STY_PTR };
             callee_slot = alloc_slot(cg, &ptr_ty);
             emit_store_val(cg, slot_ptr(cg, callee_slot), &ptr_ty, callee_val);
@@ -1087,7 +1118,7 @@ static const char *emit_call_expr(LlCg *cg, const CevExpr *e) {
         for (size_t i = 0u; i < argc; i++) {
             const char *v = emit_expr(cg, e->as.call.args[i]);
             if (cg->terminated) return NULL;
-            if (target_is_frame || any_expr_after_suspends(cg, e->as.call.args, argc, i)) {
+            if (needs_spill || any_expr_after_suspends(cg, e->as.call.args, argc, i)) {
                 size_t sl = alloc_slot(cg, ft->as.fn.param_types[i]);
                 emit_store_val(cg, slot_ptr(cg, sl), ft->as.fn.param_types[i], v);
                 arg_slots[i] = sl;
@@ -1097,13 +1128,17 @@ static const char *emit_call_expr(LlCg *cg, const CevExpr *e) {
         }
     }
 
-    if (!target_is_frame) {
-        /* Track 1 direct preserve_nonecc call. */
+    /* Path A: direct inline call (extern sync ccc or Track 1 preserve_nonecc). */
+    if (!needs_offload_dispatch && !target_is_frame) {
         const char *fn_ref = NULL;
         if (is_direct) {
             CevBuf fb;
             cev_buf_init(&fb, cg->arena);
-            cev_buf_puts(&fb, "@cev_fn_");
+            if (is_extern) {
+                cev_buf_putc(&fb, '@');
+            } else {
+                cev_buf_puts(&fb, "@cev_fn_");
+            }
             cev_buf_put_str(&fb, decl->name);
             fn_ref = arena_dup_buf(cg, &fb);
         } else if (callee_val != NULL) {
@@ -1126,11 +1161,27 @@ static const char *emit_call_expr(LlCg *cg, const CevExpr *e) {
 
         const char *rty = ll_type(cg, ft->as.fn.ret_type);
         const char *res = NULL;
+        if (is_extern) {
+            if (ft->as.fn.ret_type->kind == STY_VOID) {
+                cev_buf_printf(&cg->body_buf, "  call void %s(", fn_ref);
+            } else {
+                res = fresh_tmp(cg);
+                cev_buf_printf(&cg->body_buf, "  %s = call %s %s(", res, rty, fn_ref);
+            }
+            for (size_t i = 0u; i < argc; i++) {
+                if (i > 0u) cev_buf_puts(&cg->body_buf, ", ");
+                cev_buf_printf(&cg->body_buf, "%s %s", ll_type(cg, ft->as.fn.param_types[i]), final_args[i]);
+            }
+            cev_buf_puts(&cg->body_buf, ")\n");
+            return res;
+        }
+
+        const char *w_arg = cg->in_extern_ccc_fn ? "null" : "%w";
         if (ft->as.fn.ret_type->kind == STY_VOID) {
-            cev_buf_printf(&cg->body_buf, "  call preserve_nonecc void %s(ptr %%w", fn_ref);
+            cev_buf_printf(&cg->body_buf, "  call preserve_nonecc void %s(ptr %s", fn_ref, w_arg);
         } else {
             res = fresh_tmp(cg);
-            cev_buf_printf(&cg->body_buf, "  %s = call preserve_nonecc %s %s(ptr %%w", res, rty, fn_ref);
+            cev_buf_printf(&cg->body_buf, "  %s = call preserve_nonecc %s %s(ptr %s", res, rty, fn_ref, w_arg);
         }
         for (size_t i = 0u; i < argc; i++) {
             cev_buf_printf(&cg->body_buf, ", %s %s", ll_type(cg, ft->as.fn.param_types[i]), final_args[i]);
@@ -1139,7 +1190,228 @@ static const char *emit_call_expr(LlCg *cg, const CevExpr *e) {
         return res;
     }
 
-    /* Track 2 Heap Frame fast-path call via w->scratch_sqe + musttail @cev_fast_call_sqe. */
+    /* Path C2: offloaded extern or Track 1 call via dedicated blocking-pool thunk. */
+    if (needs_offload_dispatch && (is_extern || !target_is_frame)) {
+        const SemaType *ret_ty = ft->as.fn.ret_type;
+        bool has_ret = (ret_ty->kind != STY_VOID);
+        LlLayout rl = type_layout(ret_ty);
+        bool uses_sret = has_ret && (rl.size > 16u);
+        size_t res_slot = has_ret ? alloc_slot(cg, ret_ty) : 0u;
+
+        const char *fn_ref = NULL;
+        if (is_direct) {
+            CevBuf fb;
+            cev_buf_init(&fb, cg->arena);
+            if (is_extern) cev_buf_putc(&fb, '@');
+            else cev_buf_puts(&fb, "@cev_fn_");
+            cev_buf_put_str(&fb, decl->name);
+            fn_ref = arena_dup_buf(cg, &fb);
+        }
+
+        const char *ded_p = fresh_tmp(cg);
+        const char *ded_v = fresh_tmp(cg);
+        const char *is_ded = fresh_tmp(cg);
+        const char *ded_lbl = fresh_lbl(cg, "blk_inline");
+        const char *off_lbl = fresh_lbl(cg, "blk_offload");
+        const char *merge_lbl = fresh_lbl(cg, "blk_merge");
+        cev_buf_printf(&cg->body_buf,
+                       "  %s = getelementptr inbounds %%CevWorker, ptr %%w, i32 0, i32 5\n", ded_p);
+        cev_buf_printf(&cg->body_buf, "  %s = load i32, ptr %s, align 4\n", ded_v, ded_p);
+        cev_buf_printf(&cg->body_buf, "  %s = icmp ne i32 %s, 0\n", is_ded, ded_v);
+        emit_cond_br(cg, is_ded, ded_lbl, off_lbl);
+
+        /* Fast inline execution when already on a dedicated blocking thread. */
+        emit_label(cg, ded_lbl);
+        {
+            const char *cal_use = fn_ref;
+            if (!is_direct) {
+                SemaType ptr_ty = { .kind = STY_PTR };
+                cal_use = emit_load_val(cg, slot_ptr(cg, callee_slot), &ptr_ty);
+            }
+            const char **dargs = NULL;
+            if (argc > 0u) {
+                dargs = cev_arena_alloc(cg->arena, argc * sizeof(const char *), sizeof(void *));
+                if (dargs == NULL) { cg->diags->oom = true; return NULL; }
+                for (size_t i = 0u; i < argc; i++) {
+                    dargs[i] = emit_load_val(cg, slot_ptr(cg, arg_slots[i]), ft->as.fn.param_types[i]);
+                }
+            }
+            const char *rty = ll_type(cg, ret_ty);
+            const char *dv = NULL;
+            if (is_extern) {
+                if (!has_ret) {
+                    cev_buf_printf(&cg->body_buf, "  call void %s(", cal_use);
+                } else {
+                    dv = fresh_tmp(cg);
+                    cev_buf_printf(&cg->body_buf, "  %s = call %s %s(", dv, rty, cal_use);
+                }
+                for (size_t i = 0u; i < argc; i++) {
+                    if (i > 0u) cev_buf_puts(&cg->body_buf, ", ");
+                    cev_buf_printf(&cg->body_buf, "%s %s", ll_type(cg, ft->as.fn.param_types[i]), dargs[i]);
+                }
+                cev_buf_puts(&cg->body_buf, ")\n");
+            } else {
+                if (!has_ret) {
+                    cev_buf_printf(&cg->body_buf, "  call preserve_nonecc void %s(ptr %%w", cal_use);
+                } else {
+                    dv = fresh_tmp(cg);
+                    cev_buf_printf(&cg->body_buf, "  %s = call preserve_nonecc %s %s(ptr %%w", dv, rty, cal_use);
+                }
+                for (size_t i = 0u; i < argc; i++) {
+                    cev_buf_printf(&cg->body_buf, ", %s %s", ll_type(cg, ft->as.fn.param_types[i]), dargs[i]);
+                }
+                cev_buf_puts(&cg->body_buf, ")\n");
+            }
+            if (has_ret) {
+                emit_store_val(cg, slot_ptr(cg, res_slot), ret_ty, dv);
+            }
+            emit_br(cg, merge_lbl);
+        }
+
+        /* Offload to the instance-shared dedicated blocking pool via thunk. */
+        emit_label(cg, off_lbl);
+        {
+            CevBuf aty;
+            cev_buf_init(&aty, cg->arena);
+            cev_buf_puts(&aty, "{ ");
+            bool first_f = true;
+            if (!is_direct) {
+                cev_buf_puts(&aty, "ptr");
+                first_f = false;
+            }
+            if (uses_sret) {
+                if (!first_f) cev_buf_puts(&aty, ", ");
+                cev_buf_puts(&aty, "ptr");
+                first_f = false;
+            }
+            for (size_t i = 0u; i < argc; i++) {
+                if (!first_f) cev_buf_puts(&aty, ", ");
+                emit_ll_type_to(&aty, ft->as.fn.param_types[i]);
+                first_f = false;
+            }
+            if (first_f) {
+                cev_buf_puts(&aty, "i8");
+            }
+            cev_buf_puts(&aty, " }");
+            const char *blk_args_ll = arena_dup_buf(cg, &aty);
+
+            size_t blk_args_slot = alloc_slot_ll(cg, blk_args_ll, 8u);
+            const char *ap_ptr = slot_ptr(cg, blk_args_slot);
+            size_t fi = 0u;
+            if (!is_direct) {
+                SemaType ptr_ty = { .kind = STY_PTR };
+                const char *cv = emit_load_val(cg, slot_ptr(cg, callee_slot), &ptr_ty);
+                const char *fp = fresh_tmp(cg);
+                cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %s, ptr %s, i32 0, i32 %zu\n",
+                               fp, blk_args_ll, ap_ptr, fi++);
+                cev_buf_printf(&cg->body_buf, "  store ptr %s, ptr %s, align 1\n", cv, fp);
+            }
+            if (uses_sret) {
+                const char *fp = fresh_tmp(cg);
+                cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %s, ptr %s, i32 0, i32 %zu\n",
+                               fp, blk_args_ll, ap_ptr, fi++);
+                cev_buf_printf(&cg->body_buf, "  store ptr %s, ptr %s, align 1\n",
+                               slot_ptr(cg, res_slot), fp);
+            }
+            for (size_t i = 0u; i < argc; i++) {
+                const char *av = emit_load_val(cg, slot_ptr(cg, arg_slots[i]), ft->as.fn.param_types[i]);
+                const char *fp = fresh_tmp(cg);
+                cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %s, ptr %s, i32 0, i32 %zu\n",
+                               fp, blk_args_ll, ap_ptr, fi++);
+                emit_store_val(cg, fp, ft->as.fn.param_types[i], av);
+            }
+
+            size_t tid = cg->thunk_id++;
+            char tname[64];
+            snprintf(tname, sizeof(tname), "@__cev_blk_thunk_%zu", tid);
+            cev_buf_printf(&cg->thunks_buf,
+                           "define internal void %s(ptr %%w_ded, ptr %%ap, ptr %%cqe_p) {\nentry:\n",
+                           tname);
+            size_t tfi = 0u;
+            const char *tcal = fn_ref;
+            if (!is_direct) {
+                cev_buf_printf(&cg->thunks_buf,
+                               "  %%t_cfp = getelementptr inbounds %s, ptr %%ap, i32 0, i32 %zu\n",
+                               blk_args_ll, tfi++);
+                cev_buf_puts(&cg->thunks_buf, "  %t_cal = load ptr, ptr %t_cfp, align 1\n");
+                tcal = "%t_cal";
+            }
+            if (uses_sret) {
+                cev_buf_printf(&cg->thunks_buf,
+                               "  %%t_sfp = getelementptr inbounds %s, ptr %%ap, i32 0, i32 %zu\n",
+                               blk_args_ll, tfi++);
+                cev_buf_puts(&cg->thunks_buf, "  %t_sret = load ptr, ptr %t_sfp, align 1\n");
+            }
+            for (size_t i = 0u; i < argc; i++) {
+                const char *pty = ll_type(cg, ft->as.fn.param_types[i]);
+                cev_buf_printf(&cg->thunks_buf,
+                               "  %%t_afp_%zu = getelementptr inbounds %s, ptr %%ap, i32 0, i32 %zu\n",
+                               i, blk_args_ll, tfi++);
+                cev_buf_printf(&cg->thunks_buf,
+                               "  %%t_a_%zu = load %s, ptr %%t_afp_%zu, align 1\n",
+                               i, pty, i);
+            }
+            const char *rty = ll_type(cg, ret_ty);
+            if (is_extern) {
+                if (!has_ret) cev_buf_printf(&cg->thunks_buf, "  call void %s(", tcal);
+                else cev_buf_printf(&cg->thunks_buf, "  %%t_rv = call %s %s(", rty, tcal);
+                for (size_t i = 0u; i < argc; i++) {
+                    if (i > 0u) cev_buf_puts(&cg->thunks_buf, ", ");
+                    cev_buf_printf(&cg->thunks_buf, "%s %%t_a_%zu",
+                                   ll_type(cg, ft->as.fn.param_types[i]), i);
+                }
+                cev_buf_puts(&cg->thunks_buf, ")\n");
+            } else {
+                if (!has_ret) cev_buf_printf(&cg->thunks_buf, "  call preserve_nonecc void %s(ptr %%w_ded", tcal);
+                else cev_buf_printf(&cg->thunks_buf, "  %%t_rv = call preserve_nonecc %s %s(ptr %%w_ded", rty, tcal);
+                for (size_t i = 0u; i < argc; i++) {
+                    cev_buf_printf(&cg->thunks_buf, ", %s %%t_a_%zu",
+                                   ll_type(cg, ft->as.fn.param_types[i]), i);
+                }
+                cev_buf_puts(&cg->thunks_buf, ")\n");
+            }
+            if (has_ret) {
+                if (uses_sret) {
+                    cev_buf_printf(&cg->thunks_buf, "  store %s %%t_rv, ptr %%t_sret, align 1\n", rty);
+                } else {
+                    cev_buf_puts(&cg->thunks_buf,
+                                 "  %t_p0 = getelementptr inbounds %CevCqe, ptr %cqe_p, i32 0, i32 4, i32 0\n");
+                    cev_buf_printf(&cg->thunks_buf, "  store %s %%t_rv, ptr %%t_p0, align 1\n", rty);
+                }
+            }
+            cev_buf_puts(&cg->thunks_buf, "  ret void\n}\n\n");
+
+            size_t nip = alloc_resume_ip(cg);
+            const char *ip_p = fresh_tmp(cg);
+            cev_buf_printf(&cg->body_buf,
+                           "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 3\n", ip_p);
+            cev_buf_printf(&cg->body_buf, "  store i32 %zu, ptr %s, align 8\n", nip, ip_p);
+            cev_buf_printf(&cg->body_buf,
+                           "  call void @cev_os_offload_thunk(ptr %%w, ptr %%frame, ptr %s, ptr %s)\n",
+                           tname, ap_ptr);
+            cev_buf_puts(&cg->body_buf,
+                         "  musttail call preserve_nonecc void @cev_worker_next(ptr %w, ptr null)\n"
+                         "  ret void\n");
+            char rlbl[32];
+            snprintf(rlbl, sizeof(rlbl), "resume_%zu", nip);
+            emit_label(cg, rlbl);
+            if (has_ret && !uses_sret) {
+                const char *in_p = fresh_tmp(cg);
+                cev_buf_printf(&cg->body_buf,
+                               "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 7, i32 4, i32 0\n",
+                               in_p);
+                const char *rv = emit_load_val(cg, in_p, ret_ty);
+                emit_store_val(cg, slot_ptr(cg, res_slot), ret_ty, rv);
+            }
+            emit_br(cg, merge_lbl);
+        }
+
+        emit_label(cg, merge_lbl);
+        if (!has_ret) return NULL;
+        return emit_load_val(cg, slot_ptr(cg, res_slot), ret_ty);
+    }
+
+    /* Path B & C1: Track 2 Heap Frame call via w->scratch_sqe (fast-path or @offload SQE). */
     bool uses_sret = false;
     uint64_t abytes = fn_args_layout_size(ft, &uses_sret);
     const char *args_ll = build_args_ll_type(cg, ft);
@@ -1232,9 +1504,31 @@ static const char *emit_call_expr(LlCg *cg, const CevExpr *e) {
     cev_buf_printf(&cg->body_buf,
                    "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 3\n", ip_p);
     cev_buf_printf(&cg->body_buf, "  store i32 %zu, ptr %s, align 8\n", nip, ip_p);
-    cev_buf_puts(&cg->body_buf,
-                 "  musttail call preserve_nonecc void @cev_fast_call_sqe(ptr %w, ptr null)\n"
-                 "  ret void\n");
+    if (is_offloaded) {
+        const char *ded_p = fresh_tmp(cg);
+        const char *ded_v = fresh_tmp(cg);
+        const char *is_ded = fresh_tmp(cg);
+        const char *ded_lbl = fresh_lbl(cg, "off_inline");
+        const char *pool_lbl = fresh_lbl(cg, "off_pool");
+        cev_buf_printf(&cg->body_buf,
+                       "  %s = getelementptr inbounds %%CevWorker, ptr %%w, i32 0, i32 5\n", ded_p);
+        cev_buf_printf(&cg->body_buf, "  %s = load i32, ptr %s, align 4\n", ded_v, ded_p);
+        cev_buf_printf(&cg->body_buf, "  %s = icmp ne i32 %s, 0\n", is_ded, ded_v);
+        emit_cond_br(cg, is_ded, ded_lbl, pool_lbl);
+        emit_label(cg, ded_lbl);
+        cev_buf_puts(&cg->body_buf,
+                     "  musttail call preserve_nonecc void @cev_fast_call_sqe(ptr %w, ptr null)\n"
+                     "  ret void\n");
+        emit_label(cg, pool_lbl);
+        cev_buf_puts(&cg->body_buf,
+                     "  call void @cev_os_offload_sqe(ptr %w)\n"
+                     "  musttail call preserve_nonecc void @cev_worker_next(ptr %w, ptr null)\n"
+                     "  ret void\n");
+    } else {
+        cev_buf_puts(&cg->body_buf,
+                     "  musttail call preserve_nonecc void @cev_fast_call_sqe(ptr %w, ptr null)\n"
+                     "  ret void\n");
+    }
     char rlbl[32];
     snprintf(rlbl, sizeof(rlbl), "resume_%zu", nip);
     emit_label(cg, rlbl);
@@ -1542,9 +1836,14 @@ static const char *emit_expr(LlCg *cg, const CevExpr *e) {
             const CevFnDecl *d = e->sema_type->as.fn.decl;
             CevBuf b;
             cev_buf_init(&b, cg->arena);
-            cev_buf_puts(&b, "@cev_fn_");
-            cev_buf_put_str(&b, d->name);
-            if (d->lower_as_frame) cev_buf_puts(&b, "_step");
+            if (d->is_extern) {
+                cev_buf_putc(&b, '@');
+                cev_buf_put_str(&b, d->name);
+            } else {
+                cev_buf_puts(&b, "@cev_fn_");
+                cev_buf_put_str(&b, d->name);
+                if (d->lower_as_frame) cev_buf_puts(&b, "_step");
+            }
             return arena_dup_buf(cg, &b);
         }
         return "null";
@@ -1670,6 +1969,29 @@ static const char *emit_expr(LlCg *cg, const CevExpr *e) {
         if (cev_str_eq_cstr(n, "@print")) { emit_print_builtin(cg, e, false); return NULL; }
         if (cev_str_eq_cstr(n, "@println")) { emit_print_builtin(cg, e, true); return NULL; }
         if (cev_str_eq_cstr(n, "@yield")) { emit_yield_call(cg); return NULL; }
+        if (cev_str_eq_cstr(n, "@offload")) { return emit_call_expr(cg, e->as.builtin.args[0]); }
+        if (cev_str_eq_cstr(n, "@mode_require")) {
+            if (!cg->safety_checks) return NULL;
+            const char *w_null = fresh_tmp(cg);
+            const char *chk_bb = fresh_lbl(cg, "mode_chk");
+            const char *trap_bb = fresh_lbl(cg, "mode_trap");
+            const char *ok_bb = fresh_lbl(cg, "mode_ok");
+            cev_buf_printf(&cg->body_buf, "  %s = icmp eq ptr %%w, null\n", w_null);
+            emit_cond_br(cg, w_null, trap_bb, chk_bb);
+            emit_label(cg, chk_bb);
+            const char *ded_p = fresh_tmp(cg);
+            const char *ded_v = fresh_tmp(cg);
+            const char *is_ded = fresh_tmp(cg);
+            cev_buf_printf(&cg->body_buf,
+                           "  %s = getelementptr inbounds %%CevWorker, ptr %%w, i32 0, i32 5\n", ded_p);
+            cev_buf_printf(&cg->body_buf, "  %s = load i32, ptr %s, align 4\n", ded_v, ded_p);
+            cev_buf_printf(&cg->body_buf, "  %s = icmp ne i32 %s, 0\n", is_ded, ded_v);
+            emit_cond_br(cg, is_ded, ok_bb, trap_bb);
+            emit_label(cg, trap_bb);
+            emit_trap_bb(cg, "@.trap.mode_offload");
+            emit_label(cg, ok_bb);
+            return NULL;
+        }
         const char *av = emit_expr(cg, e->as.builtin.args[0]);
         if (cg->terminated) return NULL;
         if (cev_str_eq_cstr(n, "@not")) {
@@ -1681,6 +2003,12 @@ static const char *emit_expr(LlCg *cg, const CevExpr *e) {
             if (e->sema_type->kind == STY_FLOAT) {
                 const char *r = fresh_tmp(cg);
                 cev_buf_printf(&cg->body_buf, "  %s = fneg %s %s\n", r, ll_type(cg, e->sema_type), av);
+                return r;
+            }
+            if (!cg->safety_checks) {
+                const char *r = fresh_tmp(cg);
+                cev_buf_printf(&cg->body_buf, "  %s = sub nsw %s 0, %s\n",
+                               r, ll_type(cg, e->sema_type), av);
                 return r;
             }
             int64_t mn = 0, mx = 0;
@@ -2017,13 +2345,14 @@ static void emit_runtime_preamble(LlCg *cg) {
         "%CevRing = type { ptr, ptr, i64, i64, i64, [3 x i64], i64, [7 x i64] }\n"
         "%CevWorker = type { ptr, i32, i32, [6 x ptr], i32, i32, i64, i64, i64, i64, i64, i64, i64, %CevSqe, %CevCqe, i64, i64, i64, i64 }\n"
         "%CevRt = type { %CevRing, %CevRing, i64, i32, i32, i32, i32, ptr, ptr, i64, [2 x i64], %CevCqe, [4 x i64] }\n"
-        "%CevRtConfig = type { i32, i32, i32, i32 }\n\n"
+        "%CevRtConfig = type { i32, i32, i32, i32, i32 }\n\n"
     );
 
     cev_buf_puts(&cg->globals_buf,
         "@.trap.ovf = private unnamed_addr constant [17 x i8] c\"integer overflow\\00\", align 1\n"
         "@.trap.div = private unnamed_addr constant [24 x i8] c\"integer divide overflow\\00\", align 1\n"
-        "@.trap.mod = private unnamed_addr constant [24 x i8] c\"integer modulo overflow\\00\", align 1\n\n"
+        "@.trap.mod = private unnamed_addr constant [24 x i8] c\"integer modulo overflow\\00\", align 1\n"
+        "@.trap.mode_offload = private unnamed_addr constant [34 x i8] c\"function requires '@offload' mode\\00\", align 1\n\n"
         "declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)\n"
         "declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)\n"
         "declare i32 @cev_rt_init(ptr, ptr)\n"
@@ -2038,9 +2367,12 @@ static void emit_runtime_preamble(LlCg *cg) {
         "declare void @cev_rt_print_ptr(ptr)\n"
         "declare void @cev_rt_print_byte(i32)\n"
         "declare void @cev_rt_trap(ptr)\n"
+        "declare void @cev_os_offload_sqe(ptr)\n"
+        "declare void @cev_os_offload_thunk(ptr, ptr, ptr, ptr)\n"
         "declare preserve_nonecc void @cev_fast_call_sqe(ptr, ptr)\n"
         "declare preserve_nonecc void @cev_fast_ret_cqe(ptr, ptr)\n"
         "declare preserve_nonecc void @cev_fast_yield(ptr, ptr)\n"
+        "declare preserve_nonecc void @cev_worker_next(ptr, ptr)\n"
     );
 
     static const char *const ovf_intr[] = {
@@ -2106,10 +2438,30 @@ static void emit_user_types(LlCg *cg, const CevProgram *prog) {
     cev_buf_putc(&cg->types_buf, '\n');
 }
 
+static void emit_extern_decls(LlCg *cg, const CevProgram *prog) {
+    for (size_t i = 0u; i < prog->fn_count; i++) {
+        const CevFnDecl *fn = prog->fns[i];
+        if (!fn->is_extern || fn->body != NULL) continue;
+        cev_buf_printf(&cg->globals_buf, "declare %s @%.*s(",
+                       ll_type(cg, fn->resolved_ret_type),
+                       (int)fn->name.len, fn->name.ptr);
+        for (size_t j = 0u; j < fn->param_count; j++) {
+            if (j > 0u) cev_buf_puts(&cg->globals_buf, ", ");
+            emit_ll_type_to(&cg->globals_buf, fn->params[j].resolved_type);
+        }
+        cev_buf_puts(&cg->globals_buf, ")\n");
+    }
+    cev_buf_putc(&cg->globals_buf, '\n');
+}
+
 static void emit_function(LlCg *cg, const CevFnDecl *fn) {
+    if (fn->is_extern && fn->body == NULL) {
+        return;
+    }
     cg->cur_fn = fn;
     cg->cur_ret_type = fn->resolved_ret_type;
-    cg->is_frame_fn = fn->lower_as_frame;
+    cg->is_frame_fn = fn->is_extern ? false : fn->lower_as_frame;
+    cg->in_extern_ccc_fn = fn->is_extern;
     cg->ret_uses_sret = false;
     cg->sret_slot = 0u;
     cg->frame_fields = NULL;
@@ -2132,6 +2484,40 @@ static void emit_function(LlCg *cg, const CevFnDecl *fn) {
     /* Pre-allocate slots for all sema-indexed user locals [0..fn->local_count-1]. */
     for (size_t i = 0u; i < fn->local_count; i++) {
         (void)alloc_slot(cg, fn->local_types[i]);
+    }
+
+    if (fn->is_extern) {
+        /* Exported extern sync fn definition using native C ABI (ccc, no %w). */
+        cev_buf_printf(&cg->fns_buf, "define %s @%.*s(",
+                       ll_type(cg, fn->resolved_ret_type),
+                       (int)fn->name.len, fn->name.ptr);
+        for (size_t i = 0u; i < fn->param_count; i++) {
+            if (i > 0u) cev_buf_puts(&cg->fns_buf, ", ");
+            cev_buf_printf(&cg->fns_buf, "%s %%arg_%zu",
+                           ll_type(cg, fn->params[i].resolved_type), i);
+        }
+        cev_buf_puts(&cg->fns_buf, ") {\nentry:\n");
+
+        for (size_t i = 0u; i < fn->param_count; i++) {
+            char arg_name[32];
+            snprintf(arg_name, sizeof(arg_name), "%%arg_%zu", i);
+            emit_store_val(cg, slot_ptr(cg, fn->params[i].local_id),
+                           fn->params[i].resolved_type, arg_name);
+        }
+
+        if (fn->body != NULL) {
+            emit_block(cg, fn->body, false, 0u, false, 0u, NULL, NULL, NULL);
+        }
+        if (!cg->terminated) {
+            emit_fn_return(cg, false, 0u);
+        }
+
+        CevStr p = cev_buf_finish(&cg->prolog_buf);
+        CevStr b = cev_buf_finish(&cg->body_buf);
+        cev_buf_put_str(&cg->fns_buf, p);
+        cev_buf_put_str(&cg->fns_buf, b);
+        cev_buf_puts(&cg->fns_buf, "}\n\n");
+        return;
     }
 
     if (!cg->is_frame_fn) {
@@ -2265,7 +2651,7 @@ static void emit_c_main_trampoline(LlCg *cg, const CevFnDecl *main_fn) {
         "entry:\n"
         "  %rt = alloca %CevRt, align 64\n"
         "  %cfg = alloca %CevRtConfig, align 8\n"
-        "  call void @llvm.memset.p0.i64(ptr align 8 %cfg, i8 0, i64 16, i1 false)\n"
+        "  call void @llvm.memset.p0.i64(ptr align 8 %cfg, i8 0, i64 20, i1 false)\n"
         "  %init_rc = call i32 @cev_rt_init(ptr %rt, ptr %cfg)\n"
         "  %init_ok = icmp eq i32 %init_rc, 0\n"
         "  br i1 %init_ok, label %submit, label %fail\n"
@@ -2317,6 +2703,7 @@ static void emit_c_main_trampoline(LlCg *cg, const CevFnDecl *main_fn) {
 bool cev_codegen_ll(const CevProgram *prog,
                     CevArena *arena,
                     CevDiagList *diags,
+                    CevOptMode opt_mode,
                     CevBuf *out) {
     if (prog == NULL || arena == NULL || diags == NULL || out == NULL) {
         return false;
@@ -2327,12 +2714,15 @@ bool cev_codegen_ll(const CevProgram *prog,
     cg.arena = arena;
     cg.diags = diags;
     cg.prog = prog;
+    cg.safety_checks = (opt_mode == CEV_OPT_DEBUG || opt_mode == CEV_OPT_RELEASE_SAFE);
     cev_buf_init(&cg.types_buf, arena);
     cev_buf_init(&cg.globals_buf, arena);
     cev_buf_init(&cg.fns_buf, arena);
+    cev_buf_init(&cg.thunks_buf, arena);
 
     emit_runtime_preamble(&cg);
     emit_user_types(&cg, prog);
+    emit_extern_decls(&cg, prog);
 
     const CevFnDecl *main_fn = NULL;
     for (size_t i = 0u; i < prog->fn_count; i++) {
@@ -2351,9 +2741,10 @@ bool cev_codegen_ll(const CevProgram *prog,
     cev_buf_putc(out, '\n');
     cev_buf_put_str(out, cev_buf_finish(&cg.globals_buf));
     cev_buf_putc(out, '\n');
+    cev_buf_put_str(out, cev_buf_finish(&cg.thunks_buf));
     cev_buf_put_str(out, cev_buf_finish(&cg.fns_buf));
 
-    if (cg.types_buf.oom || cg.globals_buf.oom || cg.fns_buf.oom || out->oom) {
+    if (cg.types_buf.oom || cg.globals_buf.oom || cg.thunks_buf.oom || cg.fns_buf.oom || out->oom) {
         diags->oom = true;
         return false;
     }

@@ -131,6 +131,7 @@ static void skip_ws_and_comments(Lexer *lx) {
 static CevTokenKind keyword_or_ident(CevStr text) {
     if (cev_str_eq_cstr(text, "fn")) return TOK_KW_FN;
     if (cev_str_eq_cstr(text, "sync")) return TOK_KW_SYNC;
+    if (cev_str_eq_cstr(text, "extern")) return TOK_KW_EXTERN;
     if (cev_str_eq_cstr(text, "struct")) return TOK_KW_STRUCT;
     if (cev_str_eq_cstr(text, "enum")) return TOK_KW_ENUM;
     if (cev_str_eq_cstr(text, "typedef")) return TOK_KW_TYPEDEF;
@@ -498,6 +499,7 @@ const char *cev_token_kind_name(CevTokenKind kind) {
     case TOK_BUILTIN: return "BUILTIN";
     case TOK_KW_FN: return "fn";
     case TOK_KW_SYNC: return "sync";
+    case TOK_KW_EXTERN: return "extern";
     case TOK_KW_STRUCT: return "struct";
     case TOK_KW_ENUM: return "enum";
     case TOK_KW_TYPEDEF: return "typedef";

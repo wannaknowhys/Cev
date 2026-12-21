@@ -138,11 +138,33 @@ static void print_diagnostics(const CevUnit *unit,
     }
 }
 
+static bool parse_opt_mode(const char *s, CevOptMode *out_mode) {
+    if (strcmp(s, "Debug") == 0 || strcmp(s, "debug") == 0) {
+        *out_mode = CEV_OPT_DEBUG;
+        return true;
+    }
+    if (strcmp(s, "ReleaseSafe") == 0 || strcmp(s, "release-safe") == 0) {
+        *out_mode = CEV_OPT_RELEASE_SAFE;
+        return true;
+    }
+    if (strcmp(s, "ReleaseFast") == 0 || strcmp(s, "release-fast") == 0) {
+        *out_mode = CEV_OPT_RELEASE_FAST;
+        return true;
+    }
+    if (strcmp(s, "ReleaseSmall") == 0 || strcmp(s, "release-small") == 0) {
+        *out_mode = CEV_OPT_RELEASE_SMALL;
+        return true;
+    }
+    return false;
+}
+
 static void print_usage(FILE *out) {
     fprintf(out,
             "Usage:\n"
-            "  cevc <file.cev> [-o <output>] [--backend ll|c] [--cc <compiler>] [--runtime-dir <dir>] [--keep-ll] [--keep-c]\n"
-            "  cevc --emit-ll <file.cev> [-o <out.ll>]\n"
+            "  cevc <file.cev> [-o <output>] [-O Debug|ReleaseSafe|ReleaseFast|ReleaseSmall]\n"
+            "       [--backend ll|c] [--cc <compiler>] [--runtime-dir <dir>] [--c-src <file.c>]\n"
+            "       [--keep-ll] [--keep-c]\n"
+            "  cevc --emit-ll <file.cev> [-O <mode>] [-o <out.ll>]\n"
             "  cevc --emit-c <file.cev> [-o <out.c>]\n"
             "  cevc --dump-ast <file.cev>\n"
             "  cevc --dump-tokens <file.cev>\n");
@@ -151,10 +173,13 @@ static void print_usage(FILE *out) {
 int main(int argc, char **argv) {
     CliMode mode = MODE_BUILD;
     CliBackend backend = BACKEND_LL;
+    CevOptMode opt_mode = CEV_OPT_DEBUG;
     const char *input_path = NULL;
     const char *output_path = NULL;
     const char *cc_override = NULL;
     const char *runtime_dir_override = NULL;
+    const char *extra_c_srcs[16];
+    size_t extra_c_count = 0u;
     bool keep_c = false;
     bool keep_ll = false;
 
@@ -171,6 +196,40 @@ int main(int argc, char **argv) {
             keep_c = true;
         } else if (strcmp(argv[i], "--keep-ll") == 0) {
             keep_ll = true;
+        } else if (strcmp(argv[i], "--release") == 0) {
+            fprintf(stderr,
+                    "cevc: ambiguous '--release' is not supported; use '-O ReleaseSafe', '-O ReleaseFast', or '-O ReleaseSmall'\n");
+            return 2;
+        } else if (strcmp(argv[i], "-O") == 0 || strcmp(argv[i], "--optimize") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "cevc: missing argument after '%s'\n", argv[i]);
+                return 2;
+            }
+            const char *m = argv[++i];
+            if (!parse_opt_mode(m, &opt_mode)) {
+                fprintf(stderr,
+                        "cevc: unknown optimize mode '%s' (expected Debug, ReleaseSafe, ReleaseFast, or ReleaseSmall)\n",
+                        m);
+                return 2;
+            }
+        } else if (strncmp(argv[i], "-O", 2) == 0 && argv[i][2] != '\0') {
+            const char *m = argv[i] + 2;
+            if (!parse_opt_mode(m, &opt_mode)) {
+                fprintf(stderr,
+                        "cevc: unknown optimize mode '%s' (expected Debug, ReleaseSafe, ReleaseFast, or ReleaseSmall)\n",
+                        m);
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--c-src") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "cevc: missing argument after '--c-src'\n");
+                return 2;
+            }
+            if (extra_c_count >= 16u) {
+                fprintf(stderr, "cevc: too many '--c-src' inputs (max 16)\n");
+                return 2;
+            }
+            extra_c_srcs[extra_c_count++] = argv[++i];
         } else if (strcmp(argv[i], "--backend") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "cevc: missing argument after '--backend'\n");
@@ -236,6 +295,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "cevc: failed to initialize compilation unit\n");
         return 1;
     }
+    cev_unit_set_opt_mode(unit, opt_mode);
 
     int exit_code = 0;
 
@@ -304,7 +364,8 @@ int main(int argc, char **argv) {
                     exit_code = 1;
                 } else {
                     if (!cev_driver_compile_ll(tmp_ll, exe_out, cc_override,
-                                               runtime_dir_override, argv[0])) {
+                                               runtime_dir_override, argv[0],
+                                               opt_mode, extra_c_srcs, extra_c_count)) {
                         fprintf(stderr, "cevc: LLVM IR backend compilation failed\n");
                         exit_code = 1;
                     }
@@ -337,7 +398,8 @@ int main(int argc, char **argv) {
                     fprintf(stderr, "cevc: failed to write temporary C file '%s'\n", tmp_c);
                     exit_code = 1;
                 } else {
-                    if (!cev_driver_compile_c(tmp_c, exe_out, cc_override)) {
+                    if (!cev_driver_compile_c(tmp_c, exe_out, cc_override,
+                                              opt_mode, extra_c_srcs, extra_c_count)) {
                         fprintf(stderr, "cevc: C backend compilation failed\n");
                         exit_code = 1;
                     }

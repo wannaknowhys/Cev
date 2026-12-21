@@ -24,6 +24,7 @@ struct CevUnit {
     bool lexed;
     bool parsed;
     bool checked;
+    CevOptMode opt_mode;
 };
 
 CevUnit *cev_unit_create(const char *filename,
@@ -58,6 +59,7 @@ CevUnit *cev_unit_create(const char *filename,
     unit->lexed = false;
     unit->parsed = false;
     unit->checked = false;
+    unit->opt_mode = CEV_OPT_DEBUG;
 
     if (!cev_arena_init(&unit->arena, 0u, alloc)) {
         if (free_fn != NULL) free_fn(ctx, unit);
@@ -90,6 +92,20 @@ void cev_unit_destroy(CevUnit *unit) {
     } else {
         free(unit);
     }
+}
+
+void cev_unit_set_opt_mode(CevUnit *unit, CevOptMode mode) {
+    if (unit == NULL) {
+        return;
+    }
+    unit->opt_mode = mode;
+}
+
+CevOptMode cev_unit_get_opt_mode(const CevUnit *unit) {
+    if (unit == NULL) {
+        return CEV_OPT_DEBUG;
+    }
+    return unit->opt_mode;
 }
 
 bool cev_unit_lex(CevUnit *unit) {
@@ -199,7 +215,7 @@ bool cev_unit_emit_ll(CevUnit *unit, CevStr *out) {
     }
     CevBuf buf;
     cev_buf_init(&buf, &unit->arena);
-    if (!cev_codegen_ll(&unit->prog, &unit->arena, &unit->diags, &buf)) {
+    if (!cev_codegen_ll(&unit->prog, &unit->arena, &unit->diags, unit->opt_mode, &buf)) {
         return false;
     }
     *out = cev_buf_finish(&buf);

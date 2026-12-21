@@ -11,6 +11,9 @@ declare preserve_nonecc void @cev_fast_call_sqe(ptr, ptr)
 declare preserve_nonecc void @cev_fast_ret_cqe(ptr, ptr)
 declare preserve_nonecc void @cev_fast_yield(ptr, ptr)
 declare preserve_nonecc void @cev_worker_next(ptr, ptr)
+declare void @cev_os_offload_sqe(ptr)
+declare void @cev_os_offload_thunk(ptr, ptr, ptr, ptr)
+declare void @test_blk_thunk_cb(ptr, ptr, ptr)
 
 ; ---------------------------------------------------------------------------
 ; Helper getters returning task function addresses as i64 for ISO C11 tests
@@ -38,6 +41,11 @@ define i64 @test_get_fast_fib_fn() {
 
 define i64 @test_get_yield_loop_fn() {
   %a = ptrtoint ptr @task_yield_loop_step to i64
+  ret i64 %a
+}
+
+define i64 @test_get_offload_mix_fn() {
+  %a = ptrtoint ptr @task_offload_mix_step to i64
   ret i64 %a
 }
 
@@ -426,6 +434,95 @@ done:
   store i32 0, ptr %dt_p, align 8
   %dp0_p = getelementptr inbounds %CevCqe, ptr %cqe_d, i32 0, i32 4, i32 0
   store i64 1, ptr %dp0_p, align 8
+  %dp1_p = getelementptr inbounds %CevCqe, ptr %cqe_d, i32 0, i32 4, i32 1
+  store i64 0, ptr %dp1_p, align 8
+  musttail call preserve_nonecc void @cev_fast_ret_cqe(ptr %w, ptr %frame)
+  ret void
+}
+
+; ---------------------------------------------------------------------------
+; Dedicated offload verification: args[0] = atomic u64* acc
+; Offloads a child SQE (@task_check_ded_step) + a thunk (@test_blk_thunk_cb).
+; ---------------------------------------------------------------------------
+
+define preserve_nonecc void @task_check_ded_step(ptr %w, ptr %frame) {
+entry:
+  %ded_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 5
+  %ded = load i32, ptr %ded_p, align 4
+  %ok = icmp ne i32 %ded, 0
+  %val = select i1 %ok, i64 720, i64 0
+  %cqe_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 14
+  %t_p = getelementptr inbounds %CevCqe, ptr %cqe_p, i32 0, i32 1
+  store i32 0, ptr %t_p, align 8
+  %p0_p = getelementptr inbounds %CevCqe, ptr %cqe_p, i32 0, i32 4, i32 0
+  store i64 %val, ptr %p0_p, align 8
+  %p1_p = getelementptr inbounds %CevCqe, ptr %cqe_p, i32 0, i32 4, i32 1
+  store i64 0, ptr %p1_p, align 8
+  musttail call preserve_nonecc void @cev_fast_ret_cqe(ptr %w, ptr %frame)
+  ret void
+}
+
+define preserve_nonecc void @task_offload_mix_step(ptr %w, ptr %frame) {
+entry:
+  %ip_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 3
+  %ip = load i32, ptr %ip_p, align 8
+  switch i32 %ip, label %bad [
+    i32 0, label %s0
+    i32 1, label %s1
+    i32 2, label %s2
+  ]
+bad:
+  unreachable
+
+s0:
+  store i32 1, ptr %ip_p, align 8
+  %sqe_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 13
+  %op_p = getelementptr inbounds %CevSqe, ptr %sqe_p, i32 0, i32 0
+  store i16 1, ptr %op_p, align 8
+  %fl_p = getelementptr inbounds %CevSqe, ptr %sqe_p, i32 0, i32 1
+  store i16 0, ptr %fl_p, align 2
+  %sl_p = getelementptr inbounds %CevSqe, ptr %sqe_p, i32 0, i32 2
+  store i16 0, ptr %sl_p, align 4
+  %kd_p = getelementptr inbounds %CevSqe, ptr %sqe_p, i32 0, i32 3
+  store i16 0, ptr %kd_p, align 2
+  %tg_p = getelementptr inbounds %CevSqe, ptr %sqe_p, i32 0, i32 4
+  %fn_i = ptrtoint ptr @task_check_ded_step to i64
+  store i64 %fn_i, ptr %tg_p, align 8
+  %ud_p = getelementptr inbounds %CevSqe, ptr %sqe_p, i32 0, i32 5
+  %fr_i = ptrtoint ptr %frame to i64
+  store i64 %fr_i, ptr %ud_p, align 8
+  %ax_p = getelementptr inbounds %CevSqe, ptr %sqe_p, i32 0, i32 6
+  store i64 128, ptr %ax_p, align 8
+  call void @cev_os_offload_sqe(ptr %w)
+  musttail call preserve_nonecc void @cev_worker_next(ptr %w, ptr null)
+  ret void
+
+s1:
+  %in0_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 7, i32 4, i32 0
+  %in0 = load i64, ptr %in0_p, align 8
+  %saved_p = getelementptr inbounds i8, ptr %frame, i64 72
+  store i64 %in0, ptr %saved_p, align 8
+  store i32 2, ptr %ip_p, align 8
+  call void @cev_os_offload_thunk(ptr %w, ptr %frame, ptr @test_blk_thunk_cb, ptr null)
+  musttail call preserve_nonecc void @cev_worker_next(ptr %w, ptr null)
+  ret void
+
+s2:
+  %acc_i_p = getelementptr inbounds i8, ptr %frame, i64 64
+  %acc_i = load i64, ptr %acc_i_p, align 8
+  %acc_p = inttoptr i64 %acc_i to ptr
+  %s0_p = getelementptr inbounds i8, ptr %frame, i64 72
+  %s0_v = load i64, ptr %s0_p, align 8
+  %in1_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 7, i32 4, i32 0
+  %in1 = load i64, ptr %in1_p, align 8
+  %tot = add i64 %s0_v, %in1
+  %old = atomicrmw add ptr %acc_p, i64 %tot seq_cst, align 8
+
+  %cqe_d = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 14
+  %dt_p = getelementptr inbounds %CevCqe, ptr %cqe_d, i32 0, i32 1
+  store i32 0, ptr %dt_p, align 8
+  %dp0_p = getelementptr inbounds %CevCqe, ptr %cqe_d, i32 0, i32 4, i32 0
+  store i64 %tot, ptr %dp0_p, align 8
   %dp1_p = getelementptr inbounds %CevCqe, ptr %cqe_d, i32 0, i32 4, i32 1
   store i64 0, ptr %dp1_p, align 8
   musttail call preserve_nonecc void @cev_fast_ret_cqe(ptr %w, ptr %frame)

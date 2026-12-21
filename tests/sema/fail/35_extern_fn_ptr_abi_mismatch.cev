@@ -1,0 +1,9 @@
+// EXPECT-ERROR: type mismatch
+extern sync fn my_cb(x: i32) i32 {
+    return x;
+}
+
+fn main() {
+    const fp: sync fn(i32) i32 = my_cb;
+    @println(fp(1));
+}

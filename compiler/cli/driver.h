@@ -1,7 +1,10 @@
 #ifndef CEV_CLI_DRIVER_H
 #define CEV_CLI_DRIVER_H
 
+#include "cev_core.h"
+
 #include <stdbool.h>
+#include <stddef.h>
 
 /*
  * Compile a C11 source file `c_path` into an executable `exe_path`.
@@ -10,16 +13,23 @@
  */
 bool cev_driver_compile_c(const char *c_path,
                           const char *exe_path,
-                          const char *cc_override);
+                          const char *cc_override,
+                          CevOptMode opt_mode,
+                          const char *const *extra_c_srcs,
+                          size_t extra_c_count);
 
 /*
  * Compile a textual LLVM IR file `ll_path` and link it with the Cev baseline
- * runtime (`runtime/cev_rt.ll` and `runtime/cev_os.c`) into `exe_path`.
+ * runtime (`runtime/cev_rt.ll` and `runtime/cev_os.c`) and optional C sources
+ * into `exe_path`.
  */
 bool cev_driver_compile_ll(const char *ll_path,
                            const char *exe_path,
                            const char *cc_override,
                            const char *runtime_dir_override,
-                           const char *argv0);
+                           const char *argv0,
+                           CevOptMode opt_mode,
+                           const char *const *extra_c_srcs,
+                           size_t extra_c_count);
 
 #endif /* CEV_CLI_DRIVER_H */

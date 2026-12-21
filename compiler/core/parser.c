@@ -91,7 +91,7 @@ static CevStmt *parse_stmt(Parser *p);
 
 static bool can_start_type(CevTokenKind k) {
     return k == TOK_KW_CONST || k == TOK_DOT_STAR || k == TOK_LBRACKET ||
-           k == TOK_IDENT || k == TOK_KW_FN || k == TOK_KW_SYNC;
+           k == TOK_IDENT || k == TOK_KW_FN || k == TOK_KW_SYNC || k == TOK_KW_EXTERN;
 }
 
 static CevType *parse_type(Parser *p) {
@@ -100,11 +100,27 @@ static CevType *parse_type(Parser *p) {
     }
     const CevToken *t = cur(p);
 
-    if (t->kind == TOK_KW_SYNC || t->kind == TOK_KW_FN) {
+    if (t->kind == TOK_KW_EXTERN || t->kind == TOK_KW_SYNC || t->kind == TOK_KW_FN) {
+        bool is_extern = false;
         bool is_sync = false;
-        if (t->kind == TOK_KW_SYNC) {
+        if (t->kind == TOK_KW_EXTERN) {
+            is_extern = true;
+            advance(p);
+            if (cur(p)->kind == TOK_KW_SYNC) {
+                is_sync = true;
+                advance(p);
+            }
+            if (!expect(p, TOK_KW_FN, "'fn' after 'extern'")) {
+                return NULL;
+            }
+        } else if (t->kind == TOK_KW_SYNC) {
             is_sync = true;
             advance(p);
+            if (cur(p)->kind == TOK_KW_EXTERN) {
+                cev_diag_errorf(p->diags, cur(p)->span,
+                                "write 'extern sync fn', not 'sync extern fn'");
+                return NULL;
+            }
             if (!expect(p, TOK_KW_FN, "'fn' after 'sync'")) {
                 return NULL;
             }
@@ -158,6 +174,7 @@ static CevType *parse_type(Parser *p) {
         node->kind = TY_FN;
         node->span = span_cover(t->span, end_sp);
         node->as.fn_type.is_sync = is_sync;
+        node->as.fn_type.is_extern = is_extern;
         node->as.fn_type.param_types = ptypes;
         node->as.fn_type.param_count = count;
         node->as.fn_type.ret_type = ret_ty;
@@ -238,7 +255,9 @@ static bool is_prefix_builtin(CevStr name) {
            cev_str_eq_cstr(name, "@not") ||
            cev_str_eq_cstr(name, "@neg") ||
            cev_str_eq_cstr(name, "@bnot") ||
-           cev_str_eq_cstr(name, "@yield");
+           cev_str_eq_cstr(name, "@yield") ||
+           cev_str_eq_cstr(name, "@offload") ||
+           cev_str_eq_cstr(name, "@mode_require");
 }
 
 static bool is_postfix_only_builtin_bare(CevStr name) {
@@ -253,7 +272,9 @@ static bool is_prefix_only_name(CevStr name) {
            cev_str_eq_cstr(name, "not") ||
            cev_str_eq_cstr(name, "neg") ||
            cev_str_eq_cstr(name, "bnot") ||
-           cev_str_eq_cstr(name, "yield");
+           cev_str_eq_cstr(name, "yield") ||
+           cev_str_eq_cstr(name, "offload") ||
+           cev_str_eq_cstr(name, "mode_require");
 }
 
 static CevExpr **parse_arg_list(Parser *p, size_t *out_count, CevSpan *out_end_span) {
@@ -1549,10 +1570,23 @@ static CevExpr *parse_block(Parser *p) {
 
 static CevFnDecl *parse_fn_decl(Parser *p) {
     const CevToken *kw = cur(p);
+    bool is_extern = false;
     bool is_sync = false;
-    if (cur(p)->kind == TOK_KW_SYNC) {
+    if (cur(p)->kind == TOK_KW_EXTERN) {
+        is_extern = true;
+        advance(p);
+        if (cur(p)->kind == TOK_KW_SYNC) {
+            is_sync = true;
+            advance(p);
+        }
+    } else if (cur(p)->kind == TOK_KW_SYNC) {
         is_sync = true;
         advance(p);
+        if (cur(p)->kind == TOK_KW_EXTERN) {
+            cev_diag_errorf(p->diags, cur(p)->span,
+                            "write 'extern sync fn', not 'sync extern fn'");
+            return NULL;
+        }
     }
     if (!expect(p, TOK_KW_FN, "'fn'")) {
         return NULL;
@@ -1577,13 +1611,24 @@ static CevFnDecl *parse_fn_decl(Parser *p) {
         if (params == NULL) return NULL;
 
         for (;;) {
-            const CevToken *pname = cur(p);
-            if (pname->kind != TOK_IDENT) {
-                cev_diag_errorf(p->diags, pname->span, "expected parameter name");
-                return NULL;
+            CevStr pname_text = {NULL, 0u};
+            CevSpan pstart = cur(p)->span;
+            if (is_extern) {
+                if (cur(p)->kind == TOK_IDENT && peek(p, 1u)->kind == TOK_COLON) {
+                    pname_text = cur(p)->text;
+                    advance(p);
+                    advance(p);
+                }
+            } else {
+                const CevToken *pname = cur(p);
+                if (pname->kind != TOK_IDENT) {
+                    cev_diag_errorf(p->diags, pname->span, "expected parameter name");
+                    return NULL;
+                }
+                pname_text = pname->text;
+                advance(p);
+                if (!expect(p, TOK_COLON, "':' after parameter name")) return NULL;
             }
-            advance(p);
-            if (!expect(p, TOK_COLON, "':' after parameter name")) return NULL;
             CevType *ptype = parse_type(p);
             if (ptype == NULL) return NULL;
 
@@ -1595,10 +1640,11 @@ static CevFnDecl *parse_fn_decl(Parser *p) {
                 params = new_params;
                 cap = new_cap;
             }
-            params[param_count].name = pname->text;
+            params[param_count].name = pname_text;
             params[param_count].type = ptype;
             params[param_count].resolved_type = NULL;
-            params[param_count].span = span_cover(pname->span, ptype->span);
+            params[param_count].local_id = 0u;
+            params[param_count].span = span_cover(pstart, ptype->span);
             param_count++;
 
             if (match(p, TOK_COMMA)) {
@@ -1614,18 +1660,53 @@ static CevFnDecl *parse_fn_decl(Parser *p) {
     }
 
     CevType *ret_ty = NULL;
-    if (cur(p)->kind != TOK_LBRACE) {
+    if (cur(p)->kind != TOK_LBRACE && cur(p)->kind != TOK_SEMI) {
         ret_ty = parse_type(p);
         if (ret_ty == NULL) return NULL;
     }
 
-    CevExpr *body = parse_block(p);
-    if (body == NULL) return NULL;
+    CevExpr *body = NULL;
+    CevSpan end_span = prev_tok(p)->span;
+    if (cur(p)->kind == TOK_SEMI) {
+        end_span = advance(p)->span;
+        if (!is_extern) {
+            cev_diag_errorf(p->diags, end_span,
+                            "non-extern function '%.*s' must have a body '{ ... }'",
+                            (int)name->text.len, name->text.ptr);
+            return NULL;
+        }
+    } else if (cur(p)->kind == TOK_LBRACE) {
+        if (is_extern && !is_sync) {
+            cev_diag_errorf(
+                p->diags, cur(p)->span,
+                "exported 'extern' function definition with a body must be declared 'extern sync fn'");
+            return NULL;
+        }
+        if (is_extern) {
+            for (size_t i = 0u; i < param_count; i++) {
+                if (params[i].name.len == 0u) {
+                    cev_diag_errorf(p->diags, params[i].span,
+                                    "parameter name is required in function definition");
+                    return NULL;
+                }
+            }
+        }
+        body = parse_block(p);
+        if (body == NULL) return NULL;
+        end_span = body->span;
+    } else {
+        cev_diag_errorf(p->diags, cur(p)->span,
+                        is_extern ? "expected ';' or '{' after extern function signature"
+                                  : "expected '{' after function signature");
+        return NULL;
+    }
 
     CevFnDecl *fn = alloc_node(p, sizeof(CevFnDecl));
     if (fn == NULL) return NULL;
     fn->name = name->text;
     fn->is_sync = is_sync;
+    fn->is_extern = is_extern;
+    fn->requires_offload = false;
     fn->lower_as_frame = false;
     fn->params = params;
     fn->param_count = param_count;
@@ -1634,7 +1715,7 @@ static CevFnDecl *parse_fn_decl(Parser *p) {
     fn->local_count = 0u;
     fn->local_types = NULL;
     fn->body = body;
-    fn->span = span_cover(kw->span, body->span);
+    fn->span = span_cover(kw->span, end_span);
     return fn;
 }
 
@@ -1871,7 +1952,7 @@ bool cev_parse(const CevTokenList *tokens,
             if (st == NULL) {
                 if (p.fatal) return false;
                 while (cur(&p)->kind != TOK_EOF && cur(&p)->kind != TOK_KW_FN &&
-                       cur(&p)->kind != TOK_KW_SYNC &&
+                       cur(&p)->kind != TOK_KW_SYNC && cur(&p)->kind != TOK_KW_EXTERN &&
                        cur(&p)->kind != TOK_KW_STRUCT && cur(&p)->kind != TOK_KW_ENUM &&
                        cur(&p)->kind != TOK_KW_TYPEDEF) {
                     advance(&p);
@@ -1892,7 +1973,7 @@ bool cev_parse(const CevTokenList *tokens,
             if (ed == NULL) {
                 if (p.fatal) return false;
                 while (cur(&p)->kind != TOK_EOF && cur(&p)->kind != TOK_KW_FN &&
-                       cur(&p)->kind != TOK_KW_SYNC &&
+                       cur(&p)->kind != TOK_KW_SYNC && cur(&p)->kind != TOK_KW_EXTERN &&
                        cur(&p)->kind != TOK_KW_STRUCT && cur(&p)->kind != TOK_KW_ENUM &&
                        cur(&p)->kind != TOK_KW_TYPEDEF) {
                     advance(&p);
@@ -1913,7 +1994,7 @@ bool cev_parse(const CevTokenList *tokens,
             if (td == NULL) {
                 if (p.fatal) return false;
                 while (cur(&p)->kind != TOK_EOF && cur(&p)->kind != TOK_KW_FN &&
-                       cur(&p)->kind != TOK_KW_SYNC &&
+                       cur(&p)->kind != TOK_KW_SYNC && cur(&p)->kind != TOK_KW_EXTERN &&
                        cur(&p)->kind != TOK_KW_STRUCT && cur(&p)->kind != TOK_KW_ENUM &&
                        cur(&p)->kind != TOK_KW_TYPEDEF) {
                     advance(&p);
@@ -1934,7 +2015,7 @@ bool cev_parse(const CevTokenList *tokens,
             if (fn == NULL) {
                 if (p.fatal) return false;
                 while (cur(&p)->kind != TOK_EOF && cur(&p)->kind != TOK_KW_FN &&
-                       cur(&p)->kind != TOK_KW_SYNC &&
+                       cur(&p)->kind != TOK_KW_SYNC && cur(&p)->kind != TOK_KW_EXTERN &&
                        cur(&p)->kind != TOK_KW_STRUCT && cur(&p)->kind != TOK_KW_ENUM &&
                        cur(&p)->kind != TOK_KW_TYPEDEF) {
                     advance(&p);

@@ -41,6 +41,13 @@ typedef struct {
     const char *note_msg;
 } CevDiag;
 
+typedef enum {
+    CEV_OPT_DEBUG = 0,
+    CEV_OPT_RELEASE_SAFE = 1,
+    CEV_OPT_RELEASE_FAST = 2,
+    CEV_OPT_RELEASE_SMALL = 3
+} CevOptMode;
+
 typedef struct CevUnit CevUnit;
 
 /*
@@ -54,6 +61,9 @@ CevUnit *cev_unit_create(const char *filename,
                          const CevAllocator *alloc);
 
 void cev_unit_destroy(CevUnit *unit);
+
+void cev_unit_set_opt_mode(CevUnit *unit, CevOptMode mode);
+CevOptMode cev_unit_get_opt_mode(const CevUnit *unit);
 
 bool cev_unit_lex(CevUnit *unit);
 bool cev_unit_parse(CevUnit *unit);

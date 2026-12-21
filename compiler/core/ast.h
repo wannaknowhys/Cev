@@ -39,6 +39,7 @@ struct CevType {
         } const_qual;
         struct {
             bool is_sync;
+            bool is_extern;
             CevType **param_types;
             size_t param_count;
             CevType *ret_type; /* NULL means void */
@@ -177,6 +178,7 @@ struct CevExpr {
             CevExpr **args;
             size_t arg_count;
             bool is_enum_init;
+            bool is_offloaded;
             CevEnumDecl *enum_decl;
             size_t variant_idx;
             size_t codegen_id;
@@ -291,6 +293,8 @@ typedef struct {
 typedef struct {
     CevStr name;
     bool is_sync;
+    bool is_extern;
+    bool requires_offload;
     bool lower_as_frame; /* false = Track 1 register preserve_nonecc, true = Track 2 Heap Frame */
     CevParam *params;
     size_t param_count;
@@ -298,7 +302,7 @@ typedef struct {
     SemaType *resolved_ret_type;  /* populated by sema */
     size_t local_count;
     SemaType **local_types;       /* [local_count] resolved types populated by sema */
-    CevExpr *body;                /* EXPR_BLOCK */
+    CevExpr *body;                /* EXPR_BLOCK, or NULL for bodyless extern declarations */
     CevSpan span;
 } CevFnDecl;
 

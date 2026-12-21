@@ -13,6 +13,7 @@ extern "C" {
 #define CEV_CQ_BUDGET_DEFAULT 32u
 #define CEV_SLICE_BUDGET_DEFAULT 64
 #define CEV_DEFAULT_TIMESLICE_US 200u
+#define CEV_DEFAULT_MAX_BLOCKING_THREADS 16u
 
 /* Runtime API error codes. */
 enum CevRtErr {
@@ -117,7 +118,7 @@ typedef struct CevWorker {
     void *freelists[CEV_SLAB_CLASSES]; /* offset 16..64: intrusive local slab freelists */
     /* Cache line 1 [64..128] */
     int32_t slice_budget;              /* offset 64: 1-cycle step countdown before clock check */
-    uint32_t pad_slice;                /* offset 68 */
+    uint32_t is_dedicated;             /* offset 68: 0 = core async worker, 1 = dedicated blocking-pool thread */
     uint64_t deadline_ticks;           /* offset 72: monotonic clock deadline for preemption */
     uint64_t frames_allocated;         /* offset 80 */
     uint64_t frames_freed;             /* offset 88 */
@@ -155,10 +156,11 @@ typedef struct CevRt {
 
 /* Configuration for cev_rt_init (0 selects defaults). */
 typedef struct CevRtConfig {
-    uint32_t num_workers;      /* 0 -> 4 */
-    uint32_t sq_capacity;      /* 0 -> 1024 (must be power of 2 >= 2) */
-    uint32_t cq_capacity;      /* 0 -> 2 * sq_capacity (must be power of 2 >= 2) */
-    uint32_t timeslice_us;     /* 0 -> CEV_DEFAULT_TIMESLICE_US (200 us) */
+    uint32_t num_workers;          /* 0 -> 4 */
+    uint32_t sq_capacity;          /* 0 -> 1024 (must be power of 2 >= 2) */
+    uint32_t cq_capacity;          /* 0 -> 2 * sq_capacity (must be power of 2 >= 2) */
+    uint32_t timeslice_us;         /* 0 -> CEV_DEFAULT_TIMESLICE_US (200 us) */
+    uint32_t max_blocking_threads; /* 0 -> CEV_DEFAULT_MAX_BLOCKING_THREADS (16) */
 } CevRtConfig;
 
 /* Aggregated runtime statistics snapshot. */
@@ -174,7 +176,12 @@ typedef struct CevRtStats {
     uint64_t fast_calls;
     uint64_t fast_returns;
     uint64_t fast_yields;
+    uint64_t blocking_threads_spawned;
+    uint64_t offload_jobs_executed;
 } CevRtStats;
+
+/* Thunk executed on a dedicated blocking-pool OS thread (ccc). */
+typedef void (*CevOffloadThunkFn)(CevWorker *w_ded, void *args_ptr, CevCqe *out_cqe);
 
 /* Host C ABI lifecycle API (ccc). */
 int cev_rt_init(CevRt *rt, const CevRtConfig *cfg);
@@ -186,6 +193,12 @@ void cev_rt_destroy(CevRt *rt);
 /* Bridge entrypoints implemented in runtime/cev_rt.ll (ccc). */
 void cev_rt_worker_enter(CevWorker *w);
 int32_t cev_rt_host_try_push_sq(CevRt *rt, const CevSqe *sqe);
+void cev_rt_dedicated_run_sqe(CevWorker *w_ded, const CevSqe *sqe);
+void cev_rt_dedicated_complete_thunk(CevWorker *w_ded,
+                                     void *caller_frame,
+                                     int32_t tag,
+                                     uint64_t p0,
+                                     uint64_t p1);
 
 /* Slow-path OS helpers implemented in runtime/cev_os.c and called from cev_rt.ll (ccc). */
 void *cev_os_slab_refill(CevWorker *w, int32_t cls);
@@ -197,6 +210,11 @@ void cev_os_wake_one(CevRt *rt);
 void cev_os_wake_all(CevRt *rt);
 void cev_os_worker_park(CevWorker *w);
 int32_t cev_os_check_timeslice(CevWorker *w);
+void cev_os_offload_sqe(CevWorker *w);
+void cev_os_offload_thunk(CevWorker *w,
+                          void *caller_frame,
+                          CevOffloadThunkFn thunk,
+                          void *args_ptr);
 
 /* Runtime print and trap helpers for compiled Cev LLVM IR programs (ccc). */
 void cev_rt_print_str(const char *ptr, uint64_t len);

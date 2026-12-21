@@ -1,0 +1,10 @@
+// EXPECT-ERROR: '@mode_require' must be the first statement of a function body
+fn bad() {
+    const x: i32 = 1;
+    @mode_require(offload);
+    @println(x);
+}
+
+fn main() {
+    @offload(bad());
+}

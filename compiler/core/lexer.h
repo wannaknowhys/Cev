@@ -19,6 +19,7 @@ typedef enum {
     /* Keywords */
     TOK_KW_FN,
     TOK_KW_SYNC,
+    TOK_KW_EXTERN,
     TOK_KW_STRUCT,
     TOK_KW_ENUM,
     TOK_KW_TYPEDEF,

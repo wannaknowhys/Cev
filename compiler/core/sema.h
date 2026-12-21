@@ -47,6 +47,7 @@ struct SemaType {
         } enm;
         struct {
             bool is_sync;
+            bool is_extern;
             SemaType **param_types;
             size_t param_count;
             SemaType *ret_type;

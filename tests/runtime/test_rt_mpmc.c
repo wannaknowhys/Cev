@@ -11,6 +11,14 @@ extern uint64_t test_get_await_dual_fn(void);
 extern uint64_t test_get_stress_fn(void);
 extern uint64_t test_get_fast_fib_fn(void);
 extern uint64_t test_get_yield_loop_fn(void);
+extern uint64_t test_get_offload_mix_fn(void);
+
+void test_blk_thunk_cb(CevWorker *w_ded, void *args_ptr, CevCqe *out_cqe) {
+    (void)args_ptr;
+    out_cqe->tag = 0u;
+    out_cqe->payload[0] = (w_ded != NULL && w_ded->is_dedicated != 0u) ? 42u : 0u;
+    out_cqe->payload[1] = 0u;
+}
 
 static int fail_msg(const char *msg) {
     fprintf(stderr, "[FAIL] %s\n", msg);
@@ -40,7 +48,7 @@ static int case_single_worker_fact(void) {
 
     for (size_t i = 0; i < 5u; ++i) {
         CevRt rt;
-        CevRtConfig cfg = {1u, 64u, 128u, 0u};
+        CevRtConfig cfg = {1u, 64u, 128u, 0u, 0u};
         if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
             return fail_msg("single_worker_fact: init failed");
         }
@@ -74,6 +82,9 @@ static int case_single_worker_fact(void) {
                     (unsigned long long)st.frames_allocated, (unsigned long long)st.frames_freed);
             return 1;
         }
+        if (st.blocking_threads_spawned != 0u) {
+            return fail_msg("single_worker_fact: expected 0 lazy blocking threads");
+        }
     }
 
     printf("[PASS] single_worker_fact\n");
@@ -83,7 +94,7 @@ static int case_single_worker_fact(void) {
 static int case_multi_worker_fact_and_spawns(void) {
     const uint64_t fact_fn = test_get_fact_fn();
     CevRt rt;
-    CevRtConfig cfg = {4u, 64u, 128u, 0u};
+    CevRtConfig cfg = {4u, 64u, 128u, 0u, 0u};
     if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
         return fail_msg("multi_worker_fact: init failed");
     }
@@ -138,7 +149,7 @@ static int case_cqe32_dual_u64_and_error_tag(void) {
     /* Happy path: tag = 0 + full 128-bit payload. */
     {
         CevRt rt;
-        CevRtConfig cfg = {4u, 32u, 64u, 0u};
+        CevRtConfig cfg = {4u, 32u, 64u, 0u, 0u};
         if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
             return fail_msg("cqe32 ok: init failed");
         }
@@ -167,7 +178,7 @@ static int case_cqe32_dual_u64_and_error_tag(void) {
     /* Error path: nonzero tag (404) + dual-u64 error context payload. */
     {
         CevRt rt;
-        CevRtConfig cfg = {4u, 32u, 64u, 0u};
+        CevRtConfig cfg = {4u, 32u, 64u, 0u, 0u};
         if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
             return fail_msg("cqe32 err: init failed");
         }
@@ -209,7 +220,7 @@ static int case_saturation_overflow_stress(void) {
 
     _Atomic uint64_t acc = 0u;
     CevRt rt;
-    CevRtConfig cfg = {4u, 16u, 32u, 0u};
+    CevRtConfig cfg = {4u, 16u, 32u, 0u, 0u};
     if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
         return fail_msg("stress: init failed");
     }
@@ -265,8 +276,8 @@ static int case_saturation_overflow_stress(void) {
 static int case_multi_instance_isolation(void) {
     const uint64_t fact_fn = test_get_fact_fn();
     CevRt rt1, rt2;
-    CevRtConfig cfg1 = {2u, 32u, 64u, 0u};
-    CevRtConfig cfg2 = {3u, 32u, 64u, 0u};
+    CevRtConfig cfg1 = {2u, 32u, 64u, 0u, 0u};
+    CevRtConfig cfg2 = {3u, 32u, 64u, 0u, 0u};
 
     if (cev_rt_init(&rt1, &cfg1) != CEV_RT_OK || cev_rt_init(&rt2, &cfg2) != CEV_RT_OK) {
         cev_rt_destroy(&rt1);
@@ -315,7 +326,7 @@ static int case_multi_instance_isolation(void) {
 static int case_fast_path_scratch_fib(void) {
     const uint64_t fib_fn = test_get_fast_fib_fn();
     CevRt rt;
-    CevRtConfig cfg = {1u, 64u, 128u, 100000u};
+    CevRtConfig cfg = {1u, 64u, 128u, 100000u, 0u};
     if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
         return fail_msg("fast_fib: init failed");
     }
@@ -358,7 +369,7 @@ static int case_fast_path_scratch_fib(void) {
 static int case_timeslice_preemption_fast_fib(void) {
     const uint64_t fib_fn = test_get_fast_fib_fn();
     CevRt rt;
-    CevRtConfig cfg = {4u, 64u, 128u, 1u};
+    CevRtConfig cfg = {4u, 64u, 128u, 1u, 0u};
     if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
         return fail_msg("preempt_fib: init failed");
     }
@@ -415,7 +426,7 @@ static int case_fast_yield_cooperative_loop(void) {
 
     _Atomic uint64_t acc = 0u;
     CevRt rt;
-    CevRtConfig cfg = {4u, 64u, 128u, 20u};
+    CevRtConfig cfg = {4u, 64u, 128u, 20u, 0u};
     if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
         return fail_msg("fast_yield: init failed");
     }
@@ -464,6 +475,67 @@ static int case_fast_yield_cooperative_loop(void) {
     return 0;
 }
 
+static int case_lazy_blocking_pool_sqe_and_thunk(void) {
+    const uint64_t fn = test_get_offload_mix_fn();
+    const uint64_t num_tasks = 16u;
+    const uint64_t expected_acc = num_tasks * (720u + 42u);
+
+    _Atomic uint64_t acc = 0u;
+    CevRt rt;
+    CevRtConfig cfg = {4u, 64u, 128u, 0u, 2u};
+    if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
+        return fail_msg("lazy_blocking_pool: init failed");
+    }
+
+    for (uint64_t i = 0; i < num_tasks; ++i) {
+        CevSqe sp = make_call_sqe(
+            fn, (uint16_t)CEV_SQE_F_DETACHED, 0u,
+            (uint64_t)(uintptr_t)&acc, 0u, 0u, 0u);
+        if (cev_rt_submit(&rt, &sp) != CEV_RT_OK) {
+            cev_rt_destroy(&rt);
+            return fail_msg("lazy_blocking_pool: submit failed");
+        }
+    }
+
+    if (cev_rt_run(&rt, NULL) != CEV_RT_OK) {
+        cev_rt_destroy(&rt);
+        return fail_msg("lazy_blocking_pool: run failed");
+    }
+    CevRtStats st;
+    cev_rt_get_stats(&rt, &st);
+    cev_rt_destroy(&rt);
+
+    uint64_t got_acc = atomic_load(&acc);
+    if (got_acc != expected_acc) {
+        fprintf(stderr, "[FAIL] lazy_blocking_pool acc=%llu want=%llu\n",
+                (unsigned long long)got_acc, (unsigned long long)expected_acc);
+        return 1;
+    }
+    if (st.blocking_threads_spawned < 1u || st.blocking_threads_spawned > 2u) {
+        fprintf(stderr, "[FAIL] lazy_blocking_pool threads=%llu (want 1..2)\n",
+                (unsigned long long)st.blocking_threads_spawned);
+        return 1;
+    }
+    if (st.offload_jobs_executed != num_tasks * 2u) {
+        fprintf(stderr, "[FAIL] lazy_blocking_pool jobs=%llu want=%llu\n",
+                (unsigned long long)st.offload_jobs_executed,
+                (unsigned long long)(num_tasks * 2u));
+        return 1;
+    }
+    if (st.frames_allocated != st.frames_freed) {
+        fprintf(stderr, "[FAIL] lazy_blocking_pool leak alloc=%llu free=%llu\n",
+                (unsigned long long)st.frames_allocated,
+                (unsigned long long)st.frames_freed);
+        return 1;
+    }
+
+    printf("[PASS] lazy_blocking_pool_sqe_and_thunk (threads=%llu jobs=%llu acc=%llu)\n",
+           (unsigned long long)st.blocking_threads_spawned,
+           (unsigned long long)st.offload_jobs_executed,
+           (unsigned long long)got_acc);
+    return 0;
+}
+
 int main(void) {
     int fails = 0;
     fails += case_single_worker_fact();
@@ -474,11 +546,12 @@ int main(void) {
     fails += case_fast_path_scratch_fib();
     fails += case_timeslice_preemption_fast_fib();
     fails += case_fast_yield_cooperative_loop();
+    fails += case_lazy_blocking_pool_sqe_and_thunk();
 
     if (fails != 0) {
         fprintf(stderr, "\nSummary: %d runtime test case(s) failed\n", fails);
         return 1;
     }
-    printf("\nSummary: 8/8 runtime tests passed\n");
+    printf("\nSummary: 9/9 runtime tests passed\n");
     return 0;
 }

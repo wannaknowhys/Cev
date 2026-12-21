@@ -143,20 +143,66 @@ def main() -> int:
                 "yield: 5000\n"
             ),
         },
+        {
+            "name": "05_overflow_trap (ReleaseSafe)",
+            "file": repo_root / "tests" / "e2e" / "05_overflow_trap.cev",
+            "extra_args": ["-O", "ReleaseSafe"],
+            "expect_nonzero": True,
+            "expect_stderr_sub": "integer overflow",
+        },
+        {
+            "name": "14_c_ffi_offload_and_qsort",
+            "file": repo_root / "tests" / "e2e" / "14_c_ffi_offload_and_qsort.cev",
+            "extra_args": ["--c-src", str(repo_root / "tests" / "e2e" / "14_ffi_helpers.c")],
+            "expect_rc": 0,
+            "expect_stdout": (
+                "ffi: 7 5 42 100\n"
+                "sorted: -4 -2 0 1 3 5 7 9\n"
+            ),
+        },
+        {
+            "name": "15_mode_require_fnptr (Debug)",
+            "file": repo_root / "tests" / "e2e" / "15_mode_require_fnptr_modes.cev",
+            "extra_args": ["-O", "Debug"],
+            "expect_nonzero": True,
+            "expect_stderr_sub": "function requires '@offload' mode",
+        },
+        {
+            "name": "15_mode_require_fnptr (ReleaseSafe)",
+            "file": repo_root / "tests" / "e2e" / "15_mode_require_fnptr_modes.cev",
+            "extra_args": ["-O", "ReleaseSafe"],
+            "expect_nonzero": True,
+            "expect_stderr_sub": "function requires '@offload' mode",
+        },
+        {
+            "name": "15_mode_require_fnptr (ReleaseFast)",
+            "file": repo_root / "tests" / "e2e" / "15_mode_require_fnptr_modes.cev",
+            "extra_args": ["-O", "ReleaseFast"],
+            "expect_rc": 0,
+            "expect_stdout": "val: 77\n",
+        },
+        {
+            "name": "15_mode_require_fnptr (ReleaseSmall)",
+            "file": repo_root / "tests" / "e2e" / "15_mode_require_fnptr_modes.cev",
+            "extra_args": ["-O", "ReleaseSmall"],
+            "expect_rc": 0,
+            "expect_stdout": "val: 77\n",
+        },
     ]
 
     failures = 0
-    for c in cases:
+    for idx, c in enumerate(cases):
         src_file: Path = c["file"]
-        rel = src_file.relative_to(repo_root)
-        exe_file = out_dir / f"{src_file.stem}{exe_ext}"
+        label = c.get("name", str(src_file.relative_to(repo_root)))
+        exe_file = out_dir / f"{idx:02d}_{src_file.stem}{exe_ext}"
 
         cmd = [str(cevc_path), str(src_file), "-o", str(exe_file)]
+        cmd += c.get("extra_args", [])
         if cc_path:
             cmd += ["--cc", cc_path]
         comp = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if comp.returncode != 0:
-            print(f"[FAIL] compile {rel} (rc={comp.returncode})")
+            print(f"[FAIL] compile {label} (rc={comp.returncode})")
             if comp.stderr:
                 print(comp.stderr.rstrip())
             failures += 1
@@ -169,24 +215,24 @@ def main() -> int:
             sub = c["expect_stderr_sub"]
             if run.returncode == 0 or sub not in run.stderr:
                 print(
-                    f"[FAIL] runtime trap {rel}: rc={run.returncode}, "
+                    f"[FAIL] runtime trap {label}: rc={run.returncode}, "
                     f"stderr={run.stderr.strip()!r}"
                 )
                 failures += 1
             else:
-                print(f"[PASS] {rel} (trapped as expected)")
+                print(f"[PASS] {label} (trapped as expected)")
             continue
 
         if run.returncode != c["expect_rc"] or stdout_norm != c["expect_stdout"]:
             print(
-                f"[FAIL] runtime {rel}\n"
+                f"[FAIL] runtime {label}\n"
                 f"  expected rc={c['expect_rc']}, stdout={c['expect_stdout']!r}\n"
                 f"  actual   rc={run.returncode}, stdout={stdout_norm!r}\n"
                 f"  stderr={run.stderr.strip()!r}"
             )
             failures += 1
         else:
-            print(f"[PASS] {rel}")
+            print(f"[PASS] {label}")
 
     total = len(cases)
     print(f"\nSummary: {total - failures}/{total} e2e tests passed")
