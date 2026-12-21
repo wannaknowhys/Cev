@@ -1,5 +1,15 @@
-#if defined(_WIN32) && !defined(_CRT_SECURE_NO_WARNINGS)
+#if defined(_WIN32)
+#define UNICODE
+#define _UNICODE
+#define WIN32_LEAN_AND_MEAN
+#ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
+#endif
+#include <windows.h>
+#else
+#define _POSIX_C_SOURCE 200809L
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #include "driver.h"
@@ -21,7 +31,7 @@ static bool run_shell_quiet_probe(const char *cc) {
     return system(cmd) == 0;
 }
 
-static const char *resolve_cc(const char *cc_override) {
+static const char *resolve_compiler(const char *cc_override, bool prefer_clang) {
     if (cc_override != NULL && cc_override[0] != '\0') {
         return cc_override;
     }
@@ -29,15 +39,27 @@ static const char *resolve_cc(const char *cc_override) {
     if (env_cc != NULL && env_cc[0] != '\0') {
         return env_cc;
     }
-    static const char *const candidates[] = {
+    if (prefer_clang) {
+        static const char *const ll_candidates[] = {
+            "clang",
+            "zig cc"
+        };
+        for (size_t i = 0u; i < sizeof(ll_candidates) / sizeof(ll_candidates[0]); i++) {
+            if (run_shell_quiet_probe(ll_candidates[i])) {
+                return ll_candidates[i];
+            }
+        }
+        return NULL;
+    }
+    static const char *const c_candidates[] = {
         "clang",
         "cc",
         "gcc",
         "zig cc"
     };
-    for (size_t i = 0u; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
-        if (run_shell_quiet_probe(candidates[i])) {
-            return candidates[i];
+    for (size_t i = 0u; i < sizeof(c_candidates) / sizeof(c_candidates[0]); i++) {
+        if (run_shell_quiet_probe(c_candidates[i])) {
+            return c_candidates[i];
         }
     }
     return NULL;
@@ -70,6 +92,139 @@ static void append_arg(char *buf, size_t cap, size_t *pos, const char *arg, bool
     }
 }
 
+static void append_raw(char *buf, size_t cap, size_t *pos, const char *s) {
+    int n = snprintf(buf + *pos, cap - *pos, "%s", s);
+    if (n > 0 && *pos + (size_t)n < cap) {
+        *pos += (size_t)n;
+    } else {
+        *pos = cap;
+    }
+}
+
+static bool run_cmd_line(const char *inner) {
+#ifdef _WIN32
+    char cmd[4120];
+    if (strchr(inner, '"') != NULL) {
+        int n = snprintf(cmd, sizeof(cmd), "\"%s\"", inner);
+        if (n < 0 || (size_t)n >= sizeof(cmd)) {
+            fprintf(stderr, "cevc: compiler command line too long\n");
+            return false;
+        }
+        return system(cmd) == 0;
+    }
+#endif
+    return system(inner) == 0;
+}
+
+static bool file_exists_utf8(const char *path) {
+#ifdef _WIN32
+    wchar_t wpath[1024];
+    int n = MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, 1024);
+    if (n <= 0) {
+        return false;
+    }
+    DWORD attr = GetFileAttributesW(wpath);
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+#else
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+#endif
+}
+
+static bool has_runtime_files(const char *dir) {
+    char rt_ll[1024];
+    char rt_os[1024];
+    int n1 = snprintf(rt_ll, sizeof(rt_ll), "%s/cev_rt.ll", dir);
+    int n2 = snprintf(rt_os, sizeof(rt_os), "%s/cev_os.c", dir);
+    if (n1 < 0 || (size_t)n1 >= sizeof(rt_ll) || n2 < 0 || (size_t)n2 >= sizeof(rt_os)) {
+        return false;
+    }
+    return file_exists_utf8(rt_ll) && file_exists_utf8(rt_os);
+}
+
+static bool get_self_exe_path(const char *argv0, char *out, size_t cap) {
+#ifdef _WIN32
+    (void)argv0;
+    wchar_t wbuf[1024];
+    DWORD len = GetModuleFileNameW(NULL, wbuf, 1024);
+    if (len == 0 || len >= 1024) {
+        return false;
+    }
+    int n = WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, out, (int)cap, NULL, NULL);
+    return n > 0;
+#else
+    ssize_t len = readlink("/proc/self/exe", out, cap - 1u);
+    if (len > 0) {
+        out[len] = '\0';
+        return true;
+    }
+    if (argv0 != NULL && argv0[0] != '\0') {
+        int n = snprintf(out, cap, "%s", argv0);
+        return n > 0 && (size_t)n < cap;
+    }
+    return false;
+#endif
+}
+
+static bool strip_last_sep(char *path) {
+    size_t len = strlen(path);
+    while (len > 0u && (path[len - 1u] == '/' || path[len - 1u] == '\\')) {
+        path[--len] = '\0';
+    }
+    while (len > 0u) {
+        if (path[len - 1u] == '/' || path[len - 1u] == '\\') {
+            path[len - 1u] = '\0';
+            return true;
+        }
+        len--;
+    }
+    return false;
+}
+
+static bool resolve_runtime_dir(const char *override,
+                                const char *argv0,
+                                char *out,
+                                size_t cap) {
+    if (override != NULL && override[0] != '\0') {
+        if (has_runtime_files(override)) {
+            int n = snprintf(out, cap, "%s", override);
+            return n > 0 && (size_t)n < cap;
+        }
+        fprintf(stderr, "cevc: runtime files (cev_rt.ll, cev_os.c) not found in '%s'\n", override);
+        return false;
+    }
+
+    const char *env_rt = getenv("CEV_RUNTIME_DIR");
+    if (env_rt != NULL && env_rt[0] != '\0' && has_runtime_files(env_rt)) {
+        int n = snprintf(out, cap, "%s", env_rt);
+        return n > 0 && (size_t)n < cap;
+    }
+
+    if (has_runtime_files("runtime")) {
+        int n = snprintf(out, cap, "runtime");
+        return n > 0 && (size_t)n < cap;
+    }
+
+    char probe[1024];
+    if (get_self_exe_path(argv0, probe, sizeof(probe))) {
+        for (int depth = 0; depth < 5; depth++) {
+            if (!strip_last_sep(probe)) {
+                break;
+            }
+            char cand[1024];
+            int n = snprintf(cand, sizeof(cand), "%s/runtime", probe);
+            if (n > 0 && (size_t)n < sizeof(cand) && has_runtime_files(cand)) {
+                int m = snprintf(out, cap, "%s", cand);
+                return m > 0 && (size_t)m < cap;
+            }
+        }
+    }
+
+    fprintf(stderr,
+            "cevc: failed to locate runtime/ (pass --runtime-dir or set CEV_RUNTIME_DIR)\n");
+    return false;
+}
+
 bool cev_driver_compile_c(const char *c_path,
                           const char *exe_path,
                           const char *cc_override) {
@@ -77,7 +232,7 @@ bool cev_driver_compile_c(const char *c_path,
         return false;
     }
 
-    const char *cc = resolve_cc(cc_override);
+    const char *cc = resolve_compiler(cc_override, false);
     if (cc == NULL) {
         fprintf(stderr,
                 "cevc: no C compiler found (set --cc, CC env var, or add clang/cc/gcc/zig to PATH)\n");
@@ -89,45 +244,134 @@ bool cev_driver_compile_c(const char *c_path,
     inner[0] = '\0';
 
     append_arg(inner, sizeof(inner), &pos, cc, true);
-    if (pos >= sizeof(inner)) {
-        fprintf(stderr, "cevc: compiler command line too long\n");
-        return false;
-    }
-    int n = snprintf(inner + pos, sizeof(inner) - pos, " -std=c11 -O1 ");
-    if (n < 0 || pos + (size_t)n >= sizeof(inner)) {
-        fprintf(stderr, "cevc: compiler command line too long\n");
-        return false;
-    }
-    pos += (size_t)n;
-
+    append_raw(inner, sizeof(inner), &pos, " -std=c11 -O1 ");
     append_arg(inner, sizeof(inner), &pos, c_path, false);
+    append_raw(inner, sizeof(inner), &pos, " -o ");
+    append_arg(inner, sizeof(inner), &pos, exe_path, false);
     if (pos >= sizeof(inner)) {
         fprintf(stderr, "cevc: compiler command line too long\n");
         return false;
     }
+    return run_cmd_line(inner);
+}
 
-    n = snprintf(inner + pos, sizeof(inner) - pos, " -o ");
-    if (n < 0 || pos + (size_t)n >= sizeof(inner)) {
-        fprintf(stderr, "cevc: compiler command line too long\n");
-        return false;
-    }
-    pos += (size_t)n;
-
-    append_arg(inner, sizeof(inner) - pos, &pos, exe_path, false);
+static bool compile_ll_obj(const char *cc, const char *ll_path, const char *obj_path, const char *opt_flag) {
+    char inner[4096];
+    size_t pos = 0u;
+    inner[0] = '\0';
+    append_arg(inner, sizeof(inner), &pos, cc, true);
+    append_raw(inner, sizeof(inner), &pos, " -c -Wno-override-module ");
+    append_raw(inner, sizeof(inner), &pos, opt_flag);
+    append_raw(inner, sizeof(inner), &pos, " ");
+    append_arg(inner, sizeof(inner), &pos, ll_path, false);
+    append_raw(inner, sizeof(inner), &pos, " -o ");
+    append_arg(inner, sizeof(inner), &pos, obj_path, false);
     if (pos >= sizeof(inner)) {
         fprintf(stderr, "cevc: compiler command line too long\n");
         return false;
     }
+    return run_cmd_line(inner);
+}
 
-#ifdef _WIN32
-    /* Wrap in outer quotes for cmd.exe when inner arguments contain quotes */
-    char cmd[2060];
-    if (strchr(inner, '"') != NULL) {
-        snprintf(cmd, sizeof(cmd), "\"%s\"", inner);
-        int rc = system(cmd);
-        return rc == 0;
+static bool compile_rt_os_obj(const char *cc,
+                              const char *rt_dir,
+                              const char *os_c_path,
+                              const char *obj_path) {
+    char inner[4096];
+    char inc_flag[1056];
+    int inc_n = snprintf(inc_flag, sizeof(inc_flag), "-I%s", rt_dir);
+    if (inc_n < 0 || (size_t)inc_n >= sizeof(inc_flag)) {
+        fprintf(stderr, "cevc: runtime include path too long\n");
+        return false;
     }
+
+    size_t pos = 0u;
+    inner[0] = '\0';
+    append_arg(inner, sizeof(inner), &pos, cc, true);
+    append_raw(inner, sizeof(inner), &pos, " -c -std=c11 -O2 ");
+    append_arg(inner, sizeof(inner), &pos, inc_flag, false);
+    append_raw(inner, sizeof(inner), &pos, " ");
+    append_arg(inner, sizeof(inner), &pos, os_c_path, false);
+    append_raw(inner, sizeof(inner), &pos, " -o ");
+    append_arg(inner, sizeof(inner), &pos, obj_path, false);
+    if (pos >= sizeof(inner)) {
+        fprintf(stderr, "cevc: compiler command line too long\n");
+        return false;
+    }
+    return run_cmd_line(inner);
+}
+
+bool cev_driver_compile_ll(const char *ll_path,
+                           const char *exe_path,
+                           const char *cc_override,
+                           const char *runtime_dir_override,
+                           const char *argv0) {
+    if (ll_path == NULL || exe_path == NULL) {
+        return false;
+    }
+
+    const char *cc = resolve_compiler(cc_override, true);
+    if (cc == NULL) {
+        fprintf(stderr,
+                "cevc: no LLVM IR compiler found (set --cc, CC env var, or add clang/zig to PATH)\n");
+        return false;
+    }
+
+    char rt_dir[1024];
+    if (!resolve_runtime_dir(runtime_dir_override, argv0, rt_dir, sizeof(rt_dir))) {
+        return false;
+    }
+
+    char rt_ll[1088];
+    char rt_os[1088];
+    char obj_prog[1088];
+    char obj_rt[1088];
+    char obj_os[1088];
+
+    int n1 = snprintf(rt_ll, sizeof(rt_ll), "%s/cev_rt.ll", rt_dir);
+    int n2 = snprintf(rt_os, sizeof(rt_os), "%s/cev_os.c", rt_dir);
+    int n3 = snprintf(obj_prog, sizeof(obj_prog), "%s.prog.tmp.o", exe_path);
+    int n4 = snprintf(obj_rt, sizeof(obj_rt), "%s.rt.tmp.o", exe_path);
+    int n5 = snprintf(obj_os, sizeof(obj_os), "%s.os.tmp.o", exe_path);
+    if (n1 < 0 || (size_t)n1 >= sizeof(rt_ll) ||
+        n2 < 0 || (size_t)n2 >= sizeof(rt_os) ||
+        n3 < 0 || (size_t)n3 >= sizeof(obj_prog) ||
+        n4 < 0 || (size_t)n4 >= sizeof(obj_rt) ||
+        n5 < 0 || (size_t)n5 >= sizeof(obj_os)) {
+        fprintf(stderr, "cevc: path too long\n");
+        return false;
+    }
+
+    bool ok = compile_ll_obj(cc, ll_path, obj_prog, "-O1") &&
+              compile_ll_obj(cc, rt_ll, obj_rt, "-O2") &&
+              compile_rt_os_obj(cc, rt_dir, rt_os, obj_os);
+
+    if (ok) {
+        char inner[4096];
+        size_t pos = 0u;
+        inner[0] = '\0';
+        append_arg(inner, sizeof(inner), &pos, cc, true);
+        append_raw(inner, sizeof(inner), &pos, " -O2 ");
+        append_arg(inner, sizeof(inner), &pos, obj_prog, false);
+        append_raw(inner, sizeof(inner), &pos, " ");
+        append_arg(inner, sizeof(inner), &pos, obj_rt, false);
+        append_raw(inner, sizeof(inner), &pos, " ");
+        append_arg(inner, sizeof(inner), &pos, obj_os, false);
+#ifndef _WIN32
+        append_raw(inner, sizeof(inner), &pos, " -pthread");
 #endif
-    int rc = system(inner);
-    return rc == 0;
+        append_raw(inner, sizeof(inner), &pos, " -o ");
+        append_arg(inner, sizeof(inner), &pos, exe_path, false);
+        if (pos >= sizeof(inner)) {
+            fprintf(stderr, "cevc: linker command line too long\n");
+            ok = false;
+        } else {
+            ok = run_cmd_line(inner);
+        }
+    }
+
+    remove(obj_prog);
+    remove(obj_rt);
+    remove(obj_os);
+    return ok;
 }

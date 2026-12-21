@@ -16,7 +16,8 @@ typedef enum {
     TY_NAMED = 0,
     TY_PTR,
     TY_ARRAY,
-    TY_CONST
+    TY_CONST,
+    TY_FN
 } CevTypeKind;
 
 struct CevType {
@@ -36,6 +37,12 @@ struct CevType {
         struct {
             CevType *inner;
         } const_qual;
+        struct {
+            bool is_sync;
+            CevType **param_types;
+            size_t param_count;
+            CevType *ret_type; /* NULL means void */
+        } fn_type;
     } as;
 };
 
@@ -94,6 +101,7 @@ typedef struct {
     CevSpan bind_span;
     size_t resolved_variant_idx;
     SemaType *resolved_bind_type;
+    size_t local_id;
     CevExpr *lit_expr;
     int64_t resolved_i64;
     uint64_t resolved_u64;
@@ -133,6 +141,8 @@ struct CevExpr {
         } bool_lit;
         struct {
             CevStr name;
+            bool is_local;
+            size_t local_id;
         } ident;
         struct {
             CevStr type_name;
@@ -228,6 +238,7 @@ struct CevStmt {
             CevType *type;           /* optional, may be NULL */
             CevExpr *init;           /* optional, may be NULL */
             SemaType *resolved_type; /* populated by sema */
+            size_t local_id;
         } var_decl;
         struct {
             CevTokenKind op; /* TOK_ASSIGN or binary op for compound assignment */
@@ -273,15 +284,20 @@ typedef struct {
     CevStr name;
     CevType *type;
     SemaType *resolved_type; /* populated by sema */
+    size_t local_id;
     CevSpan span;
 } CevParam;
 
 typedef struct {
     CevStr name;
+    bool is_sync;
+    bool lower_as_frame; /* false = Track 1 register preserve_nonecc, true = Track 2 Heap Frame */
     CevParam *params;
     size_t param_count;
     CevType *return_type;         /* NULL means void */
     SemaType *resolved_ret_type;  /* populated by sema */
+    size_t local_count;
+    SemaType **local_types;       /* [local_count] resolved types populated by sema */
     CevExpr *body;                /* EXPR_BLOCK */
     CevSpan span;
 } CevFnDecl;

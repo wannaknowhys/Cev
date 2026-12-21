@@ -1,0 +1,88 @@
+struct BigQuad {
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+}
+
+sync fn sync_sum_to(n: i32) i32 {
+    var i: i32 = 1;
+    var acc: i32 = 0;
+    while (i <= n) {
+        acc += i;
+        i += 1;
+    }
+    return acc;
+}
+
+sync fn sync_mul(a: i32, b: i32) i32 {
+    return a * b;
+}
+
+sync fn apply_sync(op: sync fn(i32, i32) i32, x: i32, y: i32) i32 {
+    return op(x, y);
+}
+
+// Short bounded unmarked function: auto-promoted to Track 1 register preserve_nonecc.
+fn bounded_add1(x: i32) i32 {
+    return x + 1;
+}
+
+// Recursive Track 2 function (Heap Frame + scratch_sqe/scratch_cqe).
+fn fib(n: i32) i32 {
+    if (n <= 1) {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+// Returns >16B struct across Track 2 (hidden sret pointer).
+fn make_big(x: i64) BigQuad {
+    @yield();
+    return BigQuad{ a: x, b: x + 10, c: x + 20, d: x + 30 };
+}
+
+// Returns 16B str inline in 32B scratch_cqe payload[0..1].
+fn make_label() str {
+    @yield();
+    return "cev-ir";
+}
+
+// Strict left-to-right serial evaluation check.
+fn log_step(id: i32) i32 {
+    @yield();
+    @print(id);
+    return id * 10;
+}
+
+fn combine(a: i32, b: i32) i32 {
+    return a + b;
+}
+
+fn main() {
+    const ssum: i32 = sync_sum_to(10);
+    const smul: i32 = apply_sync(sync_mul, 6, 7);
+    const prom: i32 = bounded_add1(41);
+    @println("sync:", ssum, smul, prom);
+
+    const f10: i32 = fib(10);
+    const big: BigQuad = make_big(5);
+    const lbl: str = make_label();
+    @println("track2:", f10, big.a, big.d, lbl);
+
+    const fp: fn(i32) i32 = fib;
+    const f7: i32 = fp(7);
+
+    @print("order:");
+    const ord: i32 = combine(log_step(1), log_step(2));
+    @println(" sum:", ord, "fp:", f7);
+
+    var it: i32 = 0;
+    var acc: i32 = 0;
+    while (it < 5000) {
+        acc += 1;
+        @yield();
+        it += 1;
+    }
+    @println("yield:", acc);
+}

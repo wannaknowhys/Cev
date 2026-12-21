@@ -133,6 +133,16 @@ def main() -> int:
                 "stop-defer acc: 6 i: 3\n"
             ),
         },
+        {
+            "file": repo_root / "tests" / "e2e" / "13_sync_fn_yield_and_fastpath.cev",
+            "expect_rc": 0,
+            "expect_stdout": (
+                "sync: 55 42 42\n"
+                "track2: 55 5 35 cev-ir\n"
+                "order:12 sum: 30 fp: 13\n"
+                "yield: 5000\n"
+            ),
+        },
     ]
 
     failures = 0

@@ -1,0 +1,2 @@
+// EXPECT-ERROR: entry function 'main' cannot be declared 'sync'
+sync fn main() {}

@@ -46,6 +46,21 @@ static void dump_type(const CevType *t, CevBuf *out) {
         cev_buf_puts(out, "const ");
         dump_type(t->as.const_qual.inner, out);
         break;
+    case TY_FN:
+        if (t->as.fn_type.is_sync) {
+            cev_buf_puts(out, "sync ");
+        }
+        cev_buf_puts(out, "fn(");
+        for (size_t i = 0u; i < t->as.fn_type.param_count; i++) {
+            if (i > 0u) cev_buf_puts(out, ", ");
+            dump_type(t->as.fn_type.param_types[i], out);
+        }
+        cev_buf_putc(out, ')');
+        if (t->as.fn_type.ret_type != NULL) {
+            cev_buf_putc(out, ' ');
+            dump_type(t->as.fn_type.ret_type, out);
+        }
+        break;
     }
 }
 
@@ -451,7 +466,7 @@ void cev_ast_dump_buf(const CevProgram *prog, CevBuf *out) {
     for (size_t i = 0u; i < prog->fn_count; i++) {
         const CevFnDecl *fn = prog->fns[i];
         indent(out, 1);
-        cev_buf_puts(out, "(fn ");
+        cev_buf_puts(out, fn->is_sync ? "(sync-fn " : "(fn ");
         cev_buf_put_str(out, fn->name);
         cev_buf_puts(out, " (");
         for (size_t j = 0u; j < fn->param_count; j++) {

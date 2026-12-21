@@ -9,6 +9,8 @@
 extern uint64_t test_get_fact_fn(void);
 extern uint64_t test_get_await_dual_fn(void);
 extern uint64_t test_get_stress_fn(void);
+extern uint64_t test_get_fast_fib_fn(void);
+extern uint64_t test_get_yield_loop_fn(void);
 
 static int fail_msg(const char *msg) {
     fprintf(stderr, "[FAIL] %s\n", msg);
@@ -38,7 +40,7 @@ static int case_single_worker_fact(void) {
 
     for (size_t i = 0; i < 5u; ++i) {
         CevRt rt;
-        CevRtConfig cfg = {1u, 64u, 128u};
+        CevRtConfig cfg = {1u, 64u, 128u, 0u};
         if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
             return fail_msg("single_worker_fact: init failed");
         }
@@ -81,7 +83,7 @@ static int case_single_worker_fact(void) {
 static int case_multi_worker_fact_and_spawns(void) {
     const uint64_t fact_fn = test_get_fact_fn();
     CevRt rt;
-    CevRtConfig cfg = {4u, 64u, 128u};
+    CevRtConfig cfg = {4u, 64u, 128u, 0u};
     if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
         return fail_msg("multi_worker_fact: init failed");
     }
@@ -136,7 +138,7 @@ static int case_cqe32_dual_u64_and_error_tag(void) {
     /* Happy path: tag = 0 + full 128-bit payload. */
     {
         CevRt rt;
-        CevRtConfig cfg = {4u, 32u, 64u};
+        CevRtConfig cfg = {4u, 32u, 64u, 0u};
         if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
             return fail_msg("cqe32 ok: init failed");
         }
@@ -165,7 +167,7 @@ static int case_cqe32_dual_u64_and_error_tag(void) {
     /* Error path: nonzero tag (404) + dual-u64 error context payload. */
     {
         CevRt rt;
-        CevRtConfig cfg = {4u, 32u, 64u};
+        CevRtConfig cfg = {4u, 32u, 64u, 0u};
         if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
             return fail_msg("cqe32 err: init failed");
         }
@@ -207,7 +209,7 @@ static int case_saturation_overflow_stress(void) {
 
     _Atomic uint64_t acc = 0u;
     CevRt rt;
-    CevRtConfig cfg = {4u, 16u, 32u};
+    CevRtConfig cfg = {4u, 16u, 32u, 0u};
     if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
         return fail_msg("stress: init failed");
     }
@@ -263,8 +265,8 @@ static int case_saturation_overflow_stress(void) {
 static int case_multi_instance_isolation(void) {
     const uint64_t fact_fn = test_get_fact_fn();
     CevRt rt1, rt2;
-    CevRtConfig cfg1 = {2u, 32u, 64u};
-    CevRtConfig cfg2 = {3u, 32u, 64u};
+    CevRtConfig cfg1 = {2u, 32u, 64u, 0u};
+    CevRtConfig cfg2 = {3u, 32u, 64u, 0u};
 
     if (cev_rt_init(&rt1, &cfg1) != CEV_RT_OK || cev_rt_init(&rt2, &cfg2) != CEV_RT_OK) {
         cev_rt_destroy(&rt1);
@@ -310,6 +312,158 @@ static int case_multi_instance_isolation(void) {
     return 0;
 }
 
+static int case_fast_path_scratch_fib(void) {
+    const uint64_t fib_fn = test_get_fast_fib_fn();
+    CevRt rt;
+    CevRtConfig cfg = {1u, 64u, 128u, 100000u};
+    if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
+        return fail_msg("fast_fib: init failed");
+    }
+
+    CevSqe root = make_call_sqe(fib_fn, (uint16_t)CEV_SQE_F_ROOT, 0u, 18u, 0u, 0u, 0u);
+    CevCqe cqe;
+    memset(&cqe, 0, sizeof(cqe));
+    if (cev_rt_submit(&rt, &root) != CEV_RT_OK || cev_rt_run(&rt, &cqe) != CEV_RT_OK) {
+        cev_rt_destroy(&rt);
+        return fail_msg("fast_fib: run failed");
+    }
+    CevRtStats st;
+    cev_rt_get_stats(&rt, &st);
+    cev_rt_destroy(&rt);
+
+    if (cqe.tag != 0u || cqe.payload[0] != 2584u) {
+        fprintf(stderr, "[FAIL] fast_fib tag=%u p0=%llu want=2584\n",
+                cqe.tag, (unsigned long long)cqe.payload[0]);
+        return 1;
+    }
+    if (st.frames_allocated != 8361u || st.frames_freed != 8361u) {
+        fprintf(stderr, "[FAIL] fast_fib frames=%llu/%llu want=8361/8361\n",
+                (unsigned long long)st.frames_allocated, (unsigned long long)st.frames_freed);
+        return 1;
+    }
+    if (st.fast_calls <= 8000u || st.fast_returns <= 8000u) {
+        fprintf(stderr, "[FAIL] fast_fib fast_calls=%llu fast_returns=%llu (expected >8000)\n",
+                (unsigned long long)st.fast_calls, (unsigned long long)st.fast_returns);
+        return 1;
+    }
+
+    printf("[PASS] fast_path_scratch_fib (fib18=2584 frames=%llu fast_calls=%llu fast_rets=%llu preempt=%llu)\n",
+           (unsigned long long)st.frames_allocated,
+           (unsigned long long)st.fast_calls,
+           (unsigned long long)st.fast_returns,
+           (unsigned long long)st.preemptions);
+    return 0;
+}
+
+static int case_timeslice_preemption_fast_fib(void) {
+    const uint64_t fib_fn = test_get_fast_fib_fn();
+    CevRt rt;
+    CevRtConfig cfg = {4u, 64u, 128u, 1u};
+    if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
+        return fail_msg("preempt_fib: init failed");
+    }
+
+    CevSqe root = make_call_sqe(fib_fn, (uint16_t)CEV_SQE_F_ROOT, 0u, 20u, 0u, 0u, 0u);
+    if (cev_rt_submit(&rt, &root) != CEV_RT_OK) {
+        cev_rt_destroy(&rt);
+        return fail_msg("preempt_fib: root submit failed");
+    }
+    for (int i = 0; i < 8; ++i) {
+        CevSqe sp = make_call_sqe(fib_fn, (uint16_t)CEV_SQE_F_DETACHED, 0u, 15u, 0u, 0u, 0u);
+        if (cev_rt_submit(&rt, &sp) != CEV_RT_OK) {
+            cev_rt_destroy(&rt);
+            return fail_msg("preempt_fib: spawn submit failed");
+        }
+    }
+
+    CevCqe cqe;
+    memset(&cqe, 0, sizeof(cqe));
+    if (cev_rt_run(&rt, &cqe) != CEV_RT_OK) {
+        cev_rt_destroy(&rt);
+        return fail_msg("preempt_fib: run failed");
+    }
+    CevRtStats st;
+    cev_rt_get_stats(&rt, &st);
+    cev_rt_destroy(&rt);
+
+    if (cqe.tag != 0u || cqe.payload[0] != 6765u) {
+        fprintf(stderr, "[FAIL] preempt_fib tag=%u p0=%llu want=6765\n",
+                cqe.tag, (unsigned long long)cqe.payload[0]);
+        return 1;
+    }
+    if (st.frames_allocated != st.frames_freed || st.frames_allocated != 37675u) {
+        fprintf(stderr, "[FAIL] preempt_fib frames=%llu/%llu want=37675/37675\n",
+                (unsigned long long)st.frames_allocated, (unsigned long long)st.frames_freed);
+        return 1;
+    }
+    if (st.preemptions == 0u) {
+        return fail_msg("preempt_fib: expected preemptions > 0 at 1us timeslice");
+    }
+
+    printf("[PASS] timeslice_preemption_fast_fib (fib20=6765 frames=%llu fast_calls=%llu preempt=%llu)\n",
+           (unsigned long long)st.frames_allocated,
+           (unsigned long long)st.fast_calls,
+           (unsigned long long)st.preemptions);
+    return 0;
+}
+
+static int case_fast_yield_cooperative_loop(void) {
+    const uint64_t yield_fn = test_get_yield_loop_fn();
+    const uint64_t num_tasks = 8u;
+    const uint64_t iters = 20000u;
+    const uint64_t expected_acc = num_tasks * iters;
+
+    _Atomic uint64_t acc = 0u;
+    CevRt rt;
+    CevRtConfig cfg = {4u, 64u, 128u, 20u};
+    if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
+        return fail_msg("fast_yield: init failed");
+    }
+
+    for (uint64_t i = 0; i < num_tasks; ++i) {
+        CevSqe sp = make_call_sqe(
+            yield_fn, (uint16_t)CEV_SQE_F_DETACHED, 0u,
+            (uint64_t)(uintptr_t)&acc, iters, 0u, 0u);
+        if (cev_rt_submit(&rt, &sp) != CEV_RT_OK) {
+            cev_rt_destroy(&rt);
+            return fail_msg("fast_yield: submit failed");
+        }
+    }
+
+    if (cev_rt_run(&rt, NULL) != CEV_RT_OK) {
+        cev_rt_destroy(&rt);
+        return fail_msg("fast_yield: run failed");
+    }
+    CevRtStats st;
+    cev_rt_get_stats(&rt, &st);
+    cev_rt_destroy(&rt);
+
+    uint64_t got_acc = atomic_load(&acc);
+    if (got_acc != expected_acc) {
+        fprintf(stderr, "[FAIL] fast_yield acc=%llu want=%llu\n",
+                (unsigned long long)got_acc, (unsigned long long)expected_acc);
+        return 1;
+    }
+    if (st.frames_allocated != num_tasks || st.frames_freed != num_tasks) {
+        fprintf(stderr, "[FAIL] fast_yield frames=%llu/%llu want=%llu\n",
+                (unsigned long long)st.frames_allocated,
+                (unsigned long long)st.frames_freed,
+                (unsigned long long)num_tasks);
+        return 1;
+    }
+    if (st.fast_yields == 0u || st.preemptions == 0u) {
+        fprintf(stderr, "[FAIL] fast_yield fast_yields=%llu preempt=%llu (both expected >0)\n",
+                (unsigned long long)st.fast_yields, (unsigned long long)st.preemptions);
+        return 1;
+    }
+
+    printf("[PASS] fast_yield_cooperative_loop (acc=%llu fast_yields=%llu preempt=%llu)\n",
+           (unsigned long long)got_acc,
+           (unsigned long long)st.fast_yields,
+           (unsigned long long)st.preemptions);
+    return 0;
+}
+
 int main(void) {
     int fails = 0;
     fails += case_single_worker_fact();
@@ -317,11 +471,14 @@ int main(void) {
     fails += case_cqe32_dual_u64_and_error_tag();
     fails += case_saturation_overflow_stress();
     fails += case_multi_instance_isolation();
+    fails += case_fast_path_scratch_fib();
+    fails += case_timeslice_preemption_fast_fib();
+    fails += case_fast_yield_cooperative_loop();
 
     if (fails != 0) {
         fprintf(stderr, "\nSummary: %d runtime test case(s) failed\n", fails);
         return 1;
     }
-    printf("\nSummary: 5/5 runtime tests passed\n");
+    printf("\nSummary: 8/8 runtime tests passed\n");
     return 0;
 }

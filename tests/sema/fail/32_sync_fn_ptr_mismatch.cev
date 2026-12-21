@@ -1,0 +1,9 @@
+// EXPECT-ERROR: type mismatch
+fn async_inc(x: i32) i32 {
+    return x + 1;
+}
+
+fn main() {
+    const fp: sync fn(i32) i32 = async_inc;
+    @println(fp(1));
+}

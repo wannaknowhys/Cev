@@ -8,6 +8,7 @@
 #else
 #define _POSIX_C_SOURCE 200809L
 #include <pthread.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -52,16 +53,24 @@ _Static_assert(offsetof(CevRing, elem_size) == 24, "CevRing.elem_size offset");
 _Static_assert(offsetof(CevRing, enqueue_pos) == 32, "CevRing.enqueue_pos offset");
 _Static_assert(offsetof(CevRing, dequeue_pos) == 64, "CevRing.dequeue_pos offset");
 
-_Static_assert(sizeof(CevWorker) == 128, "CevWorker must be 128 bytes");
+_Static_assert(sizeof(CevWorker) == 256, "CevWorker must be 256 bytes");
 _Static_assert(offsetof(CevWorker, rt) == 0, "CevWorker.rt offset");
 _Static_assert(offsetof(CevWorker, worker_id) == 8, "CevWorker.worker_id offset");
 _Static_assert(offsetof(CevWorker, cq_budget_rem) == 12, "CevWorker.cq_budget_rem offset");
 _Static_assert(offsetof(CevWorker, freelists) == 16, "CevWorker.freelists offset");
-_Static_assert(offsetof(CevWorker, frames_allocated) == 64, "CevWorker.frames_allocated offset");
-_Static_assert(offsetof(CevWorker, frames_freed) == 72, "CevWorker.frames_freed offset");
-_Static_assert(offsetof(CevWorker, steps_executed) == 80, "CevWorker.steps_executed offset");
-_Static_assert(offsetof(CevWorker, sqes_pushed) == 88, "CevWorker.sqes_pushed offset");
-_Static_assert(offsetof(CevWorker, cqes_pushed) == 96, "CevWorker.cqes_pushed offset");
+_Static_assert(offsetof(CevWorker, slice_budget) == 64, "CevWorker.slice_budget offset");
+_Static_assert(offsetof(CevWorker, deadline_ticks) == 72, "CevWorker.deadline_ticks offset");
+_Static_assert(offsetof(CevWorker, frames_allocated) == 80, "CevWorker.frames_allocated offset");
+_Static_assert(offsetof(CevWorker, frames_freed) == 88, "CevWorker.frames_freed offset");
+_Static_assert(offsetof(CevWorker, steps_executed) == 96, "CevWorker.steps_executed offset");
+_Static_assert(offsetof(CevWorker, sqes_pushed) == 104, "CevWorker.sqes_pushed offset");
+_Static_assert(offsetof(CevWorker, cqes_pushed) == 112, "CevWorker.cqes_pushed offset");
+_Static_assert(offsetof(CevWorker, preemptions) == 120, "CevWorker.preemptions offset");
+_Static_assert(offsetof(CevWorker, scratch_sqe) == 128, "CevWorker.scratch_sqe offset");
+_Static_assert(offsetof(CevWorker, scratch_cqe) == 192, "CevWorker.scratch_cqe offset");
+_Static_assert(offsetof(CevWorker, fast_calls) == 224, "CevWorker.fast_calls offset");
+_Static_assert(offsetof(CevWorker, fast_returns) == 232, "CevWorker.fast_returns offset");
+_Static_assert(offsetof(CevWorker, fast_yields) == 240, "CevWorker.fast_yields offset");
 
 _Static_assert(sizeof(CevRt) == 384, "CevRt must be 384 bytes");
 _Static_assert(offsetof(CevRt, sq) == 0, "CevRt.sq offset");
@@ -74,6 +83,7 @@ _Static_assert(offsetof(CevRt, num_workers) == 276, "CevRt.num_workers offset");
 _Static_assert(offsetof(CevRt, workers) == 280, "CevRt.workers offset");
 _Static_assert(offsetof(CevRt, os_state) == 288, "CevRt.os_state offset");
 _Static_assert(offsetof(CevRt, root_done) == 296, "CevRt.root_done offset");
+_Static_assert(offsetof(CevRt, slice_ticks) == 304, "CevRt.slice_ticks offset");
 _Static_assert(offsetof(CevRt, root_cqe) == 320, "CevRt.root_cqe offset");
 
 #define CEV_SLAB_CHUNK_BYTES 65536u
@@ -169,6 +179,42 @@ static void cev_aligned_free(void *ptr) {
 
 static int cev_is_pow2(uint32_t v) {
     return v >= 2u && (v & (v - 1u)) == 0u;
+}
+
+static uint64_t cev_os_now_ticks(void) {
+#if defined(_WIN32)
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return (uint64_t)c.QuadPart;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#endif
+}
+
+static uint64_t cev_os_us_to_ticks(uint32_t us) {
+#if defined(_WIN32)
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    uint64_t freq = (uint64_t)f.QuadPart;
+    uint64_t ticks = (freq / 1000000ULL) * (uint64_t)us +
+                     ((freq % 1000000ULL) * (uint64_t)us) / 1000000ULL;
+    return ticks > 0u ? ticks : 1u;
+#else
+    uint64_t ticks = (uint64_t)us * 1000ULL;
+    return ticks > 0u ? ticks : 1u;
+#endif
+}
+
+int32_t cev_os_check_timeslice(CevWorker *w) {
+    w->slice_budget = CEV_SLICE_BUDGET_DEFAULT;
+    uint64_t now = cev_os_now_ticks();
+    if (now >= w->deadline_ticks) {
+        w->deadline_ticks = now + w->rt->slice_ticks;
+        return 1;
+    }
+    return 0;
 }
 
 static int cev_ring_init(CevRing *ring, uint32_t cap, size_t elem_size) {
@@ -343,6 +389,9 @@ void cev_os_worker_park(CevWorker *w) {
 
     atomic_fetch_sub_explicit((_Atomic int32_t *)&rt->parked_workers, 1, memory_order_seq_cst);
     cev_mutex_unlock(&os->park_lock);
+
+    w->slice_budget = CEV_SLICE_BUDGET_DEFAULT;
+    w->deadline_ticks = cev_os_now_ticks() + rt->slice_ticks;
 }
 
 #if defined(_WIN32)
@@ -438,15 +487,24 @@ int cev_rt_init(CevRt *rt, const CevRtConfig *cfg) {
         return err;
     }
 
+    uint32_t ts_us = (cfg != NULL && cfg->timeslice_us != 0u)
+                         ? cfg->timeslice_us
+                         : CEV_DEFAULT_TIMESLICE_US;
+    uint64_t slice_ticks = cev_os_us_to_ticks(ts_us);
+    uint64_t now = cev_os_now_ticks();
+
     for (uint32_t i = 0; i < num_workers; ++i) {
         workers[i].rt = rt;
         workers[i].worker_id = i;
         workers[i].cq_budget_rem = CEV_CQ_BUDGET_DEFAULT;
+        workers[i].slice_budget = CEV_SLICE_BUDGET_DEFAULT;
+        workers[i].deadline_ticks = now + slice_ticks;
     }
 
     rt->num_workers = num_workers;
     rt->workers = workers;
     rt->os_state = os;
+    rt->slice_ticks = slice_ticks;
     return CEV_RT_OK;
 }
 
@@ -479,6 +537,7 @@ int cev_rt_submit(CevRt *rt, const CevSqe *sqe) {
         f->step_fn = (void *)(uintptr_t)sqe->target;
         f->parent = (void *)(uintptr_t)sqe->user_data;
         f->size_class = (uint8_t)CEV_SLAB_OVERSIZE;
+        f->flags = (uint8_t)CEV_FRM_F_COUNTED;
         if ((sqe->flags & CEV_SQE_F_ROOT) != 0u) {
             f->flags |= (uint8_t)CEV_FRM_F_ROOT;
         }
@@ -512,6 +571,12 @@ int cev_rt_run(CevRt *rt, CevCqe *out_root_cqe) {
 
     CevOsState *os = (CevOsState *)rt->os_state;
     atomic_store_explicit((_Atomic int32_t *)&rt->shutdown, 0, memory_order_seq_cst);
+
+    uint64_t now = cev_os_now_ticks();
+    for (uint32_t i = 0u; i < rt->num_workers; ++i) {
+        rt->workers[i].slice_budget = CEV_SLICE_BUDGET_DEFAULT;
+        rt->workers[i].deadline_ticks = now + rt->slice_ticks;
+    }
 
     uint32_t spawned = 0u;
     for (uint32_t i = 1u; i < rt->num_workers; ++i) {
@@ -567,6 +632,10 @@ void cev_rt_get_stats(const CevRt *rt, CevRtStats *out_stats) {
         out_stats->steps_executed += rt->workers[i].steps_executed;
         out_stats->sqes_pushed += rt->workers[i].sqes_pushed;
         out_stats->cqes_pushed += rt->workers[i].cqes_pushed;
+        out_stats->preemptions += rt->workers[i].preemptions;
+        out_stats->fast_calls += rt->workers[i].fast_calls;
+        out_stats->fast_returns += rt->workers[i].fast_returns;
+        out_stats->fast_yields += rt->workers[i].fast_yields;
     }
 
     out_stats->frames_allocated += os->host_frames_allocated;
@@ -609,4 +678,41 @@ void cev_rt_destroy(CevRt *rt) {
     cev_mutex_destroy(&os->park_lock);
     free(os);
     memset(rt, 0, sizeof(*rt));
+}
+
+/* Runtime print and trap helpers invoked from compiled Cev LLVM IR (ccc). */
+void cev_rt_print_str(const char *ptr, uint64_t len) {
+    if (ptr != NULL && len > 0u) {
+        fwrite(ptr, 1u, (size_t)len, stdout);
+    }
+}
+
+void cev_rt_print_i64(int64_t v) {
+    printf("%lld", (long long)v);
+}
+
+void cev_rt_print_u64(uint64_t v) {
+    printf("%llu", (unsigned long long)v);
+}
+
+void cev_rt_print_f64(double v) {
+    printf("%g", v);
+}
+
+void cev_rt_print_bool(int32_t v) {
+    fputs(v != 0 ? "true" : "false", stdout);
+}
+
+void cev_rt_print_ptr(const void *p) {
+    printf("%p", p);
+}
+
+void cev_rt_print_byte(int32_t ch) {
+    putchar(ch);
+}
+
+void cev_rt_trap(const char *msg) {
+    fprintf(stderr, "cev runtime error: %s\n", msg != NULL ? msg : "trap");
+    fflush(stderr);
+    abort();
 }

@@ -1,0 +1,10 @@
+// EXPECT-ERROR: cannot call non-sync function 'helper' from 'sync fn' 'caller'
+fn helper(x: i32) i32 {
+    return x + 1;
+}
+
+sync fn caller(x: i32) i32 {
+    return helper(x);
+}
+
+fn main() {}

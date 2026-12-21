@@ -1,0 +1,17 @@
+sync fn add(a: i32, b: i32) i32 {
+    return a + b;
+}
+
+fn apply_sync(f: sync fn(i32, i32) i32, x: i32, y: i32) i32 {
+    return f(x, y);
+}
+
+fn apply_async(f: fn(i32) i32, x: i32) i32 {
+    @yield();
+    return f(x);
+}
+
+fn main() {
+    const a: sync fn(i32, i32) i32 = add;
+    @println(apply_sync(a, 2, 3));
+}

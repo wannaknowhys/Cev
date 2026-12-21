@@ -8,6 +8,7 @@ typedef struct {
     CevStr name;
     SemaType *type;
     bool is_const;
+    size_t local_id;
     CevSpan span;
 } SemaVar;
 
@@ -44,6 +45,7 @@ typedef struct {
     SemaScope *scope;
     TargetFrame *targets;
     size_t next_target_id;
+    CevFnDecl *cur_fn;
     SemaType *cur_ret_type;
     uint8_t *typedef_state; /* 0 = unvisited, 1 = visiting, 2 = done */
 
@@ -192,7 +194,7 @@ static void format_type_name(const SemaType *t, char *buf, size_t cap, size_t *p
                      (int)t->as.enm.decl->name.len, t->as.enm.decl->name.ptr);
         break;
     case STY_FN:
-        n = snprintf(buf + *pos, cap - *pos, "fn");
+        n = snprintf(buf + *pos, cap - *pos, "%s", t->as.fn.is_sync ? "sync fn(...)" : "fn(...)");
         break;
     }
     if (n > 0) {
@@ -245,7 +247,14 @@ static bool same_base_type(const SemaType *a, const SemaType *b, bool check_cons
     case STY_ENUM:
         return a->as.enm.decl == b->as.enm.decl;
     case STY_FN:
-        return a->as.fn.decl == b->as.fn.decl;
+        if (a->as.fn.is_sync != b->as.fn.is_sync) return false;
+        if (a->as.fn.param_count != b->as.fn.param_count) return false;
+        for (size_t i = 0u; i < a->as.fn.param_count; i++) {
+            if (!same_base_type(a->as.fn.param_types[i], b->as.fn.param_types[i], true)) {
+                return false;
+            }
+        }
+        return same_base_type(a->as.fn.ret_type, b->as.fn.ret_type, true);
     }
     return false;
 }
@@ -377,7 +386,34 @@ static void pop_scope(Sema *s) {
     }
 }
 
-static bool declare_var(Sema *s, CevStr name, SemaType *type, bool is_const, CevSpan span) {
+static SemaType *make_fn_decl_type(Sema *s, CevFnDecl *fn) {
+    SemaType *ft = make_type(s, STY_FN);
+    if (ft == NULL) return NULL;
+    ft->as.fn.is_sync = fn->is_sync;
+    ft->as.fn.param_count = fn->param_count;
+    ft->as.fn.param_types = NULL;
+    ft->as.fn.ret_type = fn->resolved_ret_type;
+    ft->as.fn.decl = fn;
+    if (fn->param_count > 0u) {
+        ft->as.fn.param_types = cev_arena_alloc(
+            s->arena, fn->param_count * sizeof(SemaType *), sizeof(void *));
+        if (ft->as.fn.param_types == NULL) {
+            s->diags->oom = true;
+            return NULL;
+        }
+        for (size_t i = 0u; i < fn->param_count; i++) {
+            ft->as.fn.param_types[i] = fn->params[i].resolved_type;
+        }
+    }
+    return ft;
+}
+
+static bool declare_var(Sema *s,
+                        CevStr name,
+                        SemaType *type,
+                        bool is_const,
+                        CevSpan span,
+                        size_t *out_local_id) {
     SemaScope *sc = s->scope;
     for (size_t i = 0u; i < sc->count; i++) {
         if (cev_str_eq(sc->vars[i].name, name)) {
@@ -401,11 +437,38 @@ static bool declare_var(Sema *s, CevStr name, SemaType *type, bool is_const, Cev
         sc->vars = next;
         sc->cap = new_cap;
     }
+
+    size_t lid = 0u;
+    if (s->cur_fn != NULL) {
+        lid = s->cur_fn->local_count;
+        size_t new_count = lid + 1u;
+        size_t old_cap = 1u;
+        while (old_cap < lid) old_cap *= 2u;
+        if (lid == 0u || new_count > old_cap) {
+            size_t new_cap = lid == 0u ? 8u : old_cap * 2u;
+            SemaType **nt = cev_arena_alloc(s->arena, new_cap * sizeof(SemaType *), sizeof(void *));
+            if (nt == NULL) {
+                s->diags->oom = true;
+                return false;
+            }
+            if (lid > 0u) {
+                memcpy(nt, s->cur_fn->local_types, lid * sizeof(SemaType *));
+            }
+            s->cur_fn->local_types = nt;
+        }
+        s->cur_fn->local_types[lid] = type;
+        s->cur_fn->local_count = new_count;
+    }
+
     SemaVar *v = &sc->vars[sc->count++];
     v->name = name;
     v->type = type;
     v->is_const = is_const;
+    v->local_id = lid;
     v->span = span;
+    if (out_local_id != NULL) {
+        *out_local_id = lid;
+    }
     return true;
 }
 
@@ -588,6 +651,35 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
         arr->as.array.len = len;
         arr->as.array.elem = elem;
         return arr;
+    }
+    case TY_FN: {
+        SemaType *ft = make_type(s, STY_FN);
+        if (ft == NULL) return NULL;
+        ft->as.fn.is_sync = t->as.fn_type.is_sync;
+        ft->as.fn.param_count = t->as.fn_type.param_count;
+        ft->as.fn.param_types = NULL;
+        ft->as.fn.decl = NULL;
+        if (t->as.fn_type.param_count > 0u) {
+            ft->as.fn.param_types = cev_arena_alloc(
+                s->arena, t->as.fn_type.param_count * sizeof(SemaType *), sizeof(void *));
+            if (ft->as.fn.param_types == NULL) {
+                s->diags->oom = true;
+                return NULL;
+            }
+            for (size_t i = 0u; i < t->as.fn_type.param_count; i++) {
+                SemaType *pt = resolve_type(s, t->as.fn_type.param_types[i]);
+                if (pt == NULL) return NULL;
+                if (pt->kind == STY_VOID) {
+                    cev_diag_errorf(s->diags, t->as.fn_type.param_types[i]->span,
+                                    "function parameter type cannot be 'void'");
+                    return NULL;
+                }
+                ft->as.fn.param_types[i] = pt;
+            }
+        }
+        ft->as.fn.ret_type = resolve_type(s, t->as.fn_type.ret_type);
+        if (ft->as.fn.ret_type == NULL) return NULL;
+        return ft;
     }
     }
     return NULL;
@@ -1408,7 +1500,8 @@ static SemaType *check_switch_expr(Sema *s, CevExpr *e) {
         if (!arm->is_else && is_enum_switch && arm->pat_count == 1u) {
             CevSwitchPat *pat = &arm->pats[0];
             if (pat->bind_kind == SBIND_VAL || pat->bind_kind == SBIND_PTR) {
-                if (!declare_var(s, pat->bind_name, pat->resolved_bind_type, true, pat->bind_span)) {
+                if (!declare_var(s, pat->bind_name, pat->resolved_bind_type, true,
+                                 pat->bind_span, &pat->local_id)) {
                     pop_scope(s);
                     return NULL;
                 }
@@ -1524,6 +1617,8 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
     case EXPR_IDENT: {
         SemaVar *v = lookup_var(s, e->as.ident.name);
         if (v != NULL) {
+            e->as.ident.is_local = true;
+            e->as.ident.local_id = v->local_id;
             e->sema_type = v->type;
             e->is_lvalue = true;
             e->is_mutable = !v->is_const && !v->type->is_const;
@@ -1531,9 +1626,13 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         }
         CevFnDecl *fn = lookup_fn(s, e->as.ident.name);
         if (fn != NULL) {
-            SemaType *ft = make_type(s, STY_FN);
+            e->as.ident.is_local = false;
+            /* Function identifier used as a value: async functions must lower as Track 2 frames. */
+            if (!fn->is_sync) {
+                fn->lower_as_frame = true;
+            }
+            SemaType *ft = make_fn_decl_type(s, fn);
             if (ft == NULL) return NULL;
-            ft->as.fn.decl = fn;
             e->sema_type = ft;
             return e->sema_type;
         }
@@ -1919,26 +2018,59 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                 return e->sema_type;
             }
         }
-        SemaType *ct = check_expr(s, callee);
-        if (ct == NULL) return NULL;
+        SemaType *ct = NULL;
+        if (callee->kind == EXPR_IDENT && lookup_var(s, callee->as.ident.name) == NULL) {
+            CevFnDecl *direct = lookup_fn(s, callee->as.ident.name);
+            if (direct != NULL) {
+                callee->as.ident.is_local = false;
+                ct = make_fn_decl_type(s, direct);
+                if (ct == NULL) return NULL;
+                callee->sema_type = ct;
+            }
+        }
+        if (ct == NULL) {
+            ct = check_expr(s, callee);
+            if (ct == NULL) return NULL;
+        }
         if (ct->kind != STY_FN) {
             cev_diag_errorf(s->diags, e->as.call.callee->span, "called object is not a function");
             return NULL;
         }
-        CevFnDecl *fn = ct->as.fn.decl;
-        if (e->as.call.arg_count != fn->param_count) {
-            cev_diag_errorf(s->diags, e->span,
-                            "function '%.*s' expects %zu arguments, got %zu",
-                            (int)fn->name.len, fn->name.ptr,
-                            fn->param_count, e->as.call.arg_count);
+        if (s->cur_fn != NULL && s->cur_fn->is_sync && !ct->as.fn.is_sync) {
+            if (ct->as.fn.decl != NULL) {
+                cev_diag_errorf_note(
+                    s->diags, e->span, ct->as.fn.decl->span,
+                    "callee declared without 'sync' here",
+                    "cannot call non-sync function '%.*s' from 'sync fn' '%.*s'",
+                    (int)ct->as.fn.decl->name.len, ct->as.fn.decl->name.ptr,
+                    (int)s->cur_fn->name.len, s->cur_fn->name.ptr);
+            } else {
+                cev_diag_errorf(
+                    s->diags, e->span,
+                    "cannot call non-sync function pointer from 'sync fn' '%.*s'",
+                    (int)s->cur_fn->name.len, s->cur_fn->name.ptr);
+            }
+            return NULL;
+        }
+        if (e->as.call.arg_count != ct->as.fn.param_count) {
+            if (ct->as.fn.decl != NULL) {
+                cev_diag_errorf(s->diags, e->span,
+                                "function '%.*s' expects %zu arguments, got %zu",
+                                (int)ct->as.fn.decl->name.len, ct->as.fn.decl->name.ptr,
+                                ct->as.fn.param_count, e->as.call.arg_count);
+            } else {
+                cev_diag_errorf(s->diags, e->span,
+                                "function pointer expects %zu arguments, got %zu",
+                                ct->as.fn.param_count, e->as.call.arg_count);
+            }
             return NULL;
         }
         for (size_t i = 0u; i < e->as.call.arg_count; i++) {
             CevExpr *arg = e->as.call.args[i];
             if (check_expr(s, arg) == NULL) return NULL;
-            if (!coerce_expr(s, arg, fn->params[i].resolved_type)) return NULL;
+            if (!coerce_expr(s, arg, ct->as.fn.param_types[i])) return NULL;
         }
-        e->sema_type = fn->resolved_ret_type;
+        e->sema_type = ct->as.fn.ret_type;
         return e->sema_type;
     }
     case EXPR_BUILTIN_CALL: {
@@ -1957,6 +2089,22 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                                     type_str(s, at), (int)name.len, name.ptr);
                     return NULL;
                 }
+            }
+            e->sema_type = s->ty_void;
+            return e->sema_type;
+        }
+        if (cev_str_eq_cstr(name, "@yield")) {
+            if (e->as.builtin.arg_count != 0u) {
+                cev_diag_errorf(s->diags, e->span,
+                                "builtin '@yield' expects 0 arguments, got %zu",
+                                e->as.builtin.arg_count);
+                return NULL;
+            }
+            if (s->cur_fn != NULL && s->cur_fn->is_sync) {
+                cev_diag_errorf(s->diags, e->span,
+                                "cannot call '@yield' inside 'sync fn' '%.*s'",
+                                (int)s->cur_fn->name.len, s->cur_fn->name.ptr);
+                return NULL;
             }
             e->sema_type = s->ty_void;
             return e->sema_type;
@@ -2110,7 +2258,8 @@ static bool check_stmt(Sema *s, CevStmt *st) {
             }
         }
         st->as.var_decl.resolved_type = ann;
-        return declare_var(s, st->as.var_decl.name, ann, st->as.var_decl.is_const, st->span);
+        return declare_var(s, st->as.var_decl.name, ann, st->as.var_decl.is_const,
+                           st->span, &st->as.var_decl.local_id);
     }
     case STMT_ASSIGN: {
         CevExpr *lhs = st->as.assign.lhs;
@@ -2426,6 +2575,319 @@ static bool int_type_bounds(const SemaType *ty,
     return true;
 }
 
+enum { CEV_COLOR_COST_LIMIT = 256 };
+
+typedef struct {
+    size_t own_ops;
+    bool has_loop;
+    bool has_async_op;
+    size_t *callees;
+    size_t callee_count;
+    size_t callee_cap;
+} FnColorInfo;
+
+static size_t find_fn_index(const CevProgram *prog, const CevFnDecl *fn) {
+    for (size_t i = 0u; i < prog->fn_count; i++) {
+        if (prog->fns[i] == fn) return i;
+    }
+    return prog->fn_count;
+}
+
+static void color_add_callee(FnColorInfo *info, size_t idx, CevArena *arena, CevDiagList *diags) {
+    if (info->callee_count == info->callee_cap) {
+        size_t new_cap = info->callee_cap == 0u ? 8u : info->callee_cap * 2u;
+        size_t *next = cev_arena_alloc(arena, new_cap * sizeof(size_t), sizeof(void *));
+        if (next == NULL) {
+            diags->oom = true;
+            return;
+        }
+        if (info->callee_count > 0u) {
+            memcpy(next, info->callees, info->callee_count * sizeof(size_t));
+        }
+        info->callees = next;
+        info->callee_cap = new_cap;
+    }
+    info->callees[info->callee_count++] = idx;
+}
+
+static void color_walk_stmt(const CevProgram *prog,
+                            FnColorInfo *info,
+                            const CevStmt *st,
+                            CevArena *arena,
+                            CevDiagList *diags);
+
+static void color_walk_expr(const CevProgram *prog,
+                            FnColorInfo *info,
+                            const CevExpr *e,
+                            CevArena *arena,
+                            CevDiagList *diags) {
+    if (e == NULL) return;
+    switch (e->kind) {
+    case EXPR_INT:
+    case EXPR_FLOAT:
+    case EXPR_STR:
+    case EXPR_CHAR:
+    case EXPR_BOOL:
+    case EXPR_NULL:
+    case EXPR_IDENT:
+        break;
+    case EXPR_STRUCT_LIT:
+        info->own_ops++;
+        for (size_t i = 0u; i < e->as.struct_lit.field_count; i++) {
+            color_walk_expr(prog, info, e->as.struct_lit.fields[i].value, arena, diags);
+        }
+        break;
+    case EXPR_ARRAY_LIT:
+        info->own_ops++;
+        for (size_t i = 0u; i < e->as.array_lit.elem_count; i++) {
+            color_walk_expr(prog, info, e->as.array_lit.elems[i], arena, diags);
+        }
+        break;
+    case EXPR_POSTFIX_DEREF:
+    case EXPR_POSTFIX_ADDR:
+    case EXPR_POSTFIX_UNWRAP:
+    case EXPR_POSTFIX_SIZE:
+    case EXPR_POSTFIX_TAG:
+        info->own_ops++;
+        color_walk_expr(prog, info, e->as.unary.target, arena, diags);
+        break;
+    case EXPR_POSTFIX_INDEX:
+        info->own_ops++;
+        color_walk_expr(prog, info, e->as.index.target, arena, diags);
+        color_walk_expr(prog, info, e->as.index.index, arena, diags);
+        break;
+    case EXPR_POSTFIX_FIELD:
+        info->own_ops++;
+        color_walk_expr(prog, info, e->as.field.target, arena, diags);
+        break;
+    case EXPR_POSTFIX_CAST:
+        info->own_ops++;
+        color_walk_expr(prog, info, e->as.cast.target, arena, diags);
+        break;
+    case EXPR_CALL:
+        info->own_ops++;
+        if (e->as.call.is_enum_init) {
+            for (size_t i = 0u; i < e->as.call.arg_count; i++) {
+                color_walk_expr(prog, info, e->as.call.args[i], arena, diags);
+            }
+            break;
+        }
+        for (size_t i = 0u; i < e->as.call.arg_count; i++) {
+            color_walk_expr(prog, info, e->as.call.args[i], arena, diags);
+        }
+        color_walk_expr(prog, info, e->as.call.callee, arena, diags);
+        if (e->as.call.callee->sema_type != NULL &&
+            e->as.call.callee->sema_type->kind == STY_FN) {
+            const CevFnDecl *callee = e->as.call.callee->sema_type->as.fn.decl;
+            if (callee != NULL) {
+                size_t cidx = find_fn_index(prog, callee);
+                if (cidx < prog->fn_count) {
+                    color_add_callee(info, cidx, arena, diags);
+                }
+            } else if (!e->as.call.callee->sema_type->as.fn.is_sync) {
+                info->has_async_op = true;
+            }
+        }
+        break;
+    case EXPR_BUILTIN_CALL:
+        info->own_ops++;
+        if (cev_str_eq_cstr(e->as.builtin.name, "@yield")) {
+            info->has_async_op = true;
+        }
+        for (size_t i = 0u; i < e->as.builtin.arg_count; i++) {
+            color_walk_expr(prog, info, e->as.builtin.args[i], arena, diags);
+        }
+        break;
+    case EXPR_BINARY:
+        info->own_ops++;
+        color_walk_expr(prog, info, e->as.binary.lhs, arena, diags);
+        color_walk_expr(prog, info, e->as.binary.rhs, arena, diags);
+        break;
+    case EXPR_IF:
+        info->own_ops++;
+        color_walk_expr(prog, info, e->as.if_expr.cond, arena, diags);
+        color_walk_expr(prog, info, e->as.if_expr.then_branch, arena, diags);
+        color_walk_expr(prog, info, e->as.if_expr.else_branch, arena, diags);
+        break;
+    case EXPR_SWITCH:
+        info->own_ops++;
+        color_walk_expr(prog, info, e->as.switch_expr.cond, arena, diags);
+        for (size_t i = 0u; i < e->as.switch_expr.arm_count; i++) {
+            color_walk_expr(prog, info, e->as.switch_expr.arms[i].body, arena, diags);
+        }
+        break;
+    case EXPR_BLOCK:
+        for (size_t i = 0u; i < e->as.block.stmt_count; i++) {
+            color_walk_stmt(prog, info, e->as.block.stmts[i], arena, diags);
+        }
+        break;
+    }
+}
+
+static void color_walk_stmt(const CevProgram *prog,
+                            FnColorInfo *info,
+                            const CevStmt *st,
+                            CevArena *arena,
+                            CevDiagList *diags) {
+    if (st == NULL) return;
+    switch (st->kind) {
+    case STMT_VAR:
+        info->own_ops++;
+        color_walk_expr(prog, info, st->as.var_decl.init, arena, diags);
+        break;
+    case STMT_ASSIGN:
+        info->own_ops++;
+        color_walk_expr(prog, info, st->as.assign.lhs, arena, diags);
+        color_walk_expr(prog, info, st->as.assign.rhs, arena, diags);
+        break;
+    case STMT_RETURN:
+        info->own_ops++;
+        color_walk_expr(prog, info, st->as.ret.value, arena, diags);
+        break;
+    case STMT_DEFER:
+        info->own_ops++;
+        color_walk_stmt(prog, info, st->as.defer_stmt.stmt, arena, diags);
+        break;
+    case STMT_WHILE:
+        info->own_ops++;
+        info->has_loop = true;
+        color_walk_expr(prog, info, st->as.while_stmt.cond, arena, diags);
+        color_walk_expr(prog, info, st->as.while_stmt.body, arena, diags);
+        break;
+    case STMT_BREAK:
+        info->own_ops++;
+        color_walk_expr(prog, info, st->as.brk.value, arena, diags);
+        break;
+    case STMT_CONTINUE:
+        info->own_ops++;
+        break;
+    case STMT_EXPR:
+        color_walk_expr(prog, info, st->as.expr_stmt.expr, arena, diags);
+        break;
+    }
+}
+
+static bool color_detect_cycle(const CevProgram *prog,
+                               const FnColorInfo *infos,
+                               uint8_t *state,
+                               size_t idx) {
+    const CevFnDecl *fn = prog->fns[idx];
+    if (fn->is_sync || fn->lower_as_frame) {
+        return false;
+    }
+    if (state[idx] == 1u) {
+        return true;
+    }
+    if (state[idx] == 2u) {
+        return false;
+    }
+    state[idx] = 1u;
+    bool in_cycle = false;
+    for (size_t i = 0u; i < infos[idx].callee_count; i++) {
+        size_t c = infos[idx].callees[i];
+        if (color_detect_cycle(prog, infos, state, c)) {
+            in_cycle = true;
+        }
+    }
+    state[idx] = 2u;
+    if (in_cycle) {
+        prog->fns[idx]->lower_as_frame = true;
+    }
+    return in_cycle;
+}
+
+static size_t color_compute_cost(const CevProgram *prog,
+                                 const FnColorInfo *infos,
+                                 size_t *memo,
+                                 uint8_t *vis,
+                                 size_t idx) {
+    const CevFnDecl *fn = prog->fns[idx];
+    if (fn->is_sync) return 1u;
+    if (fn->lower_as_frame) return (size_t)CEV_COLOR_COST_LIMIT + 1u;
+    if (vis[idx] == 2u) return memo[idx];
+    if (vis[idx] == 1u) return (size_t)CEV_COLOR_COST_LIMIT + 1u;
+
+    vis[idx] = 1u;
+    size_t cost = infos[idx].own_ops;
+    for (size_t i = 0u; i < infos[idx].callee_count; i++) {
+        size_t c = infos[idx].callees[i];
+        size_t sub = color_compute_cost(prog, infos, memo, vis, c);
+        if (cost > (size_t)CEV_COLOR_COST_LIMIT || sub > (size_t)CEV_COLOR_COST_LIMIT - cost) {
+            cost = (size_t)CEV_COLOR_COST_LIMIT + 1u;
+            break;
+        }
+        cost += sub;
+    }
+    vis[idx] = 2u;
+    memo[idx] = cost;
+    return cost;
+}
+
+static void run_coloring_pass(CevProgram *prog, CevArena *arena, CevDiagList *diags) {
+    if (prog->fn_count == 0u) return;
+
+    FnColorInfo *infos = cev_arena_alloc(arena, prog->fn_count * sizeof(FnColorInfo), sizeof(void *));
+    uint8_t *state = cev_arena_alloc(arena, prog->fn_count * sizeof(uint8_t), 1u);
+    size_t *memo = cev_arena_alloc(arena, prog->fn_count * sizeof(size_t), sizeof(void *));
+    if (infos == NULL || state == NULL || memo == NULL) {
+        diags->oom = true;
+        return;
+    }
+    memset(infos, 0, prog->fn_count * sizeof(FnColorInfo));
+
+    for (size_t i = 0u; i < prog->fn_count; i++) {
+        CevFnDecl *fn = prog->fns[i];
+        if (fn->is_sync) {
+            fn->lower_as_frame = false;
+            continue;
+        }
+        if (cev_str_eq_cstr(fn->name, "main")) {
+            fn->lower_as_frame = true;
+            continue;
+        }
+        color_walk_expr(prog, &infos[i], fn->body, arena, diags);
+        if (diags->oom) return;
+        if (infos[i].has_loop || infos[i].has_async_op ||
+            infos[i].own_ops > (size_t)CEV_COLOR_COST_LIMIT) {
+            fn->lower_as_frame = true;
+        }
+    }
+
+    /* Detect recursion cycles among unmarked functions (mark all participants as frame). */
+    for (size_t start = 0u; start < prog->fn_count; start++) {
+        CevFnDecl *fn = prog->fns[start];
+        if (fn->is_sync || fn->lower_as_frame) continue;
+        memset(state, 0, prog->fn_count * sizeof(uint8_t));
+        (void)color_detect_cycle(prog, infos, state, start);
+    }
+
+    /* Fixpoint upward propagation of frame requirement and static transitive cost > K. */
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        memset(state, 0, prog->fn_count * sizeof(uint8_t));
+        memset(memo, 0, prog->fn_count * sizeof(size_t));
+        for (size_t i = 0u; i < prog->fn_count; i++) {
+            CevFnDecl *fn = prog->fns[i];
+            if (fn->is_sync || fn->lower_as_frame) continue;
+            for (size_t k = 0u; k < infos[i].callee_count; k++) {
+                size_t c = infos[i].callees[k];
+                if (prog->fns[c]->lower_as_frame) {
+                    fn->lower_as_frame = true;
+                    changed = true;
+                    break;
+                }
+            }
+            if (fn->lower_as_frame) continue;
+            size_t cost = color_compute_cost(prog, infos, memo, state, i);
+            if (cost > (size_t)CEV_COLOR_COST_LIMIT) {
+                fn->lower_as_frame = true;
+                changed = true;
+            }
+        }
+    }
+}
+
 bool cev_sema_check(CevProgram *prog, CevArena *arena, CevDiagList *diags) {
     if (prog == NULL || arena == NULL || diags == NULL) {
         return false;
@@ -2696,6 +3158,10 @@ bool cev_sema_check(CevProgram *prog, CevArena *arena, CevDiagList *diags) {
             }
         }
         if (cev_str_eq_cstr(fn->name, "main")) {
+            if (fn->is_sync) {
+                cev_diag_errorf(diags, fn->span,
+                                "entry function 'main' cannot be declared 'sync'");
+            }
             if (fn->param_count > 0u) {
                 cev_diag_errorf(diags, fn->span,
                                 "v0 'main' cannot take parameters yet");
@@ -2713,12 +3179,13 @@ bool cev_sema_check(CevProgram *prog, CevArena *arena, CevDiagList *diags) {
     for (size_t i = 0u; i < prog->fn_count; i++) {
         CevFnDecl *fn = prog->fns[i];
         if (fn->resolved_ret_type == NULL) continue;
+        s.cur_fn = fn;
         s.cur_ret_type = fn->resolved_ret_type;
         if (!push_scope(&s)) return false;
         for (size_t k = 0u; k < fn->param_count; k++) {
             if (fn->params[k].resolved_type != NULL) {
                 declare_var(&s, fn->params[k].name, fn->params[k].resolved_type,
-                            false, fn->params[k].span);
+                            false, fn->params[k].span, &fn->params[k].local_id);
             }
         }
         if (fn->body != NULL) {
@@ -2732,7 +3199,14 @@ bool cev_sema_check(CevProgram *prog, CevArena *arena, CevDiagList *diags) {
             }
         }
         pop_scope(&s);
+        s.cur_fn = NULL;
     }
 
+    if (diags->count != 0u || diags->oom) {
+        return false;
+    }
+
+    /* Pass 3: bottom-up call-graph coloring & static transitive cost analysis (K = 256) */
+    run_coloring_pass(prog, arena, diags);
     return diags->count == 0u && !diags->oom;
 }

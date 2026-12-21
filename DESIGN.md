@@ -827,6 +827,8 @@ CQE { result, userdata/frame }
   - `CevFrameHdr`（64B，1 cache line）：`step_fn: ptr`（偏移 0）、`parent: ptr`、`next_ready: ptr`（空闲时复用为 slab freelist 链，饱和时复用为侵入式溢出就绪链）、`ip: u32`、`size_class: u8`、`flags: u8`、`parent_slot: u16`、以及偏移 32 处内嵌的 32B `CevCqe inbox`（可直接承接 Cev CQE 或 `<= 32B` 原始硬件 CQE）；用户局部变量从偏移 64 起步。
 - **实例级 `CevRt` 与无锁 MPMC 环**：遵守 Q24 零全局可变状态，首版单 `CevRt` 实例配一对基于平行 `u64 seqs[cap]` 序号数组的 Vyukov 无锁有界 MPMC 内联环（消除 64B/32B 多线程半写撕裂，默认 `CQ = 2 * SQ`）+ 每 Worker 本地 size-class（`64B..2048B`）侵入式 Frame freelist + `cq_budget = 32` 防饿死轮转 + 环满时零丢事件溢出队列兜底。
 - **内核/硬件直通与两级队列演进准则**：硬件环直通分两类——带 64 位 `user_data` 的队列（`io_uring`、RDMA）直接挂 `Frame*`，仅回传 `u16 cid` 的 PCIe DMA 队列（如 NVMe）通过队列侧定长 `pending[cid]` 表还原 `Frame*`（免疫 DMA 指针伪造），配合 `await all(start ...)` 挂起边界做门铃批处理；未来多核两级队列的位置偏好按 `Caller SQE flags > 目标资源/实例亲和 > Runtime 默认局域优先` 叠落，且 `Local SQ` 与 `Global SQ` 为非对称上下级（`Local -> Global` 满时批量上溢保单生产者零 CAS，`Global -> Local` 空时批量拉取回填；CQ 借信用或 `FrameHdr.next_ready` 侵入式备用链保证永不阻塞死锁）。
+- **默认后端切换与持续 Bootstrap 架构（2026-12-20 拍板）**：`cevc`（Pure C11 前端，核心为无全局状态 `cev_core`）默认后端切换为**文本 LLVM IR + `runtime/`**，作为长期持续更新的 bootstrap 编译器；未来自举的 Cev 前端直接复用同一套主体前端代码，编译在 Cev `runtime` 之上即天然具备高并发处理能力。
+- **每线程预留 `scratch_sqe`/`scratch_cqe` 快路径与 1-cycle 摊销时钟抢占（2026-12-20 拍板）**：`%CevWorker` 扩展为 256B（4 条 cache line），内嵌 `slice_budget: i32`（默认 64 步）、`deadline_ticks: u64`、64B `scratch_sqe`（偏移 128）与 32B `scratch_cqe`（偏移 192）。Track 2 Frame 函数统一通过 `@cev_fast_call_sqe`、`@cev_fast_ret_cqe`、`@cev_fast_yield`（均为 `(ptr %w, ptr %frame) -> void` 签名）闭环 `musttail` 尾跳：未超时时零原子指令、零 MPMC 环开销，直接在当前核本地 freelist 分配/回收并经 `scratch_sqe`/`scratch_cqe`（返回同步写 `parent->inbox`）直跳；当 `slice_budget` 归零且高精度单调时钟超过 `deadline_ticks`（默认 `200µs`）时，自动将驻留 QE / Frame 刷入 MPMC `SQ`/`CQ` 环并切回 `@cev_worker_next`。
 
 ---
 
@@ -931,6 +933,13 @@ native boundary → explicit conversion → dynamic value
     - `switch` 模式内同时支持简写 `.Circle(r)` 与全写 `Shape.Circle(r)`，支持 `.Circle(_)` 丢弃载荷与逗号合并多模式（如 `case .Red, .Green:`、`case 'a', 'e', 'i', 'o', 'u':`）。
     - **双入口指针/值解构（严守 `const` 穿透，零隐式引用）**：`switch (s)` 下 `.Circle(r)` 默认绑定只读值 `r`（禁止对 `r` 赋值），单分支写 `.Circle(r.&)` 则要求 `s` 为左值并将 `r` 绑定为指针 `.* T`（若 `s` 不可变则为 `.* const T`）；对枚举指针 `switch (ptr)` / `switch (s.&)` 时，所有带载荷分支 `.Circle(r)` 的 `r` 统一绑定为指针 `.* T`（或 `.* const T`），原地修改统一写 `r.* = ...`。
     - **穷尽检查与整数/字符 `switch`**：对 `enum` 未列全变体时强制要求 `else:`，**已穷尽全部变体时禁止写冗余 `else:`**（编译报错，防止后续新增变体被静默吞掉）；同时支持整数与字符 `switch`（强制 `else:`，检查重复常量）。具名 `switch` 的 `continue :label val` 留待后续统一完善块控制流时落地。
+- **默认异步 `fn` 与显式硬契约 `sync fn`（2026-12-20 拍板，收口史料 A2 分叉）**：
+  - **默认异步与显式 `sync`**：普通 `fn` 默认异步，函数指针类型同样默认异步（`fn(...)`）；强制连续执行的同步函数与同步函数指针显式标记为 `sync fn ...` 与 `sync fn(...)`。
+  - **防“踏空”静态调用传染规则**：`sync fn` 是硬语义契约（承诺强制连续执行、绝不挂起、绝不被 Runtime 时间片切走，用于悲观锁临界区、内核中断/回调与极致热循环），**编译期严禁调用任何未标 `sync` 的普通 `fn` 或默认异步函数指针**（`sync` 要求向所有 callee 静态强制传染）；反之普通 `fn` 可自由调用普通 `fn` 与 `sync fn`。
+  - **FFI 边界归属**：普通 `extern` C FFI 默认归属同步世界（允许在 `sync fn` 内直接调用；异步 FFI 另走 §11 submit/complete SQ/CQ 协议）。
+  - **严格从左到右串行求值**：函数实参、二元操作数与复合字面量元素统一按从左到右确定性串行求值（`foo(bar(1), baz(2))` 等价于 `t0 = bar(1); t1 = baz(2); foo(t0, t1)`，保证副作用/错误触发顺序确定且单槽 `scratch_sqe`/`scratch_cqe` 绝不嵌套冲槽），现阶段不引入数组展开传参语法糖。
+  - **双轨物理 ABI 与有界短函数下沉门槛**：显式 `sync fn` 无条件走“纯 CPU 寄存器 + OS 线程临时栈 `preserve_nonecc` 直接 `call/ret`”；未标 `sync` 的普通 `fn` 若经调用图逆向不动点分析满足“无异步/`@yield()` ∧ 无循环/递归 ∧ 静态传递指令成本 `cost(f) <= K`（如 `K = 256`）”，自动下沉至同一套纯寄存器 `preserve_nonecc` 快路径（封死无循环指数倍增 DAG 时间爆炸）；其余普通 `fn` 走“Slab Frame + 每线程复用 `w->scratch_sqe`/`w->scratch_cqe` + `musttail` 直跳 + 超时刷入真实 SQ/CQ”。
+  - **纯计算循环尊重放行与 1-cycle `@yield()`**：无 Frame 调用的纯算术 `while` 循环默认连续跑完（保 LLVM 寄存器化与 SIMD 向量化），同时提供前置内建 `@yield()`（仅允许在非 `sync` 函数中调用，编译为 1-cycle `slice_budget` 倒计数 + 真超时才入环让出）。
 
 ---
 
@@ -1101,17 +1110,15 @@ Language
       io_uring 后端；异步 FFI（submit/complete ABI，§11 后半）。
       v0 故意一个新概念都不引入：起步的意义是让工具链先转起来，
       不是把设计一次性兑现。（2026-12-12 `/grill-me` 细化：v0 同时允许
-      `fn main()` 与 `fn main() i32`；驱动层支持 `--cc` / `CC` / `clang`/`cc`/`zig cc`。）
-- [ ] **Q12 语法与自举**：已定（2026-11-18、2026-12-12、2026-12-20，见 §13.1/§19）：C/Zig 风格大括号 + 分号；Go/Zig 风格函数签名（`fn add(a: i32, b: i32) i32`，无返回值省略）；表达式/语句界已定；一元全后缀 + `@not`/`@neg`/`@bnot` + 词法负字面量；二元借鉴 Zig 三类算术（普通整数有符号/无符号统一 Debug/ReleaseSafe 下溢出中止、ReleaseFast 下 UB）+ 4 档白名单/其余强制括号；未标注字面量上下文推断定型（无上下文默认 `i32`/`f64`）；v0 `@print` 与 `@println` 两者皆留（值列表风格）；`@` 内建唯一写法，严禁前/后缀双写；`const`/`var` 外层绑定分工 + 类型链任意层插入 `const`（内联穿透、指针截断、单向加 `const` 收窄）+ 暂试省略类型链中间 `:`；字符串 `.len` 为物理字节长度且字面量 `.rodata` 末尾补 `\0`（普通切片不承诺）；`struct` / 数组字面量 `[...]` / `typedef` / 具名 `break`/`continue` 与具名块（含未用标签报错）已定；`null` 空指针字面量、`'a'` 字符字面量与前端转义解码（`\n \t \r \0 \\ \" \' \xHH`）、`0b`/`0o` 多进制整数字面量、16 个复合赋值语句（`lhs` 单次求值）与 `.ptr` 属性（仅显式获取，数组不隐式退化）已定；统一 `enum`（纯枚举 + 单类型载荷内联 tagged union、可选 `: IntType` 与显式值、`x.@tag`、纯枚举支持 `==` 而带载荷无默认 `==`）与现代无贯穿 `switch`（`case Pattern: Body` + `else: Body`、不劫持 `break`、`.Variant` 简写、`switch (s.&)` 与 `.Variant(r.&)` 双入口解构、穷尽检查与禁冗余 `else`、整数/字符 `switch`）已定；编译器拆为 `cev_core` 静态库 + `cevc` CLI 壳（Pure C11 起步）。待定：`await` 是关键字还是上下文关键字、有计划用 Cev 写 Cev 编译器（自举）吗？
+      `fn main()` 与 `fn main() i32`；驱动层支持 `--cc` / `CC` / `clang`/`cc`/`zig cc`。）（2026-12-20 更新：`cevc` 默认后端正式切向文本 LLVM IR + `runtime/`，作为持续更新的 Pure C11 bootstrap。）
+- [ ] **Q12 语法与自举**：已定（2026-11-18、2026-12-12、2026-12-20，见 §13.1/§19）：C/Zig 风格大括号 + 分号；Go/Zig 风格函数签名（`fn add(a: i32, b: i32) i32`，无返回值省略）；表达式/语句界已定；一元全后缀 + `@not`/`@neg`/`@bnot` + 词法负字面量；二元借鉴 Zig 三类算术（普通整数有符号/无符号统一 Debug/ReleaseSafe 下溢出中止、ReleaseFast 下 UB）+ 4 档白名单/其余强制括号；未标注字面量上下文推断定型（无上下文默认 `i32`/`f64`）；v0 `@print` 与 `@println` 两者皆留（值列表风格）；`@` 内建唯一写法，严禁前/后缀双写；`const`/`var` 外层绑定分工 + 类型链任意层插入 `const`（内联穿透、指针截断、单向加 `const` 收窄）+ 暂试省略类型链中间 `:`；字符串 `.len` 为物理字节长度且字面量 `.rodata` 末尾补 `\0`（普通切片不承诺）；`struct` / 数组字面量 `[...]` / `typedef` / 具名 `break`/`continue` 与具名块（含未用标签报错）已定；`null` 空指针字面量、`'a'` 字符字面量与前端转义解码（`\n \t \r \0 \\ \" \' \xHH`）、`0b`/`0o` 多进制整数字面量、16 个复合赋值语句（`lhs` 单次求值）与 `.ptr` 属性（仅显式获取，数组不隐式退化）已定；统一 `enum`（纯枚举 + 单类型载荷内联 tagged union、可选 `: IntType` 与显式值、`x.@tag`、纯枚举支持 `==` 而带载荷无默认 `==`）与现代无贯穿 `switch`（`case Pattern: Body` + `else: Body`、不劫持 `break`、`.Variant` 简写、`switch (s.&)` 与 `.Variant(r.&)` 双入口解构、穷尽检查与禁冗余 `else`、整数/字符 `switch`）已定；默认异步 `fn` + 显式 `sync fn`（严禁调非 `sync` 防“踏空”）+ `sync fn(...)` 函数指针已定；编译器拆为 `cev_core` 静态库 + `cevc` CLI 壳（Pure C11 持续 bootstrap + Cev 复用主体代码自举并发前端已定）。待定：`await` 语法细节。
 - [ ] **Q13 await any 的"输家"归宿**：无取消语义下，`await any` 先返回后，
       没被选中的子任务怎么办？继续跑完（detach）？有没有办法让它们停
       （比如包一层 stream 再 stop）？——这是"无取消"最直接的代价。
       （2026-10-08 已定：输家继续 detach 跑完；其迟到 completion（含错误）
       静默丢弃，不转播、不进 handler 搜索。剩余：有无办法让输家停，
       如包 stream 再 stop。）
-- [ ] **Q14 同步 call 的 frame**：只有 `await` 边界才在堆上物化 frame，
-      普通同步 call 呢？也在堆上，还是走 thread 栈（register file）？
-      这决定了同步调用的开销故事。
+- [x] **Q14 同步 call 的 frame**（2026-12-20 拍板）：采用双轨物理 ABI——① 显式 `sync fn` 无条件走纯寄存器 + OS 线程临时栈 `preserve_nonecc` 直接 `call/ret`（严禁调非 `sync` 防“踏空”）；② 未标 `sync` 的普通 `fn` 经逆向不动点分析满足“无异步/`@yield()` ∧ 无循环/递归 ∧ 静态传递指令成本 `cost(f) <= K`（如 `K = 256`）”时自动下沉纯寄存器快路径，其余走“Slab Frame + 每线程复用 `w->scratch_sqe`/`w->scratch_cqe` + `musttail` 直跳 + 超时刷入真实 SQ/CQ”；③ 表达式严格从左到右串行求值（无数组展开语法糖）；④ 纯计算 `while` 循环默认尊重放行，提供 1-cycle 摊销时间片检查的 `@yield()` 内建供显式协作让出。
 - [ ] **Q15 stream.stop() 语义**（2026-11-18 起按 §5.2 Pipe 模型重定义，
       旧定义作废）：`stop()` = 给 source 注入 EOF（completion，不是取消），
       pipe 随即按 EOF 传播自然结束。待定：注入 EOF 是同步生效还是发一个
@@ -1520,3 +1527,5 @@ Language
 - 2026-12-12（续6）：拍板 Milestone 3.5（pre-v1 打磨）五项细节并同步至 §13.1 与 Q12：`null` 无类型空指针字面量（仅匹配指针）、`'a'` 字符字面量（默认 `u8`）与 `cev_core` 前端转义解码（`\n \t \r \0 \\ \" \' \xHH`）、`0b`/`0o` 多进制整数字面量、全部 16 个复合赋值语句（右结合整体求值、`lhs` 单次求值）、以及数组与字符串的显式 `.ptr` 属性（数组永不隐式退化）。
 - 2026-12-20：拍板 Milestone 4 的 `enum` / tagged union 与现代无贯穿 `switch` 设计并同步至 §13.1 与 Q12：一统采用 `enum` 表达纯枚举与单类型载荷内联 tagged union（可选 `: IntType` 与 `=` 显式值、`x.@tag`、纯枚举支持 `==` 而带载荷不提供默认 `==`，不绑定 08-20 的 `malloc` 临时区方案）；`switch` 采用无 FP 箭头的 `case Pattern: Body` + `else: Body`（自动结束无 fallthrough、不劫持外层循环 `break`、既作语句也作表达式、支持 `.Variant` 简写、`switch (s.&)` 与 `.Variant(r.&)` 双入口指针解构、穷尽检查且满覆盖禁冗余 `else`、并支持整数/字符 `switch`；具名 `switch` 的 `continue :label val` 延后至块控制流完善阶段）。
 - 2026-12-20（续）：拍板并落地 §11.1 最小 Runtime 与 QE ABI 基线（`runtime/cev_rt.h` + `runtime/cev_os.c` + `runtime/cev_rt.ll`），同步交叉引用至 §18 Q6 与 Q29⑥：采用“薄 C11 `ccc` OS 适配层 + 平台无关手写文本 LLVM IR `preserve_nonecc` 核心”双层切分（每线程启动一次性跨界、`musttail` 闭环尾跳）、64B `CevSqe` / 32B `CevCqe`（`tag: u32` + `2 x u64 payload`）/ 64B `CevFrameHdr` 定长布局、单 `CevRt` 实例 Vyukov 无锁 MPMC 内联环（平行 `u64 seqs[]`）、Worker 本地 `64B..2048B` size-class freelist、`cq_budget = 32` 防饿死与零丢事件溢出兜底，并确立硬件环直通与非对称两级队列演进准则。
+- 2026-12-20（续2）：同步 §11.1、§13.1 与 §18 Q11/Q12/Q14 新决策（收口史料 A2 分叉）：`cevc` 默认后端正式切换为文本 LLVM IR + `runtime/`（持续演进的 Pure C11 bootstrap，未来 Cev 前端复用同一套主体代码原生并发）；拍板普通 `fn` 与函数指针 `fn(...)` 默认异步、显式 `sync fn` / `sync fn(...)` 为强制连续执行硬契约且编译期严禁调用非 `sync` 函数（防“踏空”向下传染）；普通 `extern` C FFI 默认归属同步世界。Q14 正在评估每线程复用 `scratch_sqe`/`scratch_cqe` 快路径与显式 `sync fn` 纯寄存器/临时栈的分工。
+- 2026-12-20（续3）：正式关闭 §18 Q14 并升级 `runtime/` 快路径与时间片抢占：定案严格从左到右串行求值、双轨物理 ABI（显式 `sync fn` 纯寄存器/临时栈 vs 普通 `fn` `Slab Frame + w->scratch_sqe/cqe + musttail` + 超时刷环）、有界短函数自动下沉门槛（无异步/`@yield()` ∧ 无循环/递归 ∧ 静态传递指令成本 `cost(f) <= K`），以及纯计算循环尊重放行 + 1-cycle `@yield()` 协作让出；`%CevWorker` 扩展为 256B（含 `slice_budget`、`deadline_ticks`、`scratch_sqe`、`scratch_cqe`），新增 `@cev_fast_call_sqe`、`@cev_fast_ret_cqe`、`@cev_fast_yield` 与打印/trap 运行时辅助函数。

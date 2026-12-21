@@ -118,6 +118,25 @@ static void emit_c_declarator(CevBuf *out,
 
     const SemaType *base = layers[n - 1u];
     bool base_const = layer_const[n - 1u];
+    if (base->kind == STY_FN) {
+        emit_c_declarator(out, base->as.fn.ret_type, "", false);
+        cev_buf_puts(out, " (*");
+        if (name != NULL && name[0] != '\0') {
+            cev_buf_puts(out, name);
+        }
+        cev_buf_puts(out, ")(");
+        if (base->as.fn.param_count == 0u) {
+            cev_buf_puts(out, "void");
+        } else {
+            for (size_t i = 0u; i < base->as.fn.param_count; i++) {
+                if (i > 0u) cev_buf_puts(out, ", ");
+                emit_c_declarator(out, base->as.fn.param_types[i], "", false);
+            }
+        }
+        cev_buf_putc(out, ')');
+        return;
+    }
+
     if (base_const) {
         cev_buf_puts(out, "const ");
     }
@@ -617,7 +636,11 @@ static void emit_expr(Codegen *cg, const CevExpr *e) {
         cev_buf_puts(cg->out, ")NULL)");
         break;
     case EXPR_IDENT:
-        cev_buf_puts(cg->out, "cev_v_");
+        if (e->as.ident.is_local) {
+            cev_buf_puts(cg->out, "cev_v_");
+        } else {
+            cev_buf_puts(cg->out, "cev_fn_");
+        }
         cev_buf_put_str(cg->out, e->as.ident.name);
         break;
     case EXPR_STRUCT_LIT: {
@@ -765,13 +788,19 @@ static void emit_expr(Codegen *cg, const CevExpr *e) {
             }
             break;
         }
-        cev_buf_puts(cg->out, "cev_fn_");
-        cev_buf_put_str(cg->out, e->as.call.callee->as.ident.name);
+        const SemaType *ct = e->as.call.callee->sema_type;
+        if (e->as.call.callee->kind == EXPR_IDENT && !e->as.call.callee->as.ident.is_local) {
+            cev_buf_puts(cg->out, "cev_fn_");
+            cev_buf_put_str(cg->out, e->as.call.callee->as.ident.name);
+        } else {
+            cev_buf_putc(cg->out, '(');
+            emit_expr(cg, e->as.call.callee);
+            cev_buf_putc(cg->out, ')');
+        }
         cev_buf_putc(cg->out, '(');
         for (size_t i = 0u; i < e->as.call.arg_count; i++) {
             if (i > 0u) cev_buf_puts(cg->out, ", ");
-            const CevFnDecl *callee = e->as.call.callee->sema_type->as.fn.decl;
-            emit_cast_if_needed(cg, callee->params[i].resolved_type, e->as.call.args[i]);
+            emit_cast_if_needed(cg, ct->as.fn.param_types[i], e->as.call.args[i]);
         }
         cev_buf_putc(cg->out, ')');
         break;
@@ -801,6 +830,8 @@ static void emit_expr(Codegen *cg, const CevExpr *e) {
             cev_buf_puts(cg->out, ")(~(");
             emit_expr(cg, e->as.builtin.args[0]);
             cev_buf_puts(cg->out, "))");
+        } else if (cev_str_eq_cstr(n, "@yield")) {
+            cev_buf_puts(cg->out, "((void)0)");
         }
         break;
     }

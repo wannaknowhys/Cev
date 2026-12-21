@@ -11,6 +11,8 @@ extern "C" {
 #define CEV_SLAB_CLASSES 6u
 #define CEV_SLAB_OVERSIZE 0xFFu
 #define CEV_CQ_BUDGET_DEFAULT 32u
+#define CEV_SLICE_BUDGET_DEFAULT 64
+#define CEV_DEFAULT_TIMESLICE_US 200u
 
 /* Runtime API error codes. */
 enum CevRtErr {
@@ -55,7 +57,8 @@ enum CevFrameFlags {
     CEV_FRM_F_ROOT = 0x01u,
     CEV_FRM_F_DETACHED = 0x02u,
     CEV_FRM_F_REENTRANT = 0x04u,
-    CEV_FRM_F_ANY = 0x08u
+    CEV_FRM_F_ANY = 0x08u,
+    CEV_FRM_F_COUNTED = 0x10u
 };
 
 /* 64-byte Submission Queue Entry (one cache line). */
@@ -105,25 +108,38 @@ typedef struct CevRing {
 
 struct CevRt;
 
-/* 128-byte per-worker context passed as first arg (r12) inside preserve_nonecc. */
+/* 256-byte per-worker context passed as first arg (r12) inside preserve_nonecc. */
 typedef struct CevWorker {
-    struct CevRt *rt;          /* offset 0: owning runtime instance */
-    uint32_t worker_id;        /* offset 8: 0..num_workers-1 */
-    uint32_t cq_budget_rem;    /* offset 12: remaining CQ dispatches before forced SQ check */
-    void *freelists[CEV_SLAB_CLASSES]; /* offset 16: intrusive local slab freelists */
-    uint64_t frames_allocated; /* offset 64 */
-    uint64_t frames_freed;     /* offset 72 */
-    uint64_t steps_executed;   /* offset 80 */
-    uint64_t sqes_pushed;      /* offset 88 */
-    uint64_t cqes_pushed;      /* offset 96 */
-    uint64_t pad[3];           /* offset 104..128 */
+    /* Cache line 0 [0..64] */
+    struct CevRt *rt;                  /* offset 0: owning runtime instance */
+    uint32_t worker_id;                /* offset 8: 0..num_workers-1 */
+    uint32_t cq_budget_rem;            /* offset 12: remaining CQ dispatches before forced SQ check */
+    void *freelists[CEV_SLAB_CLASSES]; /* offset 16..64: intrusive local slab freelists */
+    /* Cache line 1 [64..128] */
+    int32_t slice_budget;              /* offset 64: 1-cycle step countdown before clock check */
+    uint32_t pad_slice;                /* offset 68 */
+    uint64_t deadline_ticks;           /* offset 72: monotonic clock deadline for preemption */
+    uint64_t frames_allocated;         /* offset 80 */
+    uint64_t frames_freed;             /* offset 88 */
+    uint64_t steps_executed;           /* offset 96 */
+    uint64_t sqes_pushed;              /* offset 104 */
+    uint64_t cqes_pushed;              /* offset 112 */
+    uint64_t preemptions;              /* offset 120 */
+    /* Cache line 2 [128..192] */
+    CevSqe scratch_sqe;                /* offset 128..192: per-worker fast-path SQE slot */
+    /* Cache line 3 [192..256] */
+    CevCqe scratch_cqe;                /* offset 192..224: per-worker fast-path CQE slot */
+    uint64_t fast_calls;               /* offset 224 */
+    uint64_t fast_returns;             /* offset 232 */
+    uint64_t fast_yields;              /* offset 240 */
+    uint64_t pad_tail;                 /* offset 248..256 */
 } CevWorker;
 
 /* 384-byte instance-scoped runtime state (zero global mutable state). */
 typedef struct CevRt {
     CevRing sq;                /* offset 0..128 */
     CevRing cq;                /* offset 128..256 */
-    int64_t active_tasks;      /* offset 256: atomic count of live tasks/frames */
+    int64_t active_tasks;      /* offset 256: atomic count of live counted tasks/frames */
     int32_t parked_workers;    /* offset 264: atomic count of workers parked or parking */
     int32_t shutdown;          /* offset 268: atomic nonzero when tearing down or aborting run */
     int32_t overflow_count;    /* offset 272: atomic count of frames in OS overflow ready queue */
@@ -131,7 +147,8 @@ typedef struct CevRt {
     CevWorker *workers;        /* offset 280: array of num_workers CevWorker structs */
     void *os_state;            /* offset 288: opaque platform synchronization & slab chunk list */
     uint64_t root_done;        /* offset 296: atomic 1 once root_cqe has been published */
-    uint64_t pad_coord[2];     /* offset 304..320 */
+    uint64_t slice_ticks;      /* offset 304: monotonic clock ticks per worker timeslice */
+    uint64_t pad_coord;        /* offset 312..320 */
     CevCqe root_cqe;           /* offset 320..352: captured root task completion */
     uint64_t pad_tail[4];      /* offset 352..384 */
 } CevRt;
@@ -141,6 +158,7 @@ typedef struct CevRtConfig {
     uint32_t num_workers;      /* 0 -> 4 */
     uint32_t sq_capacity;      /* 0 -> 1024 (must be power of 2 >= 2) */
     uint32_t cq_capacity;      /* 0 -> 2 * sq_capacity (must be power of 2 >= 2) */
+    uint32_t timeslice_us;     /* 0 -> CEV_DEFAULT_TIMESLICE_US (200 us) */
 } CevRtConfig;
 
 /* Aggregated runtime statistics snapshot. */
@@ -152,6 +170,10 @@ typedef struct CevRtStats {
     uint64_t cqes_pushed;
     uint64_t slab_chunks_allocated;
     uint64_t overflow_pushes;
+    uint64_t preemptions;
+    uint64_t fast_calls;
+    uint64_t fast_returns;
+    uint64_t fast_yields;
 } CevRtStats;
 
 /* Host C ABI lifecycle API (ccc). */
@@ -174,6 +196,17 @@ void *cev_os_overflow_pop(CevRt *rt);
 void cev_os_wake_one(CevRt *rt);
 void cev_os_wake_all(CevRt *rt);
 void cev_os_worker_park(CevWorker *w);
+int32_t cev_os_check_timeslice(CevWorker *w);
+
+/* Runtime print and trap helpers for compiled Cev LLVM IR programs (ccc). */
+void cev_rt_print_str(const char *ptr, uint64_t len);
+void cev_rt_print_i64(int64_t v);
+void cev_rt_print_u64(uint64_t v);
+void cev_rt_print_f64(double v);
+void cev_rt_print_bool(int32_t v);
+void cev_rt_print_ptr(const void *p);
+void cev_rt_print_byte(int32_t ch);
+void cev_rt_trap(const char *msg);
 
 #ifdef __cplusplus
 }

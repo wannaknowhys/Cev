@@ -14,8 +14,14 @@ typedef enum {
     MODE_BUILD = 0,
     MODE_DUMP_TOKENS,
     MODE_DUMP_AST,
-    MODE_EMIT_C
+    MODE_EMIT_C,
+    MODE_EMIT_LL
 } CliMode;
+
+typedef enum {
+    BACKEND_LL = 0,
+    BACKEND_C
+} CliBackend;
 
 static char *read_entire_file(const char *path, size_t *out_len) {
     FILE *fp = fopen(path, "rb");
@@ -135,7 +141,8 @@ static void print_diagnostics(const CevUnit *unit,
 static void print_usage(FILE *out) {
     fprintf(out,
             "Usage:\n"
-            "  cevc <file.cev> [-o <output>] [--cc <compiler>] [--keep-c]\n"
+            "  cevc <file.cev> [-o <output>] [--backend ll|c] [--cc <compiler>] [--runtime-dir <dir>] [--keep-ll] [--keep-c]\n"
+            "  cevc --emit-ll <file.cev> [-o <out.ll>]\n"
             "  cevc --emit-c <file.cev> [-o <out.c>]\n"
             "  cevc --dump-ast <file.cev>\n"
             "  cevc --dump-tokens <file.cev>\n");
@@ -143,10 +150,13 @@ static void print_usage(FILE *out) {
 
 int main(int argc, char **argv) {
     CliMode mode = MODE_BUILD;
+    CliBackend backend = BACKEND_LL;
     const char *input_path = NULL;
     const char *output_path = NULL;
     const char *cc_override = NULL;
+    const char *runtime_dir_override = NULL;
     bool keep_c = false;
+    bool keep_ll = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--dump-ast") == 0) {
@@ -155,8 +165,32 @@ int main(int argc, char **argv) {
             mode = MODE_DUMP_TOKENS;
         } else if (strcmp(argv[i], "--emit-c") == 0) {
             mode = MODE_EMIT_C;
+        } else if (strcmp(argv[i], "--emit-ll") == 0) {
+            mode = MODE_EMIT_LL;
         } else if (strcmp(argv[i], "--keep-c") == 0) {
             keep_c = true;
+        } else if (strcmp(argv[i], "--keep-ll") == 0) {
+            keep_ll = true;
+        } else if (strcmp(argv[i], "--backend") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "cevc: missing argument after '--backend'\n");
+                return 2;
+            }
+            const char *b = argv[++i];
+            if (strcmp(b, "ll") == 0) {
+                backend = BACKEND_LL;
+            } else if (strcmp(b, "c") == 0) {
+                backend = BACKEND_C;
+            } else {
+                fprintf(stderr, "cevc: unknown backend '%s' (expected 'll' or 'c')\n", b);
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--runtime-dir") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "cevc: missing argument after '--runtime-dir'\n");
+                return 2;
+            }
+            runtime_dir_override = argv[++i];
         } else if (strcmp(argv[i], "-o") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "cevc: missing argument after '-o'\n");
@@ -221,6 +255,19 @@ int main(int argc, char **argv) {
         } else {
             fwrite(out.ptr, 1u, out.len, stdout);
         }
+    } else if (mode == MODE_EMIT_LL) {
+        CevStr ll_src = {NULL, 0u};
+        if (!cev_unit_emit_ll(unit, &ll_src)) {
+            print_diagnostics(unit, input_path, src, src_len, stderr);
+            exit_code = 1;
+        } else if (output_path != NULL) {
+            if (!write_entire_file(output_path, ll_src)) {
+                fprintf(stderr, "cevc: failed to write '%s'\n", output_path);
+                exit_code = 1;
+            }
+        } else {
+            fwrite(ll_src.ptr, 1u, ll_src.len, stdout);
+        }
     } else if (mode == MODE_EMIT_C) {
         CevStr c_src = {NULL, 0u};
         if (!cev_unit_emit_c(unit, &c_src)) {
@@ -233,6 +280,40 @@ int main(int argc, char **argv) {
             }
         } else {
             fwrite(c_src.ptr, 1u, c_src.len, stdout);
+        }
+    } else if (backend == BACKEND_LL) {
+        CevStr ll_src = {NULL, 0u};
+        if (!cev_unit_emit_ll(unit, &ll_src)) {
+            print_diagnostics(unit, input_path, src, src_len, stderr);
+            exit_code = 1;
+        } else {
+#ifdef _WIN32
+            const char *exe_out = output_path != NULL ? output_path : "a.exe";
+#else
+            const char *exe_out = output_path != NULL ? output_path : "a.out";
+#endif
+            size_t tmp_len = strlen(exe_out) + 10u;
+            char *tmp_ll = malloc(tmp_len);
+            if (tmp_ll == NULL) {
+                fprintf(stderr, "cevc: out of memory\n");
+                exit_code = 1;
+            } else {
+                snprintf(tmp_ll, tmp_len, "%s.tmp.ll", exe_out);
+                if (!write_entire_file(tmp_ll, ll_src)) {
+                    fprintf(stderr, "cevc: failed to write temporary LLVM IR file '%s'\n", tmp_ll);
+                    exit_code = 1;
+                } else {
+                    if (!cev_driver_compile_ll(tmp_ll, exe_out, cc_override,
+                                               runtime_dir_override, argv[0])) {
+                        fprintf(stderr, "cevc: LLVM IR backend compilation failed\n");
+                        exit_code = 1;
+                    }
+                    if (!keep_ll) {
+                        remove(tmp_ll);
+                    }
+                }
+                free(tmp_ll);
+            }
         }
     } else {
         CevStr c_src = {NULL, 0u};

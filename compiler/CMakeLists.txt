@@ -14,6 +14,7 @@ add_library(cev_core STATIC
     core/parser.c
     core/sema.c
     core/codegen_c.c
+    core/codegen_ll.c
     core/unit.c
 )
 

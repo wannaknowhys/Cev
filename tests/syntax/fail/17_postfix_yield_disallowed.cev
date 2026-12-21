@@ -1,0 +1,5 @@
+// EXPECT-ERROR: '@yield' is a prefix builtin
+fn main() {
+    var x: i32 = 1;
+    x.@yield();
+}

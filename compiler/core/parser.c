@@ -89,11 +89,80 @@ static CevExpr *parse_expr(Parser *p);
 static CevExpr *parse_block(Parser *p);
 static CevStmt *parse_stmt(Parser *p);
 
+static bool can_start_type(CevTokenKind k) {
+    return k == TOK_KW_CONST || k == TOK_DOT_STAR || k == TOK_LBRACKET ||
+           k == TOK_IDENT || k == TOK_KW_FN || k == TOK_KW_SYNC;
+}
+
 static CevType *parse_type(Parser *p) {
     if (p->fatal) {
         return NULL;
     }
     const CevToken *t = cur(p);
+
+    if (t->kind == TOK_KW_SYNC || t->kind == TOK_KW_FN) {
+        bool is_sync = false;
+        if (t->kind == TOK_KW_SYNC) {
+            is_sync = true;
+            advance(p);
+            if (!expect(p, TOK_KW_FN, "'fn' after 'sync'")) {
+                return NULL;
+            }
+        } else {
+            advance(p);
+        }
+        if (!expect(p, TOK_LPAREN, "'(' after 'fn' in function type")) {
+            return NULL;
+        }
+        size_t cap = 4u;
+        size_t count = 0u;
+        CevType **ptypes = NULL;
+        if (cur(p)->kind != TOK_RPAREN) {
+            ptypes = alloc_node(p, cap * sizeof(CevType *));
+            if (ptypes == NULL) return NULL;
+            for (;;) {
+                if (cur(p)->kind == TOK_IDENT && peek(p, 1u)->kind == TOK_COLON) {
+                    advance(p);
+                    advance(p);
+                }
+                CevType *pt = parse_type(p);
+                if (pt == NULL) return NULL;
+                if (count == cap) {
+                    size_t new_cap = cap * 2u;
+                    CevType **next_pt = alloc_node(p, new_cap * sizeof(CevType *));
+                    if (next_pt == NULL) return NULL;
+                    memcpy(next_pt, ptypes, count * sizeof(CevType *));
+                    ptypes = next_pt;
+                    cap = new_cap;
+                }
+                ptypes[count++] = pt;
+                if (match(p, TOK_COMMA)) {
+                    if (cur(p)->kind == TOK_RPAREN) break;
+                    continue;
+                }
+                break;
+            }
+        }
+        if (!expect(p, TOK_RPAREN, "')' after function type parameters")) {
+            return NULL;
+        }
+        CevType *ret_ty = NULL;
+        CevSpan end_sp = prev_tok(p)->span;
+        if (can_start_type(cur(p)->kind)) {
+            ret_ty = parse_type(p);
+            if (ret_ty == NULL) return NULL;
+            end_sp = ret_ty->span;
+        }
+        CevType *node = alloc_node(p, sizeof(CevType));
+        if (node == NULL) return NULL;
+        node->kind = TY_FN;
+        node->span = span_cover(t->span, end_sp);
+        node->as.fn_type.is_sync = is_sync;
+        node->as.fn_type.param_types = ptypes;
+        node->as.fn_type.param_count = count;
+        node->as.fn_type.ret_type = ret_ty;
+        return node;
+    }
 
     if (t->kind == TOK_KW_CONST) {
         advance(p);
@@ -168,7 +237,8 @@ static bool is_prefix_builtin(CevStr name) {
            cev_str_eq_cstr(name, "@println") ||
            cev_str_eq_cstr(name, "@not") ||
            cev_str_eq_cstr(name, "@neg") ||
-           cev_str_eq_cstr(name, "@bnot");
+           cev_str_eq_cstr(name, "@bnot") ||
+           cev_str_eq_cstr(name, "@yield");
 }
 
 static bool is_postfix_only_builtin_bare(CevStr name) {
@@ -182,7 +252,8 @@ static bool is_prefix_only_name(CevStr name) {
            cev_str_eq_cstr(name, "println") ||
            cev_str_eq_cstr(name, "not") ||
            cev_str_eq_cstr(name, "neg") ||
-           cev_str_eq_cstr(name, "bnot");
+           cev_str_eq_cstr(name, "bnot") ||
+           cev_str_eq_cstr(name, "yield");
 }
 
 static CevExpr **parse_arg_list(Parser *p, size_t *out_count, CevSpan *out_end_span) {
@@ -1478,6 +1549,11 @@ static CevExpr *parse_block(Parser *p) {
 
 static CevFnDecl *parse_fn_decl(Parser *p) {
     const CevToken *kw = cur(p);
+    bool is_sync = false;
+    if (cur(p)->kind == TOK_KW_SYNC) {
+        is_sync = true;
+        advance(p);
+    }
     if (!expect(p, TOK_KW_FN, "'fn'")) {
         return NULL;
     }
@@ -1549,10 +1625,14 @@ static CevFnDecl *parse_fn_decl(Parser *p) {
     CevFnDecl *fn = alloc_node(p, sizeof(CevFnDecl));
     if (fn == NULL) return NULL;
     fn->name = name->text;
+    fn->is_sync = is_sync;
+    fn->lower_as_frame = false;
     fn->params = params;
     fn->param_count = param_count;
     fn->return_type = ret_ty;
     fn->resolved_ret_type = NULL;
+    fn->local_count = 0u;
+    fn->local_types = NULL;
     fn->body = body;
     fn->span = span_cover(kw->span, body->span);
     return fn;
@@ -1791,6 +1871,7 @@ bool cev_parse(const CevTokenList *tokens,
             if (st == NULL) {
                 if (p.fatal) return false;
                 while (cur(&p)->kind != TOK_EOF && cur(&p)->kind != TOK_KW_FN &&
+                       cur(&p)->kind != TOK_KW_SYNC &&
                        cur(&p)->kind != TOK_KW_STRUCT && cur(&p)->kind != TOK_KW_ENUM &&
                        cur(&p)->kind != TOK_KW_TYPEDEF) {
                     advance(&p);
@@ -1811,6 +1892,7 @@ bool cev_parse(const CevTokenList *tokens,
             if (ed == NULL) {
                 if (p.fatal) return false;
                 while (cur(&p)->kind != TOK_EOF && cur(&p)->kind != TOK_KW_FN &&
+                       cur(&p)->kind != TOK_KW_SYNC &&
                        cur(&p)->kind != TOK_KW_STRUCT && cur(&p)->kind != TOK_KW_ENUM &&
                        cur(&p)->kind != TOK_KW_TYPEDEF) {
                     advance(&p);
@@ -1831,6 +1913,7 @@ bool cev_parse(const CevTokenList *tokens,
             if (td == NULL) {
                 if (p.fatal) return false;
                 while (cur(&p)->kind != TOK_EOF && cur(&p)->kind != TOK_KW_FN &&
+                       cur(&p)->kind != TOK_KW_SYNC &&
                        cur(&p)->kind != TOK_KW_STRUCT && cur(&p)->kind != TOK_KW_ENUM &&
                        cur(&p)->kind != TOK_KW_TYPEDEF) {
                     advance(&p);
@@ -1851,6 +1934,7 @@ bool cev_parse(const CevTokenList *tokens,
             if (fn == NULL) {
                 if (p.fatal) return false;
                 while (cur(&p)->kind != TOK_EOF && cur(&p)->kind != TOK_KW_FN &&
+                       cur(&p)->kind != TOK_KW_SYNC &&
                        cur(&p)->kind != TOK_KW_STRUCT && cur(&p)->kind != TOK_KW_ENUM &&
                        cur(&p)->kind != TOK_KW_TYPEDEF) {
                     advance(&p);

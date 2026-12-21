@@ -46,7 +46,11 @@ struct SemaType {
             CevEnumDecl *decl;
         } enm;
         struct {
-            CevFnDecl *decl;
+            bool is_sync;
+            SemaType **param_types;
+            size_t param_count;
+            SemaType *ret_type;
+            CevFnDecl *decl; /* non-NULL for direct fn symbol, NULL for fn pointer type */
         } fn;
     } as;
 };

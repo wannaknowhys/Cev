@@ -4,6 +4,7 @@
 #include "ast.h"
 #include "buf.h"
 #include "codegen_c.h"
+#include "codegen_ll.h"
 #include "diag.h"
 #include "lexer.h"
 #include "parser.h"
@@ -69,6 +70,8 @@ CevUnit *cev_unit_create(const char *filename,
     unit->tokens.cap = 0u;
     unit->prog.structs = NULL;
     unit->prog.struct_count = 0u;
+    unit->prog.enums = NULL;
+    unit->prog.enum_count = 0u;
     unit->prog.typedefs = NULL;
     unit->prog.typedef_count = 0u;
     unit->prog.fns = NULL;
@@ -181,6 +184,22 @@ bool cev_unit_emit_c(CevUnit *unit, CevStr *out) {
     CevBuf buf;
     cev_buf_init(&buf, &unit->arena);
     if (!cev_codegen_c(&unit->prog, &unit->arena, &unit->diags, &buf)) {
+        return false;
+    }
+    *out = cev_buf_finish(&buf);
+    return true;
+}
+
+bool cev_unit_emit_ll(CevUnit *unit, CevStr *out) {
+    if (unit == NULL || out == NULL) {
+        return false;
+    }
+    if (!unit->checked && !cev_unit_check(unit)) {
+        return false;
+    }
+    CevBuf buf;
+    cev_buf_init(&buf, &unit->arena);
+    if (!cev_codegen_ll(&unit->prog, &unit->arena, &unit->diags, &buf)) {
         return false;
     }
     *out = cev_buf_finish(&buf);

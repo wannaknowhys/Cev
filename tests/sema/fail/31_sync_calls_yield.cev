@@ -1,0 +1,6 @@
+// EXPECT-ERROR: cannot call '@yield' inside 'sync fn' 'tight'
+sync fn tight() {
+    @yield();
+}
+
+fn main() {}

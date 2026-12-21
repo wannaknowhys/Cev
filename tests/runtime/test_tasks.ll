@@ -3,9 +3,13 @@
 %CevSqe = type { i16, i16, i16, i16, i64, i64, i64, [4 x i64] }
 %CevCqe = type { i64, i32, i16, i16, [2 x i64] }
 %CevFrameHdr = type { ptr, ptr, ptr, i32, i8, i8, i16, %CevCqe }
+%CevWorker = type { ptr, i32, i32, [6 x ptr], i32, i32, i64, i64, i64, i64, i64, i64, i64, %CevSqe, %CevCqe, i64, i64, i64, i64 }
 
 declare preserve_nonecc void @cev_sq_submit_new(ptr, ptr)
 declare preserve_nonecc void @cev_frame_complete(ptr, ptr, i32, i64, i64)
+declare preserve_nonecc void @cev_fast_call_sqe(ptr, ptr)
+declare preserve_nonecc void @cev_fast_ret_cqe(ptr, ptr)
+declare preserve_nonecc void @cev_fast_yield(ptr, ptr)
 declare preserve_nonecc void @cev_worker_next(ptr, ptr)
 
 ; ---------------------------------------------------------------------------
@@ -24,6 +28,16 @@ define i64 @test_get_await_dual_fn() {
 
 define i64 @test_get_stress_fn() {
   %a = ptrtoint ptr @task_stress_pingpong_step to i64
+  ret i64 %a
+}
+
+define i64 @test_get_fast_fib_fn() {
+  %a = ptrtoint ptr @task_fast_fib_step to i64
+  ret i64 %a
+}
+
+define i64 @test_get_yield_loop_fn() {
+  %a = ptrtoint ptr @task_yield_loop_step to i64
   ret i64 %a
 }
 
@@ -258,5 +272,162 @@ state1:
   %c1 = add i64 %c, 1
   call preserve_nonecc void @cev_frame_complete(ptr %w, ptr %frame, i32 0, i64 %c1, i64 0)
   musttail call preserve_nonecc void @cev_worker_next(ptr %w, ptr null)
+  ret void
+}
+
+; ---------------------------------------------------------------------------
+; Fast-path recursive Fibonacci using w->scratch_sqe / w->scratch_cqe
+; args[0] (off 64) = n, saved fib(n-1) at off 72
+; ---------------------------------------------------------------------------
+
+define preserve_nonecc void @task_fast_fib_step(ptr %w, ptr %frame) {
+entry:
+  %ip_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 3
+  %ip = load i32, ptr %ip_p, align 8
+  switch i32 %ip, label %bad [
+    i32 0, label %state0
+    i32 1, label %state1
+    i32 2, label %state2
+  ]
+
+bad:
+  unreachable
+
+state0:
+  %n_p0 = getelementptr inbounds i8, ptr %frame, i64 64
+  %n0 = load i64, ptr %n_p0, align 8
+  %is_base = icmp ule i64 %n0, 1
+  br i1 %is_base, label %ret_base, label %call_left
+
+ret_base:
+  %cqe_b = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 14
+  %bt_p = getelementptr inbounds %CevCqe, ptr %cqe_b, i32 0, i32 1
+  store i32 0, ptr %bt_p, align 8
+  %bp0_p = getelementptr inbounds %CevCqe, ptr %cqe_b, i32 0, i32 4, i32 0
+  store i64 %n0, ptr %bp0_p, align 8
+  %bp1_p = getelementptr inbounds %CevCqe, ptr %cqe_b, i32 0, i32 4, i32 1
+  store i64 0, ptr %bp1_p, align 8
+  musttail call preserve_nonecc void @cev_fast_ret_cqe(ptr %w, ptr %frame)
+  ret void
+
+call_left:
+  store i32 1, ptr %ip_p, align 8
+  %sqe_l = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 13
+  %lop_p = getelementptr inbounds %CevSqe, ptr %sqe_l, i32 0, i32 0
+  store i16 1, ptr %lop_p, align 8
+  %lfl_p = getelementptr inbounds %CevSqe, ptr %sqe_l, i32 0, i32 1
+  store i16 0, ptr %lfl_p, align 2
+  %lsl_p = getelementptr inbounds %CevSqe, ptr %sqe_l, i32 0, i32 2
+  store i16 0, ptr %lsl_p, align 4
+  %lkd_p = getelementptr inbounds %CevSqe, ptr %sqe_l, i32 0, i32 3
+  store i16 0, ptr %lkd_p, align 2
+  %ltg_p = getelementptr inbounds %CevSqe, ptr %sqe_l, i32 0, i32 4
+  %lfn_i = ptrtoint ptr @task_fast_fib_step to i64
+  store i64 %lfn_i, ptr %ltg_p, align 8
+  %lud_p = getelementptr inbounds %CevSqe, ptr %sqe_l, i32 0, i32 5
+  %lf_i = ptrtoint ptr %frame to i64
+  store i64 %lf_i, ptr %lud_p, align 8
+  %lax_p = getelementptr inbounds %CevSqe, ptr %sqe_l, i32 0, i32 6
+  store i64 128, ptr %lax_p, align 8
+  %la0_p = getelementptr inbounds %CevSqe, ptr %sqe_l, i32 0, i32 7, i32 0
+  %nm1 = sub i64 %n0, 1
+  store i64 %nm1, ptr %la0_p, align 8
+  %la1_p = getelementptr inbounds %CevSqe, ptr %sqe_l, i32 0, i32 7, i32 1
+  store i64 0, ptr %la1_p, align 8
+  %la2_p = getelementptr inbounds %CevSqe, ptr %sqe_l, i32 0, i32 7, i32 2
+  store i64 0, ptr %la2_p, align 8
+  %la3_p = getelementptr inbounds %CevSqe, ptr %sqe_l, i32 0, i32 7, i32 3
+  store i64 0, ptr %la3_p, align 8
+  musttail call preserve_nonecc void @cev_fast_call_sqe(ptr %w, ptr null)
+  ret void
+
+state1:
+  ; Save fib(n - 1) into frame offset 72 before issuing fib(n - 2).
+  %r1_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 7, i32 4, i32 0
+  %r1 = load i64, ptr %r1_p, align 8
+  %save_p = getelementptr inbounds i8, ptr %frame, i64 72
+  store i64 %r1, ptr %save_p, align 8
+
+  %n_p1 = getelementptr inbounds i8, ptr %frame, i64 64
+  %n1 = load i64, ptr %n_p1, align 8
+  store i32 2, ptr %ip_p, align 8
+
+  %sqe_r = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 13
+  %rop_p = getelementptr inbounds %CevSqe, ptr %sqe_r, i32 0, i32 0
+  store i16 1, ptr %rop_p, align 8
+  %rfl_p = getelementptr inbounds %CevSqe, ptr %sqe_r, i32 0, i32 1
+  store i16 0, ptr %rfl_p, align 2
+  %rsl_p = getelementptr inbounds %CevSqe, ptr %sqe_r, i32 0, i32 2
+  store i16 0, ptr %rsl_p, align 4
+  %rkd_p = getelementptr inbounds %CevSqe, ptr %sqe_r, i32 0, i32 3
+  store i16 0, ptr %rkd_p, align 2
+  %rtg_p = getelementptr inbounds %CevSqe, ptr %sqe_r, i32 0, i32 4
+  %rfn_i = ptrtoint ptr @task_fast_fib_step to i64
+  store i64 %rfn_i, ptr %rtg_p, align 8
+  %rud_p = getelementptr inbounds %CevSqe, ptr %sqe_r, i32 0, i32 5
+  %rf_i = ptrtoint ptr %frame to i64
+  store i64 %rf_i, ptr %rud_p, align 8
+  %rax_p = getelementptr inbounds %CevSqe, ptr %sqe_r, i32 0, i32 6
+  store i64 128, ptr %rax_p, align 8
+  %ra0_p = getelementptr inbounds %CevSqe, ptr %sqe_r, i32 0, i32 7, i32 0
+  %nm2 = sub i64 %n1, 2
+  store i64 %nm2, ptr %ra0_p, align 8
+  %ra1_p = getelementptr inbounds %CevSqe, ptr %sqe_r, i32 0, i32 7, i32 1
+  store i64 0, ptr %ra1_p, align 8
+  %ra2_p = getelementptr inbounds %CevSqe, ptr %sqe_r, i32 0, i32 7, i32 2
+  store i64 0, ptr %ra2_p, align 8
+  %ra3_p = getelementptr inbounds %CevSqe, ptr %sqe_r, i32 0, i32 7, i32 3
+  store i64 0, ptr %ra3_p, align 8
+  musttail call preserve_nonecc void @cev_fast_call_sqe(ptr %w, ptr null)
+  ret void
+
+state2:
+  %left_p = getelementptr inbounds i8, ptr %frame, i64 72
+  %left = load i64, ptr %left_p, align 8
+  %right_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 7, i32 4, i32 0
+  %right = load i64, ptr %right_p, align 8
+  %sum = add i64 %left, %right
+
+  %cqe_s = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 14
+  %st_p = getelementptr inbounds %CevCqe, ptr %cqe_s, i32 0, i32 1
+  store i32 0, ptr %st_p, align 8
+  %sp0_p = getelementptr inbounds %CevCqe, ptr %cqe_s, i32 0, i32 4, i32 0
+  store i64 %sum, ptr %sp0_p, align 8
+  %sp1_p = getelementptr inbounds %CevCqe, ptr %cqe_s, i32 0, i32 4, i32 1
+  store i64 0, ptr %sp1_p, align 8
+  musttail call preserve_nonecc void @cev_fast_ret_cqe(ptr %w, ptr %frame)
+  ret void
+}
+
+; ---------------------------------------------------------------------------
+; Cooperative @yield() loop: args[0] = atomic u64* acc, args[1] = remaining iters
+; ---------------------------------------------------------------------------
+
+define preserve_nonecc void @task_yield_loop_step(ptr %w, ptr %frame) {
+entry:
+  %acc_i_p = getelementptr inbounds i8, ptr %frame, i64 64
+  %acc_i = load i64, ptr %acc_i_p, align 8
+  %acc_p = inttoptr i64 %acc_i to ptr
+  %rem_p = getelementptr inbounds i8, ptr %frame, i64 72
+  %rem = load i64, ptr %rem_p, align 8
+  %has_more = icmp ugt i64 %rem, 0
+  br i1 %has_more, label %step, label %done
+
+step:
+  %old = atomicrmw add ptr %acc_p, i64 1 seq_cst, align 8
+  %rem1 = sub i64 %rem, 1
+  store i64 %rem1, ptr %rem_p, align 8
+  musttail call preserve_nonecc void @cev_fast_yield(ptr %w, ptr %frame)
+  ret void
+
+done:
+  %cqe_d = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 14
+  %dt_p = getelementptr inbounds %CevCqe, ptr %cqe_d, i32 0, i32 1
+  store i32 0, ptr %dt_p, align 8
+  %dp0_p = getelementptr inbounds %CevCqe, ptr %cqe_d, i32 0, i32 4, i32 0
+  store i64 1, ptr %dp0_p, align 8
+  %dp1_p = getelementptr inbounds %CevCqe, ptr %cqe_d, i32 0, i32 4, i32 1
+  store i64 0, ptr %dp1_p, align 8
+  musttail call preserve_nonecc void @cev_fast_ret_cqe(ptr %w, ptr %frame)
   ret void
 }
