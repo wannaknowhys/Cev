@@ -839,6 +839,12 @@ CQE { result, userdata/frame }
 - **外部声明 vs 导出 `ccc` 回调定义（2026-12-21 拍板）**：统一以是否携带函数体 `{ ... }` 区分——无函数体（`;`）为外部 C 函数声明，带函数体（`{ ... }`）为由 Cev 实现、按原生 `ccc` ABI 导出（可传给 `qsort` 等 C 接口）的回调函数定义。
 - **同步上下文反向呼叫异步世界的两大原语（2026-12-21 拍板）**：① **脱离原语 `spawn foo(...)`**（向 `CevRt` 投递 `DETACHED` SQE 后立即返回空结果，使异步任务逃逸回灵活调度世界）；② **阻塞等待原语 `rt.block_on(...)`**（向 `CevRt` 投递 SQE 并在当前非核心 Worker 的 OS 线程栈上休眠死等 CQE 结果；严禁在 `CevRt` 核心异步 Worker 线程上调用以防自锁）。
 
+### 11.3 CFG-MIR 中间层、Track 2 稀疏预算与显式大栈（2026-12-21 拍板）
+
+- **Sema → 极简 CFG-MIR → `frame_plan` / `codegen_ll`**：在语义分析与后端之间引入非 SSA、基于 place/basic-block 的极简 CFG-MIR（`compiler/core/mir.h`、`mir_lower.c`、`mir_dump.c`，CLI 支持 `cevc --dump-mir`）。所有 `defer` 展开、短路求值、具名 `break`/`continue`、复杂左值求值顺序与挂起点（`MIR_TERM_YIELD` / `MIR_TERM_CALL_SUSPEND`）均在 `mir_lower.c` 一次性降级为显式控制流图；`frame_plan` 与 `codegen_ll` 共同消费同一份 `MirFn`，彻底消除 AST 镜像遍历。
+- **CFG 支配树自然循环与边级 spill/reload**：`frame_plan` 直接在 `MirFn` CFG 上运行标准数据流活跃性分析、Cooper-Harvey-Kennedy 迭代支配树与自然循环识别，生成精确的 `edge_spills` / `edge_reloads`（覆盖 preheader 外提、loop-exit 下沉与具名 `break :outer` 跨层跳出边），`codegen_ll` 通过按需生成的 `edge_<from>_<to>` trampoline 块落盘，影子槽标量读写按 `min(align, 8)` 自然对齐。
+- **Track 2 栈/堆稀疏预算表与 Runtime 显式大栈**：`frame_plan` 引入 4 档稀疏目标预算配置表（`DESKTOP` 默认：`shadow_max=32B`、`alloca_only_max_slot=32 KiB`、`step_budget=64 KiB`、`recommended_worker_stack=4 MiB`；另有 `SERVER` / `EMBEDDED` / `TINY_MCU` 档位，未填字段按档位回退），不跨挂起点的中大型局部对象优先留在 Worker 临时栈，超预算才降级至 `%Frame` 固定字段。`CevRtConfig` 同步新增 `worker_stack_size` 与 `blocking_stack_size`（默认均 4 MiB；Windows 走 `STACK_SIZE_PARAM_IS_A_RESERVATION` 虚址保留按需提交，POSIX 走 `pthread_attr_setstacksize`），并明确 `cev_rt_get_stats` 须在 Worker 静止期（`cev_rt_run` 返回后、`cev_rt_destroy` 前）调用。
+
 ---
 
 ## 12. Static world 与 Dynamic world 共存
@@ -1546,3 +1552,4 @@ Language
 - 2026-12-21（续3）：拍板借鉴 Zig 的四档构建模式（`Debug` / `ReleaseSafe` / `ReleaseFast` / `ReleaseSmall`，显式 `-O` 切换、不设含糊 `--release`）并启动 C FFI 双档模型、`CevRt` 实例级共享懒启动专门线程池、`@offload` / `@mode_require(offload)` 与四档构建模式的完整落地。
 - 2026-12-21（续4）：落地 Track 2 Heap Frame 三步优化（`cev-track2-frame-plan.md` + 6 项代码实查修正）：`ast.h`/`sema.c` 新增 `CEV_LOCAL_ADDR_TAKEN` 追根打标，新增 `compiler/core/frame_plan.{h,c}` 实现段图（`G_full`/`G_epoch`）3-bitset 活跃性、精确 spill/reload 与 `[W x i64]` First-Fit 字节偏移池复用，`codegen_ll.c` 接入三类槽、`entry:` `alloca` 影子与无悬垂偏移式局部左值赋值/下标降级（全部 103/103 测试通过，LLVM `-O2` 将标量/结构体影子槽全部提升为寄存器）。
 - 2026-12-21（续5）：补齐 Track 2 循环不变量 preheader spill 外提与纯冷透传变量 loop-exit reload 下沉（`frame_plan.{h,c}` + `codegen_ll.c`），将 `cold_loop` 单轮 `@yield()` 搬运从 5 spill + 5 reload 降至 2 spill + 3 reload（104/104 测试通过，含 0 迭代、条件写接循环与嵌套循环覆盖）。
+- 2026-12-21（续6）：落地极简 CFG-MIR 中间层（`mir.{h,c}`、`mir_dump.c`、`--dump-mir`），重写 `frame_plan`（CFG 支配树自然循环 + 边级 `edge_spills`/`edge_reloads` + 4 档稀疏预算表）与 `codegen_ll`（纯 MIR 驱动 + `min(align, 8)` 对齐修复 + 净删 751 行 AST 镜像代码），并为 `CevRtConfig`/`cev_os.c` 补齐跨平台显式大栈（默认 4 MiB 懒提交）及 `cev_rt_get_stats` 静止期调用契约，同步至 §11.3。

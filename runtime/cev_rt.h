@@ -14,6 +14,8 @@ extern "C" {
 #define CEV_SLICE_BUDGET_DEFAULT 64
 #define CEV_DEFAULT_TIMESLICE_US 200u
 #define CEV_DEFAULT_MAX_BLOCKING_THREADS 16u
+#define CEV_DEFAULT_WORKER_STACK_BYTES (4u * 1024u * 1024u)
+#define CEV_DEFAULT_BLOCKING_STACK_BYTES (4u * 1024u * 1024u)
 
 /* Runtime API error codes. */
 enum CevRtErr {
@@ -161,6 +163,8 @@ typedef struct CevRtConfig {
     uint32_t cq_capacity;          /* 0 -> 2 * sq_capacity (must be power of 2 >= 2) */
     uint32_t timeslice_us;         /* 0 -> CEV_DEFAULT_TIMESLICE_US (200 us) */
     uint32_t max_blocking_threads; /* 0 -> CEV_DEFAULT_MAX_BLOCKING_THREADS (16) */
+    uint32_t worker_stack_size;    /* 0 -> CEV_DEFAULT_WORKER_STACK_BYTES (4 MiB) */
+    uint32_t blocking_stack_size;  /* 0 -> CEV_DEFAULT_BLOCKING_STACK_BYTES (4 MiB) */
 } CevRtConfig;
 
 /* Aggregated runtime statistics snapshot. */
@@ -187,6 +191,12 @@ typedef void (*CevOffloadThunkFn)(CevWorker *w_ded, void *args_ptr, CevCqe *out_
 int cev_rt_init(CevRt *rt, const CevRtConfig *cfg);
 int cev_rt_submit(CevRt *rt, const CevSqe *sqe);
 int cev_rt_run(CevRt *rt, CevCqe *out_root_cqe);
+/*
+ * Aggregate per-worker and host runtime statistics into out_stats.
+ * Contract: must be called while workers are quiescent (after cev_rt_run()
+ * returns and before cev_rt_destroy()), because worker-local counters are
+ * non-atomic hot-path fields.
+ */
 void cev_rt_get_stats(const CevRt *rt, CevRtStats *out_stats);
 void cev_rt_destroy(CevRt *rt);
 

@@ -1855,7 +1855,7 @@ static void emit_runtime_preamble(LlCg *cg) {
         "%CevRing = type { ptr, ptr, i64, i64, i64, [3 x i64], i64, [7 x i64] }\n"
         "%CevWorker = type { ptr, i32, i32, [6 x ptr], i32, i32, i64, i64, i64, i64, i64, i64, i64, %CevSqe, %CevCqe, i64, i64, i64, i64 }\n"
         "%CevRt = type { %CevRing, %CevRing, i64, i32, i32, i32, i32, ptr, ptr, i64, [2 x i64], %CevCqe, [4 x i64] }\n"
-        "%CevRtConfig = type { i32, i32, i32, i32, i32 }\n\n"
+        "%CevRtConfig = type { i32, i32, i32, i32, i32, i32, i32 }\n\n"
     );
 
     cev_buf_puts(&cg->globals_buf,
@@ -2187,7 +2187,7 @@ static void emit_c_main_trampoline(LlCg *cg, const CevFnDecl *main_fn) {
         "entry:\n"
         "  %rt = alloca %CevRt, align 64\n"
         "  %cfg = alloca %CevRtConfig, align 8\n"
-        "  call void @llvm.memset.p0.i64(ptr align 8 %cfg, i8 0, i64 20, i1 false)\n"
+        "  call void @llvm.memset.p0.i64(ptr align 8 %cfg, i8 0, i64 28, i1 false)\n"
         "  %init_rc = call i32 @cev_rt_init(ptr %rt, ptr %cfg)\n"
         "  %init_ok = icmp eq i32 %init_rc, 0\n"
         "  br i1 %init_ok, label %submit, label %fail\n"

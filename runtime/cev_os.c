@@ -14,6 +14,7 @@
 
 #include "cev_rt.h"
 
+#include <limits.h>
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -86,6 +87,7 @@ _Static_assert(offsetof(CevRt, os_state) == 288, "CevRt.os_state offset");
 _Static_assert(offsetof(CevRt, root_done) == 296, "CevRt.root_done offset");
 _Static_assert(offsetof(CevRt, slice_ticks) == 304, "CevRt.slice_ticks offset");
 _Static_assert(offsetof(CevRt, root_cqe) == 320, "CevRt.root_cqe offset");
+_Static_assert(sizeof(CevRtConfig) == 28, "CevRtConfig must be 28 bytes");
 
 #define CEV_SLAB_CHUNK_BYTES 65536u
 #define CEV_DEFAULT_WORKERS 4u
@@ -170,6 +172,8 @@ typedef struct CevOsState {
     uint64_t host_sqes_pushed;
 
     CevThread *threads;
+    uint32_t worker_stack_size;
+    uint32_t blocking_stack_size;
 
     /* Instance-scoped lazy dedicated blocking thread pool. */
     CevMutex blk_lock;
@@ -439,6 +443,48 @@ static void *cev_thread_proc(void *arg) {
 }
 #endif
 
+#if defined(_WIN32)
+typedef unsigned (__stdcall *CevThreadStartFn)(void *);
+#else
+typedef void *(*CevThreadStartFn)(void *);
+#endif
+
+static int cev_thread_spawn(CevThread *out_t,
+                            CevThreadStartFn fn,
+                            void *arg,
+                            uint32_t stack_bytes) {
+#if defined(_WIN32)
+    /*
+     * Reserve stack_bytes of virtual address space and commit pages lazily on
+     * demand, matching POSIX pthread_attr_setstacksize memory behavior.
+     */
+    uintptr_t h = _beginthreadex(
+        NULL, (unsigned)stack_bytes, fn, arg, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (h == 0u) {
+        return 0;
+    }
+    *out_t = (HANDLE)h;
+    return 1;
+#else
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) {
+        return 0;
+    }
+    size_t ssz = (size_t)stack_bytes;
+#if defined(PTHREAD_STACK_MIN)
+    if (ssz < (size_t)PTHREAD_STACK_MIN) {
+        ssz = (size_t)PTHREAD_STACK_MIN;
+    }
+#endif
+    int rc = pthread_attr_setstacksize(&attr, ssz);
+    if (rc == 0) {
+        rc = pthread_create(out_t, &attr, fn, arg);
+    }
+    pthread_attr_destroy(&attr);
+    return rc == 0 ? 1 : 0;
+#endif
+}
+
 static void cev_thread_join(CevThread t) {
 #if defined(_WIN32)
     WaitForSingleObject(t, INFINITE);
@@ -534,18 +580,8 @@ static void cev_blk_enqueue_job(CevRt *rt, CevBlkJob *job) {
         w_ded->slice_budget = 0x7fffffff;
         w_ded->is_dedicated = 1u;
 
-        int ok = 0;
-#if defined(_WIN32)
-        uintptr_t h = _beginthreadex(NULL, 0u, cev_blk_thread_proc, w_ded, 0u, NULL);
-        if (h != 0u) {
-            os->blk_slots[idx].thread = (HANDLE)h;
-            ok = 1;
-        }
-#else
-        if (pthread_create(&os->blk_slots[idx].thread, NULL, cev_blk_thread_proc, w_ded) == 0) {
-            ok = 1;
-        }
-#endif
+        int ok = cev_thread_spawn(
+            &os->blk_slots[idx].thread, cev_blk_thread_proc, w_ded, os->blocking_stack_size);
         if (ok) {
             os->blk_slots[idx].worker = w_ded;
             os->blk_slots[idx].started = 1;
@@ -689,6 +725,17 @@ int cev_rt_init(CevRt *rt, const CevRtConfig *cfg) {
     cev_cond_init(&os->blk_cv);
     os->max_blocking = max_blk;
 
+    uint32_t w_stack = (cfg != NULL && cfg->worker_stack_size != 0u)
+                           ? cfg->worker_stack_size
+                           : CEV_DEFAULT_WORKER_STACK_BYTES;
+    uint32_t b_stack = (cfg != NULL && cfg->blocking_stack_size != 0u)
+                           ? cfg->blocking_stack_size
+                           : CEV_DEFAULT_BLOCKING_STACK_BYTES;
+    if (w_stack < 65536u) w_stack = 65536u;
+    if (b_stack < 65536u) b_stack = 65536u;
+    os->worker_stack_size = w_stack;
+    os->blocking_stack_size = b_stack;
+
     uint32_t ts_us = (cfg != NULL && cfg->timeslice_us != 0u)
                          ? cfg->timeslice_us
                          : CEV_DEFAULT_TIMESLICE_US;
@@ -782,9 +829,7 @@ int cev_rt_run(CevRt *rt, CevCqe *out_root_cqe) {
 
     uint32_t spawned = 0u;
     for (uint32_t i = 1u; i < rt->num_workers; ++i) {
-#if defined(_WIN32)
-        uintptr_t h = _beginthreadex(NULL, 0u, cev_thread_proc, &rt->workers[i], 0u, NULL);
-        if (h == 0u) {
+        if (!cev_thread_spawn(&os->threads[i], cev_thread_proc, &rt->workers[i], os->worker_stack_size)) {
             atomic_store_explicit((_Atomic int32_t *)&rt->shutdown, 1, memory_order_seq_cst);
             cev_os_wake_all(rt);
             for (uint32_t j = 0u; j < spawned; ++j) {
@@ -792,17 +837,6 @@ int cev_rt_run(CevRt *rt, CevCqe *out_root_cqe) {
             }
             return CEV_RT_ERR_THREAD;
         }
-        os->threads[i] = (HANDLE)h;
-#else
-        if (pthread_create(&os->threads[i], NULL, cev_thread_proc, &rt->workers[i]) != 0) {
-            atomic_store_explicit((_Atomic int32_t *)&rt->shutdown, 1, memory_order_seq_cst);
-            cev_os_wake_all(rt);
-            for (uint32_t j = 0u; j < spawned; ++j) {
-                cev_thread_join(os->threads[j + 1u]);
-            }
-            return CEV_RT_ERR_THREAD;
-        }
-#endif
         spawned += 1u;
     }
 

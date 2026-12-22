@@ -48,7 +48,7 @@ static int case_single_worker_fact(void) {
 
     for (size_t i = 0; i < 5u; ++i) {
         CevRt rt;
-        CevRtConfig cfg = {1u, 64u, 128u, 0u, 0u};
+        CevRtConfig cfg = {1u, 64u, 128u, 0u, 0u, 0u, 0u};
         if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
             return fail_msg("single_worker_fact: init failed");
         }
@@ -94,7 +94,7 @@ static int case_single_worker_fact(void) {
 static int case_multi_worker_fact_and_spawns(void) {
     const uint64_t fact_fn = test_get_fact_fn();
     CevRt rt;
-    CevRtConfig cfg = {4u, 64u, 128u, 0u, 0u};
+    CevRtConfig cfg = {4u, 64u, 128u, 0u, 0u, 0u, 0u};
     if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
         return fail_msg("multi_worker_fact: init failed");
     }
@@ -149,7 +149,7 @@ static int case_cqe32_dual_u64_and_error_tag(void) {
     /* Happy path: tag = 0 + full 128-bit payload. */
     {
         CevRt rt;
-        CevRtConfig cfg = {4u, 32u, 64u, 0u, 0u};
+        CevRtConfig cfg = {4u, 32u, 64u, 0u, 0u, 0u, 0u};
         if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
             return fail_msg("cqe32 ok: init failed");
         }
@@ -178,7 +178,7 @@ static int case_cqe32_dual_u64_and_error_tag(void) {
     /* Error path: nonzero tag (404) + dual-u64 error context payload. */
     {
         CevRt rt;
-        CevRtConfig cfg = {4u, 32u, 64u, 0u, 0u};
+        CevRtConfig cfg = {4u, 32u, 64u, 0u, 0u, 0u, 0u};
         if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
             return fail_msg("cqe32 err: init failed");
         }
@@ -220,7 +220,7 @@ static int case_saturation_overflow_stress(void) {
 
     _Atomic uint64_t acc = 0u;
     CevRt rt;
-    CevRtConfig cfg = {4u, 16u, 32u, 0u, 0u};
+    CevRtConfig cfg = {4u, 16u, 32u, 0u, 0u, 0u, 0u};
     if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
         return fail_msg("stress: init failed");
     }
@@ -276,8 +276,8 @@ static int case_saturation_overflow_stress(void) {
 static int case_multi_instance_isolation(void) {
     const uint64_t fact_fn = test_get_fact_fn();
     CevRt rt1, rt2;
-    CevRtConfig cfg1 = {2u, 32u, 64u, 0u, 0u};
-    CevRtConfig cfg2 = {3u, 32u, 64u, 0u, 0u};
+    CevRtConfig cfg1 = {2u, 32u, 64u, 0u, 0u, 0u, 0u};
+    CevRtConfig cfg2 = {3u, 32u, 64u, 0u, 0u, 0u, 0u};
 
     if (cev_rt_init(&rt1, &cfg1) != CEV_RT_OK || cev_rt_init(&rt2, &cfg2) != CEV_RT_OK) {
         cev_rt_destroy(&rt1);
@@ -326,7 +326,7 @@ static int case_multi_instance_isolation(void) {
 static int case_fast_path_scratch_fib(void) {
     const uint64_t fib_fn = test_get_fast_fib_fn();
     CevRt rt;
-    CevRtConfig cfg = {1u, 64u, 128u, 100000u, 0u};
+    CevRtConfig cfg = {1u, 64u, 128u, 100000u, 0u, 0u, 0u};
     if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
         return fail_msg("fast_fib: init failed");
     }
@@ -369,7 +369,7 @@ static int case_fast_path_scratch_fib(void) {
 static int case_timeslice_preemption_fast_fib(void) {
     const uint64_t fib_fn = test_get_fast_fib_fn();
     CevRt rt;
-    CevRtConfig cfg = {4u, 64u, 128u, 1u, 0u};
+    CevRtConfig cfg = {4u, 64u, 128u, 1u, 0u, 0u, 0u};
     if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
         return fail_msg("preempt_fib: init failed");
     }
@@ -426,7 +426,7 @@ static int case_fast_yield_cooperative_loop(void) {
 
     _Atomic uint64_t acc = 0u;
     CevRt rt;
-    CevRtConfig cfg = {4u, 64u, 128u, 20u, 0u};
+    CevRtConfig cfg = {4u, 64u, 128u, 20u, 0u, 0u, 0u};
     if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
         return fail_msg("fast_yield: init failed");
     }
@@ -482,7 +482,7 @@ static int case_lazy_blocking_pool_sqe_and_thunk(void) {
 
     _Atomic uint64_t acc = 0u;
     CevRt rt;
-    CevRtConfig cfg = {4u, 64u, 128u, 0u, 2u};
+    CevRtConfig cfg = {4u, 64u, 128u, 0u, 2u, 2u * 1024u * 1024u, 2u * 1024u * 1024u};
     if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
         return fail_msg("lazy_blocking_pool: init failed");
     }
