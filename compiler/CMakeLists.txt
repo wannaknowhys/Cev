@@ -13,6 +13,8 @@ add_library(cev_core STATIC
     core/ast.c
     core/parser.c
     core/sema.c
+    core/mir_lower.c
+    core/mir_dump.c
     core/frame_plan.c
     core/codegen_c.c
     core/codegen_ll.c

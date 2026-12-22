@@ -232,6 +232,19 @@ def main() -> int:
                 "check: 174 25 37 100 72 196 173 15 1434 1234 539 939\n"
             ),
         },
+        {
+            "name": "17_mir_cfg_edge_and_budget (Debug)",
+            "file": repo_root / "tests" / "e2e" / "17_mir_cfg_edge_and_budget.cev",
+            "expect_rc": 0,
+            "expect_stdout": "mir_edge: 12352 35 42\n",
+        },
+        {
+            "name": "17_mir_cfg_edge_and_budget (ReleaseFast)",
+            "file": repo_root / "tests" / "e2e" / "17_mir_cfg_edge_and_budget.cev",
+            "extra_args": ["-O", "ReleaseFast"],
+            "expect_rc": 0,
+            "expect_stdout": "mir_edge: 12352 35 42\n",
+        },
     ]
 
     failures = 0
@@ -296,10 +309,10 @@ def main() -> int:
     cl_start = ir_proc.stdout.find("define preserve_nonecc void @cev_fn_cold_loop_step(")
     cl_end = ir_proc.stdout.find("\n}\n", cl_start) if cl_start >= 0 else -1
     cl_ir = ir_proc.stdout[cl_start:cl_end] if (cl_start >= 0 and cl_end > cl_start) else ""
-    body_start = cl_ir.find("\nwhile_body_")
+    body_start = cl_ir.find("\nbb_2:\n")
     yield_pos = cl_ir.find("@cev_fast_yield", body_start) if body_start >= 0 else -1
     resume_pos = cl_ir.find("\nresume_1:\n", yield_pos) if yield_pos >= 0 else -1
-    cont_pos = cl_ir.find("while_cont_", resume_pos) if resume_pos >= 0 else -1
+    cont_pos = cl_ir.find("\n  br label %bb_", resume_pos) if resume_pos >= 0 else -1
     cl_body_spill = cl_ir[body_start:yield_pos] if (body_start >= 0 and yield_pos > body_start) else ""
     cl_resume_reload = cl_ir[resume_pos:cont_pos] if (resume_pos >= 0 and cont_pos > resume_pos) else ""
     cl_ok = (
@@ -316,7 +329,37 @@ def main() -> int:
         and "ptr %slot_3," in cl_resume_reload
         and "ptr %slot_4," in cl_resume_reload
     )
-    ir_total = 2
+    ir17_src = repo_root / "tests" / "e2e" / "17_mir_cfg_edge_and_budget.cev"
+    ir17_proc = subprocess.run(
+        [str(cevc_path), "--emit-ll", str(ir17_src)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    frame_ok_line = next(
+        (ln for ln in ir17_proc.stdout.splitlines() if ln.startswith("%Frame_large_alloca_ok = ")),
+        "",
+    )
+    frame_huge_line = next(
+        (ln for ln in ir17_proc.stdout.splitlines() if ln.startswith("%Frame_huge_local_frame = ")),
+        "",
+    )
+    budget_ok = (
+        ir17_proc.returncode == 0
+        and bool(frame_ok_line)
+        and "[16 x i64]" not in frame_ok_line
+        and bool(frame_huge_line)
+        and "%cev_s_Huge36K" in frame_huge_line
+    )
+    align_ok = (
+        "load i32, ptr %slot_3, align 4" in cl_body_spill
+        and "load i64, ptr %slot_4, align 8" in cl_body_spill
+        and "store i32" in cl_resume_reload
+        and "ptr %slot_0, align 4" in cl_resume_reload
+        and "ptr %slot_4, align 8" in cl_resume_reload
+    )
+    ir_total = 4
     if ir_ok:
         print("[PASS] IR layout: phased_reuse compacted to [2 x i64] with entry alloca shadows")
     else:
@@ -335,6 +378,19 @@ def main() -> int:
             print("--- body_spill ---\n" + cl_body_spill)
         if cl_resume_reload:
             print("--- resume_reload ---\n" + cl_resume_reload)
+        failures += 1
+
+    if budget_ok:
+        print("[PASS] IR budget: 128B non-cut local stays ALLOCA_ONLY; 36KiB falls back to FRAME_ONLY")
+    else:
+        print("[FAIL] IR budget check failed")
+        print("  frame_ok_line:", frame_ok_line)
+        print("  frame_huge_line:", frame_huge_line)
+        failures += 1
+    if align_ok:
+        print("[PASS] IR align: shadow spills/reloads use min(align, 8) natural alignment")
+    else:
+        print("[FAIL] IR align check failed")
         failures += 1
 
     total = len(cases) + ir_total

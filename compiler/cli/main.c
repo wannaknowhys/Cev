@@ -14,6 +14,7 @@ typedef enum {
     MODE_BUILD = 0,
     MODE_DUMP_TOKENS,
     MODE_DUMP_AST,
+    MODE_DUMP_MIR,
     MODE_EMIT_C,
     MODE_EMIT_LL
 } CliMode;
@@ -167,6 +168,7 @@ static void print_usage(FILE *out) {
             "  cevc --emit-ll <file.cev> [-O <mode>] [-o <out.ll>]\n"
             "  cevc --emit-c <file.cev> [-o <out.c>]\n"
             "  cevc --dump-ast <file.cev>\n"
+            "  cevc --dump-mir <file.cev>\n"
             "  cevc --dump-tokens <file.cev>\n");
 }
 
@@ -186,6 +188,8 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--dump-ast") == 0) {
             mode = MODE_DUMP_AST;
+        } else if (strcmp(argv[i], "--dump-mir") == 0) {
+            mode = MODE_DUMP_MIR;
         } else if (strcmp(argv[i], "--dump-tokens") == 0) {
             mode = MODE_DUMP_TOKENS;
         } else if (strcmp(argv[i], "--emit-c") == 0) {
@@ -310,6 +314,14 @@ int main(int argc, char **argv) {
     } else if (mode == MODE_DUMP_AST) {
         CevStr out = {NULL, 0u};
         if (!cev_unit_dump_ast(unit, &out)) {
+            print_diagnostics(unit, input_path, src, src_len, stderr);
+            exit_code = 1;
+        } else {
+            fwrite(out.ptr, 1u, out.len, stdout);
+        }
+    } else if (mode == MODE_DUMP_MIR) {
+        CevStr out = {NULL, 0u};
+        if (!cev_unit_dump_mir(unit, &out)) {
             print_diagnostics(unit, input_path, src, src_len, stderr);
             exit_code = 1;
         } else {

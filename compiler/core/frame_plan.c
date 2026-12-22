@@ -1,1263 +1,1058 @@
 #include "frame_plan.h"
-#include "sema.h"
 
 #include <stdlib.h>
 #include <string.h>
 
 static uint64_t fp_align_up(uint64_t v, uint64_t a) {
     if (a <= 1u) return v;
-    return (v + (a - 1u)) & ~(a - 1u);
+    return (v + a - 1u) & ~(a - 1u);
+}
+
+/* Sparse profile table for Track 2 stack vs. heap-frame budgets. */
+static const CevFrameBudget k_budget_profiles[CEV_BUDGET_PROFILE_COUNT] = {
+    /* CEV_BUDGET_PROFILE_DESKTOP: 64-bit desktop / workstation / X3D */
+    {
+        CEV_BUDGET_PROFILE_DESKTOP,
+        32u,                   /* shadow_max_slot_size: 32 B */
+        32u * 1024u,           /* alloca_only_max_slot: 32 KiB */
+        64u * 1024u,           /* alloca_only_step_budget: 64 KiB */
+        4u * 1024u * 1024u     /* recommended_worker_stack: 4 MiB */
+    },
+    /* CEV_BUDGET_PROFILE_SERVER: many-core server */
+    {
+        CEV_BUDGET_PROFILE_SERVER,
+        32u,                   /* shadow_max_slot_size: 32 B */
+        16u * 1024u,           /* alloca_only_max_slot: 16 KiB */
+        32u * 1024u,           /* alloca_only_step_budget: 32 KiB */
+        2u * 1024u * 1024u     /* recommended_worker_stack: 2 MiB */
+    },
+    /* CEV_BUDGET_PROFILE_EMBEDDED: freestanding / small-RAM embedded */
+    {
+        CEV_BUDGET_PROFILE_EMBEDDED,
+        16u,                   /* shadow_max_slot_size: 16 B */
+        256u,                  /* alloca_only_max_slot: 256 B */
+        2048u,                 /* alloca_only_step_budget: 2 KiB */
+        16u * 1024u            /* recommended_worker_stack: 16 KiB */
+    },
+    /* CEV_BUDGET_PROFILE_TINY_MCU: ultra-constrained 4-8 KiB stack MCU */
+    {
+        CEV_BUDGET_PROFILE_TINY_MCU,
+        8u,                    /* shadow_max_slot_size: 8 B */
+        64u,                   /* alloca_only_max_slot: 64 B */
+        512u,                  /* alloca_only_step_budget: 512 B */
+        4u * 1024u             /* recommended_worker_stack: 4 KiB */
+    }
+};
+
+CevFrameBudget cev_frame_budget_resolve(const CevFrameBudget *override_or_null) {
+    CevBudgetProfile prof = CEV_BUDGET_PROFILE_DESKTOP;
+    if (override_or_null != NULL &&
+        (unsigned)override_or_null->profile < (unsigned)CEV_BUDGET_PROFILE_COUNT) {
+        prof = override_or_null->profile;
+    }
+    CevFrameBudget b = k_budget_profiles[prof];
+    if (override_or_null != NULL) {
+        if (override_or_null->shadow_max_slot_size != 0u) {
+            b.shadow_max_slot_size = override_or_null->shadow_max_slot_size;
+        }
+        if (override_or_null->alloca_only_max_slot != 0u) {
+            b.alloca_only_max_slot = override_or_null->alloca_only_max_slot;
+        }
+        if (override_or_null->alloca_only_step_budget != 0u) {
+            b.alloca_only_step_budget = override_or_null->alloca_only_step_budget;
+        }
+        if (override_or_null->recommended_worker_stack != 0u) {
+            b.recommended_worker_stack = override_or_null->recommended_worker_stack;
+        }
+    }
+    if (b.alloca_only_max_slot > b.alloca_only_step_budget) {
+        b.alloca_only_max_slot = b.alloca_only_step_budget;
+    }
+    return b;
 }
 
 CevLlLayout cev_ll_type_layout(const SemaType *t) {
-    CevLlLayout res = {0u, 1u};
-    if (t == NULL) return res;
+    CevLlLayout lo = { 0u, 1u };
+    if (t == NULL) return lo;
     switch (t->kind) {
     case STY_VOID:
-        res.size = 0u;
-        res.align = 1u;
-        return res;
+        return lo;
     case STY_BOOL:
-        res.size = 1u;
-        res.align = 1u;
-        return res;
+        lo.size = 1u;
+        lo.align = 1u;
+        return lo;
     case STY_INT:
         if (t->as.int_ty.is_size) {
-            res.size = 8u;
-            res.align = 8u;
+            lo.size = 8u;
+            lo.align = 8u;
         } else {
-            uint64_t bytes = (uint64_t)t->as.int_ty.bits / 8u;
-            res.size = bytes;
-            res.align = bytes;
+            lo.size = (uint64_t)(t->as.int_ty.bits / 8u);
+            lo.align = lo.size;
         }
-        return res;
+        return lo;
     case STY_FLOAT:
-        res.size = t->as.float_ty.bits == 32u ? 4u : 8u;
-        res.align = res.size;
-        return res;
+        lo.size = (uint64_t)(t->as.float_ty.bits / 8u);
+        lo.align = lo.size;
+        return lo;
     case STY_PTR:
     case STY_FN:
     case STY_NULL:
-        res.size = 8u;
-        res.align = 8u;
-        return res;
+        lo.size = 8u;
+        lo.align = 8u;
+        return lo;
     case STY_STR:
-        res.size = 16u;
-        res.align = 8u;
-        return res;
+        lo.size = 16u;
+        lo.align = 8u;
+        return lo;
     case STY_ARRAY: {
         CevLlLayout el = cev_ll_type_layout(t->as.array.elem);
-        res.size = t->as.array.len * el.size;
-        res.align = el.align;
-        return res;
+        lo.align = el.align;
+        lo.size = fp_align_up(el.size, el.align) * t->as.array.len;
+        return lo;
     }
     case STY_STRUCT: {
         const CevStructDecl *sd = t->as.strct.decl;
-        if (sd->field_count == 0u) {
-            res.size = 1u;
-            res.align = 1u;
-            return res;
-        }
         uint64_t off = 0u;
         uint64_t max_a = 1u;
         for (size_t i = 0u; i < sd->field_count; i++) {
             CevLlLayout fl = cev_ll_type_layout(sd->fields[i].resolved_type);
+            if (fl.align > max_a) max_a = fl.align;
             off = fp_align_up(off, fl.align);
             off += fl.size;
-            if (fl.align > max_a) max_a = fl.align;
         }
-        res.size = fp_align_up(off, max_a);
-        res.align = max_a;
-        return res;
+        lo.align = max_a;
+        lo.size = (sd->field_count == 0u) ? 1u : fp_align_up(off, max_a);
+        return lo;
     }
     case STY_ENUM: {
         const CevEnumDecl *ed = t->as.enm.decl;
         CevLlLayout tl = cev_ll_type_layout(ed->resolved_tag_type);
         if (!ed->has_payload) return tl;
-        uint64_t max_sz = 0u;
-        uint64_t max_a = 1u;
+        uint64_t max_p = 1u;
+        uint64_t max_a = tl.align;
         for (size_t i = 0u; i < ed->variant_count; i++) {
-            if (ed->variants[i].resolved_payload != NULL) {
-                CevLlLayout pl = cev_ll_type_layout(ed->variants[i].resolved_payload);
-                if (pl.size > max_sz) max_sz = pl.size;
-                if (pl.align > max_a) max_a = pl.align;
-            }
+            if (ed->variants[i].resolved_payload == NULL) continue;
+            CevLlLayout pl = cev_ll_type_layout(ed->variants[i].resolved_payload);
+            if (pl.size > max_p) max_p = pl.size;
+            if (pl.align > max_a) max_a = pl.align;
         }
-        if (max_a > 8u) max_a = 8u;
-        uint64_t count = (max_sz + max_a - 1u) / max_a;
-        if (count == 0u) count = 1u;
-        uint64_t pay_sz = count * max_a;
-        uint64_t off = fp_align_up(tl.size, max_a) + pay_sz;
-        uint64_t total_a = tl.align > max_a ? tl.align : max_a;
-        res.size = fp_align_up(off, total_a);
-        res.align = total_a;
-        return res;
+        uint64_t pay_off = fp_align_up(tl.size, max_a);
+        lo.align = max_a;
+        lo.size = fp_align_up(pay_off + max_p, max_a);
+        return lo;
     }
-    default:
-        res.size = 8u;
-        res.align = 8u;
-        return res;
+    case STY_UNTYPED_INT:
+    case STY_UNTYPED_CHAR:
+    case STY_UNTYPED_FLOAT:
+        lo.size = 8u;
+        lo.align = 8u;
+        return lo;
     }
+    return lo;
 }
 
 bool cev_is_local_rooted_lvalue(const CevExpr *e,
                                 bool *out_has_index,
                                 size_t *out_root_local_id) {
     bool has_idx = false;
-    const CevExpr *cur = e;
-    while (cur != NULL) {
-        if (cur->kind == EXPR_POSTFIX_FIELD) {
-            if (cur->as.field.is_enum_val) return false;
-            const CevExpr *target = cur->as.field.target;
-            if (target == NULL || target->sema_type == NULL ||
-                target->sema_type->kind != STY_STRUCT) {
+    while (e != NULL) {
+        if (e->kind == EXPR_IDENT) {
+            if (!e->as.ident.is_local) return false;
+            if (out_has_index != NULL) *out_has_index = has_idx;
+            if (out_root_local_id != NULL) *out_root_local_id = e->as.ident.local_id;
+            return true;
+        }
+        if (e->kind == EXPR_POSTFIX_UNWRAP) {
+            e = e->as.unary.target;
+            continue;
+        }
+        if (e->kind == EXPR_POSTFIX_FIELD) {
+            if (e->as.field.is_enum_val) return false;
+            e = e->as.field.target;
+            continue;
+        }
+        if (e->kind == EXPR_POSTFIX_INDEX) {
+            if (e->as.index.target->sema_type != NULL &&
+                e->as.index.target->sema_type->kind == STY_PTR) {
                 return false;
             }
-            cur = target;
-        } else if (cur->kind == EXPR_POSTFIX_INDEX) {
             has_idx = true;
-            cur = cur->as.index.target;
-        } else if (cur->kind == EXPR_IDENT && cur->as.ident.is_local) {
-            if (out_has_index != NULL) *out_has_index = has_idx;
-            if (out_root_local_id != NULL) *out_root_local_id = cur->as.ident.local_id;
-            return true;
-        } else {
-            return false;
+            e = e->as.index.target;
+            continue;
         }
+        return false;
     }
     return false;
 }
 
 static bool bs_test(const uint64_t *bits, size_t idx) {
-    return (bits[idx >> 6] & (1ULL << (idx & 63u))) != 0u;
+    return (bits[idx >> 6u] & (UINT64_C(1) << (idx & 63u))) != 0u;
 }
 
 static void bs_set(uint64_t *bits, size_t idx) {
-    bits[idx >> 6] |= (1ULL << (idx & 63u));
+    bits[idx >> 6u] |= (UINT64_C(1) << (idx & 63u));
+}
+
+static void bs_clear(uint64_t *bits, size_t idx) {
+    bits[idx >> 6u] &= ~(UINT64_C(1) << (idx & 63u));
 }
 
 static bool bs_or_changed(uint64_t *dst, const uint64_t *src, size_t wc) {
     bool changed = false;
     for (size_t i = 0u; i < wc; i++) {
-        uint64_t next = dst[i] | src[i];
-        if (next != dst[i]) {
-            dst[i] = next;
+        uint64_t nv = dst[i] | src[i];
+        if (nv != dst[i]) {
+            dst[i] = nv;
             changed = true;
         }
     }
     return changed;
 }
 
-typedef struct {
-    uint64_t *use;
-    uint64_t *def;
-    uint64_t *mod;
-    size_t *epoch_succs;
-    size_t epoch_succ_count;
-    size_t epoch_succ_cap;
-    bool ends_at_cut;
-    size_t cut_idx;
-    size_t cut_resume_node;
-    bool is_loop_pre;
-    bool is_loop_exit;
-    size_t loop_idx;
-} FpNode;
-
-typedef struct {
-    size_t pre_node;
-    size_t exit_node;
-    size_t node_begin;
-    size_t node_end;
-    size_t cut_begin;
-    size_t cut_end;
-} FpLoop;
-
-typedef struct FpDeferScope FpDeferScope;
-struct FpDeferScope {
-    FpDeferScope *parent;
-    const CevStmt **stmts;
-    size_t count;
-    size_t cap;
-    bool is_loop;
-    size_t target_id;
-    size_t brk_node;
-    size_t cont_node;
-};
-
-typedef struct {
-    CevArena *arena;
-    CevDiagList *diags;
-    const CevFnDecl *fn;
-    size_t local_count;
-    size_t wc;
-
-    FpNode *nodes;
-    size_t node_count;
-    size_t node_cap;
-
-    size_t *cut_pre_nodes;
-    size_t *cut_resume_nodes;
-    size_t cut_count;
-    size_t cut_cap;
-
-    FpLoop *loops;
-    size_t loop_count;
-    size_t loop_cap;
-
-    size_t cur;
-    bool terminated;
-    FpDeferScope *defers;
-} FpBuilder;
-
-static size_t fp_alloc_loop(FpBuilder *b) {
-    if (b->loop_count == b->loop_cap) {
-        size_t new_cap = b->loop_cap == 0u ? 4u : b->loop_cap * 2u;
-        FpLoop *nl = cev_arena_alloc(b->arena, new_cap * sizeof(FpLoop), sizeof(void *));
-        if (nl == NULL) {
-            b->diags->oom = true;
-            return 0u;
+static bool bs_and_changed(uint64_t *dst, const uint64_t *src, size_t wc) {
+    bool changed = false;
+    for (size_t i = 0u; i < wc; i++) {
+        uint64_t nv = dst[i] & src[i];
+        if (nv != dst[i]) {
+            dst[i] = nv;
+            changed = true;
         }
-        if (b->loop_count > 0u) {
-            memcpy(nl, b->loops, b->loop_count * sizeof(FpLoop));
-        }
-        b->loops = nl;
-        b->loop_cap = new_cap;
     }
-    size_t id = b->loop_count++;
-    memset(&b->loops[id], 0, sizeof(FpLoop));
-    return id;
+    return changed;
 }
 
-static uint64_t *fp_alloc_bits(FpBuilder *b) {
-    if (b->wc == 0u) return NULL;
-    uint64_t *p = cev_arena_alloc(b->arena, b->wc * sizeof(uint64_t), sizeof(uint64_t));
+static uint64_t *alloc_zero_bits(CevArena *arena, CevDiagList *diags, size_t count) {
+    uint64_t *p = cev_arena_alloc(arena, count * sizeof(uint64_t), sizeof(uint64_t));
     if (p == NULL) {
-        b->diags->oom = true;
+        if (diags != NULL) diags->oom = true;
         return NULL;
     }
-    memset(p, 0, b->wc * sizeof(uint64_t));
+    memset(p, 0, count * sizeof(uint64_t));
     return p;
 }
 
-static size_t fp_new_node(FpBuilder *b) {
-    if (b->node_count == b->node_cap) {
-        size_t new_cap = b->node_cap == 0u ? 16u : b->node_cap * 2u;
-        FpNode *nn = cev_arena_alloc(b->arena, new_cap * sizeof(FpNode), sizeof(void *));
-        if (nn == NULL) {
-            b->diags->oom = true;
-            return 0u;
-        }
-        if (b->node_count > 0u) {
-            memcpy(nn, b->nodes, b->node_count * sizeof(FpNode));
-        }
-        b->nodes = nn;
-        b->node_cap = new_cap;
+static bool place_has_deref(const MirPlace *p) {
+    for (uint32_t i = 0u; i < p->proj_count; i++) {
+        if (p->projs[i].kind == MIR_PROJ_DEREF) return true;
     }
-    size_t id = b->node_count++;
-    FpNode *n = &b->nodes[id];
-    memset(n, 0, sizeof(*n));
-    n->use = fp_alloc_bits(b);
-    n->def = fp_alloc_bits(b);
-    n->mod = fp_alloc_bits(b);
-    return id;
+    return false;
 }
 
-static void fp_add_epoch_edge(FpBuilder *b, size_t from, size_t to) {
-    if (from >= b->node_count || to >= b->node_count) return;
-    FpNode *n = &b->nodes[from];
-    for (size_t i = 0u; i < n->epoch_succ_count; i++) {
-        if (n->epoch_succs[i] == to) return;
-    }
-    if (n->epoch_succ_count == n->epoch_succ_cap) {
-        size_t new_cap = n->epoch_succ_cap == 0u ? 4u : n->epoch_succ_cap * 2u;
-        size_t *ns = cev_arena_alloc(b->arena, new_cap * sizeof(size_t), sizeof(void *));
-        if (ns == NULL) {
-            b->diags->oom = true;
-            return;
-        }
-        if (n->epoch_succ_count > 0u) {
-            memcpy(ns, n->epoch_succs, n->epoch_succ_count * sizeof(size_t));
-        }
-        n->epoch_succs = ns;
-        n->epoch_succ_cap = new_cap;
-    }
-    n->epoch_succs[n->epoch_succ_count++] = to;
-}
-
-static size_t fp_record_cut(FpBuilder *b, size_t pre_node, size_t resume_node) {
-    if (b->cut_count == b->cut_cap) {
-        size_t new_cap = b->cut_cap == 0u ? 8u : b->cut_cap * 2u;
-        size_t *np = cev_arena_alloc(b->arena, new_cap * sizeof(size_t), sizeof(void *));
-        size_t *nr = cev_arena_alloc(b->arena, new_cap * sizeof(size_t), sizeof(void *));
-        if (np == NULL || nr == NULL) {
-            b->diags->oom = true;
-            return 0u;
-        }
-        if (b->cut_count > 0u) {
-            memcpy(np, b->cut_pre_nodes, b->cut_count * sizeof(size_t));
-            memcpy(nr, b->cut_resume_nodes, b->cut_count * sizeof(size_t));
-        }
-        b->cut_pre_nodes = np;
-        b->cut_resume_nodes = nr;
-        b->cut_cap = new_cap;
-    }
-    size_t cid = b->cut_count++;
-    b->cut_pre_nodes[cid] = pre_node;
-    b->cut_resume_nodes[cid] = resume_node;
-    if (pre_node < b->node_count) {
-        b->nodes[pre_node].ends_at_cut = true;
-        b->nodes[pre_node].cut_idx = cid;
-        b->nodes[pre_node].cut_resume_node = resume_node;
-    }
-    return cid;
-}
-
-static void fp_record_read(FpBuilder *b, size_t lid) {
-    if (b->terminated || lid >= b->local_count || b->wc == 0u) return;
-    FpNode *n = &b->nodes[b->cur];
-    if (!bs_test(n->def, lid)) {
-        bs_set(n->use, lid);
+static void mark_read(uint64_t *use, const uint64_t *def, uint64_t *any_read,
+                      size_t lid, size_t local_count) {
+    if (lid >= local_count) return;
+    bs_set(any_read, lid);
+    if (!bs_test(def, lid)) {
+        bs_set(use, lid);
     }
 }
 
-static void fp_record_full_write(FpBuilder *b, size_t lid) {
-    if (b->terminated || lid >= b->local_count || b->wc == 0u) return;
-    FpNode *n = &b->nodes[b->cur];
-    bs_set(n->def, lid);
-    bs_set(n->mod, lid);
+static void mark_full_write(uint64_t *def, uint64_t *mod, size_t lid, size_t local_count) {
+    if (lid >= local_count) return;
+    bs_set(def, lid);
+    bs_set(mod, lid);
 }
 
-static void fp_record_partial_write(FpBuilder *b, size_t lid) {
-    if (b->terminated || lid >= b->local_count || b->wc == 0u) return;
-    FpNode *n = &b->nodes[b->cur];
-    if (!bs_test(n->def, lid)) {
-        bs_set(n->use, lid);
+static void mark_partial_write(uint64_t *use, const uint64_t *def, uint64_t *any_read,
+                               uint64_t *mod, size_t lid, size_t local_count) {
+    if (lid >= local_count) return;
+    bs_set(any_read, lid);
+    if (!bs_test(def, lid)) {
+        bs_set(use, lid);
     }
-    bs_set(n->mod, lid);
+    bs_set(mod, lid);
 }
 
-static void fp_walk_expr(FpBuilder *b, const CevExpr *e);
-static void fp_walk_stmt(FpBuilder *b, const CevStmt *st);
-
-static bool fp_push_defer_scope(FpBuilder *b,
-                                bool is_loop,
-                                size_t target_id,
-                                size_t brk_node,
-                                size_t cont_node) {
-    FpDeferScope *sc = cev_arena_alloc(b->arena, sizeof(FpDeferScope), sizeof(void *));
-    if (sc == NULL) {
-        b->diags->oom = true;
-        return false;
-    }
-    memset(sc, 0, sizeof(*sc));
-    sc->parent = b->defers;
-    sc->is_loop = is_loop;
-    sc->target_id = target_id;
-    sc->brk_node = brk_node;
-    sc->cont_node = cont_node;
-    b->defers = sc;
-    return true;
-}
-
-static void fp_pop_defer_scope(FpBuilder *b) {
-    if (b->defers != NULL) b->defers = b->defers->parent;
-}
-
-static void fp_record_defer(FpBuilder *b, const CevStmt *st) {
-    FpDeferScope *sc = b->defers;
-    if (sc == NULL) return;
-    if (sc->count == sc->cap) {
-        size_t new_cap = sc->cap == 0u ? 4u : sc->cap * 2u;
-        const CevStmt **next = cev_arena_alloc(b->arena, new_cap * sizeof(CevStmt *), sizeof(void *));
-        if (next == NULL) {
-            b->diags->oom = true;
-            return;
-        }
-        if (sc->count > 0u) memcpy(next, sc->stmts, sc->count * sizeof(CevStmt *));
-        sc->stmts = next;
-        sc->cap = new_cap;
-    }
-    sc->stmts[sc->count++] = st;
-}
-
-static void fp_emit_scope_defers(FpBuilder *b, const FpDeferScope *sc) {
-    for (size_t i = sc->count; i > 0u && !b->terminated; i--) {
-        fp_walk_stmt(b, sc->stmts[i - 1u]);
+static void scan_op_read(const MirOperand *op, uint64_t *use, const uint64_t *def,
+                         uint64_t *any_read, size_t lc) {
+    if (op->kind == MIR_OP_LOCAL) {
+        mark_read(use, def, any_read, op->as.local, lc);
     }
 }
 
-static void fp_emit_all_defers(FpBuilder *b) {
-    for (const FpDeferScope *sc = b->defers; sc != NULL && !b->terminated; sc = sc->parent) {
-        fp_emit_scope_defers(b, sc);
-    }
-}
-
-static FpDeferScope *fp_find_target_scope(FpBuilder *b, size_t target_id) {
-    for (FpDeferScope *sc = b->defers; sc != NULL; sc = sc->parent) {
-        if (sc->target_id == target_id) return sc;
-    }
-    return NULL;
-}
-
-static void fp_emit_defers_up_to(FpBuilder *b, const FpDeferScope *stop) {
-    for (const FpDeferScope *sc = b->defers; sc != NULL && !b->terminated; sc = sc->parent) {
-        fp_emit_scope_defers(b, sc);
-        if (sc == stop) break;
-    }
-}
-
-static void fp_walk_local_lvalue_indices(FpBuilder *b, const CevExpr *e) {
-    if (e == NULL || b->terminated) return;
-    if (e->kind == EXPR_POSTFIX_FIELD) {
-        fp_walk_local_lvalue_indices(b, e->as.field.target);
-    } else if (e->kind == EXPR_POSTFIX_INDEX) {
-        fp_walk_local_lvalue_indices(b, e->as.index.target);
-        if (!b->terminated) {
-            fp_walk_expr(b, e->as.index.index);
+static void scan_place_indices(const MirPlace *p, uint64_t *use, const uint64_t *def,
+                               uint64_t *any_read, size_t lc) {
+    for (uint32_t i = 0u; i < p->proj_count; i++) {
+        if (p->projs[i].kind == MIR_PROJ_INDEX) {
+            mark_read(use, def, any_read, p->projs[i].as.index_local, lc);
         }
     }
 }
 
-static void fp_walk_addr(FpBuilder *b, const CevExpr *e) {
-    if (e == NULL || b->terminated) return;
-    bool has_idx = false;
-    size_t root_lid = 0u;
-    if (cev_is_local_rooted_lvalue(e, &has_idx, &root_lid)) {
-        if (has_idx) {
-            fp_walk_local_lvalue_indices(b, e);
-        }
-        fp_record_read(b, root_lid);
-        return;
-    }
-    switch (e->kind) {
-    case EXPR_POSTFIX_DEREF:
-        fp_walk_expr(b, e->as.unary.target);
-        return;
-    case EXPR_POSTFIX_INDEX:
-        fp_walk_addr(b, e->as.index.target);
-        if (!b->terminated) fp_walk_expr(b, e->as.index.index);
-        return;
-    case EXPR_POSTFIX_FIELD:
-        if (e->as.field.target->sema_type != NULL &&
-            e->as.field.target->sema_type->kind == STY_STRUCT) {
-            fp_walk_addr(b, e->as.field.target);
-            return;
-        }
-        break;
-    default:
-        break;
-    }
-    fp_walk_expr(b, e);
+static void scan_place_read(const MirPlace *p, uint64_t *use, const uint64_t *def,
+                            uint64_t *any_read, size_t lc) {
+    mark_read(use, def, any_read, p->base, lc);
+    scan_place_indices(p, use, def, any_read, lc);
 }
 
-static void fp_walk_block(FpBuilder *b,
-                          const CevExpr *block,
-                          bool is_loop,
-                          size_t target_id,
-                          size_t brk_node,
-                          size_t cont_node) {
-    if (!fp_push_defer_scope(b, is_loop, target_id, brk_node, cont_node)) return;
-    for (size_t i = 0u; i < block->as.block.stmt_count && !b->terminated; i++) {
-        fp_walk_stmt(b, block->as.block.stmts[i]);
-    }
-    if (!b->terminated) {
-        fp_emit_scope_defers(b, b->defers);
-    }
-    fp_pop_defer_scope(b);
-}
-
-static void fp_walk_call(FpBuilder *b, const CevExpr *e) {
-    if (e->as.call.is_enum_init) {
-        fp_walk_expr(b, e->as.call.args[0]);
-        return;
-    }
-
-    const CevExpr *callee = e->as.call.callee;
-    const SemaType *ft = callee->sema_type;
-    const CevFnDecl *decl = ft->as.fn.decl;
-    bool is_extern = ft->as.fn.is_extern;
-    bool is_offloaded = e->as.call.is_offloaded;
-    bool is_direct = (callee->kind == EXPR_IDENT && !callee->as.ident.is_local && decl != NULL);
-    bool target_is_frame = is_extern ? false : ((decl != NULL) ? decl->lower_as_frame : !ft->as.fn.is_sync);
-    bool needs_offload_dispatch = is_offloaded || (is_extern && !ft->as.fn.is_sync);
-
-    if (!is_direct) {
-        fp_walk_expr(b, callee);
-        if (b->terminated) return;
-    }
-    for (size_t i = 0u; i < e->as.call.arg_count; i++) {
-        fp_walk_expr(b, e->as.call.args[i]);
-        if (b->terminated) return;
-    }
-
-    /* Path A: inline direct sync or fast-path call (0 cuts). */
-    if (!needs_offload_dispatch && !target_is_frame) {
-        return;
-    }
-
-    /* Path C2: runtime dedicated-thread diamond (inline path skips cut; offload path cuts). */
-    if (needs_offload_dispatch && (is_extern || !target_is_frame)) {
-        size_t hdr = b->cur;
-        size_t merge_node = fp_new_node(b);
-        size_t off_node = fp_new_node(b);
-        size_t res_node = fp_new_node(b);
-        fp_add_epoch_edge(b, hdr, merge_node);
-        fp_add_epoch_edge(b, hdr, off_node);
-        (void)fp_record_cut(b, off_node, res_node);
-        fp_add_epoch_edge(b, res_node, merge_node);
-        b->cur = merge_node;
-        b->terminated = false;
-        return;
-    }
-
-    /* Path B & C1: unconditional Track 2 Heap Frame cut. */
-    size_t pre_node = b->cur;
-    size_t res_node = fp_new_node(b);
-    (void)fp_record_cut(b, pre_node, res_node);
-    b->cur = res_node;
-    b->terminated = false;
-}
-
-static void fp_walk_switch(FpBuilder *b, const CevExpr *sw) {
-    const CevExpr *cond = sw->as.switch_expr.cond;
-    const SemaType *ct = cond->sema_type;
-    bool cond_is_ptr = sw->as.switch_expr.cond_is_ptr;
-    const CevEnumDecl *ed = NULL;
-    if (cond_is_ptr) ed = ct->as.ptr.inner->as.enm.decl;
-    else if (ct->kind == STY_ENUM) ed = ct->as.enm.decl;
-
-    bool is_payload_enum = (ed != NULL && ed->has_payload);
-    if (is_payload_enum && !cond_is_ptr) {
-        fp_walk_addr(b, cond);
+static void scan_place_write(const MirPlace *p, uint64_t *use, uint64_t *def,
+                             uint64_t *any_read, uint64_t *mod, size_t lc) {
+    scan_place_indices(p, use, def, any_read, lc);
+    if (p->proj_count == 0u) {
+        mark_full_write(def, mod, p->base, lc);
+    } else if (!place_has_deref(p)) {
+        mark_partial_write(use, def, any_read, mod, p->base, lc);
     } else {
-        fp_walk_expr(b, cond);
-    }
-    if (b->terminated) return;
-
-    size_t hdr = b->cur;
-    size_t end_node = fp_new_node(b);
-    bool any_fallthrough = false;
-
-    for (size_t i = 0u; i < sw->as.switch_expr.arm_count; i++) {
-        const CevSwitchArm *arm = &sw->as.switch_expr.arms[i];
-        size_t arm_node = fp_new_node(b);
-        fp_add_epoch_edge(b, hdr, arm_node);
-        b->cur = arm_node;
-        b->terminated = false;
-
-        if (!arm->is_else && is_payload_enum && arm->pat_count == 1u) {
-            const CevSwitchPat *pat = &arm->pats[0];
-            if (pat->bind_kind == SBIND_VAL || pat->bind_kind == SBIND_PTR) {
-                fp_record_full_write(b, pat->local_id);
-            }
-        }
-
-        fp_walk_expr(b, arm->body);
-        if (!b->terminated) {
-            if (arm->body_is_noreturn) {
-                b->terminated = true;
-            } else {
-                fp_add_epoch_edge(b, b->cur, end_node);
-                any_fallthrough = true;
-            }
-        }
-    }
-
-    if (any_fallthrough) {
-        b->cur = end_node;
-        b->terminated = false;
-    } else {
-        b->terminated = true;
+        /* Writing through a dereferenced pointer reads the pointer local. */
+        mark_read(use, def, any_read, p->base, lc);
     }
 }
 
-static void fp_walk_expr(FpBuilder *b, const CevExpr *e) {
-    if (e == NULL || b->terminated) return;
-    switch (e->kind) {
-    case EXPR_INT:
-    case EXPR_FLOAT:
-    case EXPR_STR:
-    case EXPR_CHAR:
-    case EXPR_BOOL:
-    case EXPR_NULL:
-        return;
-    case EXPR_IDENT:
-        if (e->as.ident.is_local) {
-            fp_record_read(b, e->as.ident.local_id);
-        }
-        return;
-    case EXPR_STRUCT_LIT:
-        for (size_t i = 0u; i < e->as.struct_lit.field_count && !b->terminated; i++) {
-            fp_walk_expr(b, e->as.struct_lit.fields[i].value);
-        }
-        return;
-    case EXPR_ARRAY_LIT:
-        for (size_t i = 0u; i < e->as.array_lit.elem_count && !b->terminated; i++) {
-            fp_walk_expr(b, e->as.array_lit.elems[i]);
-        }
-        return;
-    case EXPR_POSTFIX_DEREF:
-    case EXPR_POSTFIX_UNWRAP:
-    case EXPR_POSTFIX_SIZE:
-        fp_walk_expr(b, e->as.unary.target);
-        return;
-    case EXPR_POSTFIX_ADDR:
-        fp_walk_addr(b, e->as.unary.target);
-        return;
-    case EXPR_POSTFIX_TAG: {
-        const CevEnumDecl *ed = e->as.unary.target->sema_type->as.enm.decl;
-        if (ed->has_payload) {
-            fp_walk_addr(b, e->as.unary.target);
-        } else {
-            fp_walk_expr(b, e->as.unary.target);
-        }
-        return;
+static bool term_is_cut(const MirTerm *t, uint32_t *out_cut_id, MirBlockId *out_resume_bb) {
+    if (t->kind == MIR_TERM_YIELD) {
+        if (out_cut_id != NULL) *out_cut_id = t->as.yield_term.cut_id;
+        if (out_resume_bb != NULL) *out_resume_bb = t->as.yield_term.resume_bb;
+        return true;
     }
-    case EXPR_POSTFIX_INDEX:
-        fp_walk_addr(b, e);
-        return;
-    case EXPR_POSTFIX_FIELD: {
-        if (e->as.field.is_enum_val) return;
-        const SemaType *tt = e->as.field.target->sema_type;
-        if (tt->kind == STY_ARRAY) {
-            if (cev_str_eq_cstr(e->as.field.field, "ptr")) {
-                fp_walk_addr(b, e->as.field.target);
-            } else {
-                fp_walk_expr(b, e->as.field.target);
-            }
-            return;
-        }
-        if (tt->kind == STY_STR) {
-            fp_walk_expr(b, e->as.field.target);
-            return;
-        }
-        fp_walk_addr(b, e);
-        return;
+    if (t->kind == MIR_TERM_CALL_SUSPEND) {
+        if (out_cut_id != NULL) *out_cut_id = t->as.call_suspend.cut_id;
+        if (out_resume_bb != NULL) *out_resume_bb = t->as.call_suspend.resume_bb;
+        return true;
     }
-    case EXPR_POSTFIX_CAST:
-        fp_walk_expr(b, e->as.cast.target);
-        return;
-    case EXPR_CALL:
-        fp_walk_call(b, e);
-        return;
-    case EXPR_BUILTIN_CALL: {
-        CevStr n = e->as.builtin.name;
-        if (cev_str_eq_cstr(n, "@print") || cev_str_eq_cstr(n, "@println")) {
-            for (size_t i = 0u; i < e->as.builtin.arg_count && !b->terminated; i++) {
-                fp_walk_expr(b, e->as.builtin.args[i]);
-            }
-            return;
-        }
-        if (cev_str_eq_cstr(n, "@yield")) {
-            size_t pre_node = b->cur;
-            size_t res_node = fp_new_node(b);
-            (void)fp_record_cut(b, pre_node, res_node);
-            b->cur = res_node;
-            b->terminated = false;
-            return;
-        }
-        if (cev_str_eq_cstr(n, "@offload")) {
-            fp_walk_call(b, e->as.builtin.args[0]);
-            return;
-        }
-        if (cev_str_eq_cstr(n, "@mode_require")) {
-            return;
-        }
-        if (e->as.builtin.arg_count > 0u) {
-            fp_walk_expr(b, e->as.builtin.args[0]);
-        }
-        return;
-    }
-    case EXPR_BINARY: {
-        CevTokenKind op = e->as.binary.op;
-        if (op == TOK_AND_AND || op == TOK_OR_OR) {
-            fp_walk_expr(b, e->as.binary.lhs);
-            if (b->terminated) return;
-            size_t hdr = b->cur;
-            size_t rhs_node = fp_new_node(b);
-            size_t short_node = fp_new_node(b);
-            size_t end_node = fp_new_node(b);
-            fp_add_epoch_edge(b, hdr, short_node);
-            fp_add_epoch_edge(b, hdr, rhs_node);
-            fp_add_epoch_edge(b, short_node, end_node);
-            b->cur = rhs_node;
-            b->terminated = false;
-            fp_walk_expr(b, e->as.binary.rhs);
-            if (!b->terminated) {
-                fp_add_epoch_edge(b, b->cur, end_node);
-            }
-            b->cur = end_node;
-            b->terminated = false;
-            return;
-        }
-        fp_walk_expr(b, e->as.binary.lhs);
-        if (!b->terminated) {
-            fp_walk_expr(b, e->as.binary.rhs);
-        }
-        return;
-    }
-    case EXPR_IF: {
-        fp_walk_expr(b, e->as.if_expr.cond);
-        if (b->terminated) return;
-        size_t hdr = b->cur;
-        size_t then_node = fp_new_node(b);
-        size_t merge_node = fp_new_node(b);
-        size_t else_node = (e->as.if_expr.else_branch != NULL) ? fp_new_node(b) : merge_node;
-        fp_add_epoch_edge(b, hdr, then_node);
-        fp_add_epoch_edge(b, hdr, else_node);
-
-        bool any_end = (e->as.if_expr.else_branch == NULL);
-        b->cur = then_node;
-        b->terminated = false;
-        fp_walk_expr(b, e->as.if_expr.then_branch);
-        if (!b->terminated) {
-            fp_add_epoch_edge(b, b->cur, merge_node);
-            any_end = true;
-        }
-
-        if (e->as.if_expr.else_branch != NULL) {
-            b->cur = else_node;
-            b->terminated = false;
-            fp_walk_expr(b, e->as.if_expr.else_branch);
-            if (!b->terminated) {
-                fp_add_epoch_edge(b, b->cur, merge_node);
-                any_end = true;
-            }
-        }
-
-        if (any_end) {
-            b->cur = merge_node;
-            b->terminated = false;
-        } else {
-            b->terminated = true;
-        }
-        return;
-    }
-    case EXPR_SWITCH:
-        fp_walk_switch(b, e);
-        return;
-    case EXPR_BLOCK: {
-        size_t end_node = fp_new_node(b);
-        fp_walk_block(b, e, false, e->as.block.codegen_id, end_node, SIZE_MAX);
-        if (!b->terminated) {
-            fp_add_epoch_edge(b, b->cur, end_node);
-        }
-        b->cur = end_node;
-        b->terminated = false;
-        return;
-    }
-    }
+    return false;
 }
 
-static void fp_walk_stmt(FpBuilder *b, const CevStmt *st) {
-    if (st == NULL || b->terminated) return;
-    switch (st->kind) {
-    case STMT_VAR:
-        if (st->as.var_decl.init != NULL) {
-            fp_walk_expr(b, st->as.var_decl.init);
+static uint32_t block_succs(const MirBlock *bb, MirBlockId *out_buf, uint32_t cap) {
+    const MirTerm *t = &bb->term;
+    switch (t->kind) {
+    case MIR_TERM_BR:
+        if (cap >= 1u) out_buf[0] = t->as.br.target;
+        return 1u;
+    case MIR_TERM_COND_BR:
+        if (cap >= 2u) {
+            out_buf[0] = t->as.cond_br.true_bb;
+            out_buf[1] = t->as.cond_br.false_bb;
         }
-        if (!b->terminated) {
-            fp_record_full_write(b, st->as.var_decl.local_id);
+        return 2u;
+    case MIR_TERM_SWITCH_INT: {
+        uint32_t n = 0u;
+        for (uint32_t i = 0u; i < t->as.switch_int.case_count; i++) {
+            if (n < cap) out_buf[n] = t->as.switch_int.cases[i].target_bb;
+            n++;
         }
-        return;
-    case STMT_ASSIGN: {
-        const CevExpr *lhs = st->as.assign.lhs;
-        const CevExpr *rhs = st->as.assign.rhs;
-        bool has_idx = false;
-        size_t root_lid = 0u;
-        if (cev_is_local_rooted_lvalue(lhs, &has_idx, &root_lid)) {
-            if (!has_idx) {
-                fp_walk_expr(b, rhs);
-                if (!b->terminated) {
-                    if (st->as.assign.op == TOK_ASSIGN && lhs->kind == EXPR_IDENT) {
-                        fp_record_full_write(b, root_lid);
-                    } else {
-                        fp_record_partial_write(b, root_lid);
-                    }
-                }
-            } else {
-                fp_walk_local_lvalue_indices(b, lhs);
-                if (!b->terminated) {
-                    fp_walk_expr(b, rhs);
-                }
-                if (!b->terminated) {
-                    fp_record_partial_write(b, root_lid);
-                }
-            }
-            return;
-        }
-        fp_walk_addr(b, lhs);
-        if (!b->terminated) {
-            fp_walk_expr(b, rhs);
-        }
-        return;
+        if (n < cap) out_buf[n] = t->as.switch_int.default_bb;
+        return n + 1u;
     }
-    case STMT_RETURN:
-        if (st->as.ret.value != NULL) {
-            fp_walk_expr(b, st->as.ret.value);
-            if (b->terminated) return;
-        }
-        fp_emit_all_defers(b);
-        b->terminated = true;
-        return;
-    case STMT_DEFER:
-        fp_record_defer(b, st->as.defer_stmt.stmt);
-        return;
-    case STMT_WHILE: {
-        size_t loop_idx = fp_alloc_loop(b);
-        size_t pre_node = fp_new_node(b);
-        size_t exit_node = fp_new_node(b);
-        size_t after_node = fp_new_node(b);
-        if (pre_node < b->node_count) {
-            b->nodes[pre_node].is_loop_pre = true;
-            b->nodes[pre_node].loop_idx = loop_idx;
-        }
-        if (exit_node < b->node_count) {
-            b->nodes[exit_node].is_loop_exit = true;
-            b->nodes[exit_node].loop_idx = loop_idx;
-        }
-        fp_add_epoch_edge(b, b->cur, pre_node);
-        fp_add_epoch_edge(b, exit_node, after_node);
-
-        size_t node_begin = b->node_count;
-        size_t cut_begin = b->cut_count;
-
-        size_t hdr = fp_new_node(b);
-        size_t body_node = fp_new_node(b);
-        size_t cont_node = fp_new_node(b);
-        fp_add_epoch_edge(b, pre_node, hdr);
-
-        b->cur = hdr;
-        b->terminated = false;
-        fp_walk_expr(b, st->as.while_stmt.cond);
-        if (!b->terminated) {
-            fp_add_epoch_edge(b, b->cur, body_node);
-            fp_add_epoch_edge(b, b->cur, exit_node);
-        }
-
-        /* Always walk body to mirror codegen_ll emit_label(body_bb). */
-        b->cur = body_node;
-        b->terminated = false;
-        fp_walk_block(b, st->as.while_stmt.body, true, st->as.while_stmt.codegen_id,
-                      exit_node, cont_node);
-        if (!b->terminated) {
-            fp_add_epoch_edge(b, b->cur, cont_node);
-        }
-        fp_add_epoch_edge(b, cont_node, hdr);
-
-        if (loop_idx < b->loop_count) {
-            b->loops[loop_idx].pre_node = pre_node;
-            b->loops[loop_idx].exit_node = exit_node;
-            b->loops[loop_idx].node_begin = node_begin;
-            b->loops[loop_idx].node_end = b->node_count;
-            b->loops[loop_idx].cut_begin = cut_begin;
-            b->loops[loop_idx].cut_end = b->cut_count;
-        }
-
-        b->cur = after_node;
-        b->terminated = false;
-        return;
+    case MIR_TERM_YIELD:
+        if (cap >= 1u) out_buf[0] = t->as.yield_term.resume_bb;
+        return 1u;
+    case MIR_TERM_CALL_SUSPEND:
+        if (cap >= 1u) out_buf[0] = t->as.call_suspend.resume_bb;
+        return 1u;
+    case MIR_TERM_RETURN:
+    case MIR_TERM_TRAP:
+    case MIR_TERM_NONE:
+        return 0u;
     }
-    case STMT_BREAK: {
-        FpDeferScope *sc = fp_find_target_scope(b, st->as.brk.target_id);
-        if (sc == NULL) return;
-        if (st->as.brk.value != NULL) {
-            fp_walk_expr(b, st->as.brk.value);
-            if (b->terminated) return;
-        }
-        fp_emit_defers_up_to(b, sc);
-        if (!b->terminated && sc->brk_node != SIZE_MAX) {
-            fp_add_epoch_edge(b, b->cur, sc->brk_node);
-        }
-        b->terminated = true;
-        return;
-    }
-    case STMT_CONTINUE: {
-        FpDeferScope *sc = fp_find_target_scope(b, st->as.cont.target_id);
-        if (sc == NULL) return;
-        fp_emit_defers_up_to(b, sc);
-        if (!b->terminated && sc->cont_node != SIZE_MAX) {
-            fp_add_epoch_edge(b, b->cur, sc->cont_node);
-        }
-        b->terminated = true;
-        return;
-    }
-    case STMT_EXPR:
-        fp_walk_expr(b, st->as.expr_stmt.expr);
-        return;
-    }
+    return 0u;
 }
 
 typedef struct {
     size_t local_id;
     uint64_t size;
     uint64_t align;
-} FpShadowItem;
+} SlotPackItem;
 
-static int cmp_shadow_item(const void *pa, const void *pb) {
-    const FpShadowItem *a = (const FpShadowItem *)pa;
-    const FpShadowItem *b = (const FpShadowItem *)pb;
+static int cmp_slot_desc(const void *pa, const void *pb) {
+    const SlotPackItem *a = (const SlotPackItem *)pa;
+    const SlotPackItem *b = (const SlotPackItem *)pb;
     if (a->size != b->size) return (a->size > b->size) ? -1 : 1;
     if (a->align != b->align) return (a->align > b->align) ? -1 : 1;
     if (a->local_id != b->local_id) return (a->local_id < b->local_id) ? -1 : 1;
     return 0;
 }
 
-bool cev_frame_plan_build(const CevFnDecl *fn,
-                          CevArena *arena,
-                          CevDiagList *diags,
-                          CevFramePlan *out) {
-    memset(out, 0, sizeof(*out));
-    size_t n = fn->local_count;
-    size_t wc = (n + 63u) / 64u;
-    out->local_count = n;
-    out->word_count = wc;
+typedef struct {
+    CevEdgeAction *items;
+    size_t count;
+    size_t cap;
+} EdgeActionVec;
 
-    if (n > 0u) {
-        out->local_kinds = cev_arena_alloc(arena, n * sizeof(CevLocalSlotKind), sizeof(void *));
-        out->local_pool_offsets = cev_arena_alloc(arena, n * sizeof(uint64_t), sizeof(uint64_t));
+static uint64_t *edge_vec_get_or_add(EdgeActionVec *vec,
+                                     MirBlockId from_bb,
+                                     MirBlockId to_bb,
+                                     size_t wc,
+                                     CevArena *arena,
+                                     CevDiagList *diags) {
+    for (size_t i = 0u; i < vec->count; i++) {
+        if (vec->items[i].from_bb == from_bb && vec->items[i].to_bb == to_bb) {
+            return vec->items[i].bits;
+        }
+    }
+    if (vec->count == vec->cap) {
+        size_t ncap = (vec->cap == 0u) ? 8u : vec->cap * 2u;
+        CevEdgeAction *ni = cev_arena_alloc(arena, ncap * sizeof(CevEdgeAction), sizeof(void *));
+        if (ni == NULL) {
+            if (diags != NULL) diags->oom = true;
+            return NULL;
+        }
+        if (vec->count > 0u) {
+            memcpy(ni, vec->items, vec->count * sizeof(CevEdgeAction));
+        }
+        vec->items = ni;
+        vec->cap = ncap;
+    }
+    uint64_t *bits = alloc_zero_bits(arena, diags, wc);
+    if (bits == NULL) return NULL;
+    vec->items[vec->count].from_bb = from_bb;
+    vec->items[vec->count].to_bb = to_bb;
+    vec->items[vec->count].bits = bits;
+    vec->count++;
+    return bits;
+}
+
+bool cev_frame_plan_build_mir(const MirFn *mir_fn,
+                              const CevFrameBudget *budget_or_null,
+                              CevArena *arena,
+                              CevDiagList *diags,
+                              CevFramePlan *out) {
+    if (mir_fn == NULL || arena == NULL || diags == NULL || out == NULL) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->resolved_budget = cev_frame_budget_resolve(budget_or_null);
+
+    size_t lc = mir_fn->local_count;
+    size_t bc = mir_fn->block_count;
+    size_t cc = mir_fn->cut_count;
+    size_t wc = (lc + 63u) / 64u;
+    if (wc == 0u) wc = 1u;
+
+    out->local_count = lc;
+    out->word_count = wc;
+    out->cut_count = cc;
+
+    if (lc > 0u) {
+        out->local_kinds = cev_arena_alloc(arena, lc * sizeof(CevLocalSlotKind), sizeof(void *));
+        out->local_pool_offsets = cev_arena_alloc(arena, lc * sizeof(uint64_t), sizeof(uint64_t));
         if (out->local_kinds == NULL || out->local_pool_offsets == NULL) {
             diags->oom = true;
             return false;
         }
-        memset(out->local_pool_offsets, 0, n * sizeof(uint64_t));
-        for (size_t i = 0u; i < n; i++) {
+        memset(out->local_pool_offsets, 0, lc * sizeof(uint64_t));
+        for (size_t i = 0u; i < lc; i++) {
             out->local_kinds[i] = CEV_SLOT_ALLOCA_ONLY;
         }
     }
 
-    FpBuilder b;
-    memset(&b, 0, sizeof(b));
-    b.arena = arena;
-    b.diags = diags;
-    b.fn = fn;
-    b.local_count = n;
-    b.wc = wc;
-
-    size_t entry = fp_new_node(&b);
-    b.cur = entry;
-    b.terminated = false;
-    for (size_t i = 0u; i < fn->param_count; i++) {
-        fp_record_full_write(&b, fn->params[i].local_id);
-    }
-    if (fn->body != NULL) {
-        fp_walk_block(&b, fn->body, false, 0u, SIZE_MAX, SIZE_MAX);
-    }
-    if (diags->oom) return false;
-
-    out->cut_count = b.cut_count;
-    out->loop_count = b.loop_count;
-    if (n == 0u || b.cut_count == 0u) {
-        /* No locals or no cuts: every local without address-taken stays ALLOCA_ONLY. */
-        for (size_t u = 0u; u < n; u++) {
-            CevLlLayout lo = cev_ll_type_layout(fn->local_types[u]);
-            uint8_t flags = (fn->local_flags != NULL) ? fn->local_flags[u] : 0u;
-            if ((flags & CEV_LOCAL_ADDR_TAKEN) != 0u || lo.size > 32u || lo.size == 0u) {
-                out->local_kinds[u] = CEV_SLOT_FRAME_ONLY;
-            } else {
-                out->local_kinds[u] = CEV_SLOT_ALLOCA_ONLY;
-            }
-        }
+    if (bc == 0u || lc == 0u) {
         return true;
     }
 
-    size_t nc = b.node_count;
-    size_t cc = b.cut_count;
-    uint64_t *live_in = cev_arena_alloc(arena, nc * wc * sizeof(uint64_t), sizeof(uint64_t));
-    uint64_t *live_out = cev_arena_alloc(arena, nc * wc * sizeof(uint64_t), sizeof(uint64_t));
-    uint64_t *dirty_in = cev_arena_alloc(arena, nc * wc * sizeof(uint64_t), sizeof(uint64_t));
-    uint64_t *dirty_out = cev_arena_alloc(arena, nc * wc * sizeof(uint64_t), sizeof(uint64_t));
-    uint64_t *valid_in = cev_arena_alloc(arena, nc * wc * sizeof(uint64_t), sizeof(uint64_t));
-    uint64_t *valid_out = cev_arena_alloc(arena, nc * wc * sizeof(uint64_t), sizeof(uint64_t));
-    uint64_t *need_frame = cev_arena_alloc(arena, wc * sizeof(uint64_t), sizeof(uint64_t));
-    uint64_t *shadow_mask = cev_arena_alloc(arena, wc * sizeof(uint64_t), sizeof(uint64_t));
-    uint64_t *spill_bits = cev_arena_alloc(arena, cc * wc * sizeof(uint64_t), sizeof(uint64_t));
-    uint64_t *reload_bits = cev_arena_alloc(arena, cc * wc * sizeof(uint64_t), sizeof(uint64_t));
-    if (!live_in || !live_out || !dirty_in || !dirty_out || !valid_in || !valid_out ||
-        !need_frame || !shadow_mask || !spill_bits || !reload_bits) {
+    /* 1. Compute per-block use/def/mod/any_read bitsets and cutpoint map. */
+    uint64_t *bb_use = alloc_zero_bits(arena, diags, bc * wc);
+    uint64_t *bb_def = alloc_zero_bits(arena, diags, bc * wc);
+    uint64_t *bb_mod = alloc_zero_bits(arena, diags, bc * wc);
+    uint64_t *bb_read = alloc_zero_bits(arena, diags, bc * wc);
+    MirBlockId *cut_bb = (cc > 0u) ? cev_arena_alloc(arena, cc * sizeof(MirBlockId), sizeof(MirBlockId)) : NULL;
+    MirBlockId *cut_resume = (cc > 0u) ? cev_arena_alloc(arena, cc * sizeof(MirBlockId), sizeof(MirBlockId)) : NULL;
+    MirLocalId *resume_def = cev_arena_alloc(arena, bc * sizeof(MirLocalId), sizeof(MirLocalId));
+    uint8_t *is_resume_bb = cev_arena_alloc(arena, bc * sizeof(uint8_t), 1u);
+    if (bb_use == NULL || bb_def == NULL || bb_mod == NULL || bb_read == NULL ||
+        resume_def == NULL || is_resume_bb == NULL ||
+        (cc > 0u && (cut_bb == NULL || cut_resume == NULL))) {
         diags->oom = true;
         return false;
     }
-    memset(live_in, 0, nc * wc * sizeof(uint64_t));
-    memset(live_out, 0, nc * wc * sizeof(uint64_t));
-    memset(dirty_in, 0, nc * wc * sizeof(uint64_t));
-    memset(dirty_out, 0, nc * wc * sizeof(uint64_t));
-    memset(valid_in, 0, nc * wc * sizeof(uint64_t));
-    memset(valid_out, 0, nc * wc * sizeof(uint64_t));
-    memset(need_frame, 0, wc * sizeof(uint64_t));
-    memset(shadow_mask, 0, wc * sizeof(uint64_t));
-    memset(spill_bits, 0, cc * wc * sizeof(uint64_t));
-    memset(reload_bits, 0, cc * wc * sizeof(uint64_t));
+    memset(is_resume_bb, 0, bc);
+    for (size_t bi = 0u; bi < bc; bi++) resume_def[bi] = MIR_LOCAL_NONE;
 
-    /* Pass 1: Backward liveness on G_full (includes cut -> resume edges). */
+    /* Pre-record suspend call return definitions at the entry of their resume_bb. */
+    for (size_t bi = 0u; bi < bc; bi++) {
+        const MirBlock *bb = &mir_fn->blocks[bi];
+        uint32_t cid = 0u;
+        MirBlockId rbb = MIR_BLOCK_NONE;
+        if (term_is_cut(&bb->term, &cid, &rbb)) {
+            if (cid < cc) {
+                cut_bb[cid] = (MirBlockId)bi;
+                cut_resume[cid] = rbb;
+            }
+            if (rbb < bc) {
+                is_resume_bb[rbb] = 1u;
+                if (bb->term.kind == MIR_TERM_CALL_SUSPEND &&
+                    bb->term.as.call_suspend.dst != MIR_LOCAL_NONE) {
+                    resume_def[rbb] = bb->term.as.call_suspend.dst;
+                }
+            }
+        }
+    }
+
+    for (size_t bi = 0u; bi < bc; bi++) {
+        const MirBlock *bb = &mir_fn->blocks[bi];
+        uint64_t *u = &bb_use[bi * wc];
+        uint64_t *d = &bb_def[bi * wc];
+        uint64_t *m = &bb_mod[bi * wc];
+        uint64_t *r = &bb_read[bi * wc];
+
+        if (resume_def[bi] != MIR_LOCAL_NONE) {
+            mark_full_write(d, m, resume_def[bi], lc);
+        }
+
+        for (uint32_t ii = 0u; ii < bb->inst_count; ii++) {
+            const MirInst *in = &bb->insts[ii];
+            switch (in->kind) {
+            case MIR_INST_ASSIGN:
+                scan_op_read(&in->as.assign.src, u, d, r, lc);
+                scan_place_write(&in->as.assign.dst, u, d, r, m, lc);
+                break;
+            case MIR_INST_LOAD:
+                scan_place_read(&in->as.load.src, u, d, r, lc);
+                mark_full_write(d, m, in->as.load.dst, lc);
+                break;
+            case MIR_INST_ADDR_OF:
+                scan_place_indices(&in->as.addr_of.src, u, d, r, lc);
+                if (place_has_deref(&in->as.addr_of.src)) {
+                    mark_read(u, d, r, in->as.addr_of.src.base, lc);
+                }
+                mark_full_write(d, m, in->as.addr_of.dst, lc);
+                break;
+            case MIR_INST_UNARY:
+                scan_op_read(&in->as.unary.src, u, d, r, lc);
+                mark_full_write(d, m, in->as.unary.dst, lc);
+                break;
+            case MIR_INST_BINARY:
+                scan_op_read(&in->as.binary.lhs, u, d, r, lc);
+                scan_op_read(&in->as.binary.rhs, u, d, r, lc);
+                mark_full_write(d, m, in->as.binary.dst, lc);
+                break;
+            case MIR_INST_CAST:
+                scan_op_read(&in->as.cast.src, u, d, r, lc);
+                mark_full_write(d, m, in->as.cast.dst, lc);
+                break;
+            case MIR_INST_STRUCT_INIT:
+                for (uint32_t k = 0u; k < in->as.struct_init.field_count; k++) {
+                    scan_op_read(&in->as.struct_init.fields[k], u, d, r, lc);
+                }
+                mark_full_write(d, m, in->as.struct_init.dst, lc);
+                break;
+            case MIR_INST_ARRAY_INIT:
+                for (uint32_t k = 0u; k < in->as.array_init.elem_count; k++) {
+                    scan_op_read(&in->as.array_init.elems[k], u, d, r, lc);
+                }
+                mark_full_write(d, m, in->as.array_init.dst, lc);
+                break;
+            case MIR_INST_ENUM_INIT:
+                if (in->as.enum_init.has_payload) {
+                    scan_op_read(&in->as.enum_init.payload, u, d, r, lc);
+                }
+                mark_full_write(d, m, in->as.enum_init.dst, lc);
+                break;
+            case MIR_INST_ENUM_TAG:
+                scan_op_read(&in->as.enum_tag.src, u, d, r, lc);
+                mark_full_write(d, m, in->as.enum_tag.dst, lc);
+                break;
+            case MIR_INST_CALL_SYNC:
+                scan_op_read(&in->as.call_sync.callee, u, d, r, lc);
+                for (uint32_t k = 0u; k < in->as.call_sync.arg_count; k++) {
+                    scan_op_read(&in->as.call_sync.args[k], u, d, r, lc);
+                }
+                if (in->as.call_sync.dst != MIR_LOCAL_NONE) {
+                    mark_full_write(d, m, in->as.call_sync.dst, lc);
+                }
+                break;
+            case MIR_INST_BUILTIN:
+                for (uint32_t k = 0u; k < in->as.builtin.arg_count; k++) {
+                    scan_op_read(&in->as.builtin.args[k], u, d, r, lc);
+                }
+                if (in->as.builtin.dst != MIR_LOCAL_NONE) {
+                    mark_full_write(d, m, in->as.builtin.dst, lc);
+                }
+                break;
+            }
+        }
+
+        switch (bb->term.kind) {
+        case MIR_TERM_COND_BR:
+            scan_op_read(&bb->term.as.cond_br.cond, u, d, r, lc);
+            break;
+        case MIR_TERM_SWITCH_INT:
+            scan_op_read(&bb->term.as.switch_int.discr, u, d, r, lc);
+            break;
+        case MIR_TERM_RETURN:
+            if (bb->term.as.ret.has_val) {
+                scan_op_read(&bb->term.as.ret.val, u, d, r, lc);
+            }
+            break;
+        case MIR_TERM_CALL_SUSPEND:
+            scan_op_read(&bb->term.as.call_suspend.callee, u, d, r, lc);
+            for (uint32_t k = 0u; k < bb->term.as.call_suspend.arg_count; k++) {
+                scan_op_read(&bb->term.as.call_suspend.args[k], u, d, r, lc);
+            }
+            break;
+        default:
+            break;
+        }
+    }
+
+    /* 2. Full-CFG backward liveness fixpoint. */
+    uint64_t *live_in = alloc_zero_bits(arena, diags, bc * wc);
+    uint64_t *live_out = alloc_zero_bits(arena, diags, bc * wc);
+    if (live_in == NULL || live_out == NULL) return false;
+
+    uint32_t max_succ = 4u;
+    for (size_t bi = 0u; bi < bc; bi++) {
+        uint32_t n = block_succs(&mir_fn->blocks[bi], NULL, 0u);
+        if (n > max_succ) max_succ = n;
+    }
+    MirBlockId *succ_buf = cev_arena_alloc(arena, (size_t)max_succ * sizeof(MirBlockId), sizeof(MirBlockId));
+    if (succ_buf == NULL) {
+        diags->oom = true;
+        return false;
+    }
+
     bool changed = true;
     while (changed) {
         changed = false;
-        for (size_t i = nc; i > 0u; i--) {
-            size_t id = i - 1u;
-            const FpNode *nd = &b.nodes[id];
-            uint64_t *lo = live_out + id * wc;
-            uint64_t *li = live_in + id * wc;
-            for (size_t e = 0u; e < nd->epoch_succ_count; e++) {
-                size_t s = nd->epoch_succs[e];
-                if (bs_or_changed(lo, live_in + s * wc, wc)) changed = true;
+        for (size_t bi = bc; bi > 0u; bi--) {
+            size_t b = bi - 1u;
+            uint32_t sn = block_succs(&mir_fn->blocks[b], succ_buf, max_succ);
+            uint64_t *lo = &live_out[b * wc];
+            for (uint32_t si = 0u; si < sn; si++) {
+                MirBlockId sb = succ_buf[si];
+                if (sb < bc) {
+                    if (bs_or_changed(lo, &live_in[sb * wc], wc)) {
+                        changed = true;
+                    }
+                }
             }
-            if (nd->ends_at_cut) {
-                size_t s = nd->cut_resume_node;
-                if (bs_or_changed(lo, live_in + s * wc, wc)) changed = true;
-            }
+            uint64_t *li = &live_in[b * wc];
+            const uint64_t *u = &bb_use[b * wc];
+            const uint64_t *d = &bb_def[b * wc];
             for (size_t w = 0u; w < wc; w++) {
-                uint64_t next_li = nd->use[w] | (lo[w] & ~nd->def[w]);
-                if (next_li != li[w]) {
-                    li[w] = next_li;
+                uint64_t nv = u[w] | (lo[w] & ~d[w]);
+                if (nv != li[w]) {
+                    li[w] = nv;
                     changed = true;
                 }
             }
         }
     }
 
-    for (size_t k = 0u; k < cc; k++) {
-        size_t res = b.cut_resume_nodes[k];
-        (void)bs_or_changed(need_frame, live_in + res * wc, wc);
+    /* Union of locals live across at least one cutpoint. */
+    uint64_t *need_frame = alloc_zero_bits(arena, diags, wc);
+    if (need_frame == NULL) return false;
+    for (size_t ci = 0u; ci < cc; ci++) {
+        MirBlockId rbb = cut_resume[ci];
+        if (rbb < bc) {
+            bs_or_changed(need_frame, &live_in[rbb * wc], wc);
+        }
     }
 
-    /* Classify every user local slot. */
+    /* 3. Classify locals using the sparse target budget table. */
+    SlotPackItem *alloca_cands = cev_arena_alloc(arena, lc * sizeof(SlotPackItem), sizeof(void *));
+    SlotPackItem *shadow_items = cev_arena_alloc(arena, lc * sizeof(SlotPackItem), sizeof(void *));
+    if (alloca_cands == NULL || shadow_items == NULL) {
+        diags->oom = true;
+        return false;
+    }
+    size_t alloca_cand_count = 0u;
     size_t shadow_count = 0u;
-    for (size_t u = 0u; u < n; u++) {
-        CevLlLayout lo = cev_ll_type_layout(fn->local_types[u]);
-        uint8_t flags = (fn->local_flags != NULL) ? fn->local_flags[u] : 0u;
-        if ((flags & CEV_LOCAL_ADDR_TAKEN) != 0u || lo.size > 32u || lo.size == 0u) {
-            out->local_kinds[u] = CEV_SLOT_FRAME_ONLY;
-        } else if (bs_test(need_frame, u)) {
-            out->local_kinds[u] = CEV_SLOT_SHADOW;
-            bs_set(shadow_mask, u);
-            shadow_count++;
-        } else {
+    uint64_t alloca_total_bytes = 0u;
+
+    const CevFrameBudget *bud = &out->resolved_budget;
+    for (size_t u = 0u; u < lc; u++) {
+        const MirLocal *loc = &mir_fn->locals[u];
+        CevLlLayout lo = cev_ll_type_layout(loc->type);
+        if (lo.size == 0u) {
             out->local_kinds[u] = CEV_SLOT_ALLOCA_ONLY;
+            continue;
         }
-    }
-
-    size_t lc = b.loop_count;
-    uint64_t *inv_live_masks = NULL;
-    uint64_t *pure_cold_masks = NULL;
-    uint64_t *loop_pre_spill_bits = NULL;
-    uint64_t *loop_exit_reload_bits = NULL;
-    if (lc > 0u) {
-        inv_live_masks = cev_arena_alloc(arena, lc * wc * sizeof(uint64_t), sizeof(uint64_t));
-        pure_cold_masks = cev_arena_alloc(arena, lc * wc * sizeof(uint64_t), sizeof(uint64_t));
-        loop_pre_spill_bits = cev_arena_alloc(arena, lc * wc * sizeof(uint64_t), sizeof(uint64_t));
-        loop_exit_reload_bits = cev_arena_alloc(arena, lc * wc * sizeof(uint64_t), sizeof(uint64_t));
-        uint64_t *mod_in_loop = cev_arena_alloc(arena, wc * sizeof(uint64_t), sizeof(uint64_t));
-        uint64_t *use_in_loop = cev_arena_alloc(arena, wc * sizeof(uint64_t), sizeof(uint64_t));
-        uint64_t *live_at_cuts = cev_arena_alloc(arena, wc * sizeof(uint64_t), sizeof(uint64_t));
-        if (!inv_live_masks || !pure_cold_masks || !loop_pre_spill_bits ||
-            !loop_exit_reload_bits || !mod_in_loop || !use_in_loop || !live_at_cuts) {
-            diags->oom = true;
-            return false;
+        if ((loc->flags & MIR_LOCAL_FLAG_ADDR_TAKEN) != 0u) {
+            out->local_kinds[u] = CEV_SLOT_FRAME_ONLY;
+            continue;
         }
-        memset(inv_live_masks, 0, lc * wc * sizeof(uint64_t));
-        memset(pure_cold_masks, 0, lc * wc * sizeof(uint64_t));
-        memset(loop_pre_spill_bits, 0, lc * wc * sizeof(uint64_t));
-        memset(loop_exit_reload_bits, 0, lc * wc * sizeof(uint64_t));
-        for (size_t l = 0u; l < lc; l++) {
-            const FpLoop *lp = &b.loops[l];
-            if (lp->cut_end <= lp->cut_begin) continue;
-            memset(mod_in_loop, 0, wc * sizeof(uint64_t));
-            memset(use_in_loop, 0, wc * sizeof(uint64_t));
-            memset(live_at_cuts, 0, wc * sizeof(uint64_t));
-            for (size_t id = lp->node_begin; id < lp->node_end; id++) {
-                (void)bs_or_changed(mod_in_loop, b.nodes[id].mod, wc);
-                (void)bs_or_changed(use_in_loop, b.nodes[id].use, wc);
+        if (bs_test(need_frame, u)) {
+            if (lo.size <= bud->shadow_max_slot_size) {
+                out->local_kinds[u] = CEV_SLOT_SHADOW;
+                shadow_items[shadow_count].local_id = u;
+                shadow_items[shadow_count].size = lo.size;
+                shadow_items[shadow_count].align = (lo.align > 8u) ? 8u : lo.align;
+                shadow_count++;
+            } else {
+                out->local_kinds[u] = CEV_SLOT_FRAME_ONLY;
             }
-            for (size_t k = lp->cut_begin; k < lp->cut_end; k++) {
-                (void)bs_or_changed(live_at_cuts, live_in + b.cut_resume_nodes[k] * wc, wc);
-            }
-            uint64_t *inv = inv_live_masks + l * wc;
-            uint64_t *cold = pure_cold_masks + l * wc;
-            for (size_t w = 0u; w < wc; w++) {
-                inv[w] = shadow_mask[w] & live_at_cuts[w] & ~mod_in_loop[w];
-                cold[w] = inv[w] & ~use_in_loop[w];
+        } else {
+            if (lo.size > bud->alloca_only_max_slot) {
+                out->local_kinds[u] = CEV_SLOT_FRAME_ONLY;
+            } else {
+                out->local_kinds[u] = CEV_SLOT_ALLOCA_ONLY;
+                alloca_cands[alloca_cand_count].local_id = u;
+                alloca_cands[alloca_cand_count].size = lo.size;
+                alloca_cands[alloca_cand_count].align = lo.align;
+                alloca_cand_count++;
+                alloca_total_bytes += lo.size;
             }
         }
     }
 
-    /* Pass 2: Forward may_dirty on G_epoch (hoists loop-invariant spills to loop preheaders). */
-    changed = true;
-    while (changed) {
-        changed = false;
-        for (size_t id = 0u; id < nc; id++) {
-            const FpNode *nd = &b.nodes[id];
-            const uint64_t *di = dirty_in + id * wc;
-            uint64_t *dout = dirty_out + id * wc;
-            for (size_t w = 0u; w < wc; w++) {
-                uint64_t next_do = nd->is_loop_pre
-                                       ? (di[w] & ~inv_live_masks[nd->loop_idx * wc + w])
-                                       : (di[w] | nd->mod[w]);
-                if (next_do != dout[w]) {
-                    dout[w] = next_do;
-                    changed = true;
-                }
-            }
-            for (size_t e = 0u; e < nd->epoch_succ_count; e++) {
-                size_t s = nd->epoch_succs[e];
-                if (bs_or_changed(dirty_in + s * wc, dout, wc)) changed = true;
-            }
+    /* Enforce per-step ALLOCA_ONLY total budget by demoting largest candidates first. */
+    if (alloca_total_bytes > bud->alloca_only_step_budget && alloca_cand_count > 0u) {
+        qsort(alloca_cands, alloca_cand_count, sizeof(SlotPackItem), cmp_slot_desc);
+        for (size_t i = 0u; i < alloca_cand_count && alloca_total_bytes > bud->alloca_only_step_budget; i++) {
+            out->local_kinds[alloca_cands[i].local_id] = CEV_SLOT_FRAME_ONLY;
+            alloca_total_bytes -= alloca_cands[i].size;
         }
     }
+    out->alloca_only_bytes = alloca_total_bytes;
 
-    for (size_t l = 0u; l < lc; l++) {
-        const uint64_t *pdi = dirty_in + b.loops[l].pre_node * wc;
-        const uint64_t *inv = inv_live_masks + l * wc;
-        uint64_t *lps = loop_pre_spill_bits + l * wc;
-        for (size_t w = 0u; w < wc; w++) {
-            lps[w] = pdi[w] & inv[w];
-        }
+    uint64_t *shadow_mask = alloc_zero_bits(arena, diags, wc);
+    if (shadow_mask == NULL) return false;
+    for (size_t i = 0u; i < shadow_count; i++) {
+        bs_set(shadow_mask, shadow_items[i].local_id);
     }
 
-    for (size_t k = 0u; k < cc; k++) {
-        size_t pre = b.cut_pre_nodes[k];
-        size_t res = b.cut_resume_nodes[k];
-        uint64_t *sp = spill_bits + k * wc;
-        const uint64_t *la = live_in + res * wc;
-        const uint64_t *dout = dirty_out + pre * wc;
-        for (size_t w = 0u; w < wc; w++) {
-            sp[w] = shadow_mask[w] & la[w] & dout[w];
-        }
-    }
-
-    /*
-     * Pass 3: Backward need_valid on G_epoch.
-     * Treating spill_bits[k] and loop_pre_spill_bits[l] as implicit uses guarantees that any
-     * shadow local conditionally written (may_mod \ must_def) before a spill is reloaded
-     * beforehand, preventing undef stack garbage from overwriting %Frame.
-     * Pure-cold loop invariants are sunk to loop_exit so they are not reloaded per iteration.
-     */
-    changed = true;
-    while (changed) {
-        changed = false;
-        for (size_t i = nc; i > 0u; i--) {
-            size_t id = i - 1u;
-            const FpNode *nd = &b.nodes[id];
-            uint64_t *vo = valid_out + id * wc;
-            uint64_t *vi = valid_in + id * wc;
-            for (size_t e = 0u; e < nd->epoch_succ_count; e++) {
-                size_t s = nd->epoch_succs[e];
-                if (bs_or_changed(vo, valid_in + s * wc, wc)) changed = true;
-            }
-            if (nd->ends_at_cut) {
-                if (bs_or_changed(vo, spill_bits + nd->cut_idx * wc, wc)) changed = true;
-            }
-            if (nd->is_loop_pre) {
-                if (bs_or_changed(vo, loop_pre_spill_bits + nd->loop_idx * wc, wc)) changed = true;
-            }
-            for (size_t w = 0u; w < wc; w++) {
-                uint64_t next_vi = nd->is_loop_exit
-                                       ? (vo[w] & ~pure_cold_masks[nd->loop_idx * wc + w])
-                                       : (nd->use[w] | (vo[w] & ~nd->def[w]));
-                if (next_vi != vi[w]) {
-                    vi[w] = next_vi;
-                    changed = true;
-                }
-            }
-        }
-    }
-
-    for (size_t l = 0u; l < lc; l++) {
-        size_t ex = b.loops[l].exit_node;
-        const uint64_t *evo = valid_out + ex * wc;
-        const uint64_t *eli = live_in + ex * wc;
-        const uint64_t *cold = pure_cold_masks + l * wc;
-        uint64_t *ler = loop_exit_reload_bits + l * wc;
-        for (size_t w = 0u; w < wc; w++) {
-            ler[w] = shadow_mask[w] & eli[w] & evo[w] & cold[w];
-        }
-    }
-
-    for (size_t k = 0u; k < cc; k++) {
-        size_t res = b.cut_resume_nodes[k];
-        uint64_t *rl = reload_bits + k * wc;
-        const uint64_t *la = live_in + res * wc;
-        const uint64_t *vi = valid_in + res * wc;
-        for (size_t w = 0u; w < wc; w++) {
-            rl[w] = shadow_mask[w] & la[w] & vi[w];
-        }
-    }
-
-    /* Pass 4: First-Fit temporal byte-offset compaction for CEV_SLOT_SHADOW locals. */
+    /* 4. First-Fit temporal byte-offset compaction for SLOT_SHADOW locals. */
     if (shadow_count > 0u) {
-        FpShadowItem *items = cev_arena_alloc(arena, shadow_count * sizeof(FpShadowItem), sizeof(void *));
-        uint64_t *sizes = cev_arena_alloc(arena, n * sizeof(uint64_t), sizeof(uint64_t));
-        uint8_t *placed = cev_arena_alloc(arena, n * sizeof(uint8_t), 1u);
-        if (!items || !sizes || !placed) {
-            diags->oom = true;
-            return false;
-        }
-        memset(sizes, 0, n * sizeof(uint64_t));
-        memset(placed, 0, n * sizeof(uint8_t));
-
-        size_t idx = 0u;
-        for (size_t u = 0u; u < n; u++) {
-            if (out->local_kinds[u] != CEV_SLOT_SHADOW) continue;
-            CevLlLayout lo = cev_ll_type_layout(fn->local_types[u]);
-            uint64_t al = lo.align;
-            if (al < 1u) al = 1u;
-            if (al > 8u) al = 8u;
-            sizes[u] = lo.size;
-            items[idx].local_id = u;
-            items[idx].size = lo.size;
-            items[idx].align = al;
-            idx++;
-        }
-        qsort(items, shadow_count, sizeof(FpShadowItem), cmp_shadow_item);
-
-        uint64_t max_end = 0u;
+        qsort(shadow_items, shadow_count, sizeof(SlotPackItem), cmp_slot_desc);
+        uint64_t pool_end = 0u;
         for (size_t i = 0u; i < shadow_count; i++) {
-            size_t u = items[i].local_id;
-            uint64_t usz = items[i].size;
-            uint64_t ual = items[i].align;
-            uint64_t cand = 0u;
+            size_t ui = shadow_items[i].local_id;
+            uint64_t sz = shadow_items[i].size;
+            uint64_t al = shadow_items[i].align;
+            if (al == 0u) al = 1u;
 
+            uint64_t cand = 0u;
             for (;;) {
-                cand = fp_align_up(cand, ual);
-                uint64_t cend = cand + usz;
+                cand = fp_align_up(cand, al);
+                uint64_t cand_end = cand + sz;
+                uint64_t bump_to = cand;
                 bool conflict = false;
                 for (size_t j = 0u; j < i; j++) {
-                    size_t v = items[j].local_id;
-                    if (!placed[v]) continue;
-                    bool interferes = false;
-                    for (size_t k = 0u; k < cc; k++) {
-                        const uint64_t *la = live_in + b.cut_resume_nodes[k] * wc;
-                        if (bs_test(la, u) && bs_test(la, v)) {
-                            interferes = true;
+                    size_t uj = shadow_items[j].local_id;
+                    uint64_t oj = out->local_pool_offsets[uj];
+                    uint64_t ej = oj + shadow_items[j].size;
+                    if (cand_end <= oj || ej <= cand) continue;
+
+                    /* Check if ui and uj are simultaneously live across any cutpoint. */
+                    bool overlap = false;
+                    for (size_t ci = 0u; ci < cc; ci++) {
+                        MirBlockId rbb = cut_resume[ci];
+                        if (rbb < bc &&
+                            bs_test(&live_in[rbb * wc], ui) &&
+                            bs_test(&live_in[rbb * wc], uj)) {
+                            overlap = true;
                             break;
                         }
                     }
-                    if (!interferes) continue;
-                    uint64_t voff = out->local_pool_offsets[v];
-                    uint64_t vend = voff + sizes[v];
-                    if (cand < vend && voff < cend) {
-                        cand = vend;
+                    if (overlap) {
                         conflict = true;
-                        break;
+                        if (ej > bump_to) bump_to = ej;
                     }
                 }
                 if (!conflict) break;
+                cand = bump_to;
             }
-
-            out->local_pool_offsets[u] = cand;
-            placed[u] = 1u;
-            if (cand + usz > max_end) max_end = cand + usz;
+            out->local_pool_offsets[ui] = cand;
+            if (cand + sz > pool_end) pool_end = cand + sz;
         }
-
-        out->pool_bytes = max_end;
-        out->pool_i64_count = (max_end + 7u) / 8u;
+        out->pool_bytes = fp_align_up(pool_end, 8u);
+        out->pool_i64_count = out->pool_bytes / 8u;
     }
 
-    out->spill_bits = spill_bits;
-    out->reload_bits = reload_bits;
-    out->loop_pre_spill_bits = loop_pre_spill_bits;
-    out->loop_exit_reload_bits = loop_exit_reload_bits;
+    /* 5-6. Cut-free forward dirty analysis & initial per-cut spill/reload sets. */
+    uint64_t *dirty_in = NULL;
+    uint64_t *dirty_out = NULL;
+    if (cc > 0u && shadow_count > 0u) {
+        dirty_in = alloc_zero_bits(arena, diags, bc * wc);
+        dirty_out = alloc_zero_bits(arena, diags, bc * wc);
+        if (dirty_in == NULL || dirty_out == NULL) return false;
+
+        for (size_t u = 0u; u < lc; u++) {
+            if (mir_fn->locals[u].kind == MIR_LOCAL_PARAM) {
+                bs_set(&dirty_in[0], u);
+            }
+        }
+
+        changed = true;
+        while (changed) {
+            changed = false;
+            for (size_t b = 0u; b < bc; b++) {
+                uint64_t *di = &dirty_in[b * wc];
+                uint64_t *do_ = &dirty_out[b * wc];
+                const uint64_t *m = &bb_mod[b * wc];
+                for (size_t w = 0u; w < wc; w++) {
+                    uint64_t nv = di[w] | m[w];
+                    if (nv != do_[w]) {
+                        do_[w] = nv;
+                        changed = true;
+                    }
+                }
+                if (!term_is_cut(&mir_fn->blocks[b].term, NULL, NULL)) {
+                    uint32_t sn = block_succs(&mir_fn->blocks[b], succ_buf, max_succ);
+                    for (uint32_t si = 0u; si < sn; si++) {
+                        MirBlockId sb = succ_buf[si];
+                        if (sb < bc && bs_or_changed(&dirty_in[sb * wc], do_, wc)) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        out->spill_bits = alloc_zero_bits(arena, diags, cc * wc);
+        out->reload_bits = alloc_zero_bits(arena, diags, cc * wc);
+        if (out->spill_bits == NULL || out->reload_bits == NULL) return false;
+
+        for (size_t ci = 0u; ci < cc; ci++) {
+            MirBlockId cbb = cut_bb[ci];
+            MirBlockId rbb = cut_resume[ci];
+            if (cbb >= bc || rbb >= bc) continue;
+            for (size_t w = 0u; w < wc; w++) {
+                uint64_t live_sh = live_in[rbb * wc + w] & shadow_mask[w];
+                out->spill_bits[ci * wc + w] = live_sh & dirty_out[cbb * wc + w];
+                out->reload_bits[ci * wc + w] = live_sh;
+            }
+        }
+    }
+
+    /* 7. Natural loop detection on CFG via iterative dominators. */
+    size_t bwc = (bc + 63u) / 64u;
+    uint64_t *dom = alloc_zero_bits(arena, diags, bc * bwc);
+    uint64_t *pred_bits = alloc_zero_bits(arena, diags, bc * bwc);
+    uint8_t *reach = cev_arena_alloc(arena, bc * sizeof(uint8_t), 1u);
+    MirBlockId *bfs_q = cev_arena_alloc(arena, bc * sizeof(MirBlockId), sizeof(MirBlockId));
+    if (dom == NULL || pred_bits == NULL || reach == NULL || bfs_q == NULL) {
+        diags->oom = true;
+        return false;
+    }
+    memset(reach, 0, bc);
+    size_t qh = 0u, qt = 0u;
+    reach[0] = 1u;
+    bfs_q[qt++] = 0u;
+    while (qh < qt) {
+        MirBlockId cur = bfs_q[qh++];
+        uint32_t sn = block_succs(&mir_fn->blocks[cur], succ_buf, max_succ);
+        for (uint32_t si = 0u; si < sn; si++) {
+            MirBlockId sb = succ_buf[si];
+            if (sb < bc) {
+                bs_set(&pred_bits[sb * bwc], cur);
+                if (!reach[sb]) {
+                    reach[sb] = 1u;
+                    bfs_q[qt++] = sb;
+                }
+            }
+        }
+    }
+
+    bs_set(&dom[0], 0u);
+    for (size_t b = 1u; b < bc; b++) {
+        if (!reach[b]) continue;
+        for (size_t r = 0u; r < bc; r++) {
+            if (reach[r]) bs_set(&dom[b * bwc], r);
+        }
+    }
+    uint64_t *tmp_dom = alloc_zero_bits(arena, diags, bwc);
+    if (tmp_dom == NULL) return false;
+    changed = true;
+    while (changed) {
+        changed = false;
+        for (size_t b = 1u; b < bc; b++) {
+            if (!reach[b]) continue;
+            bool first = true;
+            for (size_t p = 0u; p < bc; p++) {
+                if (!reach[p] || !bs_test(&pred_bits[b * bwc], p)) continue;
+                if (first) {
+                    memcpy(tmp_dom, &dom[p * bwc], bwc * sizeof(uint64_t));
+                    first = false;
+                } else {
+                    bs_and_changed(tmp_dom, &dom[p * bwc], bwc);
+                }
+            }
+            if (!first) {
+                bs_set(tmp_dom, b);
+                if (memcmp(tmp_dom, &dom[b * bwc], bwc * sizeof(uint64_t)) != 0) {
+                    memcpy(&dom[b * bwc], tmp_dom, bwc * sizeof(uint64_t));
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    /* Collect unique natural loop headers in ascending block order (matches AST while order). */
+    uint8_t *is_header = cev_arena_alloc(arena, bc * sizeof(uint8_t), 1u);
+    if (is_header == NULL) {
+        diags->oom = true;
+        return false;
+    }
+    memset(is_header, 0, bc);
+    size_t loop_count = 0u;
+    for (size_t u = 0u; u < bc; u++) {
+        if (!reach[u]) continue;
+        uint32_t sn = block_succs(&mir_fn->blocks[u], succ_buf, max_succ);
+        for (uint32_t si = 0u; si < sn; si++) {
+            MirBlockId h = succ_buf[si];
+            if (h < bc && bs_test(&dom[u * bwc], h)) {
+                if (!is_header[h]) {
+                    is_header[h] = 1u;
+                    loop_count++;
+                }
+            }
+        }
+    }
+
+    out->loop_count = loop_count;
+    if (loop_count == 0u || cc == 0u || shadow_count == 0u) {
+        return true;
+    }
+
+    out->loop_pre_spill_bits = alloc_zero_bits(arena, diags, loop_count * wc);
+    out->loop_exit_reload_bits = alloc_zero_bits(arena, diags, loop_count * wc);
+    uint8_t *in_loop = cev_arena_alloc(arena, bc * sizeof(uint8_t), 1u);
+    uint64_t *l_mod = alloc_zero_bits(arena, diags, wc);
+    uint64_t *l_read = alloc_zero_bits(arena, diags, wc);
+    uint64_t *l_cuts_live = alloc_zero_bits(arena, diags, wc);
+    uint64_t *l_pre_dirty = alloc_zero_bits(arena, diags, wc);
+    if (out->loop_pre_spill_bits == NULL || out->loop_exit_reload_bits == NULL ||
+        in_loop == NULL || l_mod == NULL || l_read == NULL ||
+        l_cuts_live == NULL || l_pre_dirty == NULL) {
+        diags->oom = true;
+        return false;
+    }
+
+    EdgeActionVec edge_spills = { NULL, 0u, 0u };
+    EdgeActionVec edge_reloads = { NULL, 0u, 0u };
+
+    size_t lidx = 0u;
+    for (size_t h = 0u; h < bc; h++) {
+        if (!is_header[h]) continue;
+
+        /* Reconstruct natural loop body via reverse BFS from all back-edge tails. */
+        memset(in_loop, 0, bc);
+        qh = 0u;
+        qt = 0u;
+        in_loop[h] = 1u;
+        for (size_t u = 0u; u < bc; u++) {
+            if (!reach[u]) continue;
+            uint32_t sn = block_succs(&mir_fn->blocks[u], succ_buf, max_succ);
+            for (uint32_t si = 0u; si < sn; si++) {
+                if (succ_buf[si] == h && bs_test(&dom[u * bwc], h)) {
+                    if (!in_loop[u]) {
+                        in_loop[u] = 1u;
+                        bfs_q[qt++] = (MirBlockId)u;
+                    }
+                }
+            }
+        }
+        while (qh < qt) {
+            MirBlockId cur = bfs_q[qh++];
+            for (size_t p = 0u; p < bc; p++) {
+                if (reach[p] && bs_test(&pred_bits[cur * bwc], p) && !in_loop[p]) {
+                    in_loop[p] = 1u;
+                    bfs_q[qt++] = (MirBlockId)p;
+                }
+            }
+        }
+
+        memset(l_mod, 0, wc * sizeof(uint64_t));
+        memset(l_read, 0, wc * sizeof(uint64_t));
+        memset(l_cuts_live, 0, wc * sizeof(uint64_t));
+        memset(l_pre_dirty, 0, wc * sizeof(uint64_t));
+
+        bool has_cut = false;
+        for (size_t b = 0u; b < bc; b++) {
+            if (!in_loop[b]) continue;
+            bs_or_changed(l_mod, &bb_mod[b * wc], wc);
+            bs_or_changed(l_read, &bb_read[b * wc], wc);
+        }
+        for (size_t ci = 0u; ci < cc; ci++) {
+            if (cut_bb[ci] < bc && in_loop[cut_bb[ci]]) {
+                has_cut = true;
+                MirBlockId rbb = cut_resume[ci];
+                if (rbb < bc) {
+                    bs_or_changed(l_cuts_live, &live_in[rbb * wc], wc);
+                }
+            }
+        }
+
+        if (has_cut) {
+            /* Gather dirty bits from preheader edges entering h from outside the loop. */
+            for (size_t p = 0u; p < bc; p++) {
+                if (reach[p] && !in_loop[p] && bs_test(&pred_bits[h * bwc], p)) {
+                    if (!term_is_cut(&mir_fn->blocks[p].term, NULL, NULL)) {
+                        bs_or_changed(l_pre_dirty, &dirty_out[p * wc], wc);
+                    }
+                }
+            }
+
+            uint64_t *pre_sp = &out->loop_pre_spill_bits[lidx * wc];
+            uint64_t *ex_rl = &out->loop_exit_reload_bits[lidx * wc];
+
+            for (size_t u = 0u; u < lc; u++) {
+                if (!bs_test(shadow_mask, u) || !bs_test(l_cuts_live, u)) continue;
+                if (bs_test(l_mod, u)) continue;
+
+                /* Loop-invariant shadow variable: hoist spill to preheader edges if still spilled in loop. */
+                bool needs_spill_in_loop = false;
+                for (size_t ci = 0u; ci < cc; ci++) {
+                    if (cut_bb[ci] < bc && in_loop[cut_bb[ci]] &&
+                        bs_test(&out->spill_bits[ci * wc], u)) {
+                        needs_spill_in_loop = true;
+                        break;
+                    }
+                }
+                if (needs_spill_in_loop && bs_test(l_pre_dirty, u)) {
+                    bs_set(pre_sp, u);
+                    for (size_t p = 0u; p < bc; p++) {
+                        if (reach[p] && !in_loop[p] && bs_test(&pred_bits[h * bwc], p)) {
+                            uint64_t *eb = edge_vec_get_or_add(
+                                &edge_spills, (MirBlockId)p, (MirBlockId)h, wc, arena, diags);
+                            if (eb == NULL) return false;
+                            bs_set(eb, u);
+                        }
+                    }
+                }
+                for (size_t ci = 0u; ci < cc; ci++) {
+                    if (cut_bb[ci] < bc && in_loop[cut_bb[ci]]) {
+                        bs_clear(&out->spill_bits[ci * wc], u);
+                    }
+                }
+
+                /* Pure-cold shadow variable (neither read nor written in loop): sink reload to all exit edges. */
+                if (!bs_test(l_read, u)) {
+                    for (size_t ci = 0u; ci < cc; ci++) {
+                        if (cut_bb[ci] < bc && in_loop[cut_bb[ci]]) {
+                            bs_clear(&out->reload_bits[ci * wc], u);
+                        }
+                    }
+                    for (size_t b = 0u; b < bc; b++) {
+                        if (!in_loop[b]) continue;
+                        uint32_t sn = block_succs(&mir_fn->blocks[b], succ_buf, max_succ);
+                        for (uint32_t si = 0u; si < sn; si++) {
+                            MirBlockId dst = succ_buf[si];
+                            if (dst < bc && !in_loop[dst] && bs_test(&live_in[dst * wc], u)) {
+                                bs_set(ex_rl, u);
+                                uint64_t *eb = edge_vec_get_or_add(
+                                    &edge_reloads, (MirBlockId)b, dst, wc, arena, diags);
+                                if (eb == NULL) return false;
+                                bs_set(eb, u);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        lidx++;
+    }
+
+    out->edge_spills = edge_spills.items;
+    out->edge_spill_count = edge_spills.count;
+    out->edge_reloads = edge_reloads.items;
+    out->edge_reload_count = edge_reloads.count;
     return true;
+}
+
+bool cev_frame_plan_build(const CevFnDecl *fn,
+                          CevArena *arena,
+                          CevDiagList *diags,
+                          CevFramePlan *out) {
+    if (fn == NULL || arena == NULL || diags == NULL || out == NULL) {
+        return false;
+    }
+    MirFn mir_fn;
+    if (!cev_mir_lower_fn(fn, arena, diags, &mir_fn)) {
+        return false;
+    }
+    return cev_frame_plan_build_mir(&mir_fn, NULL, arena, diags, out);
 }
 
 bool cev_frame_plan_should_spill(const CevFramePlan *plan, size_t cut_idx, size_t local_id) {
@@ -1265,7 +1060,7 @@ bool cev_frame_plan_should_spill(const CevFramePlan *plan, size_t cut_idx, size_
         cut_idx >= plan->cut_count || local_id >= plan->local_count) {
         return false;
     }
-    return bs_test(plan->spill_bits + cut_idx * plan->word_count, local_id);
+    return bs_test(&plan->spill_bits[cut_idx * plan->word_count], local_id);
 }
 
 bool cev_frame_plan_should_reload(const CevFramePlan *plan, size_t cut_idx, size_t local_id) {
@@ -1273,7 +1068,7 @@ bool cev_frame_plan_should_reload(const CevFramePlan *plan, size_t cut_idx, size
         cut_idx >= plan->cut_count || local_id >= plan->local_count) {
         return false;
     }
-    return bs_test(plan->reload_bits + cut_idx * plan->word_count, local_id);
+    return bs_test(&plan->reload_bits[cut_idx * plan->word_count], local_id);
 }
 
 bool cev_frame_plan_should_loop_pre_spill(const CevFramePlan *plan, size_t loop_idx, size_t local_id) {
@@ -1281,7 +1076,7 @@ bool cev_frame_plan_should_loop_pre_spill(const CevFramePlan *plan, size_t loop_
         loop_idx >= plan->loop_count || local_id >= plan->local_count) {
         return false;
     }
-    return bs_test(plan->loop_pre_spill_bits + loop_idx * plan->word_count, local_id);
+    return bs_test(&plan->loop_pre_spill_bits[loop_idx * plan->word_count], local_id);
 }
 
 bool cev_frame_plan_should_loop_exit_reload(const CevFramePlan *plan, size_t loop_idx, size_t local_id) {
@@ -1289,5 +1084,31 @@ bool cev_frame_plan_should_loop_exit_reload(const CevFramePlan *plan, size_t loo
         loop_idx >= plan->loop_count || local_id >= plan->local_count) {
         return false;
     }
-    return bs_test(plan->loop_exit_reload_bits + loop_idx * plan->word_count, local_id);
+    return bs_test(&plan->loop_exit_reload_bits[loop_idx * plan->word_count], local_id);
+}
+
+bool cev_frame_plan_edge_should_spill(const CevFramePlan *plan,
+                                      MirBlockId from_bb,
+                                      MirBlockId to_bb,
+                                      size_t local_id) {
+    if (plan == NULL || local_id >= plan->local_count) return false;
+    for (size_t i = 0u; i < plan->edge_spill_count; i++) {
+        if (plan->edge_spills[i].from_bb == from_bb && plan->edge_spills[i].to_bb == to_bb) {
+            return bs_test(plan->edge_spills[i].bits, local_id);
+        }
+    }
+    return false;
+}
+
+bool cev_frame_plan_edge_should_reload(const CevFramePlan *plan,
+                                       MirBlockId from_bb,
+                                       MirBlockId to_bb,
+                                       size_t local_id) {
+    if (plan == NULL || local_id >= plan->local_count) return false;
+    for (size_t i = 0u; i < plan->edge_reload_count; i++) {
+        if (plan->edge_reloads[i].from_bb == from_bb && plan->edge_reloads[i].to_bb == to_bb) {
+            return bs_test(plan->edge_reloads[i].bits, local_id);
+        }
+    }
+    return false;
 }

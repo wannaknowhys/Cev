@@ -7,6 +7,7 @@
 #include "codegen_ll.h"
 #include "diag.h"
 #include "lexer.h"
+#include "mir.h"
 #include "parser.h"
 #include "sema.h"
 
@@ -182,6 +183,28 @@ bool cev_unit_dump_ast(CevUnit *unit, CevStr *out) {
     CevBuf buf;
     cev_buf_init(&buf, &unit->arena);
     cev_ast_dump_buf(&unit->prog, &buf);
+    if (buf.oom) {
+        unit->diags.oom = true;
+        return false;
+    }
+    *out = cev_buf_finish(&buf);
+    return true;
+}
+
+bool cev_unit_dump_mir(CevUnit *unit, CevStr *out) {
+    if (unit == NULL || out == NULL) {
+        return false;
+    }
+    if (!unit->checked && !cev_unit_check(unit)) {
+        return false;
+    }
+    MirProgram mir;
+    if (!cev_mir_lower_program(&unit->prog, &unit->arena, &unit->diags, &mir)) {
+        return false;
+    }
+    CevBuf buf;
+    cev_buf_init(&buf, &unit->arena);
+    cev_mir_dump_buf(&mir, &buf);
     if (buf.oom) {
         unit->diags.oom = true;
         return false;
