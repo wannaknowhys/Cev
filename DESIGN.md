@@ -541,18 +541,9 @@ B.init 等 A）或部分初始化可见（撕开 share-nothing）；escape hatch
 多 head 共享；"link time"放宽理解为"main 跑之前"，单例语义不变。
 （待定：多 head 并发写这份 struct 的规则，如 init 后只读——见 Q20。）
 
-**顶层 `global`、可见性边界、最小原子内建与 Route A 逃逸检查（2026-12-22 用户拍板并落地）**：
+**顶层 `global` 与可见性正交边界（2026-12-22 拍板并落地）**：
 - **可见性正交边界**：默认（无修饰）= 包内可见；`pub`（待多包阶段启用）= 跨包 Cev 可见；`extern` = **纯 C ABI / FFI 专用**，绝不复用为 Cev 包间可见性关键字。
-- **顶层静态存储 `global`**：语法为 `global var name: Type;`（零初始化）、`global var name [: Type] = const_expr;`、`global const name [: Type] = const_expr;`。仅允许**编译期常量表达式或零初始化**（禁止在初始化器里调用运行期函数或读可变状态）；单文件阶段直接降级为 LLVM `internal global` / `internal constant`，未来自然平滑升级为包级单例静态存储。
-- **6 个最小原子内建**（`fn`、`sync fn`、`--freestanding` 均可用）：
-  - `@atomic_load(ptr: .* const T) T`（`acquire`）
-  - `@atomic_store(ptr: .* T, val: T) void`（`release`）
-  - `@atomic_fetch_add(ptr: .* T, val: T) T`（`acq_rel`，仅整数）
-  - `@atomic_fetch_sub(ptr: .* T, val: T) T`（`acq_rel`，仅整数）
-  - `@atomic_swap(ptr: .* T, val: T) T`（`acq_rel`）
-  - `@atomic_cas(ptr: .* T, expected: T, desired: T) bool`（强 CAS，`acq_rel` / `acquire`）
-  - 支持整数（8/16/32/64 位有/无符号、`isize`/`usize`）、`bool` 与指针 `.* U`；暂不暴露内存序枚举参数以保持 API 简洁。
-- **Route A 静态局部指针逃逸检查**：在 `spawn` 与 `await.any` 实参位，编译期拦截源自当前函数局部变量的指针（含 `local.&`、局部字段/元素 `.&`、局部数组 `.ptr`、结构体/数组/enum 字面量包装、以及经局部指针变量单调传递的别名）；不拦截不透明函数形参指针（拒绝保姆式过度限制）；普通调用、`await` 与 `await.all` 维持零拷贝局部借用。
+- **顶层静态存储 `global`**：语法为 `global var name: Type;`（零初始化）、`global var name [: Type] = const_expr;`、`global const name [: Type] = const_expr;`。仅允许**编译期常量表达式或零初始化**（禁止在初始化器里调用运行期函数或读可变状态）；单文件阶段直接降级为 LLVM `internal global` / `internal constant`，未来自然平滑升级为包级单例静态存储。（并发共享所需的最小原子原语见 §13.2；`spawn` / `await.any` 局部指针逃逸拦截见 §9。）
 
 **import vs include 是两码事，C 式文本 include 永不引入语言。**
 import 是唯一的跨包复用机制（带运行时语义：link-time 单实例、触发 global init、
@@ -709,6 +700,7 @@ failure、资源回收从此有了真正的语义归属。
   推论：spawn/start 的参数一律 move——spawned frame 生命周期独立于 spawner，
   不能赌 spawner 先不走（`start` 后面可能接 `await any`，输家 detach 活过
   starter，故 `start` 按 spawn-like 处理）。
+- **Route A 静态局部指针逃逸检查（2026-12-22 落地）**：在 `spawn` 与 `await.any` 实参位，编译期拦截源自当前函数局部变量的指针（含 `local.&`、局部字段/元素 `.&`、局部数组 `.ptr`、结构体/数组/enum 字面量包装、以及经局部指针变量单调传递的别名）；不拦截不透明函数形参指针（拒绝保姆式过度限制）；普通调用、`await` 与 `await.all` 维持零拷贝局部借用。
 - **owner 不能先于 owned 消亡**（一般原则，2026-10-17）：消亡请求是异步的，
   completion 在 owned frame 清零时到达。实例：**包卸载是异步的**——包里的
   function frame 未消失不能完成卸载（正如栈没空时 unload library 会跑飞）；
@@ -988,6 +980,29 @@ native boundary → explicit conversion → dynamic value
   - **Track 2 Heap Frame 影子提升与时序紧凑化（2026-12-21 落地）**：由 `sema` 为左值根变量打标 `CEV_LOCAL_ADDR_TAKEN`（沿 `.field` / `[i]` 追根、遇 `.*` 截断；`switch (s)` 下 `.Variant(r.&)` 标 `s` 而非 `r`），并由 `compiler/core/frame_plan.c` 对每个 Track 2 函数构建与 `codegen_ll.c` 严格同构的段图（`G_full` / `G_epoch`，含 `defer` 展开与 Path C2 菱形分支），完成三类槽划分（`CEV_SLOT_ALLOCA_ONLY` / `CEV_SLOT_FRAME_ONLY` / `CEV_SLOT_SHADOW`）、切点精确 spill/reload 集计算（将 `spill_bits` 与 `loop_pre_spill_bits` 视为隐式 `use` 封死条件部分写 `undef` 覆写 `%Frame`）、循环不变量 preheader spill 外提与纯冷只透传变量 loop-exit reload 下沉，以及 `[W x i64]` First-Fit 字节偏移池复用（固定占 `%Frame_<name>` 第 `2` 字段，`sret`/`ret_slot`/`out_args_slot`/`blk_args_slot` 与 `>32B` 大聚合及跨切点一次性临时槽归 `FRAME_ONLY`，局部根左值跨切点赋值/下标仅暂存字节偏移而非 `alloca` 指针）。
   - **纯计算循环尊重放行与 1-cycle `@yield()`**：无 Frame 调用的纯算术 `while` 循环默认连续跑完（保 LLVM 寄存器化与 SIMD 向量化），同时提供前置内建 `@yield()`（仅允许在非 `sync` 函数中调用，编译为 1-cycle `slice_budget` 倒计数 + 真超时才入环让出）。
   - **四档构建优化与安全模式（借鉴 Zig，2026-12-21 拍板）**：通过显式 `-O Debug | ReleaseSafe | ReleaseFast | ReleaseSmall`（兼容小写 `debug | release-safe | release-fast | release-small`，故意不设含糊的 `--release`）正交解耦优化器力度与运行期安全护栏——① **`Debug`（默认）**：`-O0`，开启普通整数算术（`+ - * / %`、`@neg`）溢出/除零 trap 与 `@mode_require` 运行期检查；② **`ReleaseSafe`**：`-O2`，保留上述全部轻量 O(1) 运行期安全熔断；③ **`ReleaseFast`**：`-O3`，关闭运行期安全检查（普通整数 `+ - *` 与 `@neg` 生成 `nsw`/`nuw` 释放激进向量化，`@mode_require` 运行期分支剥离为 0 指令；编译期静态检查仍 100% 生效）；④ **`ReleaseSmall`**：`-Os`，语义同 `ReleaseFast` 并以代码体积为优化目标。
+
+### 13.2 原子原语与底层硬件扩展边界（2026-12-22 拍板）
+
+- **6 个最小原子内建（已落地，`fn` / `sync fn` / `--freestanding` 均可用）**：
+  - `@atomic_load(ptr: .* const T) T`（`acquire`）
+  - `@atomic_store(ptr: .* T, val: T) void`（`release`）
+  - `@atomic_fetch_add(ptr: .* T, val: T) T`（`acq_rel`，仅整数）
+  - `@atomic_fetch_sub(ptr: .* T, val: T) T`（`acq_rel`，仅整数）
+  - `@atomic_swap(ptr: .* T, val: T) T`（`acq_rel`）
+  - `@atomic_cas(ptr: .* T, expected: T, desired: T) bool`（强 CAS，`acq_rel` / `acquire`）
+  - **严格无锁立场**：上述 6 项在主流 64 位目标架构（x86-64 / ARM64 / RISC-V 64 / LoongArch64 / WebAssembly64）均有原生硬件无锁指令覆盖；Cev 拒绝像 C/C++ 一样为超宽类型悄悄退化为全局互斥锁表（隐性锁会破坏无锁契约、引入死锁与运行库依赖），不支持原生无锁的宽度或类型必须在编译期明确报错。
+- **原子类型扩展护栏**：
+  - **当前白名单**：8/16/32/64 位有/无符号整数（含 `isize`/`usize`）、`bool`、指针 `.* U`（`fetch_add`/`fetch_sub` 仅整数）。
+  - **平滑可扩展**：C 式无 payload `enum`（按底层整数宽度降级）与 `f32`/`f64`（按等宽 `i32`/`i64` bitcast 降级 `load`/`store`/`swap`/`cas`）。
+  - **禁止仅按字节尺寸放行 `struct`**：未来若允许 1/2/4/8 字节小 `struct` 参与原子操作，必须同时满足两项编译期硬前置条件——① `align == size`（避免 ARM64/RISC-V 对齐硬件异常与 x86 split-lock 锁总线惩罚，依赖 §18 `packed`/`align` 布局控制定型）；② 无未初始化 padding 字节或保证零填充（避免 `cmpxchg` 因脏 padding 字节发生假失败）。
+  - **超宽与 32 位目标边界**：不跨平台承诺 128 位原子（ARM64 需 LSE2/CASP、x86-64 需 `cmpxchg16b`、RISC-V 64 无标准指令）或 32 位目标上的 64 位无锁原子。
+- **内存序覆写与内存屏障（未来扩展约束，语法待定）**：
+  - 现有 6 个默认内建（`acquire` / `release` / `acq_rel`）作为零心智负担的标准入口；未来若引入显式内存序覆写或独立 fence 原语，必须对现有调用保持 100% 向后兼容。
+  - 显式 CAS 失败内存序必须遵循 LLVM / C++11 约束：不得为 `release` 或 `acq_rel`，且强度不得高于成功内存序。
+- **内嵌汇编（`asm`）架构边界（未来扩展约束，语法待定）**：
+  - **双轨执行与调用约定约束**：内嵌汇编块不可挂起（无 cut point），严禁篡改栈指针/帧指针或跨函数跳转；必须要求显式声明输入、输出与 clobber（含 `"memory"` clobber），绝不引入 MSVC 式无约束裸汇编，以保证与 Track 1 `preserve_nonecc` 寄存器分配及 LLVM 优化器安全协作。
+  - **与 MIR / Track 2 帧布局的配合**：若汇编操作数涉及当前函数局部变量地址，必须经由 MIR `MIR_INST_ADDR_OF` 触发 `MIR_LOCAL_FLAG_ADDR_TAKEN`，确保该局部固定在稳定帧槽中而非裸寄存器。
+  - **跨平台配套**：内嵌汇编天生绑定目标 ISA，工程落地时需与目标架构条件编译能力配套。
 
 ---
 
@@ -1585,3 +1600,4 @@ Language
 - 2026-12-21（续5）：补齐 Track 2 循环不变量 preheader spill 外提与纯冷透传变量 loop-exit reload 下沉（`frame_plan.{h,c}` + `codegen_ll.c`），将 `cold_loop` 单轮 `@yield()` 搬运从 5 spill + 5 reload 降至 2 spill + 3 reload（104/104 测试通过，含 0 迭代、条件写接循环与嵌套循环覆盖）。
 - 2026-12-21（续6）：落地极简 CFG-MIR 中间层（`mir.{h,c}`、`mir_dump.c`、`--dump-mir`），重写 `frame_plan`（CFG 支配树自然循环 + 边级 `edge_spills`/`edge_reloads` + 4 档稀疏预算表）与 `codegen_ll`（纯 MIR 驱动 + `min(align, 8)` 对齐修复 + 净删 751 行 AST 镜像代码），并为 `CevRtConfig`/`cev_os.c` 补齐跨平台显式大栈（默认 4 MiB 懒提交）及 `cev_rt_get_stats` 静止期调用契约，同步至 §11.3。
 - 2026-12-22：完成异步并发四步落地（`spawn` 脱离任务、无锁 MPSC 可重入 frame mailbox、`await.all`/`await.any` + 路线 A 解构、`@sleep_ms` 临时异步定时器与 1000x 并发/递归 fib/超时竞态压测）；同步修订 §5 记录强制 OS 信号紧急退出（不等 SQE/CQE 排空）、重申全语言无 cancellation 仅允许 `stop` 一个 `stream`，并标注 `@sleep_ms` 未来迁入 `std`。
+- 2026-12-22（续）：落地顶层静态存储 `global var/const`（仅常量或零初始化）、6 个最小原子内建（`@atomic_load/store/fetch_add/fetch_sub/swap/cas`）与 Route A 静态局部指针逃逸检查（145/145 测试全绿）；整理 `DESIGN.md` 结构，将可见性与 `global` 留于 §6.1、Route A 逃逸检查归位至 §9、并新增 §13.2 汇总原子原语及未来类型/内存序/内嵌汇编扩展护栏（不写入未定型语法）。
