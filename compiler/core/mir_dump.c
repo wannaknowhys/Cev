@@ -209,6 +209,16 @@ static void dump_inst(CevBuf *out, const MirInst *in) {
         }
         cev_buf_putc(out, ')');
         break;
+    case MIR_INST_SPAWN:
+        cev_buf_puts(out, "spawn ");
+        dump_operand(out, &in->as.spawn.callee);
+        cev_buf_putc(out, '(');
+        for (uint32_t i = 0u; i < in->as.spawn.arg_count; i++) {
+            if (i > 0u) cev_buf_puts(out, ", ");
+            dump_operand(out, &in->as.spawn.args[i]);
+        }
+        cev_buf_putc(out, ')');
+        break;
     case MIR_INST_BUILTIN:
         if (in->as.builtin.dst != MIR_LOCAL_NONE) {
             cev_buf_printf(out, "_%u = ", in->as.builtin.dst);

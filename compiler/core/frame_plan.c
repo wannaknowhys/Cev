@@ -550,6 +550,12 @@ bool cev_frame_plan_build_mir(const MirFn *mir_fn,
                     mark_full_write(d, m, in->as.call_sync.dst, lc);
                 }
                 break;
+            case MIR_INST_SPAWN:
+                scan_op_read(&in->as.spawn.callee, u, d, r, lc);
+                for (uint32_t k = 0u; k < in->as.spawn.arg_count; k++) {
+                    scan_op_read(&in->as.spawn.args[k], u, d, r, lc);
+                }
+                break;
             case MIR_INST_BUILTIN:
                 for (uint32_t k = 0u; k < in->as.builtin.arg_count; k++) {
                     scan_op_read(&in->as.builtin.args[k], u, d, r, lc);

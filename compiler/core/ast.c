@@ -118,6 +118,13 @@ static void dump_stmt(const CevStmt *s, CevBuf *out, int depth) {
         indent(out, depth);
         cev_buf_puts(out, ")\n");
         break;
+    case STMT_SPAWN:
+        cev_buf_puts(out, "(spawn\n");
+        dump_expr(s->as.spawn_stmt.call, out, depth + 1);
+        cev_buf_putc(out, '\n');
+        indent(out, depth);
+        cev_buf_puts(out, ")\n");
+        break;
     case STMT_WHILE:
         cev_buf_puts(out, "(while");
         if (s->as.while_stmt.has_label) {

@@ -1,0 +1,9 @@
+// EXPECT-ERROR: cannot 'spawn' a 'sync' function
+sync fn s() i32 {
+    return 1;
+}
+
+fn main() i32 {
+    spawn s();
+    return 0;
+}

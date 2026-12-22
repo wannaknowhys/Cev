@@ -245,6 +245,19 @@ def main() -> int:
             "expect_rc": 0,
             "expect_stdout": "mir_edge: 12352 35 42\n",
         },
+        {
+            "name": "19_spawn_concurrency (Debug)",
+            "file": repo_root / "tests" / "e2e" / "19_spawn_concurrency.cev",
+            "expect_rc": 0,
+            "expect_stdout_chars_sorted": "BLLLLLLLLMT",
+        },
+        {
+            "name": "19_spawn_concurrency (ReleaseFast)",
+            "file": repo_root / "tests" / "e2e" / "19_spawn_concurrency.cev",
+            "extra_args": ["-O", "ReleaseFast"],
+            "expect_rc": 0,
+            "expect_stdout_chars_sorted": "BLLLLLLLLMT",
+        },
     ]
 
     failures = 0
@@ -278,6 +291,20 @@ def main() -> int:
                 failures += 1
             else:
                 print(f"[PASS] {label} (trapped as expected)")
+            continue
+
+        if "expect_stdout_chars_sorted" in c:
+            got_sorted = "".join(sorted(stdout_norm))
+            if run.returncode != c["expect_rc"] or got_sorted != c["expect_stdout_chars_sorted"]:
+                print(
+                    f"[FAIL] runtime {label}\n"
+                    f"  expected rc={c['expect_rc']}, sorted_stdout={c['expect_stdout_chars_sorted']!r}\n"
+                    f"  actual   rc={run.returncode}, sorted_stdout={got_sorted!r} (raw={stdout_norm!r})\n"
+                    f"  stderr={run.stderr.strip()!r}"
+                )
+                failures += 1
+            else:
+                print(f"[PASS] {label}")
             continue
 
         if run.returncode != c["expect_rc"] or stdout_norm != c["expect_stdout"]:

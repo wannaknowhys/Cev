@@ -2518,6 +2518,37 @@ static bool check_stmt(Sema *s, CevStmt *st) {
         s->targets = defer_guard.parent;
         return ok;
     }
+    case STMT_SPAWN: {
+        if (s->cur_fn != NULL && s->cur_fn->is_sync) {
+            cev_diag_errorf(s->diags, st->span,
+                            "cannot use 'spawn' inside 'sync' function '%.*s'",
+                            (int)s->cur_fn->name.len, s->cur_fn->name.ptr);
+            return false;
+        }
+        CevExpr *call = st->as.spawn_stmt.call;
+        if (call == NULL || call->kind != EXPR_CALL) {
+            cev_diag_errorf(s->diags, st->span, "expected function call after 'spawn'");
+            return false;
+        }
+        if (check_expr(s, call) == NULL) return false;
+        SemaType *ct = call->as.call.callee->sema_type;
+        if (ct == NULL || ct->kind != STY_FN) {
+            cev_diag_errorf(s->diags, call->span,
+                            "'spawn' target must be an async function call");
+            return false;
+        }
+        if (ct->as.fn.is_sync) {
+            cev_diag_errorf(s->diags, call->span,
+                            "cannot 'spawn' a 'sync' function; 'spawn' requires an async function");
+            return false;
+        }
+        if (ct->as.fn.decl != NULL && ct->as.fn.decl->is_extern) {
+            cev_diag_errorf(s->diags, call->span,
+                            "cannot 'spawn' an 'extern' function");
+            return false;
+        }
+        return true;
+    }
     case STMT_WHILE: {
         CevExpr *cond = st->as.while_stmt.cond;
         SemaType *ct = check_expr(s, cond);
@@ -2986,6 +3017,23 @@ static void color_walk_stmt(const CevProgram *prog,
     case STMT_DEFER:
         info->own_ops++;
         color_walk_stmt(prog, info, st->as.defer_stmt.stmt, arena, diags);
+        break;
+    case STMT_SPAWN:
+        info->own_ops++;
+        info->has_async_op = true;
+        color_walk_expr(prog, info, st->as.spawn_stmt.call, arena, diags);
+        if (st->as.spawn_stmt.call != NULL &&
+            st->as.spawn_stmt.call->as.call.callee != NULL &&
+            st->as.spawn_stmt.call->as.call.callee->sema_type != NULL &&
+            st->as.spawn_stmt.call->as.call.callee->sema_type->kind == STY_FN) {
+            const CevFnDecl *callee = st->as.spawn_stmt.call->as.call.callee->sema_type->as.fn.decl;
+            if (callee != NULL && !callee->is_extern && !callee->is_sync) {
+                size_t cidx = find_fn_index(prog, callee);
+                if (cidx < prog->fn_count) {
+                    prog->fns[cidx]->lower_as_frame = true;
+                }
+            }
+        }
         break;
     case STMT_WHILE:
         info->own_ops++;

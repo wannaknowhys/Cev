@@ -1,0 +1,13 @@
+// EXPECT-ERROR: cannot use 'spawn' inside 'sync' function
+fn bg() {
+    @yield();
+}
+
+sync fn bad() i32 {
+    spawn bg();
+    return 0;
+}
+
+fn main() i32 {
+    return bad();
+}

@@ -1005,7 +1005,15 @@ static void emit_fn_return_val(LlCg *cg, bool has_val, const char *rv) {
             memset(&ptr_ty, 0, sizeof(ptr_ty));
             ptr_ty.kind = STY_PTR;
             const char *sret_p = emit_load_val(cg, slot_ptr(cg, cg->sret_slot), &ptr_ty);
+            const char *is_nn = fresh_tmp(cg);
+            const char *st_lbl = fresh_lbl(cg, "sret_st");
+            const char *sk_lbl = fresh_lbl(cg, "sret_sk");
+            cev_buf_printf(&cg->body_buf, "  %s = icmp ne ptr %s, null\n", is_nn, sret_p);
+            emit_cond_br(cg, is_nn, st_lbl, sk_lbl);
+            emit_label(cg, st_lbl);
             emit_store_val(cg, sret_p, cg->cur_ret_type, rv);
+            emit_br(cg, sk_lbl);
+            emit_label(cg, sk_lbl);
         }
     }
 
@@ -1324,6 +1332,145 @@ static void emit_mir_inst(LlCg *cg, const MirInst *in) {
 
         if (has_ret && in->as.call_sync.dst != MIR_LOCAL_NONE) {
             emit_store_val(cg, slot_ptr(cg, in->as.call_sync.dst), ft->as.fn.ret_type, res);
+        }
+        break;
+    }
+    case MIR_INST_SPAWN: {
+        const SemaType *ft = in->as.spawn.fn_type;
+        bool is_direct = in->as.spawn.is_direct;
+        uint32_t argc = in->as.spawn.arg_count;
+        bool uses_sret = false;
+        uint64_t abytes = fn_args_layout_size(ft, &uses_sret);
+        const char *args_ll = build_args_ll_type(cg, ft);
+
+        const char *tg_val = fresh_tmp(cg);
+        if (is_direct) {
+            const CevFnDecl *decl = in->as.spawn.callee.as.fn_decl;
+            cev_buf_printf(&cg->body_buf, "  %s = ptrtoint ptr @cev_fn_%.*s_step to i64\n",
+                           tg_val, (int)decl->name.len, decl->name.ptr);
+        } else {
+            const char *cv = emit_mir_operand(cg, &in->as.spawn.callee);
+            cev_buf_printf(&cg->body_buf, "  %s = ptrtoint ptr %s to i64\n", tg_val, cv);
+        }
+
+        const char *fsz = NULL;
+        if (is_direct) {
+            const CevFnDecl *decl = in->as.spawn.callee.as.fn_decl;
+            fsz = fresh_tmp(cg);
+            cev_buf_printf(&cg->body_buf,
+                           "  %s = ptrtoint ptr getelementptr (%%Frame_%.*s, ptr null, i32 1) to i64\n",
+                           fsz, (int)decl->name.len, decl->name.ptr);
+        }
+
+        if (abytes <= 32u) {
+            const char *sqe_p = fresh_tmp(cg);
+            cev_buf_printf(&cg->body_buf,
+                           "  %s = getelementptr inbounds %%CevWorker, ptr %%w, i32 0, i32 13\n", sqe_p);
+            const char *sqe_args_p = fresh_tmp(cg);
+            cev_buf_printf(&cg->body_buf,
+                           "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 7\n",
+                           sqe_args_p, sqe_p);
+            emit_memset_zero(cg, sqe_args_p, 32u);
+
+            size_t field_idx = 0u;
+            if (uses_sret) {
+                const char *fp = fresh_tmp(cg);
+                cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %s, ptr %s, i32 0, i32 %zu\n",
+                               fp, args_ll, sqe_args_p, field_idx++);
+                cev_buf_printf(&cg->body_buf, "  store ptr null, ptr %s, align 1\n", fp);
+            }
+            for (uint32_t i = 0u; i < argc; i++) {
+                const char *av = emit_mir_operand(cg, &in->as.spawn.args[i]);
+                const char *fp = fresh_tmp(cg);
+                cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %s, ptr %s, i32 0, i32 %zu\n",
+                               fp, args_ll, sqe_args_p, field_idx++);
+                emit_store_val(cg, fp, ft->as.fn.param_types[i], av);
+            }
+
+            const char *op_p = fresh_tmp(cg);
+            const char *fl_p = fresh_tmp(cg);
+            const char *sl_p = fresh_tmp(cg);
+            const char *kd_p = fresh_tmp(cg);
+            const char *tg_p = fresh_tmp(cg);
+            const char *ud_p = fresh_tmp(cg);
+            const char *ax_p = fresh_tmp(cg);
+            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 0\n", op_p, sqe_p);
+            cev_buf_printf(&cg->body_buf, "  store i16 1, ptr %s, align 8\n", op_p);
+            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 1\n", fl_p, sqe_p);
+            cev_buf_printf(&cg->body_buf, "  store i16 16, ptr %s, align 2\n", fl_p);
+            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 2\n", sl_p, sqe_p);
+            cev_buf_printf(&cg->body_buf, "  store i16 0, ptr %s, align 4\n", sl_p);
+            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 3\n", kd_p, sqe_p);
+            cev_buf_printf(&cg->body_buf, "  store i16 0, ptr %s, align 2\n", kd_p);
+            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 4\n", tg_p, sqe_p);
+            cev_buf_printf(&cg->body_buf, "  store i64 %s, ptr %s, align 8\n", tg_val, tg_p);
+            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 5\n", ud_p, sqe_p);
+            cev_buf_printf(&cg->body_buf, "  store i64 0, ptr %s, align 8\n", ud_p);
+            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 6\n", ax_p, sqe_p);
+            if (is_direct) {
+                cev_buf_printf(&cg->body_buf, "  store i64 %s, ptr %s, align 8\n", fsz, ax_p);
+            } else {
+                cev_buf_printf(&cg->body_buf, "  store i64 2048, ptr %s, align 8\n", ax_p);
+            }
+            cev_buf_printf(&cg->body_buf,
+                           "  call preserve_nonecc void @cev_sq_submit_new(ptr %%w, ptr %s)\n", sqe_p);
+        } else {
+            const char *total = fresh_tmp(cg);
+            if (is_direct) {
+                cev_buf_printf(&cg->body_buf, "  %s = add i64 %s, %llu\n",
+                               total, fsz, (unsigned long long)abytes);
+            } else {
+                cev_buf_printf(&cg->body_buf, "  %s = add i64 2048, %llu\n",
+                               total, (unsigned long long)abytes);
+            }
+            const char *child = fresh_tmp(cg);
+            cev_buf_printf(&cg->body_buf,
+                           "  %s = call preserve_nonecc ptr @cev_frame_alloc(ptr %%w, i64 %s)\n",
+                           child, total);
+            const char *fn_ptr = fresh_tmp(cg);
+            const char *fn_p = fresh_tmp(cg);
+            const char *par_p = fresh_tmp(cg);
+            const char *fl_p = fresh_tmp(cg);
+            cev_buf_printf(&cg->body_buf, "  %s = inttoptr i64 %s to ptr\n", fn_ptr, tg_val);
+            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevFrameHdr, ptr %s, i32 0, i32 0\n", fn_p, child);
+            cev_buf_printf(&cg->body_buf, "  store ptr %s, ptr %s, align 8\n", fn_ptr, fn_p);
+            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevFrameHdr, ptr %s, i32 0, i32 1\n", par_p, child);
+            cev_buf_printf(&cg->body_buf, "  store ptr null, ptr %s, align 8\n", par_p);
+            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevFrameHdr, ptr %s, i32 0, i32 5\n", fl_p, child);
+            cev_buf_printf(&cg->body_buf, "  store i8 2, ptr %s, align 1\n", fl_p);
+
+            const char *pack_dst = fresh_tmp(cg);
+            if (is_direct) {
+                cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds i8, ptr %s, i64 %s\n",
+                               pack_dst, child, fsz);
+            } else {
+                cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds i8, ptr %s, i64 2048\n",
+                               pack_dst, child);
+            }
+            emit_memset_zero(cg, pack_dst, abytes);
+
+            size_t field_idx = 0u;
+            if (uses_sret) {
+                const char *fp = fresh_tmp(cg);
+                cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %s, ptr %s, i32 0, i32 %zu\n",
+                               fp, args_ll, pack_dst, field_idx++);
+                cev_buf_printf(&cg->body_buf, "  store ptr null, ptr %s, align 1\n", fp);
+            }
+            for (uint32_t i = 0u; i < argc; i++) {
+                const char *av = emit_mir_operand(cg, &in->as.spawn.args[i]);
+                const char *fp = fresh_tmp(cg);
+                cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %s, ptr %s, i32 0, i32 %zu\n",
+                               fp, args_ll, pack_dst, field_idx++);
+                emit_store_val(cg, fp, ft->as.fn.param_types[i], av);
+            }
+
+            const char *args_slot = fresh_tmp(cg);
+            const char *pack_i = fresh_tmp(cg);
+            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds i8, ptr %s, i64 64\n", args_slot, child);
+            cev_buf_printf(&cg->body_buf, "  %s = ptrtoint ptr %s to i64\n", pack_i, pack_dst);
+            cev_buf_printf(&cg->body_buf, "  store i64 %s, ptr %s, align 8\n", pack_i, args_slot);
+            cev_buf_printf(&cg->body_buf,
+                           "  call preserve_nonecc void @cev_spawn_frame(ptr %%w, ptr %s)\n", child);
         }
         break;
     }
@@ -1901,6 +2048,9 @@ static void emit_runtime_preamble(LlCg *cg) {
             "declare preserve_nonecc void @cev_fast_ret_cqe(ptr, ptr)\n"
             "declare preserve_nonecc void @cev_fast_yield(ptr, ptr)\n"
             "declare preserve_nonecc void @cev_worker_next(ptr, ptr)\n"
+            "declare preserve_nonecc ptr @cev_frame_alloc(ptr, i64)\n"
+            "declare preserve_nonecc void @cev_spawn_frame(ptr, ptr)\n"
+            "declare preserve_nonecc void @cev_sq_submit_new(ptr, ptr)\n"
         );
     }
 

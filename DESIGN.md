@@ -179,6 +179,18 @@ owner = any-frame、lifetime = 该 `await` 表达式的作用域，结构上不�
 `a = start foo(); b = start bar(); await all(a, b)` 自本条起作废，
 见 §18 Q3 更新与 Q26。
 
+**2026-12-22 拍板修订（砍掉 `start`、点号语法 `await.all`/`await.any`、路线 A 解构与退出语义）**：
+- **砍掉 `start` 关键字**：既然 `start` 禁止独立使用，在 `await.all(...)` / `await.any(...)` 参数位重复写 `start` 属于纯语法噪音。并发控制流收敛为 4 个原语、2 个关键字（`await` / `spawn`）：
+  - `await f(x)`（或默认串行调用 `f(x)`）：单调用挂起等待；
+  - `await.all(f(x), g(y))`：并发启动并等待全部完成；
+  - `await.any(f(x), g(y))`：并发启动并等待首个完成（输家由自持有可重入 `any-frame` 静默吸收）；
+  - `spawn f(x);`：fire-and-forget 独立任务（无返回值、不阻塞调用方，只能在异步 `fn` 中调用异步 `fn`）。
+- **`await.all` 异构返回值走路线 A（暂不引入一等匿名 tuple 类型）**：
+  - 同构分支返回固定长度数组 `[N]T`；
+  - 异构分支只提供解构绑定语法 `const (a, b) = await.all(f(), g());`（与未来若引入一等 tuple 100% 向前兼容）。
+- **分阶段实现**：先做无错误版 v0（基于统一的 §5.2 可重入 frame mailbox），§10 错误处理以 tagged union（`CevCqe.tag != 0`）后续接入，不返工调度器与 mailbox。
+- **进程退出语义**：`main` 正常返回后等待所有 `active_tasks`（含 `spawn` 出的 detached 任务及存活的 `any-frame`）排空再退出；收到强制 OS 信号（`SIGINT`/`SIGTERM`/`CTRL_C_EVENT`）时置 `shutdown = 1` 并唤醒 worker，紧急收敛后直接退出、不等排空。
+
 ### any-frame（2026-10-07 用户拍板，2026-10-08 细化 any/all 语义）
 
 `await any` / `await all` 在底层创建一个 **any-frame**：

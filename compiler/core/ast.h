@@ -224,6 +224,7 @@ typedef enum {
     STMT_ASSIGN,
     STMT_RETURN,
     STMT_DEFER,
+    STMT_SPAWN,
     STMT_WHILE,
     STMT_BREAK,
     STMT_CONTINUE,
@@ -253,6 +254,9 @@ struct CevStmt {
         struct {
             CevStmt *stmt;
         } defer_stmt;
+        struct {
+            CevExpr *call; /* EXPR_CALL */
+        } spawn_stmt;
         struct {
             CevExpr *cond;
             CevExpr *body; /* EXPR_BLOCK */

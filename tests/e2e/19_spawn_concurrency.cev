@@ -1,0 +1,43 @@
+// Verify spawn: tiny callee forced to Track 2, >32B args + >16B sret return,
+// loop spawning, and runtime drain after main returns.
+
+struct BigRet {
+    a: u64,
+    b: u64,
+    c: u64,
+}
+
+fn tiny_job(x: i32) {
+    if (x == 7) {
+        @print("T");
+    }
+}
+
+fn big_job(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) BigRet {
+    @yield();
+    const s = a + b + c + d + e + f;
+    if (s == 210) {
+        @print("B");
+    }
+    return BigRet{ a: s, b: s + 1, c: s + 2 };
+}
+
+fn loop_job(id: i32) i32 {
+    @yield();
+    if (id >= 0 && id < 8) {
+        @print("L");
+    }
+    return id * 2;
+}
+
+fn main() i32 {
+    spawn tiny_job(7);
+    spawn big_job(10, 20, 30, 40, 50, 60);
+    var i: i32 = 0;
+    while (i < 8) {
+        spawn loop_job(i);
+        i += 1;
+    }
+    @print("M");
+    return 0;
+}

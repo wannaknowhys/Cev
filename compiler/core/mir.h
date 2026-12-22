@@ -118,6 +118,7 @@ typedef enum {
     MIR_INST_ENUM_INIT,       /* dst_local = Enum::Variant([payload]) */
     MIR_INST_ENUM_TAG,        /* dst_local = tag(src_place_or_op) */
     MIR_INST_CALL_SYNC,       /* [dst_local =] call_sync callee(args...) */
+    MIR_INST_SPAWN,           /* spawn callee(args...) (fire-and-forget async task) */
     MIR_INST_BUILTIN          /* [dst_local =] builtin(kind, args...) */
 } MirInstKind;
 
@@ -186,6 +187,13 @@ typedef struct {
             bool is_extern;
             bool is_direct;
         } call_sync;
+        struct {
+            const SemaType *fn_type;
+            MirOperand callee;
+            MirOperand *args;
+            uint32_t arg_count;
+            bool is_direct;
+        } spawn;
         struct {
             MirLocalId dst; /* MIR_LOCAL_NONE if void */
             MirBuiltinKind kind;

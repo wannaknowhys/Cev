@@ -1379,6 +1379,23 @@ static CevStmt *parse_stmt(Parser *p) {
         return st;
     }
 
+    if (t->kind == TOK_KW_SPAWN) {
+        advance(p);
+        CevExpr *call = parse_expr(p);
+        if (call == NULL) return NULL;
+        if (call->kind != EXPR_CALL) {
+            cev_diag_errorf(p->diags, call->span, "expected function call after 'spawn'");
+            return NULL;
+        }
+        if (!expect(p, TOK_SEMI, "';' after 'spawn' statement")) return NULL;
+        CevStmt *st = alloc_node(p, sizeof(CevStmt));
+        if (st == NULL) return NULL;
+        st->kind = STMT_SPAWN;
+        st->span = span_cover(t->span, call->span);
+        st->as.spawn_stmt.call = call;
+        return st;
+    }
+
     if (t->kind == TOK_IDENT && peek(p, 1u)->kind == TOK_COLON &&
         peek(p, 2u)->kind == TOK_KW_WHILE) {
         advance(p); /* label */

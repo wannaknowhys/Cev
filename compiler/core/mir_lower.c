@@ -1333,6 +1333,51 @@ static void lower_stmt(MirBuilder *b, const CevStmt *st) {
     case STMT_DEFER:
         record_defer(b, st->as.defer_stmt.stmt);
         break;
+    case STMT_SPAWN: {
+        const CevExpr *call = st->as.spawn_stmt.call;
+        const SemaType *ft = call->as.call.callee->sema_type;
+        const CevFnDecl *fdecl = ft->as.fn.decl;
+        bool is_direct = (call->as.call.callee->kind == EXPR_IDENT &&
+                          !call->as.call.callee->as.ident.is_local &&
+                          fdecl != NULL);
+        MirOperand callee_op;
+        memset(&callee_op, 0, sizeof(callee_op));
+        if (is_direct) {
+            callee_op.kind = MIR_OP_CONST_FN;
+            callee_op.type = ft;
+            callee_op.as.fn_decl = fdecl;
+        } else {
+            callee_op = lower_expr(b, call->as.call.callee);
+            if (b->oom || is_terminated(b)) break;
+        }
+        uint32_t argc = (uint32_t)call->as.call.arg_count;
+        MirOperand *args = NULL;
+        if (argc > 0u) {
+            args = mir_alloc(b, argc * sizeof(MirOperand), sizeof(void *));
+            if (args == NULL) break;
+            for (uint32_t i = 0u; i < argc; i++) {
+                MirOperand av = lower_expr(b, call->as.call.args[i]);
+                if (b->oom || is_terminated(b)) break;
+                if (i + 1u < argc && av.kind == MIR_OP_LOCAL && av.as.local < b->fn->user_local_count) {
+                    MirLocalId snap = operand_to_local(b, av, call->as.call.args[i]->span, true);
+                    av = make_local_op(b, snap);
+                }
+                args[i] = av;
+            }
+            if (b->oom || is_terminated(b)) break;
+        }
+        MirInst in;
+        memset(&in, 0, sizeof(in));
+        in.kind = MIR_INST_SPAWN;
+        in.span = st->span;
+        in.as.spawn.fn_type = ft;
+        in.as.spawn.callee = callee_op;
+        in.as.spawn.args = args;
+        in.as.spawn.arg_count = argc;
+        in.as.spawn.is_direct = is_direct;
+        emit_inst(b, in);
+        break;
+    }
     case STMT_WHILE: {
         MirBlockId header_bb = new_block(b);
         MirBlockId body_bb = new_block(b);

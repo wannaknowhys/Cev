@@ -1408,6 +1408,8 @@ static void emit_stmt(Codegen *cg, const CevStmt *st, int depth) {
     case STMT_DEFER:
         record_defer(cg, st->as.defer_stmt.stmt);
         break;
+    case STMT_SPAWN:
+        break;
     case STMT_WHILE:
         emit_indent(cg, depth);
         cev_buf_puts(cg->out, "while (");
