@@ -189,9 +189,18 @@ owner = any-frame、lifetime = 该 `await` 表达式的作用域，结构上不�
   - 同构分支返回固定长度数组 `[N]T`；
   - 异构分支只提供解构绑定语法 `const (a, b) = await.all(f(), g());`（与未来若引入一等 tuple 100% 向前兼容）。
 - **分阶段实现**：先做无错误版 v0（基于统一的 §5.2 可重入 frame mailbox），§10 错误处理以 tagged union（`CevCqe.tag != 0`）后续接入，不返工调度器与 mailbox。
-- **进程退出语义**：
-  - **主动退出**：`main` 正常返回后，必须等待所有 `active_tasks`（含 `spawn` 出的 detached 任务与存活的 `any-frame`）及 SQE/CQE 队列排空后再退出；
-  - **强制信号紧急退出（待接入 OS 信号处理器）**：接管 `SIGINT`/`SIGTERM`/`CTRL_C_EVENT` 等强制信号后，置 `shutdown = 1` 并唤醒 worker，尽快完成紧急清理后直接退出，**不等待** SQE/CQE 排空。
+- **包生命周期与进程退出语义（2026-12-22 拍板统筹：Package `init`/`fini` + 进程 `on_exit` + 紧急退出）**：
+  - **两层职责分工**：包自身的资源清理与异步刷盘（如日志缓冲刷盘、关闭连接）归包级 `await pkg.fini()`（按逆拓扑序执行，由依赖图自动保证清理顺序）；进程级 `on_exit` 则是全进程进入**完全静止终态**后的观测与最终退出码收口点（与 §10 hosted 平台终止处理器合一），二者职责不重叠。
+  - **正常退出管线**：
+    1. 顶层 `global` 静态加载 / 零初始化；
+    2. *[未来多包]* 按 `import` 拓扑序幂等执行各包 `await pkg.init()`；
+    3. 执行 `main()`（其 `defer` 在返回前跑完）并得到初始 `exit_code`；
+    4. **排空汇合 + 包级 `fini()`**：等待全部 `active_tasks`（detached `spawn` / `await.any` 输家）与 SQE/CQE 排空；*[未来多包]* 按逆拓扑序执行已初始化包的 `await pkg.fini()`。**汇合条件**：`fini()` 内部若再 `spawn` 清理任务同样计入 `active_tasks`，必须满足 **“全部 `fini()` 完成 ∧ `active_tasks == 0`”** 才视为彻底静止并进入下一步；
+    5. **进程级退出钩子 `sync fn on_exit(code: i32) i32`**（唯一固定签名，不开重载；不改退出码直接 `return code;`）：仅允许定义于含 `main` 的 hosted 可执行包，不可被 `import`，`--freestanding` 下编译期禁止。利用现有 `sync fn` 契约天然禁止在退出钩子内再次 `spawn`、`@yield()` 或调用非 `sync` 函数；它在全部包 `fini()` 完成后于单线程静止期同步调用，对 `main` 与所有已排空任务具有完整 happens-before 保证。**资源边界**：此时各包异步状态已 `fini`，`on_exit` 不应依赖已卸载包的异步资源（异步刷盘归各包 `fini()`）；但静态代码与 `global` 内存并未解除映射，读取静止态 `global`、调用 `@print`/`@println`、`extern sync fn`（C FFI）或不依赖已销毁异步状态的纯 `sync fn` 辅助函数均合法；
+    6. Runtime 销毁（slab、worker 线程与阻塞 offload 线程池回收）→ OS 退出（返回 `on_exit` 的最终退出码）。
+  - **强制信号紧急退出（`SIGINT` / `SIGTERM` / `CTRL_C_EVENT`）**：
+    - **首次信号**：信号处理器内仅执行异步信号安全操作（原子置 `emergency_shutdown = 1`、记录信号号、唤醒休眠 worker；绝不在信号上下文运行 Cev 代码或获取业务锁）；**跳过排空、跳过包 `fini()`、且不执行普通 `on_exit`**（避免在非静止并发态上叠加数据竞争或二次卡死），尽快收拢后按标准信号退出码（POSIX `128 + sig` / Windows 对应退出码）退出。
+    - **二次信号立即强退**：紧急收拢期间若再次收到强制信号，信号处理器直接立即硬退出（POSIX `_exit(128 + sig)` / Windows 立即终止），不再等待收拢完成。
 - **重申无取消语义（§9）**：全语言不提供 task cancellation 原语（`await.any` 输家与超时后台任务均不被取消，而是自然跑完由自持有 `any-frame` 静默吸收）；唯一能主动“停下来”的机制只有 `stop` 一个 `stream`（向 source 注入 EOF completion）。
 - **临时定时器内建 `@sleep_ms(ms: u64)`**：当前作为最小异步定时原语挂在编译器内建（由 `CevRt` 懒启动实例级定时器最小堆线程驱动，经 CQE 唤醒调用者 frame；禁用于 `sync fn`），**将来随模块系统与标准库落地后迁移至 `std`** 并从编译器内建移除。
 
@@ -1617,3 +1626,4 @@ Language
 - 2026-12-22（续）：落地顶层静态存储 `global var/const`（仅常量或零初始化）、6 个最小原子内建（`@atomic_load/store/fetch_add/fetch_sub/swap/cas`）与 Route A 静态局部指针逃逸检查（145/145 测试全绿）；整理 `DESIGN.md` 结构，将可见性与 `global` 留于 §6.1、Route A 逃逸检查归位至 §9、并新增 §13.2 汇总原子原语及未来类型/内存序/内嵌汇编扩展护栏（不写入未定型语法）。
 - 2026-12-22（续2）：补齐并发与表面规范明文——§14.1 明确定义内存模型与 `spawn`/completion/`@offload`/单帧迁移 happens-before 保证，§9 明文标注 Route A 不透明形参透传的已知边界与 `move` 延后节点，§13.1 补齐多空格推荐排版风格及 `@size`/`@tag`/一元内建说明，强制 `global var` 必须位于所有 `fn` 声明之前而 `global const` 允许顶层任意位置（`parser.c` + 负向/正向测试），并同步在 e2e `13`/`16`/`17` 文件头区分语言保证与编译器实现阈值。
 - 2026-12-22（续3）：正式退役早期 C 转译后端（删除 `compiler/core/codegen_c.{h,c}`、移除 `cev_unit_emit_c`、`cev_driver_compile_c` 与 CLI `--backend`/`--emit-c`/`--keep-c`，切换 `run_sema_tests.py` 至 `--emit-ll`），在 §11 明文确立文本 LLVM IR 为唯一编译器后端。
+- 2026-12-22（续4）：扩展 `@mode_require(offload)` 静态 BFS 根集合覆盖全部 `spawn`/`await.all`/`await.any` 目标与无 `main` 库入口（147/147 测试全绿）；在 §5 统筹定稿包级 `init`/`fini`、进程级唯一签名 `sync fn on_exit(code: i32) i32`、排空汇合条件（`fini` 完成 ∧ `active_tasks == 0`）、`on_exit` 资源边界与强制信号紧急退出（含二次信号立即 `_exit` 强退）。
