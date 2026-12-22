@@ -1,0 +1,7 @@
+// EXPECT-ERROR: 'await.any' branches must have the same return type
+fn f() i32 { return 1; }
+fn g() i64 { return 2; }
+fn main() i32 {
+    const x = await.any(f(), g());
+    return 0;
+}

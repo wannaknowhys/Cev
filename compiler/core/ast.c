@@ -118,6 +118,18 @@ static void dump_stmt(const CevStmt *s, CevBuf *out, int depth) {
         indent(out, depth);
         cev_buf_puts(out, ")\n");
         break;
+    case STMT_DESTRUCT_VAR:
+        cev_buf_puts(out, s->as.destruct_var.is_const ? "(const-destruct (" : "(var-destruct (");
+        for (size_t i = 0u; i < s->as.destruct_var.binding_count; i++) {
+            if (i > 0u) cev_buf_puts(out, ", ");
+            cev_buf_put_str(out, s->as.destruct_var.bindings[i].name);
+        }
+        cev_buf_puts(out, ")\n");
+        dump_expr(s->as.destruct_var.init, out, depth + 1);
+        cev_buf_putc(out, '\n');
+        indent(out, depth);
+        cev_buf_puts(out, ")\n");
+        break;
     case STMT_SPAWN:
         cev_buf_puts(out, "(spawn\n");
         dump_expr(s->as.spawn_stmt.call, out, depth + 1);
@@ -392,6 +404,23 @@ static void dump_expr(const CevExpr *e, CevBuf *out, int depth) {
             cev_buf_putc(out, ')');
         }
         cev_buf_putc(out, '\n');
+        indent(out, depth);
+        cev_buf_putc(out, ')');
+        break;
+    case EXPR_AWAIT_SINGLE:
+        cev_buf_puts(out, "(await\n");
+        dump_expr(e->as.await_single.expr, out, depth + 1);
+        cev_buf_putc(out, '\n');
+        indent(out, depth);
+        cev_buf_putc(out, ')');
+        break;
+    case EXPR_AWAIT_ALL:
+    case EXPR_AWAIT_ANY:
+        cev_buf_puts(out, e->kind == EXPR_AWAIT_ALL ? "(await.all\n" : "(await.any\n");
+        for (size_t i = 0u; i < e->as.await_group.call_count; i++) {
+            dump_expr(e->as.await_group.calls[i], out, depth + 1);
+            cev_buf_putc(out, '\n');
+        }
         indent(out, depth);
         cev_buf_putc(out, ')');
         break;

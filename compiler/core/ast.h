@@ -76,7 +76,10 @@ typedef enum {
     EXPR_BINARY,         /* lhs op rhs */
     EXPR_IF,             /* if (cond) then_expr [else else_expr] */
     EXPR_SWITCH,         /* switch (cond) { case ...: body ... } */
-    EXPR_BLOCK           /* [label:] { stmts... } */
+    EXPR_BLOCK,          /* [label:] { stmts... } */
+    EXPR_AWAIT_SINGLE,   /* await call(args...) */
+    EXPR_AWAIT_ALL,      /* await.all(call1, call2, ...) */
+    EXPR_AWAIT_ANY       /* await.any(call1, call2, ...) */
 } CevExprKind;
 
 typedef enum {
@@ -216,11 +219,27 @@ struct CevExpr {
             bool used_break;
             size_t codegen_id;
         } block;
+        struct {
+            CevExpr *expr;
+        } await_single;
+        struct {
+            CevExpr **calls;
+            size_t call_count;
+        } await_group;
     } as;
 };
 
+typedef struct {
+    CevStr name;
+    CevSpan span;
+    CevType *type;           /* optional, may be NULL */
+    SemaType *resolved_type; /* populated by sema */
+    size_t local_id;
+} CevDestructBinding;
+
 typedef enum {
     STMT_VAR = 0,
+    STMT_DESTRUCT_VAR,
     STMT_ASSIGN,
     STMT_RETURN,
     STMT_DEFER,
@@ -243,6 +262,12 @@ struct CevStmt {
             SemaType *resolved_type; /* populated by sema */
             size_t local_id;
         } var_decl;
+        struct {
+            bool is_const;
+            CevDestructBinding *bindings;
+            size_t binding_count;
+            CevExpr *init;
+        } destruct_var;
         struct {
             CevTokenKind op; /* TOK_ASSIGN or binary op for compound assignment */
             CevExpr *lhs;

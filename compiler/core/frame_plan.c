@@ -309,6 +309,11 @@ static bool term_is_cut(const MirTerm *t, uint32_t *out_cut_id, MirBlockId *out_
         if (out_resume_bb != NULL) *out_resume_bb = t->as.call_suspend.resume_bb;
         return true;
     }
+    if (t->kind == MIR_TERM_AWAIT_GROUP) {
+        if (out_cut_id != NULL) *out_cut_id = t->as.await_group.cut_id;
+        if (out_resume_bb != NULL) *out_resume_bb = t->as.await_group.resume_bb;
+        return true;
+    }
     return false;
 }
 
@@ -338,6 +343,9 @@ static uint32_t block_succs(const MirBlock *bb, MirBlockId *out_buf, uint32_t ca
         return 1u;
     case MIR_TERM_CALL_SUSPEND:
         if (cap >= 1u) out_buf[0] = t->as.call_suspend.resume_bb;
+        return 1u;
+    case MIR_TERM_AWAIT_GROUP:
+        if (cap >= 1u) out_buf[0] = t->as.await_group.resume_bb;
         return 1u;
     case MIR_TERM_RETURN:
     case MIR_TERM_TRAP:
@@ -487,6 +495,21 @@ bool cev_frame_plan_build_mir(const MirFn *mir_fn,
         if (resume_def[bi] != MIR_LOCAL_NONE) {
             mark_full_write(d, m, resume_def[bi], lc);
         }
+        for (size_t cbi = 0u; cbi < bc; cbi++) {
+            const MirTerm *ct = &mir_fn->blocks[cbi].term;
+            if (ct->kind == MIR_TERM_AWAIT_GROUP && ct->as.await_group.resume_bb == (MirBlockId)bi) {
+                if (ct->as.await_group.results_buf_local != MIR_LOCAL_NONE) {
+                    mark_read(u, d, r, ct->as.await_group.results_buf_local, lc);
+                }
+                if (ct->as.await_group.is_destruct) {
+                    for (uint32_t k = 0u; k < ct->as.await_group.branch_count; k++) {
+                        mark_full_write(d, m, ct->as.await_group.destruct_dsts[k], lc);
+                    }
+                } else if (ct->as.await_group.dst != MIR_LOCAL_NONE) {
+                    mark_full_write(d, m, ct->as.await_group.dst, lc);
+                }
+            }
+        }
 
         for (uint32_t ii = 0u; ii < bb->inst_count; ii++) {
             const MirInst *in = &bb->insts[ii];
@@ -585,6 +608,15 @@ bool cev_frame_plan_build_mir(const MirFn *mir_fn,
                 scan_op_read(&bb->term.as.call_suspend.args[k], u, d, r, lc);
             }
             break;
+        case MIR_TERM_AWAIT_GROUP:
+            for (uint32_t bki = 0u; bki < bb->term.as.await_group.branch_count; bki++) {
+                const MirAwaitBranch *br = &bb->term.as.await_group.branches[bki];
+                scan_op_read(&br->callee, u, d, r, lc);
+                for (uint32_t k = 0u; k < br->arg_count; k++) {
+                    scan_op_read(&br->args[k], u, d, r, lc);
+                }
+            }
+            break;
         default:
             break;
         }
@@ -655,6 +687,36 @@ bool cev_frame_plan_build_mir(const MirFn *mir_fn,
     size_t shadow_count = 0u;
     uint64_t alloca_total_bytes = 0u;
 
+    uint64_t *force_frame = alloc_zero_bits(arena, diags, wc);
+    if (force_frame == NULL) return false;
+    for (size_t bi = 0u; bi < bc; bi++) {
+        const MirTerm *ct = &mir_fn->blocks[bi].term;
+        if (ct->kind == MIR_TERM_AWAIT_GROUP) {
+            if (ct->as.await_group.results_buf_local != MIR_LOCAL_NONE) {
+                bs_set(force_frame, ct->as.await_group.results_buf_local);
+            }
+            if (ct->as.await_group.is_any) {
+                if (ct->as.await_group.dst != MIR_LOCAL_NONE) {
+                    const SemaType *rt = ct->as.await_group.branches[0].fn_type->as.fn.ret_type;
+                    if (rt != NULL && cev_ll_type_layout(rt).size > 16u) {
+                        bs_set(force_frame, ct->as.await_group.dst);
+                    }
+                }
+            } else if (ct->as.await_group.is_destruct) {
+                for (uint32_t k = 0u; k < ct->as.await_group.branch_count; k++) {
+                    const SemaType *rt = ct->as.await_group.branches[k].fn_type->as.fn.ret_type;
+                    if (rt != NULL && cev_ll_type_layout(rt).size > 16u) {
+                        bs_set(force_frame, ct->as.await_group.destruct_dsts[k]);
+                    }
+                }
+            } else if (ct->as.await_group.dst != MIR_LOCAL_NONE) {
+                const SemaType *rt = ct->as.await_group.branches[0].fn_type->as.fn.ret_type;
+                if (rt != NULL && cev_ll_type_layout(rt).size > 16u) {
+                    bs_set(force_frame, ct->as.await_group.dst);
+                }
+            }
+        }
+    }
     const CevFrameBudget *bud = &out->resolved_budget;
     for (size_t u = 0u; u < lc; u++) {
         const MirLocal *loc = &mir_fn->locals[u];
@@ -663,7 +725,7 @@ bool cev_frame_plan_build_mir(const MirFn *mir_fn,
             out->local_kinds[u] = CEV_SLOT_ALLOCA_ONLY;
             continue;
         }
-        if ((loc->flags & MIR_LOCAL_FLAG_ADDR_TAKEN) != 0u) {
+        if ((loc->flags & MIR_LOCAL_FLAG_ADDR_TAKEN) != 0u || bs_test(force_frame, u)) {
             out->local_kinds[u] = CEV_SLOT_FRAME_ONLY;
             continue;
         }

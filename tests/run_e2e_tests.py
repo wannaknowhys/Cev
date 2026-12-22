@@ -271,6 +271,45 @@ def main() -> int:
             "expect_rc": 0,
             "expect_stdout": "STRESS_OK\n",
         },
+        {
+            "name": "21_await_all_and_any (Debug)",
+            "file": repo_root / "tests" / "e2e" / "21_await_all_and_any.cev",
+            "expect_rc": 0,
+            "expect_stdout": "AWAIT_BASIC_OK\n",
+        },
+        {
+            "name": "21_await_all_and_any (ReleaseFast)",
+            "file": repo_root / "tests" / "e2e" / "21_await_all_and_any.cev",
+            "extra_args": ["-O", "ReleaseFast"],
+            "expect_rc": 0,
+            "expect_stdout": "AWAIT_BASIC_OK\n",
+        },
+        {
+            "name": "22_await_all_fib_stress (Debug)",
+            "file": repo_root / "tests" / "e2e" / "22_await_all_fib_stress.cev",
+            "expect_rc": 0,
+            "expect_stdout": "AWAIT_ALL_FIB_OK\n",
+        },
+        {
+            "name": "22_await_all_fib_stress (ReleaseFast)",
+            "file": repo_root / "tests" / "e2e" / "22_await_all_fib_stress.cev",
+            "extra_args": ["-O", "ReleaseFast"],
+            "expect_rc": 0,
+            "expect_stdout": "AWAIT_ALL_FIB_OK\n",
+        },
+        {
+            "name": "23_await_any_race_stress (Debug)",
+            "file": repo_root / "tests" / "e2e" / "23_await_any_race_stress.cev",
+            "expect_rc": 0,
+            "expect_stdout": "AWAIT_ANY_RACE_OK\n",
+        },
+        {
+            "name": "23_await_any_race_stress (ReleaseFast)",
+            "file": repo_root / "tests" / "e2e" / "23_await_any_race_stress.cev",
+            "extra_args": ["-O", "ReleaseFast"],
+            "expect_rc": 0,
+            "expect_stdout": "AWAIT_ANY_RACE_OK\n",
+        },
     ]
 
     failures = 0

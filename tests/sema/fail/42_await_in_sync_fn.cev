@@ -1,0 +1,7 @@
+// EXPECT-ERROR: cannot use 'await.all' inside 'sync' function
+fn work(x: i32) i32 { return x + 1; }
+sync fn bad() i32 {
+    const a = await.all(work(1), work(2));
+    return a[0];
+}
+fn main() i32 { return bad(); }

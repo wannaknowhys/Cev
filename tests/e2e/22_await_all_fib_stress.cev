@@ -1,0 +1,28 @@
+// Stress test: exponential recursive await.all Fibonacci fan-out/fan-in.
+// fib_all(15) = 610 spawns 1,973 concurrent await.all reentrant frames;
+// top-level await.all(fib_all(12), fib_all(13), fib_all(14)) runs 3 trees in parallel.
+
+fn fib_all(n: u64) u64 {
+    if (n <= 1) {
+        return n;
+    }
+    const (a, b) = await.all(fib_all(n - 1), fib_all(n - 2));
+    return a + b;
+}
+
+fn main() i32 {
+    const f15 = fib_all(15);
+    if (f15 != 610) {
+        @println("FAIL f15");
+        return 1;
+    }
+
+    const tri = await.all(fib_all(12), fib_all(13), fib_all(14));
+    if (tri[0] != 144 || tri[1] != 233 || tri[2] != 377) {
+        @println("FAIL tri");
+        return 2;
+    }
+
+    @println("AWAIT_ALL_FIB_OK");
+    return 0;
+}

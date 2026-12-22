@@ -85,6 +85,7 @@ static void *alloc_node(Parser *p, size_t size) {
 
 static CevType *parse_type(Parser *p);
 static CevExpr *parse_primary(Parser *p);
+static CevExpr *parse_postfix(Parser *p);
 static CevExpr *parse_expr(Parser *p);
 static CevExpr *parse_block(Parser *p);
 static CevStmt *parse_stmt(Parser *p);
@@ -635,6 +636,62 @@ static CevExpr *parse_primary(Parser *p) {
         return NULL;
     }
     const CevToken *t = cur(p);
+
+    if (t->kind == TOK_KW_AWAIT) {
+        advance(p);
+        if (match(p, TOK_DOT)) {
+            const CevToken *mod = cur(p);
+            bool is_all = (mod->kind == TOK_IDENT && cev_str_eq_cstr(mod->text, "all"));
+            bool is_any = (mod->kind == TOK_IDENT && cev_str_eq_cstr(mod->text, "any"));
+            if (!is_all && !is_any) {
+                cev_diag_errorf(p->diags, mod->span, "expected 'all' or 'any' after 'await.'");
+                return NULL;
+            }
+            advance(p);
+            if (!expect(p, TOK_LPAREN, "'(' after await combinator")) return NULL;
+            CevExpr *stack_calls[16];
+            CevExpr **calls = stack_calls;
+            size_t cap = 16u;
+            size_t count = 0u;
+            while (cur(p)->kind != TOK_RPAREN && cur(p)->kind != TOK_EOF) {
+                CevExpr *arg = parse_expr(p);
+                if (arg == NULL) return NULL;
+                if (count == cap) {
+                    size_t ncap = cap * 2u;
+                    CevExpr **nb = cev_arena_alloc(p->arena, ncap * sizeof(CevExpr *), sizeof(CevExpr *));
+                    if (nb == NULL) { p->diags->oom = true; p->fatal = true; return NULL; }
+                    memcpy(nb, calls, count * sizeof(CevExpr *));
+                    calls = nb;
+                    cap = ncap;
+                }
+                calls[count++] = arg;
+                if (!match(p, TOK_COMMA)) break;
+            }
+            if (!expect(p, TOK_RPAREN, "')' after await arguments")) return NULL;
+            if (count == 0u) {
+                cev_diag_errorf(p->diags, t->span, "await.%s requires at least one call argument", is_all ? "all" : "any");
+                return NULL;
+            }
+            CevExpr **stored = cev_arena_alloc(p->arena, count * sizeof(CevExpr *), sizeof(CevExpr *));
+            if (stored == NULL) { p->diags->oom = true; p->fatal = true; return NULL; }
+            memcpy(stored, calls, count * sizeof(CevExpr *));
+            CevExpr *node = alloc_node(p, sizeof(CevExpr));
+            if (node == NULL) return NULL;
+            node->kind = is_all ? EXPR_AWAIT_ALL : EXPR_AWAIT_ANY;
+            node->span = span_cover(t->span, prev_tok(p)->span);
+            node->as.await_group.calls = stored;
+            node->as.await_group.call_count = count;
+            return node;
+        }
+        CevExpr *inner = parse_postfix(p);
+        if (inner == NULL) return NULL;
+        CevExpr *node = alloc_node(p, sizeof(CevExpr));
+        if (node == NULL) return NULL;
+        node->kind = EXPR_AWAIT_SINGLE;
+        node->span = span_cover(t->span, inner->span);
+        node->as.await_single.expr = inner;
+        return node;
+    }
 
     if (t->kind == TOK_MINUS) {
         const CevToken *next = peek(p, 1u);
@@ -1278,6 +1335,62 @@ static CevExpr *parse_expr(Parser *p) {
 static CevStmt *parse_var_stmt(Parser *p) {
     const CevToken *kw = advance(p);
     bool is_const = (kw->kind == TOK_KW_CONST);
+
+    if (match(p, TOK_LPAREN)) {
+        CevDestructBinding stack_b[16];
+        CevDestructBinding *bs = stack_b;
+        size_t cap = 16u;
+        size_t count = 0u;
+        while (cur(p)->kind != TOK_RPAREN && cur(p)->kind != TOK_EOF) {
+            const CevToken *bname = cur(p);
+            if (bname->kind != TOK_IDENT) {
+                cev_diag_errorf(p->diags, bname->span, "expected binding name in destructuring declaration");
+                return NULL;
+            }
+            advance(p);
+            CevType *bty = NULL;
+            if (match(p, TOK_COLON)) {
+                bty = parse_type(p);
+                if (bty == NULL) return NULL;
+            }
+            if (count == cap) {
+                size_t ncap = cap * 2u;
+                CevDestructBinding *nb = cev_arena_alloc(p->arena, ncap * sizeof(CevDestructBinding), sizeof(void *));
+                if (nb == NULL) { p->diags->oom = true; p->fatal = true; return NULL; }
+                memcpy(nb, bs, count * sizeof(CevDestructBinding));
+                bs = nb;
+                cap = ncap;
+            }
+            bs[count].name = bname->text;
+            bs[count].span = bname->span;
+            bs[count].type = bty;
+            bs[count].resolved_type = NULL;
+            bs[count].local_id = 0u;
+            count++;
+            if (!match(p, TOK_COMMA)) break;
+        }
+        if (!expect(p, TOK_RPAREN, "')' after destructuring bindings")) return NULL;
+        if (count == 0u) {
+            cev_diag_errorf(p->diags, kw->span, "destructuring declaration requires at least one binding");
+            return NULL;
+        }
+        if (!expect(p, TOK_ASSIGN, "'=' in destructuring declaration")) return NULL;
+        CevExpr *init = parse_expr(p);
+        if (init == NULL) return NULL;
+        if (!expect(p, TOK_SEMI, "';' after destructuring declaration")) return NULL;
+        CevDestructBinding *stored = cev_arena_alloc(p->arena, count * sizeof(CevDestructBinding), sizeof(void *));
+        if (stored == NULL) { p->diags->oom = true; p->fatal = true; return NULL; }
+        memcpy(stored, bs, count * sizeof(CevDestructBinding));
+        CevStmt *st = alloc_node(p, sizeof(CevStmt));
+        if (st == NULL) return NULL;
+        st->kind = STMT_DESTRUCT_VAR;
+        st->span = span_cover(kw->span, prev_tok(p)->span);
+        st->as.destruct_var.is_const = is_const;
+        st->as.destruct_var.bindings = stored;
+        st->as.destruct_var.binding_count = count;
+        st->as.destruct_var.init = init;
+        return st;
+    }
 
     const CevToken *name = cur(p);
     if (name->kind != TOK_IDENT) {

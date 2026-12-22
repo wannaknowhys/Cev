@@ -298,6 +298,23 @@ static void dump_term(CevBuf *out, const MirTerm *t) {
         }
         cev_buf_printf(out, ") -> bb%u", t->as.call_suspend.resume_bb);
         break;
+    case MIR_TERM_AWAIT_GROUP:
+        if (t->as.await_group.is_destruct) {
+            cev_buf_putc(out, '(');
+            for (uint32_t i = 0u; i < t->as.await_group.branch_count; i++) {
+                if (i > 0u) cev_buf_puts(out, ", ");
+                cev_buf_printf(out, "_%u", t->as.await_group.destruct_dsts[i]);
+            }
+            cev_buf_puts(out, ") = ");
+        } else if (t->as.await_group.dst != MIR_LOCAL_NONE) {
+            cev_buf_printf(out, "_%u = ", t->as.await_group.dst);
+        }
+        cev_buf_printf(out, "await.%s(cut#%u, n=%u) -> bb%u",
+                       t->as.await_group.is_any ? "any" : "all",
+                       t->as.await_group.cut_id,
+                       t->as.await_group.branch_count,
+                       t->as.await_group.resume_bb);
+        break;
     }
     cev_buf_putc(out, '\n');
 }

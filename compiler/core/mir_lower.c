@@ -562,6 +562,106 @@ static MirOperand lower_call(MirBuilder *b, const CevExpr *e, bool forced_offloa
     return has_ret ? make_local_op(b, dst) : empty;
 }
 
+static MirOperand lower_await_group(MirBuilder *b,
+                                    const CevExpr *group_expr,
+                                    bool is_any,
+                                    bool is_destruct,
+                                    MirLocalId *destruct_dsts) {
+    MirOperand empty;
+    memset(&empty, 0, sizeof(empty));
+    uint32_t n = (uint32_t)group_expr->as.await_group.call_count;
+    MirAwaitBranch *branches = mir_alloc(b, n * sizeof(MirAwaitBranch), sizeof(void *));
+    if (branches == NULL) return empty;
+    memset(branches, 0, n * sizeof(MirAwaitBranch));
+    for (uint32_t bi = 0u; bi < n; bi++) {
+        const CevExpr *call = group_expr->as.await_group.calls[bi];
+        const SemaType *ft = call->as.call.callee->sema_type;
+        const CevFnDecl *fdecl = ft->as.fn.decl;
+        bool is_direct = (call->as.call.callee->kind == EXPR_IDENT &&
+                          !call->as.call.callee->as.ident.is_local &&
+                          fdecl != NULL);
+        MirOperand callee_op;
+        memset(&callee_op, 0, sizeof(callee_op));
+        if (is_direct) {
+            callee_op.kind = MIR_OP_CONST_FN;
+            callee_op.type = ft;
+            callee_op.as.fn_decl = fdecl;
+        } else {
+            callee_op = lower_expr(b, call->as.call.callee);
+            if (b->oom || is_terminated(b)) return empty;
+        }
+        uint32_t argc = (uint32_t)call->as.call.arg_count;
+        MirOperand *args = NULL;
+        if (argc > 0u) {
+            args = mir_alloc(b, argc * sizeof(MirOperand), sizeof(void *));
+            if (args == NULL) return empty;
+            for (uint32_t ai = 0u; ai < argc; ai++) {
+                MirOperand av = lower_expr(b, call->as.call.args[ai]);
+                if (b->oom || is_terminated(b)) return empty;
+                if ((ai + 1u < argc || bi + 1u < n) &&
+                    av.kind == MIR_OP_LOCAL && av.as.local < b->fn->user_local_count) {
+                    MirLocalId snap = operand_to_local(b, av, call->as.call.args[ai]->span, true);
+                    av = make_local_op(b, snap);
+                }
+                args[ai] = av;
+            }
+        }
+        branches[bi].fn_type = ft;
+        branches[bi].callee = callee_op;
+        branches[bi].args = args;
+        branches[bi].arg_count = argc;
+        branches[bi].is_direct = is_direct;
+    }
+    MirLocalId dst = MIR_LOCAL_NONE;
+    if (!is_destruct && group_expr->sema_type != NULL && group_expr->sema_type->kind != STY_VOID) {
+        dst = new_temp(b, group_expr->sema_type);
+    }
+    MirLocalId rbuf = MIR_LOCAL_NONE;
+    if (!is_any) {
+        bool need_rbuf = false;
+        for (uint32_t bi = 0u; bi < n; bi++) {
+            const SemaType *rt = branches[bi].fn_type->as.fn.ret_type;
+            if (rt != NULL && rt->kind != STY_VOID) {
+                need_rbuf = true;
+                break;
+            }
+        }
+        if (need_rbuf) {
+            SemaType *u64_ty = mir_alloc(b, sizeof(SemaType), sizeof(void *));
+            SemaType *arr_ty = mir_alloc(b, sizeof(SemaType), sizeof(void *));
+            if (u64_ty == NULL || arr_ty == NULL) return empty;
+            memset(u64_ty, 0, sizeof(SemaType));
+            u64_ty->kind = STY_INT;
+            u64_ty->as.int_ty.bits = 64u;
+            u64_ty->as.int_ty.is_signed = false;
+            memset(arr_ty, 0, sizeof(SemaType));
+            arr_ty->kind = STY_ARRAY;
+            arr_ty->as.array.len = (uint64_t)n * 2u;
+            arr_ty->as.array.elem = u64_ty;
+            rbuf = new_temp(b, arr_ty);
+            b->fn->locals[rbuf].flags |= MIR_LOCAL_FLAG_ADDR_TAKEN;
+        }
+    }
+    uint32_t cut_id = b->fn->cut_count++;
+    MirBlockId resume_bb = new_block(b);
+    MirTerm term;
+    memset(&term, 0, sizeof(term));
+    term.kind = MIR_TERM_AWAIT_GROUP;
+    term.span = group_expr->span;
+    term.as.await_group.cut_id = cut_id;
+    term.as.await_group.is_any = is_any;
+    term.as.await_group.is_destruct = is_destruct;
+    term.as.await_group.dst = dst;
+    term.as.await_group.destruct_dsts = destruct_dsts;
+    term.as.await_group.results_buf_local = rbuf;
+    term.as.await_group.branches = branches;
+    term.as.await_group.branch_count = n;
+    term.as.await_group.resume_bb = resume_bb;
+    set_term(b, term);
+    b->cur_bb = resume_bb;
+    return (dst != MIR_LOCAL_NONE) ? make_local_op(b, dst) : empty;
+}
+
 static MirOperand lower_block(MirBuilder *b, const CevExpr *blk, bool is_fn_body) {
     MirOperand empty;
     memset(&empty, 0, sizeof(empty));
@@ -1226,6 +1326,12 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
         return lower_switch(b, e);
     case EXPR_BLOCK:
         return lower_block(b, e, false);
+    case EXPR_AWAIT_SINGLE:
+        return lower_expr(b, e->as.await_single.expr);
+    case EXPR_AWAIT_ALL:
+        return lower_await_group(b, e, false, false, NULL);
+    case EXPR_AWAIT_ANY:
+        return lower_await_group(b, e, true, false, NULL);
     }
     return empty;
 }
@@ -1236,6 +1342,24 @@ static void lower_stmt(MirBuilder *b, const CevStmt *st) {
     }
 
     switch (st->kind) {
+    case STMT_DESTRUCT_VAR: {
+        uint32_t cnt = (uint32_t)st->as.destruct_var.binding_count;
+        MirLocalId *dsts = mir_alloc(b, cnt * sizeof(MirLocalId), sizeof(MirLocalId));
+        if (dsts == NULL) break;
+        for (uint32_t i = 0u; i < cnt; i++) {
+            const CevDestructBinding *db = &st->as.destruct_var.bindings[i];
+            MirLocalId lid = (MirLocalId)db->local_id;
+            if (lid < b->fn->local_count) {
+                b->fn->locals[lid].name = db->name;
+                if (!st->as.destruct_var.is_const) {
+                    b->fn->locals[lid].flags |= MIR_LOCAL_FLAG_MUTABLE;
+                }
+            }
+            dsts[i] = lid;
+        }
+        (void)lower_await_group(b, st->as.destruct_var.init, false, true, dsts);
+        break;
+    }
     case STMT_VAR: {
         MirLocalId lid = (MirLocalId)st->as.var_decl.local_id;
         if (lid < b->fn->local_count) {

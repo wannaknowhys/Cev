@@ -35,6 +35,7 @@ typedef enum {
     TOK_KW_RETURN,
     TOK_KW_DEFER,
     TOK_KW_SPAWN,
+    TOK_KW_AWAIT,
     TOK_KW_TRUE,
     TOK_KW_FALSE,
     TOK_KW_NULL,

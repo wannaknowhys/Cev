@@ -420,6 +420,10 @@ static void hoist_expr_blocks(Codegen *cg, const CevExpr *e, int depth) {
             emit_switch_stmt(cg, e, depth, res_var, &res_ty);
         }
         break;
+    case EXPR_AWAIT_SINGLE:
+    case EXPR_AWAIT_ALL:
+    case EXPR_AWAIT_ANY:
+        break;
     case EXPR_BLOCK:
         if (e->as.block.is_value_block) {
             char res_var[48];
@@ -877,6 +881,10 @@ static void emit_expr(Codegen *cg, const CevExpr *e) {
         if (e->as.switch_expr.is_value_switch) {
             cev_buf_printf(cg->out, "_cev_sw_%zu", e->as.switch_expr.codegen_id);
         }
+        break;
+    case EXPR_AWAIT_SINGLE:
+    case EXPR_AWAIT_ALL:
+    case EXPR_AWAIT_ANY:
         break;
     case EXPR_BLOCK:
         if (e->as.block.is_value_block) {
@@ -1408,6 +1416,7 @@ static void emit_stmt(Codegen *cg, const CevStmt *st, int depth) {
     case STMT_DEFER:
         record_defer(cg, st->as.defer_stmt.stmt);
         break;
+    case STMT_DESTRUCT_VAR:
     case STMT_SPAWN:
         break;
     case STMT_WHILE:

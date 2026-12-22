@@ -2400,6 +2400,83 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
     case EXPR_BLOCK:
         if (!check_block_expr(s, e, true)) return NULL;
         return e->sema_type;
+    case EXPR_AWAIT_SINGLE: {
+        if (s->cur_fn != NULL && s->cur_fn->is_sync) {
+            cev_diag_errorf(s->diags, e->span, "cannot use 'await' inside 'sync' function '%.*s'",
+                            (int)s->cur_fn->name.len, s->cur_fn->name.ptr);
+            return NULL;
+        }
+        CevExpr *inner = e->as.await_single.expr;
+        if (inner == NULL || inner->kind != EXPR_CALL) {
+            cev_diag_errorf(s->diags, e->span, "expected async function call after 'await'");
+            return NULL;
+        }
+        SemaType *rt = check_expr(s, inner);
+        if (rt == NULL) return NULL;
+        SemaType *ct = inner->as.call.callee->sema_type;
+        if (ct == NULL || ct->kind != STY_FN || ct->as.fn.is_sync ||
+            (ct->as.fn.decl != NULL && ct->as.fn.decl->is_extern)) {
+            cev_diag_errorf(s->diags, inner->span, "'await' requires an async function call");
+            return NULL;
+        }
+        e->sema_type = rt;
+        return rt;
+    }
+    case EXPR_AWAIT_ALL:
+    case EXPR_AWAIT_ANY: {
+        bool is_any = (e->kind == EXPR_AWAIT_ANY);
+        const char *kw = is_any ? "await.any" : "await.all";
+        if (s->cur_fn != NULL && s->cur_fn->is_sync) {
+            cev_diag_errorf(s->diags, e->span, "cannot use '%s' inside 'sync' function '%.*s'",
+                            kw, (int)s->cur_fn->name.len, s->cur_fn->name.ptr);
+            return NULL;
+        }
+        SemaType *first_t = NULL;
+        for (size_t i = 0u; i < e->as.await_group.call_count; i++) {
+            CevExpr *c = e->as.await_group.calls[i];
+            if (c == NULL || c->kind != EXPR_CALL) {
+                cev_diag_errorf(s->diags, c != NULL ? c->span : e->span,
+                                "'%s' arguments must be async function calls", kw);
+                return NULL;
+            }
+            SemaType *rt = check_expr(s, c);
+            if (rt == NULL) return NULL;
+            SemaType *ct = c->as.call.callee->sema_type;
+            if (ct == NULL || ct->kind != STY_FN || ct->as.fn.is_sync ||
+                (ct->as.fn.decl != NULL && ct->as.fn.decl->is_extern)) {
+                cev_diag_errorf(s->diags, c->span,
+                                "'%s' requires async function calls (cannot pass sync or extern function)", kw);
+                return NULL;
+            }
+            if (i == 0u) {
+                first_t = rt;
+            } else if (!same_base_type(first_t, rt, false)) {
+                if (is_any) {
+                    cev_diag_errorf(s->diags, c->span,
+                                    "'await.any' branches must have the same return type (expected '%s', got '%s')",
+                                    type_str(s, first_t), type_str(s, rt));
+                } else {
+                    cev_diag_errorf(s->diags, e->span,
+                                    "heterogeneous 'await.all' requires destructuring binding: const (a, b) = await.all(...)");
+                }
+                return NULL;
+            }
+        }
+        if (is_any) {
+            e->sema_type = first_t;
+            return first_t;
+        }
+        if (first_t->kind == STY_VOID) {
+            e->sema_type = s->ty_void;
+            return s->ty_void;
+        }
+        SemaType *arr = make_type(s, STY_ARRAY);
+        if (arr == NULL) return NULL;
+        arr->as.array.len = (uint64_t)e->as.await_group.call_count;
+        arr->as.array.elem = first_t;
+        e->sema_type = arr;
+        return arr;
+    }
     }
     return NULL;
 }
@@ -2425,6 +2502,66 @@ static bool record_break_val(Sema *s, TargetFrame *tf, CevExpr *val) {
 static bool check_stmt(Sema *s, CevStmt *st) {
     if (st == NULL) return false;
     switch (st->kind) {
+    case STMT_DESTRUCT_VAR: {
+        CevExpr *init = st->as.destruct_var.init;
+        if (init == NULL || init->kind != EXPR_AWAIT_ALL) {
+            cev_diag_errorf(s->diags, st->span,
+                            "destructuring declaration requires 'await.all(...)' initializer");
+            return false;
+        }
+        if (s->cur_fn != NULL && s->cur_fn->is_sync) {
+            cev_diag_errorf(s->diags, init->span,
+                            "cannot use 'await.all' inside 'sync' function '%.*s'",
+                            (int)s->cur_fn->name.len, s->cur_fn->name.ptr);
+            return false;
+        }
+        if (st->as.destruct_var.binding_count != init->as.await_group.call_count) {
+            cev_diag_errorf(s->diags, st->span,
+                            "destructuring binding count (%zu) does not match 'await.all' argument count (%zu)",
+                            st->as.destruct_var.binding_count, init->as.await_group.call_count);
+            return false;
+        }
+        for (size_t i = 0u; i < init->as.await_group.call_count; i++) {
+            CevExpr *c = init->as.await_group.calls[i];
+            if (c == NULL || c->kind != EXPR_CALL) {
+                cev_diag_errorf(s->diags, c != NULL ? c->span : init->span,
+                                "'await.all' arguments must be async function calls");
+                return false;
+            }
+            SemaType *rt = check_expr(s, c);
+            if (rt == NULL) return false;
+            SemaType *ct = c->as.call.callee->sema_type;
+            if (ct == NULL || ct->kind != STY_FN || ct->as.fn.is_sync ||
+                (ct->as.fn.decl != NULL && ct->as.fn.decl->is_extern)) {
+                cev_diag_errorf(s->diags, c->span,
+                                "'await.all' requires async function calls (cannot pass sync or extern function)");
+                return false;
+            }
+            if (rt->kind == STY_VOID) {
+                cev_diag_errorf(s->diags, c->span,
+                                "cannot destructure 'void' result in 'await.all'");
+                return false;
+            }
+            CevDestructBinding *b = &st->as.destruct_var.bindings[i];
+            SemaType *ann = rt;
+            if (b->type != NULL) {
+                ann = resolve_type(s, b->type);
+                if (ann == NULL) return false;
+                if (!same_base_type(ann, rt, false)) {
+                    cev_diag_errorf(s->diags, b->span,
+                                    "type mismatch in destructuring binding '%.*s': expected '%s', got '%s'",
+                                    (int)b->name.len, b->name.ptr, type_str(s, ann), type_str(s, rt));
+                    return false;
+                }
+            }
+            b->resolved_type = ann;
+            if (!declare_var(s, b->name, ann, st->as.destruct_var.is_const, b->span, &b->local_id)) {
+                return false;
+            }
+        }
+        init->sema_type = s->ty_void;
+        return true;
+    }
     case STMT_VAR: {
         SemaType *ann = NULL;
         if (st->as.var_decl.type != NULL) {
@@ -2991,6 +3128,32 @@ static void color_walk_expr(const CevProgram *prog,
             color_walk_stmt(prog, info, e->as.block.stmts[i], arena, diags);
         }
         break;
+    case EXPR_AWAIT_SINGLE:
+        info->own_ops++;
+        info->has_async_op = true;
+        color_walk_expr(prog, info, e->as.await_single.expr, arena, diags);
+        break;
+    case EXPR_AWAIT_ALL:
+    case EXPR_AWAIT_ANY:
+        info->own_ops++;
+        info->has_async_op = true;
+        for (size_t i = 0u; i < e->as.await_group.call_count; i++) {
+            const CevExpr *c = e->as.await_group.calls[i];
+            color_walk_expr(prog, info, c, arena, diags);
+            if (c != NULL && c->kind == EXPR_CALL &&
+                c->as.call.callee != NULL &&
+                c->as.call.callee->sema_type != NULL &&
+                c->as.call.callee->sema_type->kind == STY_FN) {
+                const CevFnDecl *callee = c->as.call.callee->sema_type->as.fn.decl;
+                if (callee != NULL && !callee->is_extern && !callee->is_sync) {
+                    size_t cidx = find_fn_index(prog, callee);
+                    if (cidx < prog->fn_count) {
+                        prog->fns[cidx]->lower_as_frame = true;
+                    }
+                }
+            }
+        }
+        break;
     }
 }
 
@@ -3004,6 +3167,10 @@ static void color_walk_stmt(const CevProgram *prog,
     case STMT_VAR:
         info->own_ops++;
         color_walk_expr(prog, info, st->as.var_decl.init, arena, diags);
+        break;
+    case STMT_DESTRUCT_VAR:
+        info->own_ops++;
+        color_walk_expr(prog, info, st->as.destruct_var.init, arena, diags);
         break;
     case STMT_ASSIGN:
         info->own_ops++;

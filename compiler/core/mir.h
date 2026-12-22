@@ -225,8 +225,17 @@ typedef enum {
     MIR_TERM_RETURN,
     MIR_TERM_TRAP,
     MIR_TERM_YIELD,
-    MIR_TERM_CALL_SUSPEND
+    MIR_TERM_CALL_SUSPEND,
+    MIR_TERM_AWAIT_GROUP
 } MirTermKind;
+
+typedef struct {
+    const SemaType *fn_type;
+    MirOperand callee;
+    MirOperand *args;
+    uint32_t arg_count;
+    bool is_direct;
+} MirAwaitBranch;
 
 typedef struct {
     MirTermKind kind;
@@ -266,6 +275,17 @@ typedef struct {
             bool is_direct;
             MirBlockId resume_bb;
         } call_suspend;
+        struct {
+            uint32_t cut_id;
+            bool is_any;
+            bool is_destruct;
+            MirLocalId dst; /* MIR_LOCAL_NONE if void or is_destruct */
+            MirLocalId *destruct_dsts; /* count == branch_count when is_destruct */
+            MirLocalId results_buf_local; /* [2*N]u64 in frame for await.all <=16B returns */
+            MirAwaitBranch *branches;
+            uint32_t branch_count;
+            MirBlockId resume_bb;
+        } await_group;
     } as;
 } MirTerm;
 
