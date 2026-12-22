@@ -283,6 +283,12 @@ static void dump_term(CevBuf *out, const MirTerm *t) {
         cev_buf_printf(out, "yield cut#%u -> bb%u",
                        t->as.yield_term.cut_id, t->as.yield_term.resume_bb);
         break;
+    case MIR_TERM_SLEEP_MS:
+        cev_buf_puts(out, "sleep_ms ");
+        dump_operand(out, &t->as.sleep_ms.ms);
+        cev_buf_printf(out, " cut#%u -> bb%u",
+                       t->as.sleep_ms.cut_id, t->as.sleep_ms.resume_bb);
+        break;
     case MIR_TERM_CALL_SUSPEND:
         if (t->as.call_suspend.dst != MIR_LOCAL_NONE) {
             cev_buf_printf(out, "_%u = ", t->as.call_suspend.dst);

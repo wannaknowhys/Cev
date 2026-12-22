@@ -230,6 +230,7 @@ void cev_rt_dedicated_complete_thunk(CevWorker *w_ded,
                                      int32_t tag,
                                      uint64_t p0,
                                      uint64_t p1);
+void cev_rt_timer_fire(CevWorker *w_timer, void *frame);
 
 /*
  * ===========================================================================
@@ -255,6 +256,7 @@ int32_t cev_os_check_timeslice(CevWorker *w);
 
 /* Optional rt-machine offload hooks (required only when @offload is used) (ccc). */
 void cev_os_offload_sqe(CevWorker *w);
+void cev_os_timer_arm(CevWorker *w, void *frame, uint64_t ms);
 void cev_os_offload_thunk(CevWorker *w,
                           void *caller_frame,
                           CevOffloadThunkFn thunk,

@@ -2228,6 +2228,37 @@ static void emit_mir_term(LlCg *cg, const MirBlock *bb) {
         emit_br(cg, emit_edge_target(cg, bb->id, term->as.yield_term.resume_bb));
         break;
     }
+    case MIR_TERM_SLEEP_MS: {
+        uint32_t cut_id = term->as.sleep_ms.cut_id;
+        size_t nip = (size_t)cut_id + 1u;
+        record_resume_ip(cg, nip);
+        const char *ms_val = emit_mir_operand(cg, &term->as.sleep_ms.ms);
+        emit_cut_spills(cg, cut_id);
+        const char *ip_p = fresh_tmp(cg);
+        cev_buf_printf(&cg->body_buf,
+                       "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 3\n", ip_p);
+        cev_buf_printf(&cg->body_buf, "  store i32 %zu, ptr %s, align 8\n", nip, ip_p);
+        const char *is_zero = fresh_tmp(cg);
+        const char *z_lbl = fresh_lbl(cg, "sleep_zero");
+        const char *a_lbl = fresh_lbl(cg, "sleep_arm");
+        cev_buf_printf(&cg->body_buf, "  %s = icmp eq i64 %s, 0\n", is_zero, ms_val);
+        cev_buf_printf(&cg->body_buf, "  br i1 %s, label %%%s, label %%%s\n", is_zero, z_lbl, a_lbl);
+        emit_label(cg, z_lbl);
+        cev_buf_puts(&cg->body_buf,
+                     "  musttail call preserve_nonecc void @cev_fast_yield(ptr %w, ptr %frame)\n"
+                     "  ret void\n");
+        emit_label(cg, a_lbl);
+        cev_buf_printf(&cg->body_buf,
+                       "  call void @cev_os_timer_arm(ptr %%w, ptr %%frame, i64 %s)\n"
+                       "  musttail call preserve_nonecc void @cev_worker_next(ptr %%w, ptr null)\n"
+                       "  ret void\n", ms_val);
+        char rlbl[32];
+        snprintf(rlbl, sizeof(rlbl), "resume_%zu", nip);
+        emit_label(cg, rlbl);
+        emit_cut_reloads(cg, cut_id);
+        emit_br(cg, emit_edge_target(cg, bb->id, term->as.sleep_ms.resume_bb));
+        break;
+    }
     case MIR_TERM_CALL_SUSPEND:
         emit_call_suspend(cg, bb->id, term);
         break;
@@ -2296,6 +2327,7 @@ static void emit_runtime_preamble(LlCg *cg) {
             "declare void @cev_rt_trap(ptr)\n"
             "declare void @cev_os_offload_sqe(ptr)\n"
             "declare void @cev_os_offload_thunk(ptr, ptr, ptr, ptr)\n"
+            "declare void @cev_os_timer_arm(ptr, ptr, i64)\n"
             "declare preserve_nonecc void @cev_fast_call_sqe(ptr, ptr)\n"
             "declare preserve_nonecc void @cev_fast_ret_cqe(ptr, ptr)\n"
             "declare preserve_nonecc void @cev_fast_yield(ptr, ptr)\n"

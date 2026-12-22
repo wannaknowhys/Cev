@@ -59,6 +59,7 @@ declare void @cev_os_overflow_push(ptr, ptr)
 declare ptr @cev_os_overflow_pop(ptr)
 declare void @cev_os_wake_one(ptr)
 declare void @cev_os_wake_all(ptr)
+declare void @cev_os_timer_arm(ptr, ptr, i64)
 declare void @cev_os_worker_park(ptr)
 declare i32 @cev_os_check_timeslice(ptr)
 
@@ -1351,3 +1352,14 @@ more:
   musttail call preserve_nonecc void @cev_reentrant_yield(ptr %w, ptr %frame)
   ret void
 }
+
+; ----------------------------------------------------------------------
+; Minimal async timer (@sleep_ms) backed by rt-machine CQE delivery.
+; ----------------------------------------------------------------------
+
+define void @cev_rt_timer_fire(ptr %w_timer, ptr %frame) {
+entry:
+  call preserve_nonecc void @cev_deliver_cqe(ptr %w_timer, ptr %frame, i32 0, i16 0, i64 0, i64 0)
+  ret void
+}
+

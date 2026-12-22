@@ -257,6 +257,7 @@ static bool is_prefix_builtin(CevStr name) {
            cev_str_eq_cstr(name, "@neg") ||
            cev_str_eq_cstr(name, "@bnot") ||
            cev_str_eq_cstr(name, "@yield") ||
+           cev_str_eq_cstr(name, "@sleep_ms") ||
            cev_str_eq_cstr(name, "@offload") ||
            cev_str_eq_cstr(name, "@mode_require");
 }
@@ -274,6 +275,7 @@ static bool is_prefix_only_name(CevStr name) {
            cev_str_eq_cstr(name, "neg") ||
            cev_str_eq_cstr(name, "bnot") ||
            cev_str_eq_cstr(name, "yield") ||
+           cev_str_eq_cstr(name, "sleep_ms") ||
            cev_str_eq_cstr(name, "offload") ||
            cev_str_eq_cstr(name, "mode_require");
 }

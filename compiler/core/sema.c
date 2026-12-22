@@ -2230,6 +2230,35 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             e->sema_type = s->ty_void;
             return e->sema_type;
         }
+        if (cev_str_eq_cstr(name, "@sleep_ms")) {
+            if (s->runtime_mode == CEV_RT_NONE) {
+                cev_diag_errorf(
+                    s->diags, e->span,
+                    "builtin '@sleep_ms' requires hosted runtime (not available with '--runtime=none' / '--freestanding')");
+                return NULL;
+            }
+            if (e->as.builtin.arg_count != 1u) {
+                cev_diag_errorf(s->diags, e->span,
+                                "builtin '@sleep_ms' expects 1 argument (ms: u64), got %zu",
+                                e->as.builtin.arg_count);
+                return NULL;
+            }
+            if (s->cur_fn != NULL && s->cur_fn->is_sync) {
+                cev_diag_errorf(s->diags, e->span,
+                                "cannot call '@sleep_ms' inside 'sync fn' '%.*s'",
+                                (int)s->cur_fn->name.len, s->cur_fn->name.ptr);
+                return NULL;
+            }
+            SemaType *at = check_expr(s, e->as.builtin.args[0]);
+            if (at == NULL) return NULL;
+            if (!coerce_expr(s, e->as.builtin.args[0], s->ty_u64)) {
+                cev_diag_errorf(s->diags, e->as.builtin.args[0]->span,
+                                "builtin '@sleep_ms' expects 'u64' duration in milliseconds");
+                return NULL;
+            }
+            e->sema_type = s->ty_void;
+            return e->sema_type;
+        }
         if (cev_str_eq_cstr(name, "@mode_require")) {
             if (s->runtime_mode == CEV_RT_NONE) {
                 cev_diag_errorf(
@@ -3098,6 +3127,7 @@ static void color_walk_expr(const CevProgram *prog,
     case EXPR_BUILTIN_CALL:
         info->own_ops++;
         if (cev_str_eq_cstr(e->as.builtin.name, "@yield") ||
+            cev_str_eq_cstr(e->as.builtin.name, "@sleep_ms") ||
             cev_str_eq_cstr(e->as.builtin.name, "@offload")) {
             info->has_async_op = true;
         }

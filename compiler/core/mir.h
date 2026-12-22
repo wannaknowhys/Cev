@@ -225,6 +225,7 @@ typedef enum {
     MIR_TERM_RETURN,
     MIR_TERM_TRAP,
     MIR_TERM_YIELD,
+    MIR_TERM_SLEEP_MS,
     MIR_TERM_CALL_SUSPEND,
     MIR_TERM_AWAIT_GROUP
 } MirTermKind;
@@ -263,6 +264,11 @@ typedef struct {
             uint32_t cut_id;
             MirBlockId resume_bb;
         } yield_term;
+        struct {
+            MirOperand ms;
+            uint32_t cut_id;
+            MirBlockId resume_bb;
+        } sleep_ms;
         struct {
             uint32_t cut_id;
             MirSuspendKind susp_kind;

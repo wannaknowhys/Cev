@@ -310,6 +310,19 @@ def main() -> int:
             "expect_rc": 0,
             "expect_stdout": "AWAIT_ANY_RACE_OK\n",
         },
+        {
+            "name": "24_sleep_ms_and_timeout_race (Debug)",
+            "file": repo_root / "tests" / "e2e" / "24_sleep_ms_and_timeout_race.cev",
+            "expect_rc": 0,
+            "expect_stdout": "SLEEP_TIMEOUT_OK\n",
+        },
+        {
+            "name": "24_sleep_ms_and_timeout_race (ReleaseFast)",
+            "file": repo_root / "tests" / "e2e" / "24_sleep_ms_and_timeout_race.cev",
+            "extra_args": ["-O", "ReleaseFast"],
+            "expect_rc": 0,
+            "expect_stdout": "SLEEP_TIMEOUT_OK\n",
+        },
     ]
 
     failures = 0

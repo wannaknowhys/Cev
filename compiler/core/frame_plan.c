@@ -304,6 +304,11 @@ static bool term_is_cut(const MirTerm *t, uint32_t *out_cut_id, MirBlockId *out_
         if (out_resume_bb != NULL) *out_resume_bb = t->as.yield_term.resume_bb;
         return true;
     }
+    if (t->kind == MIR_TERM_SLEEP_MS) {
+        if (out_cut_id != NULL) *out_cut_id = t->as.sleep_ms.cut_id;
+        if (out_resume_bb != NULL) *out_resume_bb = t->as.sleep_ms.resume_bb;
+        return true;
+    }
     if (t->kind == MIR_TERM_CALL_SUSPEND) {
         if (out_cut_id != NULL) *out_cut_id = t->as.call_suspend.cut_id;
         if (out_resume_bb != NULL) *out_resume_bb = t->as.call_suspend.resume_bb;
@@ -340,6 +345,9 @@ static uint32_t block_succs(const MirBlock *bb, MirBlockId *out_buf, uint32_t ca
     }
     case MIR_TERM_YIELD:
         if (cap >= 1u) out_buf[0] = t->as.yield_term.resume_bb;
+        return 1u;
+    case MIR_TERM_SLEEP_MS:
+        if (cap >= 1u) out_buf[0] = t->as.sleep_ms.resume_bb;
         return 1u;
     case MIR_TERM_CALL_SUSPEND:
         if (cap >= 1u) out_buf[0] = t->as.call_suspend.resume_bb;
@@ -601,6 +609,9 @@ bool cev_frame_plan_build_mir(const MirFn *mir_fn,
             if (bb->term.as.ret.has_val) {
                 scan_op_read(&bb->term.as.ret.val, u, d, r, lc);
             }
+            break;
+        case MIR_TERM_SLEEP_MS:
+            scan_op_read(&bb->term.as.sleep_ms.ms, u, d, r, lc);
             break;
         case MIR_TERM_CALL_SUSPEND:
             scan_op_read(&bb->term.as.call_suspend.callee, u, d, r, lc);

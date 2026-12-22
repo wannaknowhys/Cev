@@ -151,6 +151,9 @@ static void cev_cond_broadcast(CevCond *c) { WakeAllConditionVariable(c); }
 static void cev_cond_wait(CevCond *c, CevMutex *m) {
     SleepConditionVariableSRW(c, m, INFINITE, 0);
 }
+static void cev_cond_timedwait_ms(CevCond *c, CevMutex *m, uint32_t ms) {
+    SleepConditionVariableSRW(c, m, (DWORD)ms, 0);
+}
 #else
 typedef pthread_mutex_t CevMutex;
 typedef pthread_cond_t CevCond;
@@ -166,6 +169,17 @@ static void cev_cond_destroy(CevCond *c) { pthread_cond_destroy(c); }
 static void cev_cond_signal(CevCond *c) { pthread_cond_signal(c); }
 static void cev_cond_broadcast(CevCond *c) { pthread_cond_broadcast(c); }
 static void cev_cond_wait(CevCond *c, CevMutex *m) { pthread_cond_wait(c, m); }
+static void cev_cond_timedwait_ms(CevCond *c, CevMutex *m, uint32_t ms) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += (time_t)(ms / 1000u);
+    ts.tv_nsec += (long)(ms % 1000u) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+    pthread_cond_timedwait(c, m, &ts);
+}
 #endif
 
 typedef enum CevBlkJobKind {
@@ -187,6 +201,11 @@ typedef struct CevBlkSlot {
     CevWorker *worker;
     int started;
 } CevBlkSlot;
+
+typedef struct CevTimerEntry {
+    uint64_t deadline_ticks;
+    void *frame;
+} CevTimerEntry;
 
 typedef struct CevOsState {
     CevMutex park_lock;
@@ -218,6 +237,17 @@ typedef struct CevOsState {
     uint32_t blk_idle;
     int blk_shutdown;
     uint64_t offload_jobs_executed;
+
+    /* Instance-scoped lazy async timer min-heap thread. */
+    CevMutex timer_lock;
+    CevCond timer_cv;
+    CevTimerEntry *timer_heap;
+    size_t timer_count;
+    size_t timer_cap;
+    CevThread timer_thread;
+    CevWorker *timer_worker;
+    int timer_started;
+    int timer_shutdown;
 } CevOsState;
 
 static void *cev_heap_alloc(size_t size) {
@@ -320,6 +350,37 @@ static uint64_t cev_os_us_to_ticks(uint32_t us) {
     uint64_t ticks = (uint64_t)us * 1000ULL;
     return ticks > 0u ? ticks : 1u;
 #endif
+}
+
+static uint64_t cev_os_ms_to_ticks(uint64_t ms) {
+    if (ms == 0u) return 0u;
+#if defined(_WIN32)
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    uint64_t freq = (uint64_t)f.QuadPart;
+    uint64_t sec = ms / 1000ULL;
+    uint64_t rem = ms % 1000ULL;
+    uint64_t ticks = sec * freq + (rem * freq) / 1000ULL;
+    return ticks > 0u ? ticks : 1u;
+#else
+    return ms * 1000000ULL;
+#endif
+}
+
+static uint32_t cev_os_ticks_to_ms_ceil(uint64_t ticks) {
+    if (ticks == 0u) return 0u;
+#if defined(_WIN32)
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    uint64_t freq = (uint64_t)f.QuadPart;
+    uint64_t ms = (ticks / freq) * 1000ULL +
+                  ((ticks % freq) * 1000ULL + freq - 1ULL) / freq;
+#else
+    uint64_t ms = (ticks + 999999ULL) / 1000000ULL;
+#endif
+    if (ms == 0u) return 1u;
+    if (ms > 60000ULL) return 60000u;
+    return (uint32_t)ms;
 }
 
 int32_t cev_os_check_timeslice(CevWorker *w) {
@@ -680,6 +741,139 @@ static void cev_blk_enqueue_job(CevRt *rt, CevBlkJob *job) {
     cev_mutex_unlock(&os->blk_lock);
 }
 
+static void cev_timer_heap_push(CevOsState *os, uint64_t deadline, void *frame) {
+    if (os->timer_count == os->timer_cap) {
+        size_t new_cap = (os->timer_cap == 0u) ? 64u : (os->timer_cap * 2u);
+        CevTimerEntry *nh = (CevTimerEntry *)cev_heap_alloc(new_cap * sizeof(CevTimerEntry));
+        if (nh == NULL) {
+            cev_rt_trap("out of memory growing timer heap");
+        }
+        if (os->timer_count > 0u) {
+            memcpy(nh, os->timer_heap, os->timer_count * sizeof(CevTimerEntry));
+        }
+        cev_heap_free(os->timer_heap);
+        os->timer_heap = nh;
+        os->timer_cap = new_cap;
+    }
+    size_t idx = os->timer_count++;
+    os->timer_heap[idx].deadline_ticks = deadline;
+    os->timer_heap[idx].frame = frame;
+    while (idx > 0u) {
+        size_t parent = (idx - 1u) / 2u;
+        if (os->timer_heap[parent].deadline_ticks <= os->timer_heap[idx].deadline_ticks) {
+            break;
+        }
+        CevTimerEntry tmp = os->timer_heap[parent];
+        os->timer_heap[parent] = os->timer_heap[idx];
+        os->timer_heap[idx] = tmp;
+        idx = parent;
+    }
+}
+
+static void *cev_timer_heap_pop(CevOsState *os) {
+    void *frame = os->timer_heap[0].frame;
+    os->timer_count -= 1u;
+    if (os->timer_count > 0u) {
+        os->timer_heap[0] = os->timer_heap[os->timer_count];
+        size_t idx = 0u;
+        for (;;) {
+            size_t left = idx * 2u + 1u;
+            size_t right = left + 1u;
+            size_t smallest = idx;
+            if (left < os->timer_count &&
+                os->timer_heap[left].deadline_ticks < os->timer_heap[smallest].deadline_ticks) {
+                smallest = left;
+            }
+            if (right < os->timer_count &&
+                os->timer_heap[right].deadline_ticks < os->timer_heap[smallest].deadline_ticks) {
+                smallest = right;
+            }
+            if (smallest == idx) {
+                break;
+            }
+            CevTimerEntry tmp = os->timer_heap[idx];
+            os->timer_heap[idx] = os->timer_heap[smallest];
+            os->timer_heap[smallest] = tmp;
+            idx = smallest;
+        }
+    }
+    return frame;
+}
+
+static void cev_timer_worker_loop(CevRt *rt) {
+    CevOsState *os = (CevOsState *)rt->os_state;
+    for (;;) {
+        cev_mutex_lock(&os->timer_lock);
+        while (os->timer_count == 0u && os->timer_shutdown == 0) {
+            cev_cond_wait(&os->timer_cv, &os->timer_lock);
+        }
+        if (os->timer_count == 0u && os->timer_shutdown != 0) {
+            cev_mutex_unlock(&os->timer_lock);
+            break;
+        }
+        uint64_t now = cev_os_now_ticks();
+        if (os->timer_heap[0].deadline_ticks <= now) {
+            void *frame = cev_timer_heap_pop(os);
+            CevWorker *tw = os->timer_worker;
+            cev_mutex_unlock(&os->timer_lock);
+            cev_rt_timer_fire(tw, frame);
+            continue;
+        }
+        uint32_t wait_ms = cev_os_ticks_to_ms_ceil(os->timer_heap[0].deadline_ticks - now);
+        cev_cond_timedwait_ms(&os->timer_cv, &os->timer_lock, wait_ms);
+        cev_mutex_unlock(&os->timer_lock);
+    }
+}
+
+#if defined(_WIN32)
+static DWORD WINAPI cev_timer_thread_proc(LPVOID arg) {
+    cev_timer_worker_loop((CevRt *)arg);
+    return 0u;
+}
+#else
+static void *cev_timer_thread_proc(void *arg) {
+    cev_timer_worker_loop((CevRt *)arg);
+    return NULL;
+}
+#endif
+
+void cev_os_timer_arm(CevWorker *w, void *frame, uint64_t ms) {
+    if (w == NULL || w->rt == NULL || w->rt->os_state == NULL || frame == NULL) {
+        cev_rt_trap("invalid timer arm context");
+    }
+    CevRt *rt = w->rt;
+    CevOsState *os = (CevOsState *)rt->os_state;
+    uint64_t deadline = cev_os_now_ticks() + cev_os_ms_to_ticks(ms);
+
+    cev_mutex_lock(&os->timer_lock);
+    if (os->timer_started == 0) {
+        CevWorker *tw = (CevWorker *)cev_aligned_alloc(64u, sizeof(CevWorker));
+        if (tw == NULL) {
+            cev_mutex_unlock(&os->timer_lock);
+            cev_rt_trap("out of memory allocating timer worker");
+        }
+        memset(tw, 0, sizeof(*tw));
+        tw->rt = rt;
+        tw->worker_id = rt->num_workers + os->max_blocking;
+        tw->is_dedicated = 1u;
+        os->timer_worker = tw;
+        if (!cev_thread_spawn(&os->timer_thread, cev_timer_thread_proc, rt, os->worker_stack_size)) {
+            cev_aligned_free(tw);
+            os->timer_worker = NULL;
+            cev_mutex_unlock(&os->timer_lock);
+            cev_rt_trap("failed to spawn async timer thread");
+        }
+        os->timer_started = 1;
+    }
+    int was_empty = (os->timer_count == 0u);
+    uint64_t prev_earliest = was_empty ? 0u : os->timer_heap[0].deadline_ticks;
+    cev_timer_heap_push(os, deadline, frame);
+    if (was_empty || deadline < prev_earliest) {
+        cev_cond_signal(&os->timer_cv);
+    }
+    cev_mutex_unlock(&os->timer_lock);
+}
+
 void cev_os_offload_sqe(CevWorker *w) {
     if (w == NULL || w->rt == NULL || w->rt->os_state == NULL) {
         cev_rt_trap("invalid offload SQE context");
@@ -804,6 +998,8 @@ int cev_rt_init(CevRt *rt, const CevRtConfig *cfg) {
     cev_mutex_init(&os->blk_lock);
     cev_cond_init(&os->blk_cv);
     os->max_blocking = max_blk;
+    cev_mutex_init(&os->timer_lock);
+    cev_cond_init(&os->timer_cv);
 
     uint32_t w_stack = (cfg != NULL && cfg->worker_stack_size != 0u)
                            ? cfg->worker_stack_size
@@ -994,6 +1190,20 @@ void cev_rt_destroy(CevRt *rt) {
         return;
     }
     CevOsState *os = (CevOsState *)rt->os_state;
+
+    /* Shut down and join the lazily spawned async timer thread first. */
+    cev_mutex_lock(&os->timer_lock);
+    os->timer_shutdown = 1;
+    int timer_was_started = os->timer_started;
+    cev_cond_broadcast(&os->timer_cv);
+    cev_mutex_unlock(&os->timer_lock);
+    if (timer_was_started != 0) {
+        cev_thread_join(os->timer_thread);
+    }
+    cev_aligned_free(os->timer_worker);
+    cev_heap_free(os->timer_heap);
+    cev_cond_destroy(&os->timer_cv);
+    cev_mutex_destroy(&os->timer_lock);
 
     /* Shut down and join any lazily spawned dedicated blocking threads first. */
     cev_mutex_lock(&os->blk_lock);

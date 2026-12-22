@@ -1,0 +1,56 @@
+// E2E test: @sleep_ms async timer + await.all parallel sleeps + await.any timeout races.
+
+fn sleep_and_ret(ms: u64, tag: i64) i64 {
+    @sleep_ms(ms);
+    return tag;
+}
+
+fn timeout_sentinel(ms: u64) i64 {
+    @sleep_ms(ms);
+    return -1;
+}
+
+fn fast_compute(x: i64) i64 {
+    return x * 2 + 2;
+}
+
+fn main() i32 {
+    // 1. @sleep_ms(0) fast-yield path.
+    @sleep_ms(0);
+
+    // 2. Concurrent sleeps via await.all.
+    const res = await.all(
+        sleep_and_ret(20, 101),
+        sleep_and_ret(25, 202),
+        sleep_and_ret(15, 303),
+    );
+    if (res[0] != 101 || res[1] != 202 || res[2] != 303) {
+        @println("FAIL parallel sleep");
+        return 1;
+    }
+
+    // 3. await.any timeout race: timeout (20ms) beats slow_work (120ms);
+    //    slow_work drains cleanly in the background.
+    const r_timeout = await.any(
+        sleep_and_ret(120, 777),
+        timeout_sentinel(20),
+    );
+    if (r_timeout != -1) {
+        @println("FAIL timeout win");
+        return 2;
+    }
+
+    // 4. await.any timeout race: fast_compute beats timeout (100ms);
+    //    detached timeout drains cleanly during runtime shutdown.
+    const r_fast = await.any(
+        fast_compute(20),
+        timeout_sentinel(100),
+    );
+    if (r_fast != 42) {
+        @println("FAIL fast win");
+        return 3;
+    }
+
+    @println("SLEEP_TIMEOUT_OK");
+    return 0;
+}
