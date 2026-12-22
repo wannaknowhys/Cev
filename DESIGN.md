@@ -928,12 +928,19 @@ native boundary → explicit conversion → dynamic value
 
 > ⚠️ 待澄清：泛型要到什么程度、有没有 comptime/宏——见 §18 Q7。
 
-### `?T` 必然 Niche 与确定性 Null 设计原则（2026-12-22 拍板，暂只记原则、不改当前 `null` 实现）
+### `?T` 必然 Niche 与 Canonical Null 设计原则（2026-12-22 拍板，暂只记原则、不改当前 `null` 实现）
 
-- **`?T` 必然零开销 Niche（`sizeof(?T) == sizeof(T)`）**：拒绝“同一 `?T` 暗中在 niche 与 `{ tag, payload }` 间切换”的不透明布局；跨包与 FFI ABI 布局必须 100% 确定。对满位宽且无确定性 null 哨兵的类型（如裸 `u64`、满字段 `struct`），写 `?T` 直接编译期报错（需要额外 tag 字节就显式写 tagged union）。
-- **确定性 Null 哨兵系统（零 freestanding 天窗）**：不把 `0` 硬编码为指针唯一合法的 null 值（避免裸机在 `0x0` 写中断向量表时被迫开 `allowzero` 天窗），而由统一系统确定 null 哨兵：① 自带空位类型（`bool`、`enum` 未用 tag）；② 类型级显式哨兵（Linux `Fd`=`-1`、Win32 `Handle`=`-1`、索引句柄=`~0`、0 地址合法的裸机可空指针=`~0`）；③ hosted 默认指针哨兵=`0`，freestanding 目标可覆盖。
-- **哨兵构造安全分级**：从原始值构造哨兵型 `.Some(raw)` 时，编译期常量直接拦截；运行期值在 `Debug` / `ReleaseSafe` 检查 `raw != sentinel` 并 trap，`ReleaseFast` / `ReleaseSmall` 剥离为调用方契约（与算术溢出、`@mode_require` 四档策略一致）。
-- **LLVM 0 地址双层防护**：不盲目对普通 `.* T` 贴 LLVM `nonnull` 属性；允许地址 0 合法的目标/函数在 LLVM IR 上须配合 `null-pointer-is-valid="true"`，硬件中断向量表写入走 `volatile` 访问。
+- **`?T` 必然零开销 Niche（`sizeof(?T) == sizeof(T)`）**：拒绝“同一 `?T` 暗中在 niche 与 `{ tag, payload }` 间切换”的不透明布局；跨包与 FFI ABI 布局必须 100% 确定。对满位宽且无确定性 null 哨兵的类型（如裸 `u64`、满字段 `struct`），写 `?T` 直接编译期报错并指路显式 tagged union；第一版不做 Rust 式 struct 字段借位 niche（句柄包装走类型级显式哨兵）。禁止嵌套 `??T`（与 `T ! E` 不可嵌套同理，单一空位物理上无处安放）。
+- **Canonical 单值 Null 与底层全 1（`~0`）规则**：`?T` 的 `null` 只有一个规范位模式（保证 `==`、hash、原子 CAS 与 FFI 往返退化为精确位比较），拒绝“一切非法值都算 null”的多重表示：
+  1. **内在 niche 类型取底层全 1（`~0`，无符号即最大值、有符号即 `-1`）**：`bool` 为 `0xFF`；纯 `enum` 与带载荷 tagged union 为 **tag 字段全 1**（`u8`=`255`、`i8`=`-1` 等；若 `enum` 显式将某变体赋值为全 1，则 `?Enum` 编译报错，不静默换位；带载荷 tagged union 的 `null` 态 payload 字节未定义且本身禁止默认 `==`）。
+  2. **普通指针 `.* T` 默认哨兵永远为 `0`**（hosted 与 freestanding 一律如此，不随目标配置漂移）；需要地址 0 合法的指针类型、索引句柄、Linux `Fd`（`-1`）、Win32 `Handle`（`-1`）由类型显式声明哨兵（如 `~0` / `-1`），零 freestanding `allowzero` 天窗。
+- **非法位模式与哨兵构造安全分级**：
+  - canonical 之外的非法位模式（如 `?bool` 的 `2..254`、`enum` 除全 1 外的未用 tag）不是 `null` 也不是合法值：在观察点（`switch`、解包、比较、`@tag`；解包语法不提前绑定 `!`，留待后续与 `T ! E` 正交定型）按四档构建模式处理——`Debug` / `ReleaseSafe` trap，`ReleaseFast` / `ReleaseSmall` 为调用方契约；单纯搬运（赋值、`memcpy`、传参）不观察。
+  - 从原始值构造哨兵型 `.Some(raw)` 时，编译期常量等于哨兵直接报错；运行期值同上四档检查。
+- **`global` 零初始化与 `enum` ABI 规则**：
+  - `global var` 缺省零初始化仅对哨兵为 `0` 的 `?T`（如 `?.* T`）合法并等于 `null`；对哨兵非 `0` 的 `?T`（如 `?Fd`，全 0 为 `.Some(0)` 即 stdin），无初始值的 `global var` 直接编译报错，强制显式写 `= null` 或具体初始值。
+  - `enum` 取全 1 作 null 后，新增变体不改布局也不漂移 `null`；但变体集本身属于包 ABI 的一部分——源码级重编译靠穷尽 `switch` 兜底，二进制分发时变体集增删记为包 ABI 变更（需升包版本，工具链检查后续补齐）。
+- **LLVM 0 地址双层防护**：普通 `.* T` 不盲目贴 LLVM `nonnull` 属性（仅当类型明确排除 0 且解包为 `.Some(p)` 后才可贴）；允许地址 0 合法的目标/函数在 LLVM IR 上须配合 `null-pointer-is-valid="true"`，硬件中断向量表写入走 `volatile` 访问。哨兵语法待 `std/fs` 的 `File` 句柄真实需要时再定。
 
 ### 三禁：源码层零隐式机制（2026-10-15 用户拍板）
 
