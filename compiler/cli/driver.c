@@ -610,6 +610,7 @@ bool cev_driver_compile_ll(const char *ll_path,
 bool cev_driver_compile_ll_obj(const char *ll_path,
                                const char *obj_path,
                                const char *cc_override,
+                               const char *target_triple,
                                CevOptMode opt_mode,
                                bool freestanding) {
     if (ll_path == NULL || obj_path == NULL) {
@@ -626,6 +627,11 @@ bool cev_driver_compile_ll_obj(const char *ll_path,
     inner[0] = '\0';
     append_arg(inner, sizeof(inner), &pos, cc, true);
     append_raw(inner, sizeof(inner), &pos, " -c -Wno-override-module ");
+    if (target_triple != NULL && target_triple[0] != '\0') {
+        append_raw(inner, sizeof(inner), &pos, "--target=");
+        append_arg(inner, sizeof(inner), &pos, target_triple, false);
+        append_raw(inner, sizeof(inner), &pos, " ");
+    }
     if (freestanding) {
         append_raw(inner, sizeof(inner), &pos, "-ffreestanding -fno-builtin ");
     }

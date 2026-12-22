@@ -41,6 +41,7 @@ bool cev_driver_compile_ll(const char *ll_path,
 bool cev_driver_compile_ll_obj(const char *ll_path,
                                const char *obj_path,
                                const char *cc_override,
+                               const char *target_triple,
                                CevOptMode opt_mode,
                                bool freestanding);
 

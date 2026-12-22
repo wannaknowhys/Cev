@@ -436,7 +436,86 @@ def main() -> int:
         and "--freestanding" in fs_neg_proc.stderr
     )
 
-    ir_total = 7
+    # Tier 1: hosted C harness linking freestanding .o and calling kmain().
+    harness_c = repo_root / "tests" / "e2e" / "18_freestanding_harness.c"
+    harness_exe = out_dir / f"18_freestanding_harness{exe_ext}"
+    harness_cc = cc_path if cc_path else "clang"
+    fs_harness_ok = False
+    fs_harness_msg = ""
+    if fs_obj_proc.returncode == 0 and fs_obj.is_file():
+        link_proc = subprocess.run(
+            [harness_cc, "-O2", str(harness_c), str(fs_obj), "-o", str(harness_exe)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if link_proc.returncode == 0:
+            hrun = subprocess.run(
+                [str(harness_exe)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            hout = hrun.stdout.replace("\r\n", "\n")
+            if hrun.returncode == 0 and hout == "bare_ok: 1080005003 1080005031\n":
+                fs_harness_ok = True
+            else:
+                fs_harness_msg = f"rc={hrun.returncode}, stdout={hout!r}, stderr={hrun.stderr.strip()!r}"
+        else:
+            fs_harness_msg = f"link rc={link_proc.returncode}, stderr={link_proc.stderr.strip()!r}"
+
+    # Tier 2: cross-triple bare-metal object compilation + zero undefined symbols check.
+    cross_targets = ("x86_64-unknown-none-elf", "aarch64-unknown-none-elf")
+    cross_ok = True
+    cross_err = ""
+    nm_exe = "llvm-nm"
+    if cc_path:
+        cand = Path(cc_path).resolve().parent / ("llvm-nm.exe" if os.name == "nt" else "llvm-nm")
+        if cand.is_file():
+            nm_exe = str(cand)
+    for triple in cross_targets:
+        c_obj = out_dir / f"18_freestanding_{triple}.o"
+        c_cmd = [
+            str(cevc_path),
+            "--freestanding",
+            "-c",
+            "-O",
+            "ReleaseSmall",
+            "--target",
+            triple,
+            str(fs_src),
+            "-o",
+            str(c_obj),
+        ]
+        if cc_path:
+            c_cmd += ["--cc", cc_path]
+        c_proc = subprocess.run(
+            c_cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if c_proc.returncode != 0 or not c_obj.is_file():
+            cross_ok = False
+            cross_err = f"{triple}: compile rc={c_proc.returncode}, stderr={c_proc.stderr.strip()!r}"
+            break
+        cnm = subprocess.run(
+            [nm_exe, "-u", str(c_obj)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        c_undef = [ln.strip() for ln in cnm.stdout.splitlines() if ln.strip()]
+        if cnm.returncode != 0 or len(c_undef) != 0:
+            cross_ok = False
+            cross_err = f"{triple}: nm rc={cnm.returncode}, undef={c_undef}"
+            break
+
+    ir_total = 9
     if ir_ok:
         print("[PASS] IR layout: phased_reuse compacted to [2 x i64] with entry alloca shadows")
     else:
@@ -489,6 +568,16 @@ def main() -> int:
         print("[PASS] Freestanding guardrail: rejects async fn / @println under --freestanding")
     else:
         print(f"[FAIL] Freestanding negative guardrail failed (rc={fs_neg_proc.returncode}, stderr={fs_neg_proc.stderr.strip()!r})")
+        failures += 1
+    if fs_harness_ok:
+        print("[PASS] Freestanding harness: hosted C linked freestanding .o and verified kmain() result")
+    else:
+        print(f"[FAIL] Freestanding harness failed ({fs_harness_msg})")
+        failures += 1
+    if cross_ok:
+        print("[PASS] Freestanding cross-triple: x86_64-unknown-none-elf & aarch64-unknown-none-elf have 0 undefined symbols")
+    else:
+        print(f"[FAIL] Freestanding cross-triple failed ({cross_err})")
         failures += 1
 
     total = len(cases) + ir_total

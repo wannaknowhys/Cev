@@ -178,7 +178,7 @@ static void print_usage(FILE *out) {
             "  cevc <file.cev> [-o <output>] [-O Debug|ReleaseSafe|ReleaseFast|ReleaseSmall]\n"
             "       [--backend ll|c] [--cc <compiler>] [--runtime-dir <dir>] [--c-src <file.c>]\n"
             "       [--rt-stats | --no-rt-stats] [--link-libc | -lc] [--keep-ll] [--keep-c]\n"
-            "  cevc -c | --emit-obj <file.cev> [-o <out.o>] [-O <mode>] [--freestanding | --runtime=none|hosted]\n"
+            "  cevc -c | --emit-obj <file.cev> [-o <out.o>] [-O <mode>] [--target <triple>] [--freestanding | --runtime=none|hosted]\n"
             "  cevc --emit-ll <file.cev> [-O <mode>] [--freestanding | --runtime=none|hosted] [-o <out.ll>]\n"
             "  cevc --emit-c <file.cev> [-o <out.c>]\n"
             "  cevc --dump-ast <file.cev>\n"
@@ -194,6 +194,7 @@ int main(int argc, char **argv) {
     const char *input_path = NULL;
     const char *output_path = NULL;
     const char *cc_override = NULL;
+    const char *target_triple = NULL;
     const char *runtime_dir_override = NULL;
     const char *extra_c_srcs[16];
     size_t extra_c_count = 0u;
@@ -313,6 +314,14 @@ int main(int argc, char **argv) {
                 return 2;
             }
             cc_override = argv[++i];
+        } else if (strncmp(argv[i], "--target=", 9) == 0) {
+            target_triple = argv[i] + 9;
+        } else if (strcmp(argv[i], "--target") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "cevc: missing argument after '--target'\n");
+                return 2;
+            }
+            target_triple = argv[++i];
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             print_usage(stdout);
             return 0;
@@ -407,7 +416,8 @@ int main(int argc, char **argv) {
                     exit_code = 1;
                 } else {
                     if (!cev_driver_compile_ll_obj(tmp_ll, obj_out, cc_override,
-                                                   opt_mode, runtime_mode == CEV_RT_NONE)) {
+                                                   target_triple, opt_mode,
+                                                   runtime_mode == CEV_RT_NONE)) {
                         fprintf(stderr, "cevc: object compilation failed\n");
                         exit_code = 1;
                     }
