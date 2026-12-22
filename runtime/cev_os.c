@@ -3,11 +3,11 @@
 #define _UNICODE
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <malloc.h>
-#include <process.h>
 #else
 #define _POSIX_C_SOURCE 200809L
 #include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <time.h>
 #include <unistd.h>
 #endif
@@ -18,8 +18,6 @@
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 /* Verify ABI struct sizes and offsets match runtime/cev_rt.ll byte-for-byte. */
@@ -215,12 +213,57 @@ typedef struct CevOsState {
     uint64_t offload_jobs_executed;
 } CevOsState;
 
+static void *cev_heap_alloc(size_t size) {
+#if defined(_WIN32)
+    return HeapAlloc(GetProcessHeap(), 0u, size == 0u ? 1u : size);
+#else
+    return malloc(size == 0u ? 1u : size);
+#endif
+}
+
+static void *cev_heap_calloc(size_t count, size_t size) {
+    if (count != 0u && size > (SIZE_MAX / count)) {
+        return NULL;
+    }
+    size_t total = count * size;
+#if defined(_WIN32)
+    return HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, total == 0u ? 1u : total);
+#else
+    return calloc(count == 0u ? 1u : count, size == 0u ? 1u : size);
+#endif
+}
+
+static void cev_heap_free(void *ptr) {
+    if (ptr == NULL) {
+        return;
+    }
+#if defined(_WIN32)
+    (void)HeapFree(GetProcessHeap(), 0u, ptr);
+#else
+    free(ptr);
+#endif
+}
+
 static void *cev_aligned_alloc(size_t alignment, size_t size) {
-    if (size == 0) {
+    if (alignment < sizeof(void *)) {
+        alignment = sizeof(void *);
+    }
+    if (size == 0u) {
         size = alignment;
     }
 #if defined(_WIN32)
-    return _aligned_malloc(size, alignment);
+    size_t extra = alignment + sizeof(void *);
+    if (size > SIZE_MAX - extra) {
+        return NULL;
+    }
+    void *raw = HeapAlloc(GetProcessHeap(), 0u, size + extra);
+    if (raw == NULL) {
+        return NULL;
+    }
+    uintptr_t base = (uintptr_t)raw + sizeof(void *);
+    uintptr_t aligned = (base + (alignment - 1u)) & ~(uintptr_t)(alignment - 1u);
+    ((void **)aligned)[-1] = raw;
+    return (void *)aligned;
 #else
     void *ptr = NULL;
     if (posix_memalign(&ptr, alignment, size) != 0) {
@@ -235,7 +278,8 @@ static void cev_aligned_free(void *ptr) {
         return;
     }
 #if defined(_WIN32)
-    _aligned_free(ptr);
+    void *raw = ((void **)ptr)[-1];
+    (void)HeapFree(GetProcessHeap(), 0u, raw);
 #else
     free(ptr);
 #endif
@@ -325,20 +369,18 @@ static int cev_ring_has_readable(const CevRing *ring) {
 void *cev_os_slab_refill(CevWorker *w, int32_t cls) {
     if (w == NULL || w->rt == NULL || w->rt->os_state == NULL ||
         cls < 0 || (uint32_t)cls >= CEV_SLAB_CLASSES) {
-        fprintf(stderr, "cev_rt: invalid slab refill request (cls=%d)\n", cls);
-        abort();
+        cev_rt_trap("invalid slab refill request");
     }
 
     CevOsState *os = (CevOsState *)w->rt->os_state;
     size_t item_size = k_slab_sizes[cls];
     size_t count = CEV_SLAB_CHUNK_BYTES / item_size;
     uint8_t *block = (uint8_t *)cev_aligned_alloc(64u, CEV_SLAB_CHUNK_BYTES);
-    CevSlabChunk *chunk = (CevSlabChunk *)malloc(sizeof(CevSlabChunk));
+    CevSlabChunk *chunk = (CevSlabChunk *)cev_heap_alloc(sizeof(CevSlabChunk));
     if (block == NULL || chunk == NULL) {
         cev_aligned_free(block);
-        free(chunk);
-        fprintf(stderr, "cev_rt: out of memory refilling slab class %d\n", cls);
-        abort();
+        cev_heap_free(chunk);
+        cev_rt_trap("out of memory refilling slab class");
     }
 
     /* Link slots [1..count-1] onto the worker's intrusive freelist; return slot 0. */
@@ -369,9 +411,7 @@ void *cev_os_oversize_alloc(CevWorker *w, int64_t bytes) {
     }
     void *ptr = cev_aligned_alloc(64u, (size_t)bytes);
     if (ptr == NULL) {
-        fprintf(stderr, "cev_rt: out of memory allocating oversize frame (%lld bytes)\n",
-                (long long)bytes);
-        abort();
+        cev_rt_trap("out of memory allocating oversize frame");
     }
     return ptr;
 }
@@ -463,7 +503,7 @@ void cev_os_worker_park(CevWorker *w) {
 }
 
 #if defined(_WIN32)
-static unsigned __stdcall cev_thread_proc(void *arg) {
+static DWORD WINAPI cev_thread_proc(LPVOID arg) {
     cev_rt_worker_enter((CevWorker *)arg);
     return 0u;
 }
@@ -475,7 +515,7 @@ static void *cev_thread_proc(void *arg) {
 #endif
 
 #if defined(_WIN32)
-typedef unsigned (__stdcall *CevThreadStartFn)(void *);
+typedef DWORD (WINAPI *CevThreadStartFn)(LPVOID);
 #else
 typedef void *(*CevThreadStartFn)(void *);
 #endif
@@ -487,14 +527,14 @@ static int cev_thread_spawn(CevThread *out_t,
 #if defined(_WIN32)
     /*
      * Reserve stack_bytes of virtual address space and commit pages lazily on
-     * demand, matching POSIX pthread_attr_setstacksize memory behavior.
+     * demand via native kernel32 CreateThread (zero CRT dependency).
      */
-    uintptr_t h = _beginthreadex(
-        NULL, (unsigned)stack_bytes, fn, arg, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
-    if (h == 0u) {
+    HANDLE h = CreateThread(
+        NULL, (SIZE_T)stack_bytes, fn, arg, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (h == NULL) {
         return 0;
     }
-    *out_t = (HANDLE)h;
+    *out_t = h;
     return 1;
 #else
     pthread_attr_t attr;
@@ -559,12 +599,12 @@ static void cev_blk_worker_loop(CevWorker *w_ded) {
             cev_rt_dedicated_complete_thunk(
                 w_ded, job->caller_frame, (int32_t)cqe.tag, cqe.payload[0], cqe.payload[1]);
         }
-        free(job);
+        cev_heap_free(job);
     }
 }
 
 #if defined(_WIN32)
-static unsigned __stdcall cev_blk_thread_proc(void *arg) {
+static DWORD WINAPI cev_blk_thread_proc(LPVOID arg) {
     cev_blk_worker_loop((CevWorker *)arg);
     return 0u;
 }
@@ -637,7 +677,7 @@ void cev_os_offload_sqe(CevWorker *w) {
     if (w == NULL || w->rt == NULL || w->rt->os_state == NULL) {
         cev_rt_trap("invalid offload SQE context");
     }
-    CevBlkJob *job = (CevBlkJob *)calloc(1u, sizeof(CevBlkJob));
+    CevBlkJob *job = (CevBlkJob *)cev_heap_calloc(1u, sizeof(CevBlkJob));
     if (job == NULL) {
         cev_rt_trap("out of memory allocating offload SQE job");
     }
@@ -654,7 +694,7 @@ void cev_os_offload_thunk(CevWorker *w,
     if (w == NULL || w->rt == NULL || w->rt->os_state == NULL || thunk == NULL) {
         cev_rt_trap("invalid offload thunk context");
     }
-    CevBlkJob *job = (CevBlkJob *)calloc(1u, sizeof(CevBlkJob));
+    CevBlkJob *job = (CevBlkJob *)cev_heap_calloc(1u, sizeof(CevBlkJob));
     if (job == NULL) {
         cev_rt_trap("out of memory allocating offload thunk job");
     }
@@ -687,7 +727,7 @@ int cev_rt_init(CevRt *rt, const CevRtConfig *cfg) {
 
     memset(rt, 0, sizeof(*rt));
 
-    CevOsState *os = (CevOsState *)calloc(1u, sizeof(CevOsState));
+    CevOsState *os = (CevOsState *)cev_heap_calloc(1u, sizeof(CevOsState));
     if (os == NULL) {
         return CEV_RT_ERR_NOMEM;
     }
@@ -695,22 +735,22 @@ int cev_rt_init(CevRt *rt, const CevRtConfig *cfg) {
     cev_cond_init(&os->park_cv);
     cev_mutex_init(&os->aux_lock);
 
-    os->threads = (CevThread *)calloc((size_t)num_workers, sizeof(CevThread));
+    os->threads = (CevThread *)cev_heap_calloc((size_t)num_workers, sizeof(CevThread));
     if (os->threads == NULL) {
         cev_mutex_destroy(&os->aux_lock);
         cev_cond_destroy(&os->park_cv);
         cev_mutex_destroy(&os->park_lock);
-        free(os);
+        cev_heap_free(os);
         return CEV_RT_ERR_NOMEM;
     }
 
     CevWorker *workers = (CevWorker *)cev_aligned_alloc(64u, (size_t)num_workers * sizeof(CevWorker));
     if (workers == NULL) {
-        free(os->threads);
+        cev_heap_free(os->threads);
         cev_mutex_destroy(&os->aux_lock);
         cev_cond_destroy(&os->park_cv);
         cev_mutex_destroy(&os->park_lock);
-        free(os);
+        cev_heap_free(os);
         return CEV_RT_ERR_NOMEM;
     }
     memset(workers, 0, (size_t)num_workers * sizeof(CevWorker));
@@ -718,11 +758,11 @@ int cev_rt_init(CevRt *rt, const CevRtConfig *cfg) {
     int err = cev_ring_init(&rt->sq, sq_cap, sizeof(CevSqe));
     if (err != CEV_RT_OK) {
         cev_aligned_free(workers);
-        free(os->threads);
+        cev_heap_free(os->threads);
         cev_mutex_destroy(&os->aux_lock);
         cev_cond_destroy(&os->park_cv);
         cev_mutex_destroy(&os->park_lock);
-        free(os);
+        cev_heap_free(os);
         return err;
     }
 
@@ -730,11 +770,11 @@ int cev_rt_init(CevRt *rt, const CevRtConfig *cfg) {
     if (err != CEV_RT_OK) {
         cev_ring_destroy(&rt->sq);
         cev_aligned_free(workers);
-        free(os->threads);
+        cev_heap_free(os->threads);
         cev_mutex_destroy(&os->aux_lock);
         cev_cond_destroy(&os->park_cv);
         cev_mutex_destroy(&os->park_lock);
-        free(os);
+        cev_heap_free(os);
         return err;
     }
 
@@ -742,16 +782,16 @@ int cev_rt_init(CevRt *rt, const CevRtConfig *cfg) {
                            ? cfg->max_blocking_threads
                            : CEV_DEFAULT_MAX_BLOCKING_THREADS;
 
-    os->blk_slots = (CevBlkSlot *)calloc((size_t)max_blk, sizeof(CevBlkSlot));
+    os->blk_slots = (CevBlkSlot *)cev_heap_calloc((size_t)max_blk, sizeof(CevBlkSlot));
     if (os->blk_slots == NULL) {
         cev_ring_destroy(&rt->cq);
         cev_ring_destroy(&rt->sq);
         cev_aligned_free(workers);
-        free(os->threads);
+        cev_heap_free(os->threads);
         cev_mutex_destroy(&os->aux_lock);
         cev_cond_destroy(&os->park_cv);
         cev_mutex_destroy(&os->park_lock);
-        free(os);
+        cev_heap_free(os);
         return CEV_RT_ERR_NOMEM;
     }
     cev_mutex_init(&os->blk_lock);
@@ -964,10 +1004,10 @@ void cev_rt_destroy(CevRt *rt) {
     CevBlkJob *jb = os->blk_head;
     while (jb != NULL) {
         CevBlkJob *next = jb->next;
-        free(jb);
+        cev_heap_free(jb);
         jb = next;
     }
-    free(os->blk_slots);
+    cev_heap_free(os->blk_slots);
     cev_cond_destroy(&os->blk_cv);
     cev_mutex_destroy(&os->blk_lock);
 
@@ -986,22 +1026,227 @@ void cev_rt_destroy(CevRt *rt) {
     while (chunk != NULL) {
         CevSlabChunk *next = chunk->next;
         cev_aligned_free(chunk->memory);
-        free(chunk);
+        cev_heap_free(chunk);
         chunk = next;
     }
 
     cev_ring_destroy(&rt->cq);
     cev_ring_destroy(&rt->sq);
     cev_aligned_free(rt->workers);
-    free(os->threads);
+    cev_heap_free(os->threads);
     cev_mutex_destroy(&os->aux_lock);
     cev_cond_destroy(&os->park_cv);
     cev_mutex_destroy(&os->park_lock);
-    free(os);
+    cev_heap_free(os);
     memset(rt, 0, sizeof(*rt));
 }
 
 /* Runtime print and trap helpers invoked from compiled Cev LLVM IR (ccc). */
+#if defined(_WIN32)
+
+static void cev_win_write_std(DWORD std_handle_id, const char *ptr, size_t len) {
+    if (ptr == NULL || len == 0u) {
+        return;
+    }
+    HANDLE h = GetStdHandle(std_handle_id);
+    if (h == NULL || h == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    size_t off = 0u;
+    while (off < len) {
+        size_t rem = len - off;
+        DWORD chunk = rem > 0x40000000u ? 0x40000000u : (DWORD)rem;
+        DWORD written = 0u;
+        if (!WriteFile(h, ptr + off, chunk, &written, NULL) || written == 0u) {
+            break;
+        }
+        off += (size_t)written;
+    }
+}
+
+static size_t cev_cstr_len(const char *s) {
+    size_t n = 0u;
+    while (s[n] != '\0') {
+        n++;
+    }
+    return n;
+}
+
+void cev_rt_print_str(const char *ptr, uint64_t len) {
+    if (ptr != NULL && len > 0u) {
+        cev_win_write_std(STD_OUTPUT_HANDLE, ptr, (size_t)len);
+    }
+}
+
+void cev_rt_print_u64(uint64_t v) {
+    char buf[24];
+    size_t i = sizeof(buf);
+    if (v == 0u) {
+        buf[--i] = '0';
+    } else {
+        while (v != 0u) {
+            buf[--i] = (char)('0' + (v % 10u));
+            v /= 10u;
+        }
+    }
+    cev_win_write_std(STD_OUTPUT_HANDLE, buf + i, sizeof(buf) - i);
+}
+
+void cev_rt_print_i64(int64_t v) {
+    if (v < 0) {
+        char minus = '-';
+        cev_win_write_std(STD_OUTPUT_HANDLE, &minus, 1u);
+        uint64_t mag = (uint64_t)(-(v + 1)) + 1u;
+        cev_rt_print_u64(mag);
+    } else {
+        cev_rt_print_u64((uint64_t)v);
+    }
+}
+
+void cev_rt_print_f64(double v) {
+    /* Zero-CRT %g-style formatter (6 significant digits, strips trailing zeros). */
+    uint64_t bits = 0u;
+    memcpy(&bits, &v, sizeof(bits));
+    uint64_t sign = bits >> 63u;
+    uint64_t exp_bits = (bits >> 52u) & 0x7FFu;
+    uint64_t frac_bits = bits & 0x000FFFFFFFFFFFFFu;
+
+    if (exp_bits == 0x7FFu) {
+        if (frac_bits != 0u) {
+            cev_win_write_std(STD_OUTPUT_HANDLE, "nan", 3u);
+        } else if (sign != 0u) {
+            cev_win_write_std(STD_OUTPUT_HANDLE, "-inf", 4u);
+        } else {
+            cev_win_write_std(STD_OUTPUT_HANDLE, "inf", 3u);
+        }
+        return;
+    }
+
+    char out[64];
+    size_t pos = 0u;
+    if (sign != 0u) {
+        out[pos++] = '-';
+        v = -v;
+    }
+    if (v == 0.0) {
+        out[pos++] = '0';
+        cev_win_write_std(STD_OUTPUT_HANDLE, out, pos);
+        return;
+    }
+
+    int exp10 = 0;
+    double norm = v;
+    while (norm >= 10.0) {
+        norm *= 0.1;
+        exp10++;
+    }
+    while (norm < 1.0) {
+        norm *= 10.0;
+        exp10--;
+    }
+
+    /* Extract 6 rounded significant decimal digits. */
+    uint64_t scaled = (uint64_t)(norm * 100000.0 + 0.5);
+    if (scaled >= 1000000u) {
+        scaled /= 10u;
+        exp10++;
+    }
+    char digits[6];
+    for (int k = 5; k >= 0; --k) {
+        digits[k] = (char)('0' + (scaled % 10u));
+        scaled /= 10u;
+    }
+    int sig = 6;
+    while (sig > 1 && digits[sig - 1] == '0') {
+        sig--;
+    }
+
+    if (exp10 >= -4 && exp10 < 6) {
+        if (exp10 < 0) {
+            out[pos++] = '0';
+            out[pos++] = '.';
+            for (int z = -1; z > exp10; --z) {
+                out[pos++] = '0';
+            }
+            for (int k = 0; k < sig; ++k) {
+                out[pos++] = digits[k];
+            }
+        } else {
+            int int_digits = exp10 + 1;
+            for (int k = 0; k < int_digits; ++k) {
+                out[pos++] = (k < sig) ? digits[k] : '0';
+            }
+            if (sig > int_digits) {
+                out[pos++] = '.';
+                for (int k = int_digits; k < sig; ++k) {
+                    out[pos++] = digits[k];
+                }
+            }
+        }
+    } else {
+        out[pos++] = digits[0];
+        if (sig > 1) {
+            out[pos++] = '.';
+            for (int k = 1; k < sig; ++k) {
+                out[pos++] = digits[k];
+            }
+        }
+        out[pos++] = 'e';
+        if (exp10 < 0) {
+            out[pos++] = '-';
+            exp10 = -exp10;
+        } else {
+            out[pos++] = '+';
+        }
+        if (exp10 >= 100) {
+            out[pos++] = (char)('0' + (exp10 / 100));
+            exp10 %= 100;
+        }
+        out[pos++] = (char)('0' + (exp10 / 10));
+        out[pos++] = (char)('0' + (exp10 % 10));
+    }
+
+    cev_win_write_std(STD_OUTPUT_HANDLE, out, pos);
+}
+
+void cev_rt_print_bool(int32_t v) {
+    if (v != 0) {
+        cev_win_write_std(STD_OUTPUT_HANDLE, "true", 4u);
+    } else {
+        cev_win_write_std(STD_OUTPUT_HANDLE, "false", 5u);
+    }
+}
+
+void cev_rt_print_ptr(const void *p) {
+    static const char k_hex[] = "0123456789ABCDEF";
+    uintptr_t val = (uintptr_t)p;
+    char buf[18];
+    buf[0] = '0';
+    buf[1] = 'x';
+    for (int i = 0; i < 16; ++i) {
+        unsigned shift = (unsigned)((15 - i) * 4);
+        buf[2 + i] = k_hex[(val >> shift) & 0xFu];
+    }
+    cev_win_write_std(STD_OUTPUT_HANDLE, buf, sizeof(buf));
+}
+
+void cev_rt_print_byte(int32_t ch) {
+    char c = (char)ch;
+    cev_win_write_std(STD_OUTPUT_HANDLE, &c, 1u);
+}
+
+void cev_rt_trap(const char *msg) {
+    const char *text = msg != NULL ? msg : "trap";
+    cev_win_write_std(STD_ERROR_HANDLE, "cev runtime error: ", 19u);
+    cev_win_write_std(STD_ERROR_HANDLE, text, cev_cstr_len(text));
+    cev_win_write_std(STD_ERROR_HANDLE, "\n", 1u);
+    TerminateProcess(GetCurrentProcess(), 3u);
+    for (;;) {
+    }
+}
+
+#else
+
 void cev_rt_print_str(const char *ptr, uint64_t len) {
     if (ptr != NULL && len > 0u) {
         fwrite(ptr, 1u, (size_t)len, stdout);
@@ -1037,3 +1282,5 @@ void cev_rt_trap(const char *msg) {
     fflush(stderr);
     abort();
 }
+
+#endif
