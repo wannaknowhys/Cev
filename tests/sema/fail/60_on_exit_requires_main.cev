@@ -1,0 +1,4 @@
+// EXPECT-ERROR: requires an entry function 'main'
+sync fn on_exit(code: i32) i32 {
+    return code;
+}

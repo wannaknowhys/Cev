@@ -4052,6 +4052,8 @@ bool cev_sema_check(CevProgram *prog,
     }
 
     /* Pass 1: register all function signatures & check duplicate names */
+    const CevFnDecl *main_fn = NULL;
+    const CevFnDecl *on_exit_fn = NULL;
     for (size_t i = 0u; i < prog->fn_count; i++) {
         CevFnDecl *fn = prog->fns[i];
         for (size_t j = 0u; j < i; j++) {
@@ -4083,7 +4085,13 @@ bool cev_sema_check(CevProgram *prog,
                     "async function '%.*s' is not allowed with '--runtime=none' / '--freestanding' (declare as 'sync fn')",
                     (int)fn->name.len, fn->name.ptr);
             }
+            if (cev_str_eq_cstr(fn->name, "on_exit")) {
+                cev_diag_errorf(
+                    diags, fn->span,
+                    "lifecycle hook 'on_exit' is not allowed with '--runtime=none' / '--freestanding'");
+            }
         } else if (cev_str_eq_cstr(fn->name, "main")) {
+            main_fn = fn;
             if (fn->is_extern) {
                 cev_diag_errorf(diags, fn->span,
                                 "entry function 'main' cannot be declared 'extern'");
@@ -4102,7 +4110,32 @@ bool cev_sema_check(CevProgram *prog,
                 cev_diag_errorf(diags, fn->span,
                                 "'main' must return void or i32 in v0");
             }
+        } else if (cev_str_eq_cstr(fn->name, "on_exit")) {
+            on_exit_fn = fn;
+            if (fn->is_extern) {
+                cev_diag_errorf(diags, fn->span,
+                                "lifecycle hook 'on_exit' cannot be declared 'extern'");
+            }
+            if (!fn->is_sync) {
+                cev_diag_errorf(diags, fn->span,
+                                "lifecycle hook 'on_exit' must be declared 'sync fn'");
+            }
+            bool sig_ok = (fn->param_count == 1u &&
+                           fn->params[0].resolved_type != NULL &&
+                           same_base_type(fn->params[0].resolved_type, s.ty_i32, false) &&
+                           fn->resolved_ret_type != NULL &&
+                           same_base_type(fn->resolved_ret_type, s.ty_i32, false));
+            if (!sig_ok) {
+                cev_diag_errorf(
+                    diags, fn->span,
+                    "lifecycle hook 'on_exit' must have exact signature 'sync fn on_exit(code: i32) i32'");
+            }
         }
+    }
+    if (on_exit_fn != NULL && main_fn == NULL) {
+        cev_diag_errorf(
+            diags, on_exit_fn->span,
+            "lifecycle hook 'on_exit' requires an entry function 'main' in the same executable unit");
     }
 
     /* Pass 1b: register and validate top-level global declarations */

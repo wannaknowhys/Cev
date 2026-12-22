@@ -1,0 +1,37 @@
+// E2E test: sync fn on_exit(code: i32) i32 runs after all detached spawns
+// drain, observes quiescent global state, receives main's exit code, and
+// overrides the final process exit code.
+
+global var detached_hits: [64] i32;
+
+fn worker_task(idx: i32) {
+    @yield();
+    @yield();
+    @atomic_store(detached_hits[idx].&, idx + 100);
+}
+
+fn main() i32 {
+    var i: i32 = 0;
+    while (i < 64) {
+        spawn worker_task(i);
+        i += 1;
+    }
+    return 7;
+}
+
+sync fn on_exit(code: i32) i32 {
+    if (code != 7) {
+        @println("FAIL bad code");
+        return 1;
+    }
+    var i: i32 = 0;
+    while (i < 64) {
+        if (detached_hits[i] != i + 100) {
+            @println("FAIL undrained");
+            return 2;
+        }
+        i += 1;
+    }
+    @println("ON_EXIT_OK");
+    return 42;
+}

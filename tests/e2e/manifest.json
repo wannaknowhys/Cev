@@ -202,6 +202,16 @@
       ],
       "expect_rc": 0,
       "expect_stdout": "GLOBAL_ATOMICS_OK\n"
+    },
+    {
+      "name": "26_on_exit_lifecycle",
+      "file": "tests/e2e/lang/26_on_exit_lifecycle.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "expect_rc": 42,
+      "expect_stdout": "ON_EXIT_OK\n"
     }
   ],
   "ir_checks": [

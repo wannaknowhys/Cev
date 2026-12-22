@@ -1,0 +1,7 @@
+// EXPECT-ERROR: exact signature
+sync fn on_exit() {
+}
+
+fn main() i32 {
+    return 0;
+}

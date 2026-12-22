@@ -211,6 +211,16 @@ int cev_rt_init(CevRt *rt, const CevRtConfig *cfg);
 int cev_rt_submit(CevRt *rt, const CevSqe *sqe);
 int cev_rt_run(CevRt *rt, CevCqe *out_root_cqe);
 /*
+ * Returns 0 if cev_rt_run() exited normally, or a non-zero emergency exit code
+ * (128 + signal on POSIX; 130/143 on Windows console signals) if interrupted.
+ */
+int cev_rt_emergency_exit_code(const CevRt *rt);
+/*
+ * Request an immediate emergency shutdown of rt with the given non-zero exit
+ * code. Safe to invoke from asynchronous signal / console control handlers.
+ */
+void cev_rt_request_emergency_shutdown(CevRt *rt, int exit_code);
+/*
  * Aggregate per-worker and host runtime statistics into out_stats.
  * Safe to call both while workers are running (lock-free relaxed atomic
  * snapshot; cross-field totals are approximate) and after cev_rt_run() returns

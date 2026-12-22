@@ -1,10 +1,12 @@
 // Stress test: 1000x concurrent spawn of iterative fib(90) with yields,
 // 200x concurrent spawn of recursive async fib(12) (~93k frames),
-// and 1000x fire-and-forget spawns drained on main return.
-// Uses global arrays + atomic load/store for race-free cross-task visibility.
+// and 1000x fire-and-forget spawns drained before sync fn on_exit.
+// main() returns immediately without spinning; on_exit verifies all 2200
+// drained results in quiescent state via plain reads.
 
-global var iter_res: [1000]u64;
-global var rec_res: [200]u64;
+global var iter_res: [1000] u64;
+global var rec_res: [200] u64;
+global var faf_res: [1000] u64;
 
 fn fib_iter(n: u64) u64 {
     var a: u64 = 0;
@@ -22,7 +24,7 @@ fn fib_iter(n: u64) u64 {
     return a;
 }
 
-fn fib_iter_job(n: u64, out: .*u64) {
+fn fib_iter_job(n: u64, out: .* u64) {
     @atomic_store(out, fib_iter(n));
 }
 
@@ -35,19 +37,11 @@ fn fib_rec(n: u64) u64 {
     return x + y;
 }
 
-fn fib_rec_job(n: u64, out: .*u64) {
+fn fib_rec_job(n: u64, out: .* u64) {
     @atomic_store(out, fib_rec(n));
 }
 
-fn fire_and_forget_job(n: u64) u64 {
-    return fib_iter(n);
-}
-
 fn main() i32 {
-    // Expected fib(90) = 2880067194370816120
-    const expected_90: u64 = 2880067194370816120;
-    const expected_12: u64 = 144;
-
     var i: i32 = 0;
     while (i < 1000) {
         spawn fib_iter_job(90, iter_res[i].&);
@@ -60,42 +54,47 @@ fn main() i32 {
         i += 1;
     }
 
-    // Wait for all 1000 iterative + 200 recursive spawns to complete
-    var done: i32 = 0;
-    while (done < 1000) {
-        const v: u64 = @atomic_load(iter_res[done].&);
-        if (v != 0) {
-            if (v != expected_90) {
-                @println("FAIL iter mismatch");
-                return 1;
-            }
-            done += 1;
-        } else {
-            @yield();
-        }
-    }
-
-    done = 0;
-    while (done < 200) {
-        const v: u64 = @atomic_load(rec_res[done].&);
-        if (v != 0) {
-            if (v != expected_12) {
-                @println("FAIL rec mismatch");
-                return 2;
-            }
-            done += 1;
-        } else {
-            @yield();
-        }
-    }
-
-    // Also fire 1000 detached spawns right before main returns to stress drain
     i = 0;
     while (i < 1000) {
-        spawn fire_and_forget_job(50);
+        spawn fib_iter_job(50, faf_res[i].&);
+        i += 1;
+    }
+
+    return 0;
+}
+
+sync fn on_exit(code: i32) i32 {
+    const expected_90: u64 = 2880067194370816120;
+    const expected_12: u64 = 144;
+    const expected_50: u64 = 12586269025;
+
+    var i: i32 = 0;
+    while (i < 1000) {
+        if (iter_res[i] != expected_90) {
+            @println("FAIL iter mismatch");
+            return 1;
+        }
+        i += 1;
+    }
+
+    i = 0;
+    while (i < 200) {
+        if (rec_res[i] != expected_12) {
+            @println("FAIL rec mismatch");
+            return 2;
+        }
+        i += 1;
+    }
+
+    i = 0;
+    while (i < 1000) {
+        if (faf_res[i] != expected_50) {
+            @println("FAIL faf mismatch");
+            return 3;
+        }
         i += 1;
     }
 
     @println("STRESS_OK");
-    return 0;
+    return code;
 }

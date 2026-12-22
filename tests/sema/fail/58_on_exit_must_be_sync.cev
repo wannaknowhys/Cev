@@ -1,0 +1,8 @@
+// EXPECT-ERROR: sync fn
+fn on_exit(code: i32) i32 {
+    return code;
+}
+
+fn main() i32 {
+    return 0;
+}

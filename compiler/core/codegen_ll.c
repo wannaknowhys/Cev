@@ -2425,6 +2425,7 @@ static void emit_runtime_preamble(LlCg *cg) {
             "declare i32 @cev_rt_init(ptr, ptr)\n"
             "declare i32 @cev_rt_submit(ptr, ptr)\n"
             "declare i32 @cev_rt_run(ptr, ptr)\n"
+            "declare i32 @cev_rt_emergency_exit_code(ptr)\n"
             "declare void @cev_rt_destroy(ptr)\n"
             "declare void @cev_rt_print_str(ptr, i64)\n"
             "declare void @cev_rt_print_i64(i64)\n"
@@ -2744,7 +2745,8 @@ static void emit_function(LlCg *cg, const CevFnDecl *fn) {
     cev_buf_puts(&cg->fns_buf, "}\n\n");
 }
 
-static void emit_c_main_trampoline(LlCg *cg, const CevFnDecl *main_fn) {
+static void emit_c_main_trampoline(LlCg *cg, const CevFnDecl *main_fn,
+                                   const CevFnDecl *on_exit_fn) {
     bool returns_i32 = (main_fn->resolved_ret_type != NULL &&
                         main_fn->resolved_ret_type->kind == STY_INT);
     cev_buf_puts(&cg->fns_buf,
@@ -2776,20 +2778,48 @@ static void emit_c_main_trampoline(LlCg *cg, const CevFnDecl *main_fn) {
         "  %cqe = alloca %CevCqe, align 8\n"
         "  call void @llvm.memset.p0.i64(ptr align 8 %cqe, i8 0, i64 32, i1 false)\n"
         "  %run_rc = call i32 @cev_rt_run(ptr %rt, ptr %cqe)\n"
+        "  %emerg_rc = call i32 @cev_rt_emergency_exit_code(ptr %rt)\n"
+        "  %is_emerg = icmp ne i32 %emerg_rc, 0\n"
+        "  br i1 %is_emerg, label %emerg_exit, label %check_run\n"
+        "emerg_exit:\n"
         "  call void @cev_rt_destroy(ptr %rt)\n"
+        "  ret i32 %emerg_rc\n"
+        "check_run:\n"
         "  %run_ok = icmp eq i32 %run_rc, 0\n"
-        "  br i1 %run_ok, label %done, label %fail\n"
+        "  br i1 %run_ok, label %done, label %fail_destroy\n"
         "done:\n"
     );
     if (returns_i32) {
         cev_buf_puts(&cg->fns_buf,
             "  %p0_p = getelementptr inbounds %CevCqe, ptr %cqe, i32 0, i32 4, i32 0\n"
             "  %p0 = load i64, ptr %p0_p, align 8\n"
-            "  %rc = trunc i64 %p0 to i32\n"
-            "  ret i32 %rc\n"
+            "  %main_rc = trunc i64 %p0 to i32\n"
+        );
+    }
+    if (on_exit_fn != NULL) {
+        if (returns_i32) {
+            cev_buf_puts(&cg->fns_buf,
+                "  %final_rc = call preserve_nonecc i32 @cev_fn_on_exit(ptr null, i32 %main_rc)\n"
+            );
+        } else {
+            cev_buf_puts(&cg->fns_buf,
+                "  %final_rc = call preserve_nonecc i32 @cev_fn_on_exit(ptr null, i32 0)\n"
+            );
+        }
+        cev_buf_puts(&cg->fns_buf,
+            "  call void @cev_rt_destroy(ptr %rt)\n"
+            "  ret i32 %final_rc\n"
+        );
+    } else if (returns_i32) {
+        cev_buf_puts(&cg->fns_buf,
+            "  call void @cev_rt_destroy(ptr %rt)\n"
+            "  ret i32 %main_rc\n"
         );
     } else {
-        cev_buf_puts(&cg->fns_buf, "  ret i32 0\n");
+        cev_buf_puts(&cg->fns_buf,
+            "  call void @cev_rt_destroy(ptr %rt)\n"
+            "  ret i32 0\n"
+        );
     }
     cev_buf_puts(&cg->fns_buf,
         "fail_destroy:\n"
@@ -2985,16 +3015,19 @@ bool cev_codegen_ll(const CevProgram *prog,
     emit_user_globals(&cg, prog);
 
     const CevFnDecl *main_fn = NULL;
+    const CevFnDecl *on_exit_fn = NULL;
     for (size_t i = 0u; i < prog->fn_count; i++) {
         emit_function(&cg, prog->fns[i]);
         if (diags->oom) return false;
         if (cev_str_eq_cstr(prog->fns[i]->name, "main")) {
             main_fn = prog->fns[i];
+        } else if (cev_str_eq_cstr(prog->fns[i]->name, "on_exit")) {
+            on_exit_fn = prog->fns[i];
         }
     }
 
     if (main_fn != NULL && cg.runtime_mode != CEV_RT_NONE) {
-        emit_c_main_trampoline(&cg, main_fn);
+        emit_c_main_trampoline(&cg, main_fn, on_exit_fn);
     }
 
     cev_buf_put_str(out, cev_buf_finish(&cg.types_buf));
