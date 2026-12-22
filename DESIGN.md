@@ -543,7 +543,7 @@ B.init 等 A）或部分初始化可见（撕开 share-nothing）；escape hatch
 
 **顶层 `global` 与可见性正交边界（2026-12-22 拍板并落地）**：
 - **可见性正交边界**：默认（无修饰）= 包内可见；`pub`（待多包阶段启用）= 跨包 Cev 可见；`extern` = **纯 C ABI / FFI 专用**，绝不复用为 Cev 包间可见性关键字。
-- **顶层静态存储 `global`**：语法为 `global var name: Type;`（零初始化）、`global var name [: Type] = const_expr;`、`global const name [: Type] = const_expr;`。仅允许**编译期常量表达式或零初始化**（禁止在初始化器里调用运行期函数或读可变状态）；单文件阶段直接降级为 LLVM `internal global` / `internal constant`，未来自然平滑升级为包级单例静态存储。（并发共享所需的最小原子原语见 §13.2；`spawn` / `await.any` 局部指针逃逸拦截见 §9。）
+- **顶层静态存储 `global`**：语法为 `global var name: Type;`（零初始化）、`global var name [: Type] = const_expr;`、`global const name [: Type] = const_expr;`。仅允许**编译期常量表达式或零初始化**（禁止在初始化器里调用运行期函数或读可变状态）；**位置约束**：`global var` 必须出现在所有 `fn`（含 `sync fn` / `extern fn`）声明之前（允许 `struct`/`enum`/`typedef` 在前），确保全局可变状态集中于文件头部可一眼审计；`global const` 允许出现在顶层任意位置（方便只读查表/常量就近贴合使用它的函数）。单文件阶段直接降级为 LLVM `internal global` / `internal constant`，未来自然平滑升级为包级单例静态存储。（并发共享所需的最小原子原语见 §13.2；`spawn` / `await.any` 局部指针逃逸拦截见 §9。）
 
 **import vs include 是两码事，C 式文本 include 永不引入语言。**
 import 是唯一的跨包复用机制（带运行时语义：link-time 单实例、触发 global init、
@@ -700,7 +700,7 @@ failure、资源回收从此有了真正的语义归属。
   推论：spawn/start 的参数一律 move——spawned frame 生命周期独立于 spawner，
   不能赌 spawner 先不走（`start` 后面可能接 `await any`，输家 detach 活过
   starter，故 `start` 按 spawn-like 处理）。
-- **Route A 静态局部指针逃逸检查（2026-12-22 落地）**：在 `spawn` 与 `await.any` 实参位，编译期拦截源自当前函数局部变量的指针（含 `local.&`、局部字段/元素 `.&`、局部数组 `.ptr`、结构体/数组/enum 字面量包装、以及经局部指针变量单调传递的别名）；不拦截不透明函数形参指针（拒绝保姆式过度限制）；普通调用、`await` 与 `await.all` 维持零拷贝局部借用。
+- **Route A 静态局部指针逃逸检查（2026-12-22 落地）**：在 `spawn` 与 `await.any` 实参位，编译期拦截源自当前函数局部变量的指针（含 `local.&`、局部字段/元素 `.&`、局部数组 `.ptr`、结构体/数组/enum 字面量包装、以及经局部指针变量单调传递的别名）；**已知有意边界**：不拦截不透明函数形参指针（经中间辅助函数透传局部指针属于调用者自负，拒绝保姆式过度限制），完整 `move` 所有权语义延后至首个 owned 资源类型引入时落地；普通调用、`await` 与 `await.all` 维持零拷贝局部借用。
 - **owner 不能先于 owned 消亡**（一般原则，2026-10-17）：消亡请求是异步的，
   completion 在 owned frame 清零时到达。实例：**包卸载是异步的**——包里的
   function frame 未消失不能完成卸载（正如栈没空时 unload library 会跑飞）；
@@ -980,6 +980,10 @@ native boundary → explicit conversion → dynamic value
   - **Track 2 Heap Frame 影子提升与时序紧凑化（2026-12-21 落地）**：由 `sema` 为左值根变量打标 `CEV_LOCAL_ADDR_TAKEN`（沿 `.field` / `[i]` 追根、遇 `.*` 截断；`switch (s)` 下 `.Variant(r.&)` 标 `s` 而非 `r`），并由 `compiler/core/frame_plan.c` 对每个 Track 2 函数构建与 `codegen_ll.c` 严格同构的段图（`G_full` / `G_epoch`，含 `defer` 展开与 Path C2 菱形分支），完成三类槽划分（`CEV_SLOT_ALLOCA_ONLY` / `CEV_SLOT_FRAME_ONLY` / `CEV_SLOT_SHADOW`）、切点精确 spill/reload 集计算（将 `spill_bits` 与 `loop_pre_spill_bits` 视为隐式 `use` 封死条件部分写 `undef` 覆写 `%Frame`）、循环不变量 preheader spill 外提与纯冷只透传变量 loop-exit reload 下沉，以及 `[W x i64]` First-Fit 字节偏移池复用（固定占 `%Frame_<name>` 第 `2` 字段，`sret`/`ret_slot`/`out_args_slot`/`blk_args_slot` 与 `>32B` 大聚合及跨切点一次性临时槽归 `FRAME_ONLY`，局部根左值跨切点赋值/下标仅暂存字节偏移而非 `alloca` 指针）。
   - **纯计算循环尊重放行与 1-cycle `@yield()`**：无 Frame 调用的纯算术 `while` 循环默认连续跑完（保 LLVM 寄存器化与 SIMD 向量化），同时提供前置内建 `@yield()`（仅允许在非 `sync` 函数中调用，编译为 1-cycle `slice_budget` 倒计数 + 真超时才入环让出）。
   - **四档构建优化与安全模式（借鉴 Zig，2026-12-21 拍板）**：通过显式 `-O Debug | ReleaseSafe | ReleaseFast | ReleaseSmall`（兼容小写 `debug | release-safe | release-fast | release-small`，故意不设含糊的 `--release`）正交解耦优化器力度与运行期安全护栏——① **`Debug`（默认）**：`-O0`，开启普通整数算术（`+ - * / %`、`@neg`）溢出/除零 trap 与 `@mode_require` 运行期检查；② **`ReleaseSafe`**：`-O2`，保留上述全部轻量 O(1) 运行期安全熔断；③ **`ReleaseFast`**：`-O3`，关闭运行期安全检查（普通整数 `+ - *` 与 `@neg` 生成 `nsw`/`nuw` 释放激进向量化，`@mode_require` 运行期分支剥离为 0 指令；编译期静态检查仍 100% 生效）；④ **`ReleaseSmall`**：`-Os`，语义同 `ReleaseFast` 并以代码体积为优化目标。
+- **表面一致性与推荐排版风格（2026-12-22 拍板）**：
+  - **多空格推荐排版**：类型前缀/修饰符之间推荐保留空格（如 `.* i32`、`.* const i32`、`[4] i32`、`[2] .* i32`），视觉层级更清晰；词法层兼容无空格紧贴写法，未来 `cev fmt` 以多空格风格作为规范输出。
+  - **`@size` 与 `@tag` 语义界定**：`expr.@size` 始终是**编译期静态 `sizeof(typeof(expr))`**（返回 `usize`，与 C `sizeof(expr)` 一致，非运行期动态长度；运行期字节长度一律用 `.len`）；`x.@tag` 统一语义为“读取 `enum` 的底层 tag 整数值”（纯枚举即枚举值本身，tagged union 即当前激活变体的判别式）。
+  - **一元内建 vs 二元操作符分工**：`@not(x)` / `@neg(x)` / `@bnot(x)` 走前置内建而 `&&` / `||` 保留中缀符号，是因为中缀二元运算已有 4 档优先级白名单 + 强制括号约束无歧义，而消除一切前缀一元符号可彻底消灭前/后缀一元优先级表，并将 `!` 完整让渡给两阶段错误解包（`f()!`）。
 
 ### 13.2 原子原语与底层硬件扩展边界（2026-12-22 拍板）
 
@@ -1019,6 +1023,15 @@ CPU thread 只是**执行资源**，不是程序语义本身：
 - Thread ≠ Actor
 
 一个 frame 可以在不同 worker 上迁移。
+
+### 14.1 内存模型与并发可见性保证（2026-12-22 拍板）
+
+- **跨任务共享状态**：同一 frame 可在不同 OS worker 线程间迁移；多个并发任务对同一可变存储（`global var` 或共享堆对象）进行无同步普通读写属于数据竞争（未定义行为）。跨任务并发共享读写必须使用 §13.2 的 `@atomic_*` 原语，遵循 LLVM / C++11 内存模型的 `acquire` / `release` / `acq_rel` happens-before 语义。
+- **运行时结构化同步的隐式 happens-before**：
+  1. **`spawn` 提交边**：调用者在 `spawn f(args)` 之前完成的全部内存写入，严格 happens-before 被派生子任务 `f` 的入口执行（由无锁 SQ / mailbox 的 release-acquire 交接保证）。
+  2. **Completion 到达边（`await` / `await.all` / `await.any`）**：子任务完成前的全部内存写入，严格 happens-before 对应 completion 到达后调用者恢复执行的读取（对 `await.any`，仅对胜出分支建立该 happens-before；落败分支在后台独立运行至结束，不得假定其已写完）。
+  3. **`@offload` 切换边**：进入 `@offload` 前的写入 happens-before 阻塞线程池中的执行体；执行体结束前的写入 happens-before 切回原协程恢复后的代码。
+  4. **单帧串行迁移保证**：单个 frame 在任意时刻最多只在一个 worker 上运行，其跨挂起点的帧状态在每次暂停与恢复之间由调度器自动建立 happens-before；单任务内普通局部变量无需原子修饰。
 
 ---
 
@@ -1601,3 +1614,4 @@ Language
 - 2026-12-21（续6）：落地极简 CFG-MIR 中间层（`mir.{h,c}`、`mir_dump.c`、`--dump-mir`），重写 `frame_plan`（CFG 支配树自然循环 + 边级 `edge_spills`/`edge_reloads` + 4 档稀疏预算表）与 `codegen_ll`（纯 MIR 驱动 + `min(align, 8)` 对齐修复 + 净删 751 行 AST 镜像代码），并为 `CevRtConfig`/`cev_os.c` 补齐跨平台显式大栈（默认 4 MiB 懒提交）及 `cev_rt_get_stats` 静止期调用契约，同步至 §11.3。
 - 2026-12-22：完成异步并发四步落地（`spawn` 脱离任务、无锁 MPSC 可重入 frame mailbox、`await.all`/`await.any` + 路线 A 解构、`@sleep_ms` 临时异步定时器与 1000x 并发/递归 fib/超时竞态压测）；同步修订 §5 记录强制 OS 信号紧急退出（不等 SQE/CQE 排空）、重申全语言无 cancellation 仅允许 `stop` 一个 `stream`，并标注 `@sleep_ms` 未来迁入 `std`。
 - 2026-12-22（续）：落地顶层静态存储 `global var/const`（仅常量或零初始化）、6 个最小原子内建（`@atomic_load/store/fetch_add/fetch_sub/swap/cas`）与 Route A 静态局部指针逃逸检查（145/145 测试全绿）；整理 `DESIGN.md` 结构，将可见性与 `global` 留于 §6.1、Route A 逃逸检查归位至 §9、并新增 §13.2 汇总原子原语及未来类型/内存序/内嵌汇编扩展护栏（不写入未定型语法）。
+- 2026-12-22（续2）：补齐并发与表面规范明文——§14.1 明确定义内存模型与 `spawn`/completion/`@offload`/单帧迁移 happens-before 保证，§9 明文标注 Route A 不透明形参透传的已知边界与 `move` 延后节点，§13.1 补齐多空格推荐排版风格及 `@size`/`@tag`/一元内建说明，强制 `global var` 必须位于所有 `fn` 声明之前而 `global const` 允许顶层任意位置（`parser.c` + 负向/正向测试），并同步在 e2e `13`/`16`/`17` 文件头区分语言保证与编译器实现阈值。

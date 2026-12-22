@@ -1,5 +1,9 @@
 // Compiler white-box test: CFG-MIR edge spills/reloads, sparse shadow budget
 // thresholds (128B ALLOCA_ONLY vs 36KiB FRAME_ONLY), and natural alignment.
+// Language guarantee: large aggregates and naturally aligned locals preserve exact values
+// across control-flow merges and suspension points.
+// Compiler implementation note: 128B/36KiB shadow budget tiers and edge spill/reload
+// placement are internal cevc MIR/frame_plan thresholds, not language-level limits.
 
 struct Chunk64 {
     a: [8]i64,

@@ -1,4 +1,4 @@
 // EXPECT-ERROR: compile-time constant expression
-sync fn helper() i32 { return 1; }
 global var x: i32 = helper();
+sync fn helper() i32 { return 1; }
 fn main() {}

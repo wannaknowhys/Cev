@@ -2109,6 +2109,8 @@ bool cev_parse(const CevTokenList *tokens,
     out_prog->enum_count = 0u;
     out_prog->typedefs = NULL;
     out_prog->typedef_count = 0u;
+    out_prog->globals = NULL;
+    out_prog->global_count = 0u;
     out_prog->fns = NULL;
     out_prog->fn_count = 0u;
 
@@ -2206,6 +2208,11 @@ bool cev_parse(const CevTokenList *tokens,
                        cur(&p)->kind != TOK_KW_TYPEDEF && cur(&p)->kind != TOK_KW_GLOBAL) {
                     advance(&p);
                 }
+                continue;
+            }
+            if (!gd->is_const && fn_count > 0u) {
+                cev_diag_errorf(p.diags, gd->span,
+                                "'global var' must appear before all function declarations");
                 continue;
             }
             if (gl_count == gl_cap) {

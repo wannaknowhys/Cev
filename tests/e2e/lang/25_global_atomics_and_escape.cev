@@ -85,6 +85,9 @@ fn add_to_local(p: .*i32, delta: i32) i32 {
     return @atomic_fetch_add(p, delta);
 }
 
+// global const is permitted anywhere at top level (including after fn declarations).
+global const LATE_CONST: i32 = 77;
+
 fn main() i32 {
     if (zero_u64 != 0) { return 20; }
     if (cfg.limit != 100 || cfg.mode != Mode.Busy) { return 21; }
@@ -96,7 +99,7 @@ fn main() i32 {
         const MAGIC: i32 = 123;
         if (MAGIC != 123) { return 24; }
     }
-    if (MAGIC != 987654321) { return 25; }
+    if (MAGIC != 987654321 || LATE_CONST != 77) { return 25; }
 
     const rc: i32 = sync_atomic_ops();
     if (rc != 0) {

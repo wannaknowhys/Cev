@@ -1,5 +1,9 @@
 // Verify sync fn contract, async fn @yield() suspension, Track 1 fast-path promotion,
 // left-to-right call evaluation order, and indirect function pointers.
+// Language guarantee: sync fn never suspends and cannot call non-sync fn; ordinary fn
+// may suspend at @yield() or async calls; call arguments evaluate strictly left-to-right.
+// Compiler implementation note: Track 1 fast-path promotion (K=256 cost threshold) and
+// preserve_nonecc lowering are backend optimizations, not user-visible language guarantees.
 
 struct BigQuad {
     a: i64,
