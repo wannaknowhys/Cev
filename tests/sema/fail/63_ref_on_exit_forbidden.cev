@@ -1,0 +1,11 @@
+// EXPECT-ERROR: cannot reference lifecycle hook 'on_exit' as a value
+// Lifecycle hooks cannot be taken as function pointers or passed as values.
+
+sync fn on_exit(code: i32) i32 {
+    return code;
+}
+
+fn main() i32 {
+    const f: sync fn(i32) i32 = on_exit;
+    return f(0);
+}

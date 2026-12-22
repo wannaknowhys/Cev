@@ -85,7 +85,19 @@ fn add_to_local(p: .*i32, delta: i32) i32 {
     return @atomic_fetch_add(p, delta);
 }
 
-// global const is permitted anywhere at top level (including after fn declarations).
+// Route A documented best-effort boundary (DESIGN.md §9):
+// Opaque helper return pointers and global-backed pointers are permitted in spawn.
+sync fn get_global_counter_ptr() .* u64 {
+    return shared_counter.&;
+}
+
+fn bump_via_opaque_ptr(p: .* u64) {
+    @yield();
+    @atomic_fetch_add(p, 1);
+}
+
+// global const is permitted anywhere at top level (including after fn declarations;
+// lives in .rodata and is addressable, whereas global var must appear before fn for auditability).
 global const LATE_CONST: i32 = 77;
 
 fn main() i32 {
@@ -128,6 +140,10 @@ fn main() i32 {
         @println("FAIL counter mismatch");
         return 27;
     }
+
+    // Route A best-effort boundary: opaque helper return pointer accepted by spawn.
+    const opaque_p: .* u64 = get_global_counter_ptr();
+    spawn bump_via_opaque_ptr(opaque_p);
 
     @println("GLOBAL_ATOMICS_OK");
     return 0;

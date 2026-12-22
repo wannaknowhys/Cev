@@ -1,8 +1,9 @@
 /*
  * Hosted runtime OS backend selection (DESIGN.md section 11.1):
- * - CEV_RT_BACKEND_AUTO (default): binary-redistribution mode. On Linux, both
- *   raw-syscall io_uring (zero liburing.so dependency) and POSIX fallback are
- *   compiled in and probed at runtime in cev_rt_init().
+ * - CEV_RT_BACKEND_AUTO (default): binary-redistribution mode. Target design on
+ *   Linux compiles in both raw-syscall io_uring (zero liburing.so dependency)
+ *   and POSIX fallback with a startup probe in cev_rt_init(). Current status:
+ *   runs the POSIX fallback path on Linux until raw-syscall io_uring lands.
  * - CEV_RT_BACKEND_POSIX: strict portable POSIX without io_uring.
  * - CEV_RT_BACKEND_IO_URING: strict Linux io_uring with no fallback.
  * - CEV_RT_BACKEND_WIN32: strict Windows native backend.
@@ -199,14 +200,28 @@ static void cev_mutex_destroy(CevMutex *m) { pthread_mutex_destroy(m); }
 static void cev_mutex_lock(CevMutex *m) { pthread_mutex_lock(m); }
 static void cev_mutex_unlock(CevMutex *m) { pthread_mutex_unlock(m); }
 
-static void cev_cond_init(CevCond *c) { pthread_cond_init(c, NULL); }
+static void cev_cond_init(CevCond *c) {
+#if defined(CLOCK_MONOTONIC) && !defined(__APPLE__)
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(c, &attr);
+    pthread_condattr_destroy(&attr);
+#else
+    pthread_cond_init(c, NULL);
+#endif
+}
 static void cev_cond_destroy(CevCond *c) { pthread_cond_destroy(c); }
 static void cev_cond_signal(CevCond *c) { pthread_cond_signal(c); }
 static void cev_cond_broadcast(CevCond *c) { pthread_cond_broadcast(c); }
 static void cev_cond_wait(CevCond *c, CevMutex *m) { pthread_cond_wait(c, m); }
 static void cev_cond_timedwait_ms(CevCond *c, CevMutex *m, uint32_t ms) {
     struct timespec ts;
+#if defined(CLOCK_MONOTONIC) && !defined(__APPLE__)
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+#else
     clock_gettime(CLOCK_REALTIME, &ts);
+#endif
     ts.tv_sec += (time_t)(ms / 1000u);
     ts.tv_nsec += (long)(ms % 1000u) * 1000000L;
     if (ts.tv_nsec >= 1000000000L) {
@@ -1226,6 +1241,7 @@ static void cev_signal_handlers_install(CevRt *rt) {
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = cev_posix_signal_handler;
     sigemptyset(&sa.sa_mask);
+    /* Intentionally omit SA_RESTART so SIGINT/SIGTERM interrupt blocking syscalls (EINTR) for prompt emergency unwind. */
     sa.sa_flags = 0;
     g_sigint_installed = (sigaction(SIGINT, &sa, &g_prev_sigint) == 0);
     g_sigterm_installed = (sigaction(SIGTERM, &sa, &g_prev_sigterm) == 0);

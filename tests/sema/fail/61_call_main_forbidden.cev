@@ -1,0 +1,6 @@
+// EXPECT-ERROR: cannot call entry function 'main' explicitly
+// Hosted entry point 'main' is invoked exclusively by the runtime.
+
+fn main() i32 {
+    return main();
+}

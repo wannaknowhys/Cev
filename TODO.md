@@ -1,15 +1,23 @@
 # Cev TODO（放行边界与后续演进待办）
 
 > 与根目录 [`DESIGN.md`](DESIGN.md)、[`DONE.md`](DONE.md) 并列维护，记录已明确“暂时放行”的工程边界及后续排期任务；已完成并验证的条目按规范原文归档至 `DONE.md`。
-> 基线提交：`01931c4`（异步并发四步落地：`spawn` + 无锁 MPSC mailbox + `await.all`/`await.any` + `@sleep_ms`，全部测试通过）。
+> 基线：Windows + Alpine Linux (musl) 双平台全套测试零警告通过（`--runtime=auto|posix|io_uring|win32|none`、`on_exit` + 两阶段信号紧急退出、`main`/`on_exit` 禁止显式调用、`CLOCK_MONOTONIC` 条件变量）。
 
 ---
 
 ## 1. 近期明确“放行”与边界待收口项
 
-- [ ] **`@mode_require(offload)` 静态调用图根集合扩展**（`compiler/core/sema.c` Pass 3）
-  - 现状：目前仅以 `main` 为起点，沿非 `@offload` 的直接调用边做 BFS 拦截；间接函数指针与回调误入由 `Debug` / `ReleaseSafe` 运行时入口检查兜底。
-  - 待办：将 `spawn` 脱离异步根任务、无 `main` 的库编译模式（library package）、以及通过 `extern sync fn` C 回调反向桥接进入的异步入口统一纳入静态 BFS 根集合；按需评估未来是否扩展其它 mode（如 `async` / `sync`）。
+- [ ] **Linux 原生 raw-syscall `io_uring` 引擎与启动探测**（`DESIGN.md` §11.1 / `runtime/cev_os.c`）
+  - 现状：`--runtime=auto` 在 Linux 侧当前运行 POSIX fallback；`--runtime=io_uring` 在 CLI 层直接友好报错。
+  - 待办：实现零 `liburing.so` 依赖的 raw-syscall `io_uring`（`io_uring_setup` / `io_uring_enter` / `mmap`），并在 `cev_rt_init()` 落地一次性启动探测（`ENOSYS`/`EPERM`/`EACCES` 自动降级 POSIX；`--runtime=io_uring` 探测失败直接报错退出）。
+
+- [ ] **POSIX worker park 20ms 轮询替换与 Linux 零 libc `_start` 垫片**（`runtime/cev_os.c`、`compiler/cli/driver.c`）
+  - 现状：POSIX worker park 因信号处理器不可调用 `pthread_cond_signal`，暂用 20ms `CLOCK_MONOTONIC` timedwait 轮询紧急退出（Windows 侧为真等待）；Linux hosted 目标当前默认链接宿主 libc，`--link-libc` 仅在 Windows 侧生效。
+  - 待办：POSIX 侧改用 self-pipe / `eventfd`（或 `io_uring`）实现零空转真阻塞唤醒；后续按需补齐 Linux 零 libc `_start` 垫片与 `--link-libc` 对齐。
+
+- [ ] **`@mode_require(offload)` 静态调用图 C 回调边界扩展**（`compiler/core/sema.c` Pass 3）
+  - 现状：已覆盖 `main`、全部 `spawn`/`await.all`/`await.any` 目标及无 `main` 库函数入口；间接函数指针由 `Debug`/`ReleaseSafe` 运行时入口检查兜底。
+  - 待办：待 `rt.block_on(...)` 落地后，将经 `extern sync fn` C 回调反向桥接进入异步世界的入口一并纳入静态 BFS 根集合；按需评估未来是否扩展其它 mode。
 
 - [ ] **CLI 额外 C 源文件 `--c-src` 固定上限（16 个）**（`compiler/cli/main.c:228-232`）
   - 现状：当前 CLI 临时放行最多 16 个 `--c-src <file.c>` 直链输入。
@@ -31,17 +39,21 @@
   - 现状：`@sleep_ms` 暂挂在编译器内建，由 `CevRt` 实例级懒启动最小堆定时线程驱动。
   - 待办：待模块系统与标准库落地后，迁移至 `std`（如 `std.time.sleep_ms`）并从编译器内建移除。
 
+- [ ] **测试文档卫生（P2，不阻断主线）**
+  - 将 `Language guarantee` / `Compiler implementation note` 双段头注释推广至剩余 e2e 文件（`14`/`15`/`19`/`23`/`27`）；按需为 `run_e2e_tests.py` 增加 `--only=lang|compiler` 过滤参数。
+
 ---
 
 ## 2. 后续核心演进路线
 
+- [ ] **首个真实异步 IO 与 `std` 最小原型**（下一阶段主线）
+  - 结合 Windows IOCP / Linux `io_uring` + POSIX fallback 验证真实文件/网络异步 I/O 在双轨 ABI 与 SQ/CQ 调度下的端到端吞吐与边界。
+
+- [ ] **包模型、包级 `global` 单例与 `init`/`fini` 逆拓扑序生命周期**（`DESIGN.md` §5 / §6.1 / §10）
+  - 单文件 `global var`/`global const` 与 `on_exit` 已落地；多包阶段补齐 `import`、`pub` 可见性、`global struct` 进程级单例以及按拓扑序/逆拓扑序执行的 `await pkg.init()` / `await pkg.fini()`（汇合条件：`fini` 完成 ∧ `active_tasks == 0`）。
+
 - [ ] **`move` 语义（延后至首个非 POD owned 资源落地时一并实施）**（`DESIGN.md` §8–§9）
   - 待引入堆分配器 / 堆 buffer、`stream` 或 OS fd 等线性资源句柄后，统一在 `spawn` / `await.any` 与所有权转移边界落地 `move` 语义及 use-after-move 静态检查（避免在纯 POD 阶段空转）。
-
-- [ ] **包级 `global` 单例、`on_exit` 钩子与强制 OS 信号紧急退出**（`DESIGN.md` §5 / §6.1 / §10）
-  - 单文件 `global var`/`global const`（编译期常量/零初始化）已落地；待多包阶段升级为包级 `pub` 可见性与 `global struct` 进程级单例初始化。
-  - 统一平台终止处理器与 `on_exit` 钩子：主动退出路径为 `main` 返回 → drain 全部 `active_tasks` 与 SQE/CQE → 执行 `on_exit` → 退出。
-  - 强制 OS 信号处理器（`SIGINT`/`SIGTERM`/`CTRL_C_EVENT`）：接管后置 `shutdown = 1` 并唤醒 worker，尽快紧急清理后直接退出，**不等待** SQE/CQE 排空。
 
 - [ ] **同步世界反向阻塞桥 `rt.block_on(...)`**（`DESIGN.md` §11.2）
   - 在非核心 Worker OS 线程上投递 SQE 并阻塞等 CQE（带核心异步 Worker TLS 自锁检测 panic）。
@@ -58,4 +70,3 @@
 
 - [ ] **Runtime 两级队列与原生 OS 异步 I/O 环**（`DESIGN.md` §11.1 / §18 Q2）
   - 每核 Local SQ/CQ + Global 溢出两级队列及偏好 Hint。
-  - 原生 Windows IOCP / Linux `io_uring` 异步 I/O 事件唤醒直通。

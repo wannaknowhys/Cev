@@ -1,4 +1,4 @@
-// E2E test: @sleep_ms async timer + await.all parallel sleeps + await.any timeout races.
+// E2E test: @sleep_ms async timer + await.all parallel sleeps + await.any timeout & immediate-winner paths.
 
 fn sleep_and_ret(ms: u64, tag: i64) i64 {
     @sleep_ms(ms);
@@ -10,6 +10,8 @@ fn timeout_sentinel(ms: u64) i64 {
     return -1;
 }
 
+// Completes synchronously without suspending: tests await.any immediate-winner path
+// (not a timing race) while the losing @sleep_ms branch drains in the background.
 fn fast_compute(x: i64) i64 {
     return x * 2 + 2;
 }

@@ -1938,6 +1938,14 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         }
         CevFnDecl *fn = lookup_fn(s, e->as.ident.name);
         if (fn != NULL) {
+            if (s->runtime_mode != CEV_RT_NONE &&
+                (cev_str_eq_cstr(fn->name, "main") || cev_str_eq_cstr(fn->name, "on_exit"))) {
+                cev_diag_errorf(s->diags, e->span,
+                                "cannot reference %s '%.*s' as a value",
+                                cev_str_eq_cstr(fn->name, "main") ? "entry function" : "lifecycle hook",
+                                (int)fn->name.len, fn->name.ptr);
+                return NULL;
+            }
             e->as.ident.is_local = false;
             /* Function identifier used as a value: async functions must lower as Track 2 frames. */
             if (!fn->is_sync && !fn->is_extern) {
@@ -2336,6 +2344,15 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         if (callee->kind == EXPR_IDENT && lookup_var(s, callee->as.ident.name) == NULL) {
             CevFnDecl *direct = lookup_fn(s, callee->as.ident.name);
             if (direct != NULL) {
+                if (s->runtime_mode != CEV_RT_NONE &&
+                    (cev_str_eq_cstr(direct->name, "main") ||
+                     cev_str_eq_cstr(direct->name, "on_exit"))) {
+                    cev_diag_errorf(s->diags, e->span,
+                                    "cannot call %s '%.*s' explicitly",
+                                    cev_str_eq_cstr(direct->name, "main") ? "entry function" : "lifecycle hook",
+                                    (int)direct->name.len, direct->name.ptr);
+                    return NULL;
+                }
                 callee->as.ident.is_local = false;
                 ct = make_fn_decl_type(s, direct);
                 if (ct == NULL) return NULL;

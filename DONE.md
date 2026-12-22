@@ -34,3 +34,14 @@
 - [x] **`spawn` / `await.any` 静态局部指针逃逸检查（Route A）**（`compiler/core/sema.c`）
   - 在 `spawn` 与 `await.any` 实参位编译期禁止传入源自当前函数局部变量的指针（含直接取址、局部数组 `.ptr`、结构体/数组/enum 聚合包装及局部指针变量单调传播）；不限制不透明函数形参指针；`await.all` 维持零拷贝借用。
   - 已将 `20_spawn_stress_1000.cev` 与 `23_await_any_race_stress.cev` 升级为 `global var` + `@atomic_*`，新增 `25_global_atomics_and_escape.cev` 及 9 个负向 sema 测试（`47`–`55`），全套 145/145 测试（syntax 30 + sema 55 + e2e 49 + runtime 11）与 `-Wall -Wextra -Wpedantic -Werror` 零警告通过。
+
+## 2026-12-22 — `@mode_require` 静态 BFS 扩展、`on_exit` / 紧急信号退出与 `--runtime=<backend>`
+
+- [x] **`@mode_require(offload)` 静态调用图根集合扩展**（`compiler/core/sema.c`）
+  - 静态 BFS 根集合从 `main` 扩展至全部 `spawn` / `await.all` / `await.any` 目标（`spawn` 不继承 `@offload` 线程上下文）及无 `main` 的库函数入口；新增 `56`–`57` 负向 sema 测试。
+- [x] **单文件 `sync fn on_exit(code: i32) i32` 与两阶段强制 OS 信号紧急退出**
+  - 正常路径：`main` 返回 → 排空全部 `active_tasks` → 单线程静止期同步执行 `on_exit`（完整 happens-before 可见性）→ 返回最终退出码。
+  - 紧急信号路径（POSIX `SIGTERM`/`SIGINT`、Windows `CTRL_C_EVENT`/`CTRL_BREAK_EVENT`）：首次信号跳过排空与 `on_exit` 立即收拢（含阻塞 offload 与 timer 线程立即退出，0–1ms 收拢）并返回标准退出码（`143`/`130`）；二次信号直接硬退（`_exit`）。
+  - 禁止 hosted 模式下显式调用或取用 `main` / `on_exit` 函数值（`61`–`63` 负向 sema 测试）；补齐 `--freestanding` 拒绝 `on_exit` 护栏检查。
+- [x] **面向二进制分发的 `--runtime=auto|posix|io_uring|win32|none` 选择器与 POSIX/musl 实跑验证**
+  - CLI 支持 `--runtime=<backend>`（兼容旧别名 `hosted`、`--freestanding` 等价 `none`）；POSIX 条件变量升级为 `CLOCK_MONOTONIC`；明确 `sa_flags=0`（无 `SA_RESTART`）意图；E2E runner 支持常见 `clang` 路径自动探测与 POSIX `SIGTERM`/`SIGINT` 双信号验证；Alpine Linux (x86_64 musl, Clang 23) 与 Windows (x86_64 MSVC/Clang) 双平台全量零警告通过。

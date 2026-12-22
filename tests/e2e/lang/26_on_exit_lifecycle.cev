@@ -1,6 +1,12 @@
-// E2E test: sync fn on_exit(code: i32) i32 runs after all detached spawns
-// drain, observes quiescent global state, receives main's exit code, and
-// overrides the final process exit code.
+// Language guarantee:
+//   - sync fn on_exit(code: i32) i32 runs once in single-threaded quiescent state
+//     after main returns and all detached spawns drain.
+//   - Full drain establishes happens-before visibility: plain reads in on_exit
+//     observe all writes from main and drained tasks, and on_exit's return value
+//     becomes the final process exit code.
+//
+// Compiler implementation note:
+//   - Verified in both Debug and ReleaseFast optimization modes.
 
 global var detached_hits: [64] i32;
 

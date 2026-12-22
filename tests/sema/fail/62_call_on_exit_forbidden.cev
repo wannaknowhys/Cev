@@ -1,0 +1,10 @@
+// EXPECT-ERROR: cannot call lifecycle hook 'on_exit' explicitly
+// Lifecycle hook 'on_exit' is invoked exclusively by the runtime in quiescent state.
+
+sync fn on_exit(code: i32) i32 {
+    return code;
+}
+
+fn main() i32 {
+    return on_exit(0);
+}

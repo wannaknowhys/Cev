@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -16,6 +17,30 @@ def resolve_arg(arg: str, repo_root: Path) -> str:
     if arg.startswith("@repo/"):
         return str(repo_root / arg[len("@repo/"):])
     return arg
+
+
+def detect_cc_path(explicit_cc: str | None) -> str | None:
+    if explicit_cc:
+        return explicit_cc
+    if shutil.which("clang"):
+        return None
+    candidates = (
+        [
+            # local clang fallback
+            Path(r"C:\Program Files\LLVM\bin\clang.exe"),
+            Path(r"C:\LLVM\bin\clang.exe"),
+        ]
+        if os.name == "nt"
+        else [
+            Path("/usr/bin/clang"),
+            Path("/usr/local/bin/clang"),
+            Path("/opt/homebrew/opt/llvm/bin/clang"),
+        ]
+    )
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return None
 
 
 def find_llvm_nm(cc_path: str | None) -> str:
@@ -257,6 +282,17 @@ def run_freestanding_checks(
         print(f"[FAIL] Freestanding negative guardrail failed (rc={neg_proc.returncode}, stderr={neg_proc.stderr.strip()!r})")
         failures += 1
 
+    extra_checks = 0
+    if "on_exit_negative_guardrail" in cfg:
+        extra_checks += 1
+        onx = cfg["on_exit_negative_guardrail"]
+        onx_proc = run_cmd([str(cevc_path), "--freestanding", "--emit-ll", str(repo_root / onx["file"])])
+        if onx_proc.returncode != 0 and onx["expect_stderr_sub"] in onx_proc.stderr:
+            print("[PASS] Freestanding guardrail: rejects lifecycle hook on_exit under --freestanding")
+        else:
+            print(f"[FAIL] Freestanding on_exit guardrail failed (rc={onx_proc.returncode}, stderr={onx_proc.stderr.strip()!r})")
+            failures += 1
+
     harness_c = repo_root / cfg["harness_c"]
     harness_exe = out_dir / f"18_freestanding_harness{exe_ext}"
     harness_cc = cc_path if cc_path else "clang"
@@ -307,7 +343,7 @@ def run_freestanding_checks(
         print(f"[FAIL] Freestanding cross-triple failed ({cross_err})")
         failures += 1
 
-    return 5, failures
+    return 5 + extra_checks, failures
 
 
 
@@ -330,57 +366,70 @@ def run_emergency_signal_check(
         print(f"[FAIL] {name} (compile rc={comp.returncode}, stderr={comp.stderr.strip()!r})")
         return 1, 1
 
-    popen_kwargs: dict[str, Any] = {
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
-    }
     if os.name == "nt":
-        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        signal_cases = [(name, signal.CTRL_BREAK_EVENT, int(cfg["expect_rc"]))]
     else:
-        popen_kwargs["start_new_session"] = True
+        signal_cases = [
+            (f"{name} [SIGTERM]", signal.SIGTERM, int(cfg["expect_rc"])),
+            ("Emergency signal: unwinds without draining, skips on_exit, returns 130 [SIGINT]", signal.SIGINT, 130),
+        ]
 
-    proc = subprocess.Popen([str(out_exe)], **popen_kwargs)
-    try:
-        assert proc.stdout is not None
-        ready = proc.stdout.readline().strip()
-        if ready != cfg["ready_line"]:
+    failures = 0
+    for case_name, sig_num, expect_rc in signal_cases:
+        popen_kwargs: dict[str, Any] = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            popen_kwargs["start_new_session"] = True
+
+        proc = subprocess.Popen([str(out_exe)], **popen_kwargs)
+        try:
+            assert proc.stdout is not None
+            ready = proc.stdout.readline().strip()
+            if ready != cfg["ready_line"]:
+                proc.kill()
+                proc.communicate(timeout=2.0)
+                print(f"[FAIL] {case_name} (expected ready line {cfg['ready_line']!r}, got {ready!r})")
+                failures += 1
+                continue
+
+            t0 = time.monotonic()
+            proc.send_signal(sig_num)
+
+            max_sec = float(cfg["max_shutdown_sec"])
+            rem_out, rem_err = proc.communicate(timeout=max_sec)
+            elapsed = time.monotonic() - t0
+        except subprocess.TimeoutExpired:
             proc.kill()
             proc.communicate(timeout=2.0)
-            print(f"[FAIL] {name} (expected ready line {cfg['ready_line']!r}, got {ready!r})")
-            return 1, 1
+            print(f"[FAIL] {case_name} (did not unwind within {cfg['max_shutdown_sec']}s)")
+            failures += 1
+            continue
+        except OSError as exc:
+            proc.kill()
+            proc.communicate(timeout=2.0)
+            print(f"[FAIL] {case_name} (signal delivery error: {exc})")
+            failures += 1
+            continue
 
-        t0 = time.monotonic()
-        if os.name == "nt":
-            proc.send_signal(signal.CTRL_BREAK_EVENT)
-        else:
-            proc.send_signal(signal.SIGTERM)
+        if proc.returncode != expect_rc:
+            print(f"[FAIL] {case_name} (expected rc={expect_rc}, got rc={proc.returncode}, stderr={rem_err.strip()!r})")
+            failures += 1
+            continue
+        if cfg["forbidden_stdout"] in rem_out:
+            print(f"[FAIL] {case_name} (on_exit ran during emergency exit: stdout={rem_out!r})")
+            failures += 1
+            continue
 
-        max_sec = float(cfg["max_shutdown_sec"])
-        rem_out, rem_err = proc.communicate(timeout=max_sec)
-        elapsed = time.monotonic() - t0
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.communicate(timeout=2.0)
-        print(f"[FAIL] {name} (did not unwind within {cfg['max_shutdown_sec']}s)")
-        return 1, 1
-    except OSError as exc:
-        proc.kill()
-        proc.communicate(timeout=2.0)
-        print(f"[FAIL] {name} (signal delivery error: {exc})")
-        return 1, 1
+        print(f"[PASS] {case_name} ({elapsed * 1000.0:.0f}ms)")
 
-    if proc.returncode != cfg["expect_rc"]:
-        print(f"[FAIL] {name} (expected rc={cfg['expect_rc']}, got rc={proc.returncode}, stderr={rem_err.strip()!r})")
-        return 1, 1
-    if cfg["forbidden_stdout"] in rem_out:
-        print(f"[FAIL] {name} (on_exit ran during emergency exit: stdout={rem_out!r})")
-        return 1, 1
-
-    print(f"[PASS] {name} ({elapsed * 1000.0:.0f}ms)")
-    return 1, 0
+    return len(signal_cases), failures
 
 
 def main() -> int:
@@ -389,7 +438,7 @@ def main() -> int:
         return 2
 
     cevc_path = Path(sys.argv[1]).resolve()
-    cc_path = sys.argv[2] if len(sys.argv) == 3 else None
+    cc_path = detect_cc_path(sys.argv[2] if len(sys.argv) == 3 else None)
     if not cevc_path.is_file():
         print(f"cevc executable not found: {cevc_path}", file=sys.stderr)
         return 2

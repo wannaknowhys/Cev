@@ -1,4 +1,6 @@
 // EXPECT-ERROR: requires '@offload' mode
+// spawn schedules a detached task on the async worker pool and does not inherit
+// the caller's @offload thread, so every spawn target starts a fresh @mode_require BFS root.
 fn tls_work() {
     @mode_require(offload);
 }
