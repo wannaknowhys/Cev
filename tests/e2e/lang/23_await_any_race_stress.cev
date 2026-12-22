@@ -1,6 +1,7 @@
 // Stress test: await.any fast-vs-slow race with >16B sret returns,
 // deterministic detached loser drain AFTER all 64 helper frames are freed,
 // and 4-way scalar race draining during runtime shutdown.
+// Uses global var + atomic load/store for race-free loser synchronization.
 
 struct BigRace {
     tag: u64,
@@ -8,22 +9,25 @@ struct BigRace {
     check: u64,
 }
 
+global var gate: u64;
+global var loser_done: [64]u64;
+
 fn fast_big(id: u64) BigRace {
     return BigRace{ tag: 1, id: id, check: id * 3 + 7 };
 }
 
-fn slow_big(id: u64, gate: .*u64, loser_slot: .*u64) BigRace {
-    while (gate.* == 0) {
+fn slow_big(id: u64, gate_ptr: .*u64, loser_slot: .*u64) BigRace {
+    while (@atomic_load(gate_ptr) == 0) {
         @yield();
     }
-    loser_slot.* = id + 1000;
+    @atomic_store(loser_slot, id + 1000);
     return BigRace{ tag: 2, id: id, check: 999999 };
 }
 
 // Helper returns immediately on fast_big while slow_big is still blocked on gate.
 // Its frame is freed long before slow_big writes into any-frame's private staging sret slot.
-fn race_big_once(id: u64, gate: .*u64, loser_slot: .*u64) BigRace {
-    return await.any(slow_big(id, gate, loser_slot), fast_big(id));
+fn race_big_once(id: u64) BigRace {
+    return await.any(slow_big(id, gate.&, loser_done[id].&), fast_big(id));
 }
 
 fn fast_scalar(v: i64) i64 {
@@ -40,20 +44,12 @@ fn slow_scalar(yields: i32, v: i64) i64 {
 }
 
 fn main() i32 {
-    var gate: u64 = 0;
-    var loser_done: [64]u64;
-    var i: u64 = 0;
-    while (i < 64) {
-        loser_done[i] = 0;
-        i += 1;
-    }
-
     // 64 sequential races: fast_big is guaranteed to win every race while
     // slow_big stays parked on gate == 0, ensuring all 64 race_big_once frames
     // are freed before any loser finishes.
-    i = 0;
+    var i: u64 = 0;
     while (i < 64) {
-        const win = race_big_once(i, gate.&, loser_done[i].&);
+        const win = race_big_once(i);
         if (win.tag != 1 || win.id != i || win.check != i * 3 + 7) {
             @println("FAIL winner");
             return 1;
@@ -63,13 +59,14 @@ fn main() i32 {
 
     // Release all 64 detached losers simultaneously; each writes its >16B sret
     // into its detached CevAwaitAnyFrame staging slot (never into freed caller frames).
-    gate = 1;
+    @atomic_store(gate.&, 1);
 
     // Verify every single detached slow loser completes cleanly (zero dropped events).
     var done: u64 = 0;
     while (done < 64) {
-        if (loser_done[done] != 0) {
-            if (loser_done[done] != done + 1000) {
+        const v: u64 = @atomic_load(loser_done[done].&);
+        if (v != 0) {
+            if (v != done + 1000) {
                 @println("FAIL loser value");
                 return 2;
             }

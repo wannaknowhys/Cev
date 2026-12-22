@@ -1,0 +1,131 @@
+// Tests top-level global var/const declarations, constant & zero initializers,
+// all 6 atomic builtins (int, bool, ptr) in both sync fn and async fn,
+// concurrent atomic fetch_add stress across 200 spawned tasks, and allowed
+// local pointers in await.all vs global pointers in spawn/await.any.
+
+enum Mode : u8 {
+    Idle = 0,
+    Busy = 7,
+}
+
+struct Config {
+    limit: i32,
+    mode: Mode,
+}
+
+global var zero_u64: u64;
+global var zero_flag: bool;
+global var init_i32: i32 = -42;
+global var shared_counter: u64 = 0;
+global var done_workers: u64 = 0;
+global var target_a: i32 = 111;
+global var target_b: i32 = 222;
+global var atomic_ptr: .*i32 = target_a.&;
+global var cfg: Config = Config{ limit: 100, mode: Mode.Busy };
+global var table: [3]i32 = [10, 20, 30];
+
+global const MAGIC: i64 = 987654321;
+global const GREETING: str = "cev-global";
+
+sync fn sync_atomic_ops() i32 {
+    const v: i32 = @atomic_load(init_i32.&);
+    if (v != -42) { return 1; }
+
+    @atomic_store(init_i32.&, 10);
+    const old_add: i32 = @atomic_fetch_add(init_i32.&, 5);
+    if (old_add != 10) { return 2; }
+    const old_sub: i32 = @atomic_fetch_sub(init_i32.&, 3);
+    if (old_sub != 15) { return 3; }
+    const old_swp: i32 = @atomic_swap(init_i32.&, 77);
+    if (old_swp != 12) { return 4; }
+
+    const cas_fail: bool = @atomic_cas(init_i32.&, 99, 100);
+    if (cas_fail) { return 5; }
+    const cas_ok: bool = @atomic_cas(init_i32.&, 77, 88);
+    if (@not(cas_ok)) { return 6; }
+    if (@atomic_load(init_i32.&) != 88) { return 7; }
+
+    // bool atomics
+    if (@atomic_load(zero_flag.&)) { return 8; }
+    const b_old: bool = @atomic_swap(zero_flag.&, true);
+    if (b_old) { return 9; }
+    if (@not(@atomic_cas(zero_flag.&, true, false))) { return 10; }
+
+    // pointer atomics (load, swap, cas)
+    const p0: .*i32 = @atomic_load(atomic_ptr.&);
+    if (p0.* != 111) { return 11; }
+    const p_old: .*i32 = @atomic_swap(atomic_ptr.&, target_b.&);
+    if (p_old.* != 111) { return 12; }
+    if (@atomic_load(atomic_ptr.&).* != 222) { return 13; }
+    const p_cas_ok: bool = @atomic_cas(atomic_ptr.&, target_b.&, target_a.&);
+    if (@not(p_cas_ok)) { return 14; }
+    if (@atomic_load(atomic_ptr.&).* != 111) { return 15; }
+
+    // load through .* const T (global const)
+    const m: i64 = @atomic_load(MAGIC.&);
+    if (m != 987654321) { return 16; }
+
+    return 0;
+}
+
+fn inc_worker(counter: .*u64, done: .*u64, iters: u64) {
+    var k: u64 = 0;
+    while (k < iters) {
+        @atomic_fetch_add(counter, 1);
+        if ((k & 7) == 0) {
+            @yield();
+        }
+        k += 1;
+    }
+    @atomic_fetch_add(done, 1);
+}
+
+fn add_to_local(p: .*i32, delta: i32) i32 {
+    @yield();
+    return @atomic_fetch_add(p, delta);
+}
+
+fn main() i32 {
+    if (zero_u64 != 0) { return 20; }
+    if (cfg.limit != 100 || cfg.mode != Mode.Busy) { return 21; }
+    if (table[0] + table[1] + table[2] != 60) { return 22; }
+    if (GREETING.len != 10) { return 23; }
+
+    // Local shadowing of global name
+    {
+        const MAGIC: i32 = 123;
+        if (MAGIC != 123) { return 24; }
+    }
+    if (MAGIC != 987654321) { return 25; }
+
+    const rc: i32 = sync_atomic_ops();
+    if (rc != 0) {
+        @println("FAIL sync_atomic_ops");
+        return rc;
+    }
+
+    // Passing local pointers into await.all is allowed (structured join)
+    var local_sum: i32 = 0;
+    const (r1, r2) = await.all(
+        add_to_local(local_sum.&, 10),
+        add_to_local(local_sum.&, 25),
+    );
+    if (local_sum != 35 || (r1 + r2 != 10 && r1 + r2 != 25)) { return 26; }
+
+    // 200 concurrent spawned workers using global pointers + atomic_fetch_add
+    var i: i32 = 0;
+    while (i < 200) {
+        spawn inc_worker(shared_counter.&, done_workers.&, 50);
+        i += 1;
+    }
+    while (@atomic_load(done_workers.&) < 200) {
+        @yield();
+    }
+    if (@atomic_load(shared_counter.&) != 10000) {
+        @println("FAIL counter mismatch");
+        return 27;
+    }
+
+    @println("GLOBAL_ATOMICS_OK");
+    return 0;
+}

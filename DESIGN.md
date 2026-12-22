@@ -541,6 +541,19 @@ B.init 等 A）或部分初始化可见（撕开 share-nothing）；escape hatch
 多 head 共享；"link time"放宽理解为"main 跑之前"，单例语义不变。
 （待定：多 head 并发写这份 struct 的规则，如 init 后只读——见 Q20。）
 
+**顶层 `global`、可见性边界、最小原子内建与 Route A 逃逸检查（2026-12-22 用户拍板并落地）**：
+- **可见性正交边界**：默认（无修饰）= 包内可见；`pub`（待多包阶段启用）= 跨包 Cev 可见；`extern` = **纯 C ABI / FFI 专用**，绝不复用为 Cev 包间可见性关键字。
+- **顶层静态存储 `global`**：语法为 `global var name: Type;`（零初始化）、`global var name [: Type] = const_expr;`、`global const name [: Type] = const_expr;`。仅允许**编译期常量表达式或零初始化**（禁止在初始化器里调用运行期函数或读可变状态）；单文件阶段直接降级为 LLVM `internal global` / `internal constant`，未来自然平滑升级为包级单例静态存储。
+- **6 个最小原子内建**（`fn`、`sync fn`、`--freestanding` 均可用）：
+  - `@atomic_load(ptr: .* const T) T`（`acquire`）
+  - `@atomic_store(ptr: .* T, val: T) void`（`release`）
+  - `@atomic_fetch_add(ptr: .* T, val: T) T`（`acq_rel`，仅整数）
+  - `@atomic_fetch_sub(ptr: .* T, val: T) T`（`acq_rel`，仅整数）
+  - `@atomic_swap(ptr: .* T, val: T) T`（`acq_rel`）
+  - `@atomic_cas(ptr: .* T, expected: T, desired: T) bool`（强 CAS，`acq_rel` / `acquire`）
+  - 支持整数（8/16/32/64 位有/无符号、`isize`/`usize`）、`bool` 与指针 `.* U`；暂不暴露内存序枚举参数以保持 API 简洁。
+- **Route A 静态局部指针逃逸检查**：在 `spawn` 与 `await.any` 实参位，编译期拦截源自当前函数局部变量的指针（含 `local.&`、局部字段/元素 `.&`、局部数组 `.ptr`、结构体/数组/enum 字面量包装、以及经局部指针变量单调传递的别名）；不拦截不透明函数形参指针（拒绝保姆式过度限制）；普通调用、`await` 与 `await.all` 维持零拷贝局部借用。
+
 **import vs include 是两码事，C 式文本 include 永不引入语言。**
 import 是唯一的跨包复用机制（带运行时语义：link-time 单实例、触发 global init、
 拿 actor 句柄、跨 actor 边界）；包内多文件天然同属一包，无需关键字

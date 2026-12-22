@@ -100,6 +100,10 @@ static void dump_operand(CevBuf *out, const MirOperand *op) {
         cev_buf_putc(out, '@');
         cev_buf_put_str(out, op->as.fn_decl->name);
         break;
+    case MIR_OP_GLOBAL_ADDR:
+        cev_buf_puts(out, "&@");
+        cev_buf_put_str(out, op->as.global_decl->name);
+        break;
     }
 }
 
@@ -117,7 +121,13 @@ static const char *builtin_name(MirBuiltinKind k) {
     case MIR_BUILTIN_PRINT:        return "@print";
     case MIR_BUILTIN_PRINTLN:      return "@println";
     case MIR_BUILTIN_MODE_REQUIRE: return "@mode_require";
-    case MIR_BUILTIN_SIZEOF:       return "@size";
+    case MIR_BUILTIN_SIZEOF:           return "@size";
+    case MIR_BUILTIN_ATOMIC_LOAD:      return "@atomic_load";
+    case MIR_BUILTIN_ATOMIC_STORE:     return "@atomic_store";
+    case MIR_BUILTIN_ATOMIC_FETCH_ADD: return "@atomic_fetch_add";
+    case MIR_BUILTIN_ATOMIC_FETCH_SUB: return "@atomic_fetch_sub";
+    case MIR_BUILTIN_ATOMIC_SWAP:      return "@atomic_swap";
+    case MIR_BUILTIN_ATOMIC_CAS:       return "@atomic_cas";
     }
     return "@builtin";
 }

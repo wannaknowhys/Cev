@@ -192,6 +192,16 @@
       ],
       "expect_rc": 0,
       "expect_stdout": "SLEEP_TIMEOUT_OK\n"
+    },
+    {
+      "name": "25_global_atomics_and_escape",
+      "file": "tests/e2e/lang/25_global_atomics_and_escape.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "GLOBAL_ATOMICS_OK\n"
     }
   ],
   "ir_checks": [

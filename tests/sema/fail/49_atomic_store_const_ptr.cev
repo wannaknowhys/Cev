@@ -1,0 +1,5 @@
+// EXPECT-ERROR: through pointer to const
+global const X: i32 = 10;
+fn main() {
+    @atomic_store(X.&, 20);
+}

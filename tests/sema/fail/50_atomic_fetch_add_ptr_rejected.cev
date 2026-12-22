@@ -1,0 +1,6 @@
+// EXPECT-ERROR: does not support atomic element type
+global var x: i32 = 1;
+global var p: .*i32 = x.&;
+fn main() {
+    @atomic_fetch_add(p.&, x.&);
+}

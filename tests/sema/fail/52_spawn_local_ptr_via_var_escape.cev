@@ -1,0 +1,9 @@
+// EXPECT-ERROR: cannot pass pointer to local variable into 'spawn'
+fn worker(p: .*i32) {
+    @atomic_store(p, 1);
+}
+fn main() {
+    var x: i32 = 0;
+    const p: .*i32 = x.&;
+    spawn worker(p);
+}

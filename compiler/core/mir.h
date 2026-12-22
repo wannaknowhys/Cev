@@ -70,7 +70,8 @@ typedef enum {
     MIR_OP_CONST_BOOL,
     MIR_OP_CONST_NULL,
     MIR_OP_CONST_STR,
-    MIR_OP_CONST_FN
+    MIR_OP_CONST_FN,
+    MIR_OP_GLOBAL_ADDR
 } MirOperandKind;
 
 typedef struct {
@@ -89,6 +90,7 @@ typedef struct {
         uint64_t u64_val;
         int64_t i64_val;
         const CevFnDecl *fn_decl;
+        const CevGlobalDecl *global_decl;
     } as;
     bool num_is_neg;
 } MirOperand;
@@ -103,7 +105,13 @@ typedef enum {
     MIR_BUILTIN_PRINT = 0,
     MIR_BUILTIN_PRINTLN,
     MIR_BUILTIN_MODE_REQUIRE,
-    MIR_BUILTIN_SIZEOF
+    MIR_BUILTIN_SIZEOF,
+    MIR_BUILTIN_ATOMIC_LOAD,
+    MIR_BUILTIN_ATOMIC_STORE,
+    MIR_BUILTIN_ATOMIC_FETCH_ADD,
+    MIR_BUILTIN_ATOMIC_FETCH_SUB,
+    MIR_BUILTIN_ATOMIC_SWAP,
+    MIR_BUILTIN_ATOMIC_CAS
 } MirBuiltinKind;
 
 typedef enum {

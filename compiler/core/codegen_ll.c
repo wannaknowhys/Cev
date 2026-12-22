@@ -1,4 +1,5 @@
 #include "codegen_ll.h"
+#include <inttypes.h>
 #include "frame_plan.h"
 #include "mir.h"
 #include "sema.h"
@@ -892,6 +893,15 @@ static const char *emit_mir_operand(LlCg *cg, const MirOperand *op) {
         }
         return arena_dup_buf(cg, &b);
     }
+    case MIR_OP_GLOBAL_ADDR: {
+        const CevGlobalDecl *gd = op->as.global_decl;
+        if (gd == NULL) return "null";
+        CevBuf b;
+        cev_buf_init(&b, cg->arena);
+        cev_buf_puts(&b, "@cev_g_");
+        cev_buf_put_str(&b, gd->name);
+        return arena_dup_buf(cg, &b);
+    }
     }
     return "0";
 }
@@ -1513,6 +1523,105 @@ static void emit_mir_inst(LlCg *cg, const MirInst *in) {
             emit_store_val(cg, slot_ptr(cg, in->as.builtin.dst), dst_ty, r);
             break;
         }
+        case MIR_BUILTIN_ATOMIC_LOAD: {
+            const SemaType *elem_ty = in->as.builtin.target_type;
+            const SemaType *dst_ty = cg->mir_fn->locals[in->as.builtin.dst].type;
+            const char *lty = ll_type(cg, elem_ty);
+            uint64_t al = cev_ll_type_layout(elem_ty).align;
+            const char *p = emit_mir_operand(cg, &in->as.builtin.args[0]);
+            const char *r = fresh_tmp(cg);
+            cev_buf_printf(&cg->body_buf,
+                           "  %s = load atomic %s, ptr %s acquire, align %" PRIu64 "\n",
+                           r, lty, p, al);
+            emit_store_val(cg, slot_ptr(cg, in->as.builtin.dst), dst_ty, r);
+            break;
+        }
+        case MIR_BUILTIN_ATOMIC_STORE: {
+            const SemaType *elem_ty = in->as.builtin.target_type;
+            const char *lty = ll_type(cg, elem_ty);
+            uint64_t al = cev_ll_type_layout(elem_ty).align;
+            const char *p = emit_mir_operand(cg, &in->as.builtin.args[0]);
+            const char *v = emit_mir_operand(cg, &in->as.builtin.args[1]);
+            cev_buf_printf(&cg->body_buf,
+                           "  store atomic %s %s, ptr %s release, align %" PRIu64 "\n",
+                           lty, v, p, al);
+            break;
+        }
+        case MIR_BUILTIN_ATOMIC_FETCH_ADD:
+        case MIR_BUILTIN_ATOMIC_FETCH_SUB: {
+            const SemaType *elem_ty = in->as.builtin.target_type;
+            const SemaType *dst_ty = cg->mir_fn->locals[in->as.builtin.dst].type;
+            const char *lty = ll_type(cg, elem_ty);
+            uint64_t al = cev_ll_type_layout(elem_ty).align;
+            const char *op = (in->as.builtin.kind == MIR_BUILTIN_ATOMIC_FETCH_ADD) ? "add" : "sub";
+            const char *p = emit_mir_operand(cg, &in->as.builtin.args[0]);
+            const char *v = emit_mir_operand(cg, &in->as.builtin.args[1]);
+            const char *r = fresh_tmp(cg);
+            cev_buf_printf(&cg->body_buf,
+                           "  %s = atomicrmw %s ptr %s, %s %s acq_rel, align %" PRIu64 "\n",
+                           r, op, p, lty, v, al);
+            emit_store_val(cg, slot_ptr(cg, in->as.builtin.dst), dst_ty, r);
+            break;
+        }
+        case MIR_BUILTIN_ATOMIC_SWAP: {
+            const SemaType *elem_ty = in->as.builtin.target_type;
+            const SemaType *dst_ty = cg->mir_fn->locals[in->as.builtin.dst].type;
+            const char *p = emit_mir_operand(cg, &in->as.builtin.args[0]);
+            const char *v = emit_mir_operand(cg, &in->as.builtin.args[1]);
+            if (elem_ty->kind == STY_PTR) {
+                const char *vi = fresh_tmp(cg);
+                const char *ri = fresh_tmp(cg);
+                const char *r = fresh_tmp(cg);
+                cev_buf_printf(&cg->body_buf, "  %s = ptrtoint ptr %s to i64\n", vi, v);
+                cev_buf_printf(&cg->body_buf,
+                               "  %s = atomicrmw xchg ptr %s, i64 %s acq_rel, align 8\n",
+                               ri, p, vi);
+                cev_buf_printf(&cg->body_buf, "  %s = inttoptr i64 %s to ptr\n", r, ri);
+                emit_store_val(cg, slot_ptr(cg, in->as.builtin.dst), dst_ty, r);
+            } else {
+                const char *lty = ll_type(cg, elem_ty);
+                uint64_t al = cev_ll_type_layout(elem_ty).align;
+                const char *r = fresh_tmp(cg);
+                cev_buf_printf(&cg->body_buf,
+                               "  %s = atomicrmw xchg ptr %s, %s %s acq_rel, align %" PRIu64 "\n",
+                               r, p, lty, v, al);
+                emit_store_val(cg, slot_ptr(cg, in->as.builtin.dst), dst_ty, r);
+            }
+            break;
+        }
+        case MIR_BUILTIN_ATOMIC_CAS: {
+            const SemaType *elem_ty = in->as.builtin.target_type;
+            const SemaType *dst_ty = cg->mir_fn->locals[in->as.builtin.dst].type;
+            const char *p = emit_mir_operand(cg, &in->as.builtin.args[0]);
+            const char *ev = emit_mir_operand(cg, &in->as.builtin.args[1]);
+            const char *dv = emit_mir_operand(cg, &in->as.builtin.args[2]);
+            const char *res = fresh_tmp(cg);
+            const char *ok1 = fresh_tmp(cg);
+            const char *ok8 = fresh_tmp(cg);
+            if (elem_ty->kind == STY_PTR) {
+                const char *ei = fresh_tmp(cg);
+                const char *di = fresh_tmp(cg);
+                cev_buf_printf(&cg->body_buf, "  %s = ptrtoint ptr %s to i64\n", ei, ev);
+                cev_buf_printf(&cg->body_buf, "  %s = ptrtoint ptr %s to i64\n", di, dv);
+                cev_buf_printf(&cg->body_buf,
+                               "  %s = cmpxchg ptr %s, i64 %s, i64 %s acq_rel acquire, align 8\n",
+                               res, p, ei, di);
+                cev_buf_printf(&cg->body_buf,
+                               "  %s = extractvalue { i64, i1 } %s, 1\n", ok1, res);
+            } else {
+                const char *lty = ll_type(cg, elem_ty);
+                uint64_t al = cev_ll_type_layout(elem_ty).align;
+                cev_buf_printf(&cg->body_buf,
+                               "  %s = cmpxchg ptr %s, %s %s, %s %s acq_rel acquire, align %" PRIu64 "\n",
+                               res, p, lty, ev, lty, dv, al);
+                cev_buf_printf(&cg->body_buf,
+                               "  %s = extractvalue { %s, i1 } %s, 1\n", ok1, lty, res);
+            }
+            cev_buf_printf(&cg->body_buf, "  %s = zext i1 %s to i8\n", ok8, ok1);
+            emit_store_val(cg, slot_ptr(cg, in->as.builtin.dst), dst_ty, ok8);
+            break;
+        }
+
         }
         break;
     }
@@ -2692,6 +2801,162 @@ static void emit_c_main_trampoline(LlCg *cg, const CevFnDecl *main_fn) {
     );
 }
 
+static uint64_t parse_const_u64_text(CevStr text) {
+    uint64_t v = 0u;
+    uint64_t base = 10u;
+    size_t i = 0u;
+    if (text.len >= 2u && text.ptr[0] == '0') {
+        if (text.ptr[1] == 'x' || text.ptr[1] == 'X') { base = 16u; i = 2u; }
+        else if (text.ptr[1] == 'b' || text.ptr[1] == 'B') { base = 2u; i = 2u; }
+        else if (text.ptr[1] == 'o' || text.ptr[1] == 'O') { base = 8u; i = 2u; }
+    }
+    for (; i < text.len; i++) {
+        char c = text.ptr[i];
+        if (c == '_') continue;
+        uint64_t d = 0u;
+        if (c >= '0' && c <= '9') d = (uint64_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = 10u + (uint64_t)(c - 'a');
+        else if (c >= 'A' && c <= 'F') d = 10u + (uint64_t)(c - 'A');
+        else break;
+        v = v * base + d;
+    }
+    return v;
+}
+
+static const char *emit_ll_const_init(LlCg *cg, const CevExpr *e, const SemaType *ty) {
+    if (e == NULL) return "zeroinitializer";
+    switch (e->kind) {
+    case EXPR_POSTFIX_UNWRAP:
+        return emit_ll_const_init(cg, e->as.unary.target, ty);
+    case EXPR_NULL:
+        return "null";
+    case EXPR_BOOL:
+        return e->as.bool_lit.value ? "1" : "0";
+    case EXPR_CHAR: {
+        char tmp[32];
+        snprintf(tmp, sizeof(tmp), "%u", (unsigned)e->as.char_lit.value);
+        CevBuf b;
+        cev_buf_init(&b, cg->arena);
+        cev_buf_puts(&b, tmp);
+        return arena_dup_buf(cg, &b);
+    }
+    case EXPR_INT: {
+        uint64_t mag = parse_const_u64_text(e->as.num_lit.text);
+        if (ty != NULL && ty->kind == STY_FLOAT) {
+            double dv = e->as.num_lit.is_neg ? -(double)mag : (double)mag;
+            return format_double_hex(cg, dv, ty->as.float_ty.bits == 32u);
+        }
+        int64_t sv = e->as.num_lit.is_neg ? (int64_t)(0u - mag) : (int64_t)mag;
+        uint64_t uv = e->as.num_lit.is_neg ? (0u - mag) : mag;
+        return format_int_imm(cg, ty, sv, uv);
+    }
+    case EXPR_FLOAT:
+        return emit_float_hex(cg, e->as.num_lit.text, e->as.num_lit.is_neg,
+                              ty != NULL && ty->as.float_ty.bits == 32u);
+    case EXPR_STR: {
+        const char *g = intern_cstr(cg, e->as.str_lit.bytes, e->as.str_lit.byte_len);
+        CevBuf b;
+        cev_buf_init(&b, cg->arena);
+        cev_buf_printf(&b, "{ ptr %s, i64 %zu }", g, e->as.str_lit.byte_len);
+        return arena_dup_buf(cg, &b);
+    }
+    case EXPR_POSTFIX_ADDR: {
+        const CevExpr *t = e->as.unary.target;
+        if (t != NULL && t->kind == EXPR_IDENT && t->as.ident.is_global &&
+            t->as.ident.global_decl != NULL) {
+            CevBuf b;
+            cev_buf_init(&b, cg->arena);
+            cev_buf_puts(&b, "@cev_g_");
+            cev_buf_put_str(&b, t->as.ident.global_decl->name);
+            return arena_dup_buf(cg, &b);
+        }
+        return "null";
+    }
+    case EXPR_IDENT: {
+        if (e->sema_type != NULL && e->sema_type->kind == STY_FN &&
+            e->sema_type->as.fn.decl != NULL) {
+            const CevFnDecl *d = e->sema_type->as.fn.decl;
+            CevBuf b;
+            cev_buf_init(&b, cg->arena);
+            if (d->is_extern) {
+                cev_buf_putc(&b, '@');
+                cev_buf_put_str(&b, d->name);
+            } else {
+                cev_buf_puts(&b, "@cev_fn_");
+                cev_buf_put_str(&b, d->name);
+                if (d->lower_as_frame) cev_buf_puts(&b, "_step");
+            }
+            return arena_dup_buf(cg, &b);
+        }
+        return "zeroinitializer";
+    }
+    case EXPR_POSTFIX_FIELD: {
+        if (e->as.field.is_enum_val && e->as.field.enum_decl != NULL) {
+            const CevEnumDecl *ed = e->as.field.enum_decl;
+            const CevEnumVariant *v = &ed->variants[e->as.field.variant_idx];
+            return format_int_imm(cg, ed->resolved_tag_type, v->tag_signed, v->tag_unsigned);
+        }
+        return "zeroinitializer";
+    }
+    case EXPR_ARRAY_LIT: {
+        const SemaType *et = (ty != NULL && ty->kind == STY_ARRAY) ? ty->as.array.elem : NULL;
+        const char *elty = ll_type(cg, et);
+        CevBuf b;
+        cev_buf_init(&b, cg->arena);
+        cev_buf_puts(&b, "[ ");
+        for (size_t i = 0u; i < e->as.array_lit.elem_count; i++) {
+            if (i > 0u) cev_buf_puts(&b, ", ");
+            const char *iv = emit_ll_const_init(cg, e->as.array_lit.elems[i], et);
+            cev_buf_printf(&b, "%s %s", elty, iv);
+        }
+        cev_buf_puts(&b, " ]");
+        return arena_dup_buf(cg, &b);
+    }
+    case EXPR_STRUCT_LIT: {
+        const CevStructDecl *sd = (ty != NULL && ty->kind == STY_STRUCT) ? ty->as.strct.decl : NULL;
+        if (sd == NULL) return "zeroinitializer";
+        CevBuf b;
+        cev_buf_init(&b, cg->arena);
+        cev_buf_puts(&b, "{ ");
+        for (size_t fi = 0u; fi < sd->field_count; fi++) {
+            if (fi > 0u) cev_buf_puts(&b, ", ");
+            const SemaType *ft = sd->fields[fi].resolved_type;
+            const char *flty = ll_type(cg, ft);
+            const CevExpr *fval = NULL;
+            for (size_t j = 0u; j < e->as.struct_lit.field_count; j++) {
+                if (cev_str_eq(e->as.struct_lit.fields[j].name, sd->fields[fi].name)) {
+                    fval = e->as.struct_lit.fields[j].value;
+                    break;
+                }
+            }
+            const char *iv = (fval != NULL) ? emit_ll_const_init(cg, fval, ft) : "zeroinitializer";
+            cev_buf_printf(&b, "%s %s", flty, iv);
+        }
+        cev_buf_puts(&b, " }");
+        return arena_dup_buf(cg, &b);
+    }
+    default:
+        return "zeroinitializer";
+    }
+}
+
+static void emit_user_globals(LlCg *cg, const CevProgram *prog) {
+    for (size_t i = 0u; i < prog->global_count; i++) {
+        const CevGlobalDecl *gd = prog->globals[i];
+        if (gd->resolved_type == NULL) continue;
+        const char *lty = ll_type(cg, gd->resolved_type);
+        uint64_t al = cev_ll_type_layout(gd->resolved_type).align;
+        const char *init_str = (gd->init != NULL)
+                                   ? emit_ll_const_init(cg, gd->init, gd->resolved_type)
+                                   : "zeroinitializer";
+        cev_buf_printf(&cg->globals_buf,
+                       "@cev_g_%.*s = internal %s %s %s, align %" PRIu64 "\n",
+                       (int)gd->name.len, gd->name.ptr,
+                       gd->is_const ? "constant" : "global",
+                       lty, init_str, al);
+    }
+}
+
 bool cev_codegen_ll(const CevProgram *prog,
                     CevArena *arena,
                     CevDiagList *diags,
@@ -2717,6 +2982,7 @@ bool cev_codegen_ll(const CevProgram *prog,
     emit_runtime_preamble(&cg);
     emit_user_types(&cg, prog);
     emit_extern_decls(&cg, prog);
+    emit_user_globals(&cg, prog);
 
     const CevFnDecl *main_fn = NULL;
     for (size_t i = 0u; i < prog->fn_count; i++) {

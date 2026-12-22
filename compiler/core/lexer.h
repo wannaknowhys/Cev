@@ -23,6 +23,7 @@ typedef enum {
     TOK_KW_STRUCT,
     TOK_KW_ENUM,
     TOK_KW_TYPEDEF,
+    TOK_KW_GLOBAL,
     TOK_KW_VAR,
     TOK_KW_CONST,
     TOK_KW_IF,

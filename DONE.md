@@ -24,3 +24,13 @@
     2. Runtime 落地无锁 MPSC 可重入 frame mailbox 与 1000x 并发 `spawn` 零丢事件压测；
     3. 落地自持有可重入 `any-frame`、`await.all` 递归 fib 并发压测与 `await.any` 竞态压测；
     4. 落地临时异步定时器内建 `@sleep_ms(ms: u64)`（实例级懒启动最小堆定时线程）与超时竞态 E2E 测试。
+
+## 2026-12-22 — `global` 静态存储、6 个原子内建与 Route A 逃逸检查
+
+- [x] **最小单文件 `global var` / `global const` 静态存储**（`lexer`/`ast`/`parser`/`sema`/`mir`/`codegen_ll`）
+  - 支持 `global var name: Type;`（零初始化）、`global var name [: Type] = const_expr;`、`global const name [: Type] = const_expr;`，编译期严格限制初始化器为常量表达式；明确可见性正交边界（默认包内、未来 `pub` 跨包、`extern` 纯 C ABI/FFI）。
+- [x] **最小原子操作内建与多线程内存模型边界**
+  - 为多线程 MPMC 调度下的跨任务共享状态提供 6 个最小原子原语（`@atomic_load` / `@atomic_store` / `@atomic_fetch_add` / `@atomic_fetch_sub` / `@atomic_swap` / `@atomic_cas`，固定 `acquire`/`release`/`acq_rel` 内存序，支持整数/`bool`/指针，`fn`/`sync fn`/`--freestanding` 通用），消除无原子自旋在 `-O2` 及弱内存序架构上的数据竞争隐患。
+- [x] **`spawn` / `await.any` 静态局部指针逃逸检查（Route A）**（`compiler/core/sema.c`）
+  - 在 `spawn` 与 `await.any` 实参位编译期禁止传入源自当前函数局部变量的指针（含直接取址、局部数组 `.ptr`、结构体/数组/enum 聚合包装及局部指针变量单调传播）；不限制不透明函数形参指针；`await.all` 维持零拷贝借用。
+  - 已将 `20_spawn_stress_1000.cev` 与 `23_await_any_race_stress.cev` 升级为 `global var` + `@atomic_*`，新增 `25_global_atomics_and_escape.cev` 及 9 个负向 sema 测试（`47`–`55`），全套 145/145 测试（syntax 30 + sema 55 + e2e 49 + runtime 11）与 `-Wall -Wextra -Wpedantic -Werror` 零警告通过。

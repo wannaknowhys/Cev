@@ -1,0 +1,10 @@
+// EXPECT-ERROR: cannot pass pointer to local variable into 'await.any'
+fn worker(p: .*i32) i32 {
+    @atomic_store(p, 1);
+    return 1;
+}
+fn other() i32 { return 2; }
+fn main() {
+    var x: i32 = 0;
+    const r: i32 = await.any(worker(x.&), other());
+}

@@ -377,6 +377,20 @@ static MirPlace lower_place(MirBuilder *b, const CevExpr *e, bool snapshot_indic
         if (e->as.ident.is_local) {
             return make_local_place(b, (MirLocalId)e->as.ident.local_id);
         }
+        if (e->as.ident.is_global && e->as.ident.global_decl != NULL) {
+            MirOperand addr_op;
+            memset(&addr_op, 0, sizeof(addr_op));
+            addr_op.kind = MIR_OP_GLOBAL_ADDR;
+            addr_op.type = e->as.ident.global_decl->ptr_type;
+            addr_op.as.global_decl = e->as.ident.global_decl;
+            MirLocalId ptr_loc = operand_to_local(b, addr_op, e->span, snapshot_indices);
+            MirPlace base = make_local_place(b, ptr_loc);
+            MirProj pr;
+            memset(&pr, 0, sizeof(pr));
+            pr.kind = MIR_PROJ_DEREF;
+            pr.result_type = e->sema_type;
+            return place_append_proj(b, base, pr);
+        }
         break;
     case EXPR_POSTFIX_UNWRAP:
         return lower_place(b, e->as.unary.target, snapshot_indices);
@@ -975,6 +989,19 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
         if (e->as.ident.is_local) {
             return make_local_op(b, (MirLocalId)e->as.ident.local_id);
         }
+        if (e->as.ident.is_global && e->as.ident.global_decl != NULL) {
+            MirPlace p = lower_place(b, e, false);
+            if (b->oom || is_terminated(b)) return empty;
+            MirLocalId dst = new_temp(b, e->sema_type);
+            MirInst in;
+            memset(&in, 0, sizeof(in));
+            in.kind = MIR_INST_LOAD;
+            in.span = e->span;
+            in.as.load.dst = dst;
+            in.as.load.src = p;
+            emit_inst(b, in);
+            return make_local_op(b, dst);
+        }
         if (e->sema_type != NULL && e->sema_type->kind == STY_FN && e->sema_type->as.fn.decl != NULL) {
             MirOperand op;
             memset(&op, 0, sizeof(op));
@@ -1186,6 +1213,43 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
             in.as.builtin.kind = MIR_BUILTIN_MODE_REQUIRE;
             emit_inst(b, in);
             return empty;
+        }
+        if (cev_str_eq_cstr(n, "@atomic_load") ||
+            cev_str_eq_cstr(n, "@atomic_store") ||
+            cev_str_eq_cstr(n, "@atomic_fetch_add") ||
+            cev_str_eq_cstr(n, "@atomic_fetch_sub") ||
+            cev_str_eq_cstr(n, "@atomic_swap") ||
+            cev_str_eq_cstr(n, "@atomic_cas")) {
+            MirBuiltinKind bk = MIR_BUILTIN_ATOMIC_LOAD;
+            if (cev_str_eq_cstr(n, "@atomic_store")) bk = MIR_BUILTIN_ATOMIC_STORE;
+            else if (cev_str_eq_cstr(n, "@atomic_fetch_add")) bk = MIR_BUILTIN_ATOMIC_FETCH_ADD;
+            else if (cev_str_eq_cstr(n, "@atomic_fetch_sub")) bk = MIR_BUILTIN_ATOMIC_FETCH_SUB;
+            else if (cev_str_eq_cstr(n, "@atomic_swap")) bk = MIR_BUILTIN_ATOMIC_SWAP;
+            else if (cev_str_eq_cstr(n, "@atomic_cas")) bk = MIR_BUILTIN_ATOMIC_CAS;
+            uint32_t argc = (uint32_t)e->as.builtin.arg_count;
+            MirOperand *args = mir_alloc(b, (size_t)argc * sizeof(MirOperand), sizeof(void *));
+            if (args == NULL) return empty;
+            for (uint32_t i = 0u; i < argc; i++) {
+                args[i] = lower_expr(b, e->as.builtin.args[i]);
+                if (b->oom || is_terminated(b)) return empty;
+            }
+            const SemaType *elem_ty = e->as.builtin.args[0]->sema_type->as.ptr.inner;
+            MirLocalId dst = MIR_LOCAL_NONE;
+            if (bk != MIR_BUILTIN_ATOMIC_STORE) {
+                dst = new_temp(b, e->sema_type);
+            }
+            MirInst in;
+            memset(&in, 0, sizeof(in));
+            in.kind = MIR_INST_BUILTIN;
+            in.span = e->span;
+            in.as.builtin.dst = dst;
+            in.as.builtin.kind = bk;
+            in.as.builtin.target_type = elem_ty;
+            in.as.builtin.args = args;
+            in.as.builtin.arg_count = argc;
+            emit_inst(b, in);
+            if (dst == MIR_LOCAL_NONE) return empty;
+            return make_local_op(b, dst);
         }
         if (cev_str_eq_cstr(n, "@print") || cev_str_eq_cstr(n, "@println")) {
             uint32_t argc = (uint32_t)e->as.builtin.arg_count;

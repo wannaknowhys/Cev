@@ -35,18 +35,11 @@
 
 ## 2. 后续核心演进路线
 
-- [ ] **最小原子操作内建与多线程内存模型边界**
-  - 为多线程 MPMC 调度下的跨任务共享状态提供最小原子原语（如 `@atomic_load` / `@atomic_store` / `@atomic_fetch_add` / `@atomic_cas`），消除无原子自旋在 `-O2` 及弱内存序架构（如 ARM64）上的数据竞争隐患。
-
-- [ ] **`spawn` / `await.any` 静态局部指针逃逸检查**（`compiler/core/sema.c`、`DESIGN.md` §8–§9）
-  - 在逃逸边界（callee 可能活过 caller 的 `spawn` 与 `await.any` 实参位）编译期禁止传入指向当前 frame 局部变量的指针（`local.&`、局部数组 `.ptr`）与借用形参指针；仅允许纯值、包级 `global`/`.rodata` 指针与未来的 owned 句柄。
-  - 普通调用、`await` 与 `await.all` 维持零拷贝借用（由 owner 链 + 无取消语义保证安全）。
-
 - [ ] **`move` 语义（延后至首个非 POD owned 资源落地时一并实施）**（`DESIGN.md` §8–§9）
   - 待引入堆分配器 / 堆 buffer、`stream` 或 OS fd 等线性资源句柄后，统一在 `spawn` / `await.any` 与所有权转移边界落地 `move` 语义及 use-after-move 静态检查（避免在纯 POD 阶段空转）。
 
 - [ ] **包级 `global` 单例、`on_exit` 钩子与强制 OS 信号紧急退出**（`DESIGN.md` §5 / §6.1 / §10）
-  - 包级 `global struct` 进程级单例与初始化（替代借用 `main` 局部数组做跨 `spawn` 状态汇聚）。
+  - 单文件 `global var`/`global const`（编译期常量/零初始化）已落地；待多包阶段升级为包级 `pub` 可见性与 `global struct` 进程级单例初始化。
   - 统一平台终止处理器与 `on_exit` 钩子：主动退出路径为 `main` 返回 → drain 全部 `active_tasks` 与 SQE/CQE → 执行 `on_exit` → 退出。
   - 强制 OS 信号处理器（`SIGINT`/`SIGTERM`/`CTRL_C_EVENT`）：接管后置 `shutdown = 1` 并唤醒 worker，尽快紧急清理后直接退出，**不等待** SQE/CQE 排空。
 

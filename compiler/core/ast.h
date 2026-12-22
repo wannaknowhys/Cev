@@ -10,6 +10,7 @@ typedef struct CevType CevType;
 typedef struct CevExpr CevExpr;
 typedef struct CevStmt CevStmt;
 typedef struct CevEnumDecl CevEnumDecl;
+typedef struct CevGlobalDecl CevGlobalDecl;
 typedef struct SemaType SemaType;
 
 typedef enum {
@@ -147,6 +148,8 @@ struct CevExpr {
             CevStr name;
             bool is_local;
             size_t local_id;
+            bool is_global;
+            CevGlobalDecl *global_decl;
         } ident;
         struct {
             CevStr type_name;
@@ -383,6 +386,16 @@ struct CevEnumDecl {
     CevSpan span;
 };
 
+struct CevGlobalDecl {
+    CevStr name;
+    bool is_const;
+    CevType *type;
+    CevExpr *init;
+    SemaType *resolved_type;
+    SemaType *ptr_type;
+    CevSpan span;
+};
+
 typedef struct {
     CevStructDecl **structs;
     size_t struct_count;
@@ -390,6 +403,8 @@ typedef struct {
     size_t enum_count;
     CevTypedefDecl **typedefs;
     size_t typedef_count;
+    CevGlobalDecl **globals;
+    size_t global_count;
     CevFnDecl **fns;
     size_t fn_count;
 } CevProgram;

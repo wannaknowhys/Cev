@@ -135,6 +135,7 @@ static CevTokenKind keyword_or_ident(CevStr text) {
     if (cev_str_eq_cstr(text, "struct")) return TOK_KW_STRUCT;
     if (cev_str_eq_cstr(text, "enum")) return TOK_KW_ENUM;
     if (cev_str_eq_cstr(text, "typedef")) return TOK_KW_TYPEDEF;
+    if (cev_str_eq_cstr(text, "global")) return TOK_KW_GLOBAL;
     if (cev_str_eq_cstr(text, "var")) return TOK_KW_VAR;
     if (cev_str_eq_cstr(text, "const")) return TOK_KW_CONST;
     if (cev_str_eq_cstr(text, "if")) return TOK_KW_IF;
@@ -505,6 +506,7 @@ const char *cev_token_kind_name(CevTokenKind kind) {
     case TOK_KW_STRUCT: return "struct";
     case TOK_KW_ENUM: return "enum";
     case TOK_KW_TYPEDEF: return "typedef";
+    case TOK_KW_GLOBAL: return "global";
     case TOK_KW_VAR: return "var";
     case TOK_KW_CONST: return "const";
     case TOK_KW_IF: return "if";

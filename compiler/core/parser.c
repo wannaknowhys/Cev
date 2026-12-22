@@ -258,6 +258,12 @@ static bool is_prefix_builtin(CevStr name) {
            cev_str_eq_cstr(name, "@bnot") ||
            cev_str_eq_cstr(name, "@yield") ||
            cev_str_eq_cstr(name, "@sleep_ms") ||
+           cev_str_eq_cstr(name, "@atomic_load") ||
+           cev_str_eq_cstr(name, "@atomic_store") ||
+           cev_str_eq_cstr(name, "@atomic_fetch_add") ||
+           cev_str_eq_cstr(name, "@atomic_fetch_sub") ||
+           cev_str_eq_cstr(name, "@atomic_swap") ||
+           cev_str_eq_cstr(name, "@atomic_cas") ||
            cev_str_eq_cstr(name, "@offload") ||
            cev_str_eq_cstr(name, "@mode_require");
 }
@@ -2042,6 +2048,52 @@ static CevTypedefDecl *parse_typedef_decl(Parser *p) {
     return td;
 }
 
+static CevGlobalDecl *parse_global_decl(Parser *p) {
+    const CevToken *gkw = cur(p);
+    if (!expect(p, TOK_KW_GLOBAL, "'global'")) return NULL;
+    const CevToken *vkw = cur(p);
+    if (vkw->kind != TOK_KW_VAR && vkw->kind != TOK_KW_CONST) {
+        cev_diag_errorf(p->diags, vkw->span, "expected 'var' or 'const' after 'global'");
+        return NULL;
+    }
+    advance(p);
+    bool is_const = (vkw->kind == TOK_KW_CONST);
+    const CevToken *name = cur(p);
+    if (!expect(p, TOK_IDENT, "global variable name")) return NULL;
+
+    CevType *ty = NULL;
+    if (match(p, TOK_COLON)) {
+        ty = parse_type(p);
+        if (ty == NULL) return NULL;
+    }
+
+    CevExpr *init = NULL;
+    if (match(p, TOK_ASSIGN)) {
+        init = parse_expr(p);
+        if (init == NULL) return NULL;
+    }
+
+    if (!expect(p, TOK_SEMI, "';' after global declaration")) return NULL;
+
+    if (is_const && init == NULL) {
+        cev_diag_errorf(p->diags, gkw->span, "'global const' declaration requires an initializer");
+        return NULL;
+    }
+    if (!is_const && ty == NULL && init == NULL) {
+        cev_diag_errorf(p->diags, gkw->span, "'global var' declaration requires a type annotation or initializer");
+        return NULL;
+    }
+
+    CevGlobalDecl *gd = alloc_node(p, sizeof(CevGlobalDecl));
+    if (gd == NULL) return NULL;
+    gd->name = name->text;
+    gd->is_const = is_const;
+    gd->type = ty;
+    gd->init = init;
+    gd->span = gkw->span;
+    return gd;
+}
+
 bool cev_parse(const CevTokenList *tokens,
                CevArena *arena,
                CevDiagList *diags,
@@ -2074,9 +2126,11 @@ bool cev_parse(const CevTokenList *tokens,
     CevEnumDecl **enums = alloc_node(&p, en_cap * sizeof(CevEnumDecl *));
     size_t td_cap = 4u, td_count = 0u;
     CevTypedefDecl **typedefs = alloc_node(&p, td_cap * sizeof(CevTypedefDecl *));
+    size_t gl_cap = 4u, gl_count = 0u;
+    CevGlobalDecl **globals = alloc_node(&p, gl_cap * sizeof(CevGlobalDecl *));
     size_t fn_cap = 8u, fn_count = 0u;
     CevFnDecl **fns = alloc_node(&p, fn_cap * sizeof(CevFnDecl *));
-    if (structs == NULL || enums == NULL || typedefs == NULL || fns == NULL) return false;
+    if (structs == NULL || enums == NULL || typedefs == NULL || globals == NULL || fns == NULL) return false;
 
     while (cur(&p)->kind != TOK_EOF) {
         if (cur(&p)->kind == TOK_KW_STRUCT) {
@@ -2086,7 +2140,7 @@ bool cev_parse(const CevTokenList *tokens,
                 while (cur(&p)->kind != TOK_EOF && cur(&p)->kind != TOK_KW_FN &&
                        cur(&p)->kind != TOK_KW_SYNC && cur(&p)->kind != TOK_KW_EXTERN &&
                        cur(&p)->kind != TOK_KW_STRUCT && cur(&p)->kind != TOK_KW_ENUM &&
-                       cur(&p)->kind != TOK_KW_TYPEDEF) {
+                       cur(&p)->kind != TOK_KW_TYPEDEF && cur(&p)->kind != TOK_KW_GLOBAL) {
                     advance(&p);
                 }
                 continue;
@@ -2107,7 +2161,7 @@ bool cev_parse(const CevTokenList *tokens,
                 while (cur(&p)->kind != TOK_EOF && cur(&p)->kind != TOK_KW_FN &&
                        cur(&p)->kind != TOK_KW_SYNC && cur(&p)->kind != TOK_KW_EXTERN &&
                        cur(&p)->kind != TOK_KW_STRUCT && cur(&p)->kind != TOK_KW_ENUM &&
-                       cur(&p)->kind != TOK_KW_TYPEDEF) {
+                       cur(&p)->kind != TOK_KW_TYPEDEF && cur(&p)->kind != TOK_KW_GLOBAL) {
                     advance(&p);
                 }
                 continue;
@@ -2128,7 +2182,7 @@ bool cev_parse(const CevTokenList *tokens,
                 while (cur(&p)->kind != TOK_EOF && cur(&p)->kind != TOK_KW_FN &&
                        cur(&p)->kind != TOK_KW_SYNC && cur(&p)->kind != TOK_KW_EXTERN &&
                        cur(&p)->kind != TOK_KW_STRUCT && cur(&p)->kind != TOK_KW_ENUM &&
-                       cur(&p)->kind != TOK_KW_TYPEDEF) {
+                       cur(&p)->kind != TOK_KW_TYPEDEF && cur(&p)->kind != TOK_KW_GLOBAL) {
                     advance(&p);
                 }
                 continue;
@@ -2142,6 +2196,27 @@ bool cev_parse(const CevTokenList *tokens,
                 td_cap = new_cap;
             }
             typedefs[td_count++] = td;
+        } else if (cur(&p)->kind == TOK_KW_GLOBAL) {
+            CevGlobalDecl *gd = parse_global_decl(&p);
+            if (gd == NULL) {
+                if (p.fatal) return false;
+                while (cur(&p)->kind != TOK_EOF && cur(&p)->kind != TOK_KW_FN &&
+                       cur(&p)->kind != TOK_KW_SYNC && cur(&p)->kind != TOK_KW_EXTERN &&
+                       cur(&p)->kind != TOK_KW_STRUCT && cur(&p)->kind != TOK_KW_ENUM &&
+                       cur(&p)->kind != TOK_KW_TYPEDEF && cur(&p)->kind != TOK_KW_GLOBAL) {
+                    advance(&p);
+                }
+                continue;
+            }
+            if (gl_count == gl_cap) {
+                size_t new_cap = gl_cap * 2u;
+                CevGlobalDecl **next_g = alloc_node(&p, new_cap * sizeof(CevGlobalDecl *));
+                if (next_g == NULL) return false;
+                memcpy(next_g, globals, gl_count * sizeof(CevGlobalDecl *));
+                globals = next_g;
+                gl_cap = new_cap;
+            }
+            globals[gl_count++] = gd;
         } else {
             CevFnDecl *fn = parse_fn_decl(&p);
             if (fn == NULL) {
@@ -2149,7 +2224,7 @@ bool cev_parse(const CevTokenList *tokens,
                 while (cur(&p)->kind != TOK_EOF && cur(&p)->kind != TOK_KW_FN &&
                        cur(&p)->kind != TOK_KW_SYNC && cur(&p)->kind != TOK_KW_EXTERN &&
                        cur(&p)->kind != TOK_KW_STRUCT && cur(&p)->kind != TOK_KW_ENUM &&
-                       cur(&p)->kind != TOK_KW_TYPEDEF) {
+                       cur(&p)->kind != TOK_KW_TYPEDEF && cur(&p)->kind != TOK_KW_GLOBAL) {
                     advance(&p);
                 }
                 continue;
@@ -2172,6 +2247,8 @@ bool cev_parse(const CevTokenList *tokens,
     out_prog->enum_count = en_count;
     out_prog->typedefs = typedefs;
     out_prog->typedef_count = td_count;
+    out_prog->globals = globals;
+    out_prog->global_count = gl_count;
     out_prog->fns = fns;
     out_prog->fn_count = fn_count;
     return diags->count == 0u && !diags->oom;

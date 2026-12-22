@@ -502,6 +502,21 @@ void cev_ast_dump_buf(const CevProgram *prog, CevBuf *out) {
         indent(out, 1);
         cev_buf_puts(out, ")\n");
     }
+    for (size_t i = 0u; i < prog->global_count; i++) {
+        const CevGlobalDecl *gd = prog->globals[i];
+        indent(out, 1);
+        cev_buf_puts(out, gd->is_const ? "(global-const " : "(global-var ");
+        cev_buf_put_str(out, gd->name);
+        if (gd->type != NULL) {
+            cev_buf_puts(out, " : ");
+            dump_type(gd->type, out);
+        }
+        if (gd->init != NULL) {
+            cev_buf_puts(out, " = ");
+            dump_expr(gd->init, out, 2);
+        }
+        cev_buf_puts(out, ")\n");
+    }
     for (size_t i = 0u; i < prog->fn_count; i++) {
         const CevFnDecl *fn = prog->fns[i];
         indent(out, 1);

@@ -1,0 +1,5 @@
+// EXPECT-ERROR: cannot assign to immutable const target
+global const X: i32 = 10;
+fn main() {
+    X = 20;
+}
