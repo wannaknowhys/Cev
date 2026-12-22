@@ -803,7 +803,7 @@ freestanding 下根本没有"退出"的概念（无进程可退、无 OS 可接�
   （与 Q3 的 may-suspend effect 分析是同一套分析，一鱼两吃）。
 （第二阶段结束于"值物化"），以及 main 的错误值会被递交给平台终止处理器。
 
-> **v1 表面语法拍板（2026-12-22）**：错误联合类型采用 Zig 风格 **`T ! E`**（如 `fn read_at(...) usize ! IoError`，不可嵌套：`(T ! E1) ! E2` 与 `expr!!` 为编译错误），配合后缀 **`expr!`** 解包传播；v1 先落地 Phase 2 值形态、不可嵌套检查与静态空 handler 链零开销值化消除（§10 优化联动），Phase 1 动态 handler 搜索在 `std` 真实 IO 跑通后增量挂入已钉死的触发点。
+> **v1 表面语法拍板（2026-12-22）**：错误联合类型采用 Zig 风格 **`T ! E`**（如 `fn read_at(...) usize ! IoError`，不可嵌套：`(T ! E1) ! E2` 与 `expr!!` 为编译错误），底层为编译器内置两变体 tagged union，显式以 **`.Ok(v)` / `.Err(e)`** 构造（`T` 为 `void` 时 `.Ok` 无载荷），复用现有穷尽 `switch` 观察，配合后缀 **`expr!`** 解包传播；`.Err(...)` 与 `expr!` 即 §10 唯一显式事件点。v1 先落地 Phase 2 值形态、不可嵌套检查与静态空 handler 链零开销值化消除（§10 优化联动），Phase 1 动态 handler 搜索在 `std` 真实 IO 跑通后增量挂入已钉死的触发点。
 
 - **Result 不可嵌套**（2026-08-20 初定，2026-10-15 用户重申继续有效）：
   `Result<Result<T, E1>, E2>` 是编译错误，`foo()!!` 非法。
@@ -877,10 +877,22 @@ CQE { result, userdata/frame }
 - **Track 2 栈/堆稀疏预算表与 Runtime 显式大栈**：`frame_plan` 引入 4 档稀疏目标预算配置表（`DESKTOP` 默认：`shadow_max=32B`、`alloca_only_max_slot=32 KiB`、`step_budget=64 KiB`、`recommended_worker_stack=4 MiB`；另有 `SERVER` / `EMBEDDED` / `TINY_MCU` 档位，未填字段按档位回退），不跨挂起点的中大型局部对象优先留在 Worker 临时栈，超预算才降级至 `%Frame` 固定字段。`CevRtConfig` 同步新增 `worker_stack_size` 与 `blocking_stack_size`（默认均 4 MiB；Windows 走 `STACK_SIZE_PARAM_IS_A_RESERVATION` 虚址保留按需提交，POSIX 走 `pthread_attr_setstacksize`），Runtime 统计通过 `CEV_RT_STATS` 条件编译与 CLI `--rt-stats`/`--no-rt-stats` 控制（`Debug`/`ReleaseSafe` 默认开启、`ReleaseFast`/`ReleaseSmall` 默认关闭，关闭时剥离 `cev_os.c` 与 `cev_rt.ll` 热路径全部计数指令；开启时采用单写者 relaxed 原子无 `lock` 读写，支持运行期近似快照与静止期精确聚合），且 `CevWorker`/`CevRt`/`CevRtStats` 布局与 `cev_rt_get_stats` 导出符号在开关两态下保持 100% 二进制 ABI 兼容（支持 Windows EXE/DLL 与 Linux 可执行文件/`.so` 混接）。
 - **Windows 零 CRT 原生路线与分阶段 C 工具链策略（2026-12-21 拍板）**：① **纯 Cev 程序（无 C FFI）**：参考 Zig 路线，Windows 侧直接调用官方稳定 ABI 的 `kernel32.dll`（`CreateThread` / `SRWLOCK` / `CONDITION_VARIABLE` / `VirtualAlloc` / `HeapAlloc` / `WriteFile` / `QueryPerformanceCounter` / `ExitProcess`，避免非公开 `ntdll` syscall 触发 EDR 误报与版本风险），配合极简入口桩与最小 `compiler-rt` 子集实现零 CRT、零 `vcruntime140.dll` / `ucrtbase.dll` 依赖，彻底消除静态 MSVC CRT 带来的 100 KB+ 体积底噪。② **带 C FFI / `--c-src` 场景分两阶段**：v0/v1 阶段暂不在仓库内自维护全套 C 工具链，直接复用宿主 `clang`（Windows 侧走动态 `ucrtbase.dll` + 静态 `libvcruntime.lib` 的 Hybrid CRT，避免 `vcruntime140.dll` 分发依赖并保证跨 EXE/DLL 堆一致）或复用外部 `zig cc`；待语言成型构建独立发行版时，再采用 **Zig 精简过的 `mingw-w64` 头文件/CRT（ZPL 2.1 / Public Domain / MIT） + 标准 `.def`（或预生成 `.lib`） + LLVM 上游 `compiler-rt` & `libunwind`（Apache-2.0 WITH LLVM-exception）** 打包零 GPL 传染的自包含交叉编译底盘（不搬运 Zig 的 `.zig` 版 `compiler_rt` 与私有压缩 `.def` 格式），不做 `ucrt` 运行期 fallback `msvcrt`，32 位 Windows 历史包袱亦不纳入 64-bit 主线基线。
 - **去 CRT 解耦、`freestanding` 模式与 `rt-core` / `rt-machine` 依赖倒置（2026-12-21 拍板）**：① **CRT 与 C FFI 解耦**：不因出现 `--c-src` 或 `extern fn` 自动隐式塞入 CRT（兼容 Windows 无 CRT C 程序与 freestanding C）；是否链接 libc 由显式开关 `--link-libc` 声明，未声明时若存在未解析 libc 符号则在链接期直接报错（fail-fast；*[当前实现状态]* `--link-libc` 目前仅在 Windows 侧生效，Linux hosted 目标当前默认链接宿主 libc，零 libc `_start` 垫片延后见 `TODO.md`）。② **依赖倒置两层架构**：将运行时正式拆为平台无关的 **`rt-core`**（`cev_rt.ll` + `cev_rt.h` 契约，本身即 freestanding，向下仅依赖 10 个 `cev_os_*` 钩子）与可替换的 **`rt-machine`**（平台适配层）：Hosted 内置三套后端——**`rt-machine-win32`**（纯 `kernel32.dll`，未来接 IOCP / I/O Rings）、**`rt-machine-linux`**（Linux 一等公民原生实现：`io_uring` + `futex` + `mmap`，不受 POSIX 最低公分母拖累）、**`rt-machine-posix`**（macOS / BSD 等通用 POSIX 兜底：`pthread` + `mmap` + `kqueue`/`poll`）；**`--freestanding`** 下允许用户直接用 Cev `sync fn`（或 C）自写 `rt-machine` 钩子将异步调度跑在裸机/MCU/内核态（单核 MCU 可用静态池 + `wfi` 零堆零锁运行），或以 **`--runtime=none`** 彻底剥离调度器仅用 `sync fn` 编写 BIOS/UEFI/引导程序。③ **最小底座分配器与用户态分配器分层**：`rt-machine` 最小底座仅提供基于 OS 页（`VirtualAlloc`/`mmap`）的极简 slab/oversize 分配，不硬绑 `mimalloc`；用户态通用堆（如 `Arena`、`FixedBuffer`、`SmpAllocator` 或可选 `mimalloc`）留给 `std` 按需插拔。
-- **正交双轴：平台运行时 `--runtime=<platform>` 与异步 IO 引擎 `--io=<engine>`（2026-12-22 拍板修正）**：将“OS 平台底座”与“异步 IO 完成引擎”彻底解耦为两条正交轴，并始终以单二进制分发（binary redistribution）为一等前提：
+### 11.4 正交双轴（`--runtime=` / `--io=`）、通用 IO 通道与 `std/fs` 第一刀规格（2026-12-22 拍板）
+
+- **正交双轴与单二进制分发契约**：将“OS 平台底座”与“异步 IO 完成引擎”彻底解耦为两条正交轴：
   - **轴一 `--runtime=auto|win32|posix|none`**（`-DCEV_RT_BACKEND=...`，`--freestanding` 等价 `none`，兼容旧别名 `hosted`→`auto`）：仅负责平台底座（线程、park/wake、页分配、OS 信号、定时器底座）。
-  - **轴二 `--io=auto|io_uring|iocp|offload`**（`-DCEV_IO_ENGINE=...`，未来可扩展 `epoll`/`kqueue`）：负责异步 IO 完成引擎。`--io=auto`（默认）面向二进制分发——Linux 同时编入零 `liburing.so` 依赖的 raw-syscall `io_uring` 与 `offload` 兜底，在 `cev_rt_init()` 启动期一次性探测（`ENOSYS`/`EPERM`/`EACCES` 无缝降级）；Windows 走 `iocp`；需要严格禁止降级时用 `--io=io_uring` / `--io=iocp`；需要压测兜底路径时用 `--io=offload`。
-  - **`rt` 与 `std` 的 IO 职责切分**：环管理、CQE 收割、worker 唤醒、`active_tasks` drain 计数与紧急退出安全收尾归 `rt`（向上暴露极简 `CevIoReq` 通用提交通道）；具体 op 语义翻译（`read_at`/`write_at`/`accept`、错误码映射、短读处理）归 `std`；裸 `io_uring_sqe`/NVMe/RDMA 直通保留在 `std/sys` 专用通道。*[当前实现状态]* `--runtime=auto` 在 Linux 侧运行 POSIX 底座（`CLOCK_MONOTONIC` 条件变量、`sa_flags=0` 有意不设 `SA_RESTART`、worker park 暂为 20ms timedwait 轮询）；`--io=auto` 暂走 `offload` 兜底，`--io=io_uring` 与 `--io=iocp` 在 CLI 层友好报错，待原生引擎落地后启用。
+  - **轴二 `--io=auto|io_uring|iocp|offload`**（`-DCEV_IO_ENGINE=...`，未来可扩展 `epoll`/`kqueue`）：负责异步 IO 完成引擎。`--io=auto`（默认）面向单二进制分发——Linux 同时编入零 `liburing.so` 依赖的 raw-syscall `io_uring` 与 `offload` 兜底，在 `cev_rt_init()` 启动期一次性探测（`ENOSYS`/`EPERM`/`EACCES` 无缝降级且通过 `CevRtStats` 引擎计数可观测）；Windows 走 `iocp`；显式指定不可用引擎直接报错、绝不静默降级；`--runtime=none` / `--freestanding` 或 `-c` 模式下显式传入 `--io=...` 直接 CLI 报错。
+  - *[当前实现状态]* 通用 IO 提交通道尚未建立（`--io=auto`/`--io=offload` 当前仅通过 CLI 校验，尚无实际 IO 分发路径）；`--runtime=auto` 在 Linux 侧运行 POSIX 底座（`CLOCK_MONOTONIC` 条件变量、`sa_flags=0` 有意不设 `SA_RESTART`、worker park 暂为 20ms timedwait 轮询，待 `eventfd` 替换）。
+- **通用 IO 提交通道（`CevIoReq` 内部 ABI）与四条不变量**：
+  - 职责切分：环管理、CQE 收割、worker 唤醒、`active_tasks` drain 计数、紧急退出安全收尾与 `eventfd` 唤醒归 `rt`；具体 op 语义翻译（`read_at`/`write_at`、错误码映射、短读/EOF 呈现、`File` 句柄封装）归 `std`；裸 `io_uring_sqe`/NVMe/RDMA 直通保留在 `std/sys` 专用通道。
+  - 通道最小字段：`op`（第一刀 `READ_AT`/`WRITE_AT`）、不透明 OS `handle`、`buf ptr + len`、显式 `offset`、`user_data`（frame 指针）、结果（`bytes` 或 OS 错误码）。
+  - 四条语言级不变量：① **恰好一次 completion**（提交成功必有且仅有一个 CQE）；② **completion 是 happens-before 边**（提交前写对内核可见、CQE 到达后调用方才能碰 buffer，与 §14.1 内存模型并列）；③ **drain 计数包含在飞 IO**（含 detached `spawn` 发起的 IO，不归零则不进 `on_exit`）；④ **紧急退出跳过 drain 且不取消内核 op**（进程随即退出由 OS 回收）。
+- **Buffer 冻结契约与不可取消保证（第一刀正式升格）**：
+  - 调用方分配的 buffer 自提交起到 CQE 到达前处于**冻结态**（不得读写、释放或重复提交）；已提交 op **不可取消**。调用方若用 `await.any` + `@sleep_ms` 做有界等待，输掉的 IO op 仍会自然完成、其 buffer 仍冻结至对应 CQE，竞速不释放 buffer。第一刀 IO 提交点暂以契约明文约定，不新增额外 sema escape 检查（`await` 形由 frame 寿命保护，`spawn` 入口已有 Route A 拦截）。
+- **`std/fs` 第一刀表面与 Package v1 范围**：
+  - 第一刀先落单个标准包 `std/fs`（`IoError` 放包内，不提前猜 `std/core`；包级 `init`/`fini` 延后至首个需要包级状态的包如 `std/net`），Package v1 实现五件套：`cev.pkg` 解析、顶层 `const name = import "...";`、`pub` 可见性、跨包 mangling、单平台后缀文件筛选（`*_linux.cev`/`*_win32.cev`/`*_posix.cev`）。
+  - `std/fs` 核心 async 原语：`open(path, mode) File ! IoError`、`read_at(file, buf, offset) usize ! IoError`、`write_at(file, buf, offset) usize ! IoError`、`close(file) void ! IoError`（显式 offset，无共享文件游标；短读/短写/EOF=`.Ok(0)` 均为正常 completion）。
+  - `IoError` 结构：`kind` 枚举（`NotFound | Permission | Busy | Invalid | Other`）+ 原始 OS 错误码 `raw: i32`；**有在飞 op 时 `close` 返回 `.Err(IoError{ kind: .Busy, ... })`**，不隐式等待也不隐式取消。
 
 ---
 
@@ -915,6 +927,13 @@ native boundary → explicit conversion → dynamic value
 类型是描述机器结构的，不是让程序员花大量时间"证明类型"的另一种编程语言。
 
 > ⚠️ 待澄清：泛型要到什么程度、有没有 comptime/宏——见 §18 Q7。
+
+### `?T` 必然 Niche 与确定性 Null 设计原则（2026-12-22 拍板，暂只记原则、不改当前 `null` 实现）
+
+- **`?T` 必然零开销 Niche（`sizeof(?T) == sizeof(T)`）**：拒绝“同一 `?T` 暗中在 niche 与 `{ tag, payload }` 间切换”的不透明布局；跨包与 FFI ABI 布局必须 100% 确定。对满位宽且无确定性 null 哨兵的类型（如裸 `u64`、满字段 `struct`），写 `?T` 直接编译期报错（需要额外 tag 字节就显式写 tagged union）。
+- **确定性 Null 哨兵系统（零 freestanding 天窗）**：不把 `0` 硬编码为指针唯一合法的 null 值（避免裸机在 `0x0` 写中断向量表时被迫开 `allowzero` 天窗），而由统一系统确定 null 哨兵：① 自带空位类型（`bool`、`enum` 未用 tag）；② 类型级显式哨兵（Linux `Fd`=`-1`、Win32 `Handle`=`-1`、索引句柄=`~0`、0 地址合法的裸机可空指针=`~0`）；③ hosted 默认指针哨兵=`0`，freestanding 目标可覆盖。
+- **哨兵构造安全分级**：从原始值构造哨兵型 `.Some(raw)` 时，编译期常量直接拦截；运行期值在 `Debug` / `ReleaseSafe` 检查 `raw != sentinel` 并 trap，`ReleaseFast` / `ReleaseSmall` 剥离为调用方契约（与算术溢出、`@mode_require` 四档策略一致）。
+- **LLVM 0 地址双层防护**：不盲目对普通 `.* T` 贴 LLVM `nonnull` 属性；允许地址 0 合法的目标/函数在 LLVM IR 上须配合 `null-pointer-is-valid="true"`，硬件中断向量表写入走 `volatile` 访问。
 
 ### 三禁：源码层零隐式机制（2026-10-15 用户拍板）
 
