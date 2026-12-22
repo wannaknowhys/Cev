@@ -210,11 +210,12 @@ owner = any-frame、lifetime = 该 `await` 表达式的作用域，结构上不�
 
 - 每个子任务 `return` 时**唤醒 any-frame**，any-frame 把这次完成记录下来；
 - 满足条件后，any-frame 自行退出。
-- **`await any` 语义**：子任务的错误被 any-frame **静默收集、不转播**
-  （不触发 handler 搜索）；第一个**成功**的完成使 any-frame 以该值完成；
-  若全部子任务失败，any-frame 以**聚合错误**（打包所有子任务的错误，
-  类似 AggregateError）完成，该聚合错误在 await 点按正常错误流程处理。
-  成功后的"输家"继续 detach 跑完，其迟到 completion（含错误）静默丢弃。
+- **`await.any` 语义（2026-12-22 修订：统一为“首个完成胜出”）**：
+  第一个完成的子任务即刻使 any-frame 以该结果完成（无论普通值 `T` 还是 `T ! E` 均原样交付，
+  不暗中吞掉错误、也不由编译器隐式发明 `AggregateError` 类型；例如 `await.any(io(), @sleep_ms(100))`
+  遇到 IO 错误可立即返回而不必白等超时）；胜出后的“输家”继续 detach 跑完，其迟到 completion（含错误）
+  静默丢弃。若未来业务需要“首个 `.Ok` 胜出”策略，可通过显式 `await.any_ok`（返回 `T ! E` 或定长
+  `T ! [N] E`）或语言层可重入 collector frame 实现，不在 `await.any` 里混装隐式聚合语义。
 - **输家 frame 的 owner = any-frame**（2026-10-17 用户拍板）：any-frame 为
   自持有可重入 frame（类似 stream），可多次 resume；**return（向 await 点
   交付结果）与析构解耦**——await 提前返回后 any-frame 继续存活，直到最后
@@ -755,8 +756,8 @@ CQE
      显式处理（Q8 语法）；
    - `await all`：该子任务的数组槽位记为 `Err(E)`（整体不失败；err 元素携带
      处置元数据：被哪个 handler 认领过 / 完全无人认领）；
-   - `await any`：不适用（any-frame 截流，子任务错误进静默收集；全失败时的
-     聚合错误在 await 点走本两阶段流程）；
+   - `await.any`：首个完成的分支原样交付给 await 点（若为 `Err(E)` 直接作为 `T ! E`
+     的 `.Err(E)` 返回，其余输家分支的迟到 completion 静默丢弃）；
    - `spawn` 任务根：无 await 边界，错误值被丢弃（fire-and-forget 的定义）；
    - `main`：await 边界即程序边界 → 错误值递交给**平台终止处理器**
      （hosted 库：打印错误报告 + 进程退出码，类比 Rust `main -> Result`；
@@ -1161,8 +1162,8 @@ Language
 - [x] **Q3 start/await 语义**（2026-10-07 已定大半，10-08 细化 any/all；
       2026-11-18 更新：`start` 必须写在 `await any/all` 里面）：
       `await any/all` 创建 any-frame，子任务 return 即唤醒并记录，满足条件后
-      自行退出。`await any` = 首个成功胜出（子任务错误静默收集不转播），
-      全失败则以聚合错误完成；`await all` = 错误穿透（执行中即做 handler 搜索），
+      自行退出。`await.any` = 首个完成胜出（2026-12-22 修订，原样返回 `T ! E`，
+      不吞错、不隐式聚合；“首个 `.Ok` 胜出”留待未来 `await.any_ok` 或可重入 collector）；`await all` = 错误穿透（执行中即做 handler 搜索），
       永远等全部子任务返回数组，整体永不失败，拆包是 caller 的事。
       无取消语义，故 drop handle 只能是 detach（待最终确认）。
       `await any` 没被选中的子任务归宿见新增 Q13。
