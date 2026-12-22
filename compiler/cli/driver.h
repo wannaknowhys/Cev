@@ -6,12 +6,20 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+/* Axis 1: OS platform runtime backend (--runtime=auto|win32|posix|none). */
 typedef enum {
     CEV_RT_BACKEND_AUTO = 0,
     CEV_RT_BACKEND_POSIX,
-    CEV_RT_BACKEND_IO_URING,
     CEV_RT_BACKEND_WIN32
 } CevRtBackend;
+
+/* Axis 2: Async IO completion engine (--io=auto|io_uring|iocp|offload). */
+typedef enum {
+    CEV_IO_ENGINE_AUTO = 0,
+    CEV_IO_ENGINE_IO_URING,
+    CEV_IO_ENGINE_IOCP,
+    CEV_IO_ENGINE_OFFLOAD
+} CevIoEngine;
 
 /*
  * Compile a textual LLVM IR file `ll_path` and link it with the Cev baseline
@@ -25,6 +33,7 @@ bool cev_driver_compile_ll(const char *ll_path,
                            const char *argv0,
                            CevOptMode opt_mode,
                            CevRtBackend rt_backend,
+                           CevIoEngine io_engine,
                            bool rt_stats_enabled,
                            bool link_libc,
                            const char *const *extra_c_srcs,

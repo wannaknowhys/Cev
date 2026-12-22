@@ -1,15 +1,20 @@
 # Cev TODO（放行边界与后续演进待办）
 
 > 与根目录 [`DESIGN.md`](DESIGN.md)、[`DONE.md`](DONE.md) 并列维护，记录已明确“暂时放行”的工程边界及后续排期任务；已完成并验证的条目按规范原文归档至 `DONE.md`。
-> 基线：Windows + Alpine Linux (musl) 双平台全套测试零警告通过（`--runtime=auto|posix|io_uring|win32|none`、`on_exit` + 两阶段信号紧急退出、`main`/`on_exit` 禁止显式调用、`CLOCK_MONOTONIC` 条件变量）。
+> 基线：Windows + Alpine Linux (musl) 双平台全套测试零警告通过（正交双轴 `--runtime=auto|posix|win32|none` + `--io=auto|io_uring|iocp|offload`、`on_exit` + 两阶段信号紧急退出、`main`/`on_exit` 禁止显式调用、`CLOCK_MONOTONIC` 条件变量）。
 
 ---
 
 ## 1. 近期明确“放行”与边界待收口项
 
-- [ ] **Linux 原生 raw-syscall `io_uring` 引擎与启动探测**（`DESIGN.md` §11.1 / `runtime/cev_os.c`）
-  - 现状：`--runtime=auto` 在 Linux 侧当前运行 POSIX fallback；`--runtime=io_uring` 在 CLI 层直接友好报错。
-  - 待办：实现零 `liburing.so` 依赖的 raw-syscall `io_uring`（`io_uring_setup` / `io_uring_enter` / `mmap`），并在 `cev_rt_init()` 落地一次性启动探测（`ENOSYS`/`EPERM`/`EACCES` 自动降级 POSIX；`--runtime=io_uring` 探测失败直接报错退出）。
+- [ ] **Package v1 + `T ! E` 错误处理 v1 + `std` 首批标准包（下一阶段主线）**
+  - Package v1：`cev.pkg`（极简 `key = "value"` 先含 `name`）、单平台后缀文件筛选（`*_linux.cev` / `*_win32.cev` / `*_posix.cev`）、`pub` 可见性、顶层 `const name = import "...";`、跨包符号 mangling、`init()`/`fini()` 接入 `on_exit` 退出管线。
+  - 两阶段错误处理 v1：`T ! E` 错误联合语法、后缀 `expr!` 解包传播、不可嵌套检查（`(T ! E1) ! E2` / `expr!!`），静态空 handler 链零开销值化消除。
+  - `std` 首批包：`std/core`、`std/time`（迁出 `@sleep_ms`）、`std/fs`（`read_at`/`write_at`）、`std/net`（`TcpListener`/`TcpStream`）。
+
+- [ ] **原生异步 IO 引擎（`--io=auto|io_uring|iocp|offload`）与 `CevIoReq` 通道**（`DESIGN.md` §11.3 / `runtime/cev_os.c`）
+  - 现状：`--io=auto` 当前运行 `offload` 兜底；`--io=io_uring` 与 `--io=iocp` 在 CLI 层友好报错。
+  - 待办：在 `rt` 落地通用 `CevIoReq` 提交通道、Linux raw-syscall `io_uring`（含 `cev_rt_init()` 启动探测与 `ENOSYS`/`EPERM`/`EACCES` 自动降级 `offload`）与 Windows IOCP 引擎。
 
 - [ ] **POSIX worker park 20ms 轮询替换与 Linux 零 libc `_start` 垫片**（`runtime/cev_os.c`、`compiler/cli/driver.c`）
   - 现状：POSIX worker park 因信号处理器不可调用 `pthread_cond_signal`，暂用 20ms `CLOCK_MONOTONIC` timedwait 轮询紧急退出（Windows 侧为真等待）；Linux hosted 目标当前默认链接宿主 libc，`--link-libc` 仅在 Windows 侧生效。

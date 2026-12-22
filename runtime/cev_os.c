@@ -1,35 +1,59 @@
 /*
- * Hosted runtime OS backend selection (DESIGN.md section 11.1):
- * - CEV_RT_BACKEND_AUTO (default): binary-redistribution mode. Target design on
- *   Linux compiles in both raw-syscall io_uring (zero liburing.so dependency)
- *   and POSIX fallback with a startup probe in cev_rt_init(). Current status:
- *   runs the POSIX fallback path on Linux until raw-syscall io_uring lands.
- * - CEV_RT_BACKEND_POSIX: strict portable POSIX without io_uring.
- * - CEV_RT_BACKEND_IO_URING: strict Linux io_uring with no fallback.
- * - CEV_RT_BACKEND_WIN32: strict Windows native backend.
+ * Hosted runtime orthogonal selection axes (DESIGN.md section 11.3):
+ * Axis 1 - Platform backend (--runtime=auto|posix|win32|none):
+ *   threads, park/wake, page allocator, OS signals, timer base.
+ * - CEV_RT_BACKEND_AUTO (default): selects Win32 on Windows, POSIX on Unix.
+ * - CEV_RT_BACKEND_POSIX: explicit POSIX platform backend.
+ * - CEV_RT_BACKEND_WIN32: explicit Win32 platform backend.
+ *
+ * Axis 2 - Async IO completion engine (--io=auto|io_uring|iocp|offload):
+ * - CEV_IO_ENGINE_AUTO (default): binary-redistribution mode. Target design on
+ *   Linux compiles in raw-syscall io_uring (zero liburing.so) + offload/POSIX
+ *   fallback probed at startup in cev_rt_init(); Windows uses IOCP. Current
+ *   status: runs the offload fallback path until native IO engines land.
+ * - CEV_IO_ENGINE_IO_URING: strict Linux io_uring with no fallback.
+ * - CEV_IO_ENGINE_IOCP: strict Windows IOCP engine.
+ * - CEV_IO_ENGINE_OFFLOAD: portable blocking offload pool fallback.
  */
-#define CEV_RT_BACKEND_AUTO     0
-#define CEV_RT_BACKEND_POSIX    1
-#define CEV_RT_BACKEND_IO_URING 2
-#define CEV_RT_BACKEND_WIN32    3
+#define CEV_RT_BACKEND_AUTO  0
+#define CEV_RT_BACKEND_POSIX 1
+#define CEV_RT_BACKEND_WIN32 2
 
 #ifndef CEV_RT_BACKEND
 #define CEV_RT_BACKEND CEV_RT_BACKEND_AUTO
 #endif
 
+#define CEV_IO_ENGINE_AUTO     0
+#define CEV_IO_ENGINE_IO_URING 1
+#define CEV_IO_ENGINE_IOCP     2
+#define CEV_IO_ENGINE_OFFLOAD  3
+
+#ifndef CEV_IO_ENGINE
+#define CEV_IO_ENGINE CEV_IO_ENGINE_AUTO
+#endif
+
 #if defined(_WIN32)
-#if CEV_RT_BACKEND == CEV_RT_BACKEND_POSIX || CEV_RT_BACKEND == CEV_RT_BACKEND_IO_URING
-#error "CEV_RT_BACKEND_POSIX and CEV_RT_BACKEND_IO_URING are not supported on Windows"
+#if CEV_RT_BACKEND == CEV_RT_BACKEND_POSIX
+#error "CEV_RT_BACKEND_POSIX is not supported on Windows"
+#endif
+#if CEV_IO_ENGINE == CEV_IO_ENGINE_IO_URING
+#error "CEV_IO_ENGINE_IO_URING is only supported on Linux"
+#endif
+#if CEV_IO_ENGINE == CEV_IO_ENGINE_IOCP
+#error "CEV_IO_ENGINE_IOCP is not implemented yet; use CEV_IO_ENGINE_AUTO or CEV_IO_ENGINE_OFFLOAD"
 #endif
 #else
 #if CEV_RT_BACKEND == CEV_RT_BACKEND_WIN32
 #error "CEV_RT_BACKEND_WIN32 is only supported on Windows"
 #endif
-#if CEV_RT_BACKEND == CEV_RT_BACKEND_IO_URING && !defined(__linux__)
-#error "CEV_RT_BACKEND_IO_URING is only supported on Linux"
+#if CEV_IO_ENGINE == CEV_IO_ENGINE_IOCP
+#error "CEV_IO_ENGINE_IOCP is only supported on Windows"
 #endif
-#if CEV_RT_BACKEND == CEV_RT_BACKEND_IO_URING
-#error "CEV_RT_BACKEND_IO_URING is not implemented yet; use CEV_RT_BACKEND_AUTO or CEV_RT_BACKEND_POSIX"
+#if CEV_IO_ENGINE == CEV_IO_ENGINE_IO_URING && !defined(__linux__)
+#error "CEV_IO_ENGINE_IO_URING is only supported on Linux"
+#endif
+#if CEV_IO_ENGINE == CEV_IO_ENGINE_IO_URING
+#error "CEV_IO_ENGINE_IO_URING is not implemented yet; use CEV_IO_ENGINE_AUTO or CEV_IO_ENGINE_OFFLOAD"
 #endif
 #endif
 

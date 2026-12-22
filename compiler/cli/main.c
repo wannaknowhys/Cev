@@ -167,11 +167,6 @@ static bool parse_runtime_arg(const char *s,
         *out_backend = CEV_RT_BACKEND_POSIX;
         return true;
     }
-    if (strcmp(s, "io_uring") == 0) {
-        *out_mode = CEV_RT_HOSTED;
-        *out_backend = CEV_RT_BACKEND_IO_URING;
-        return true;
-    }
     if (strcmp(s, "win32") == 0) {
         *out_mode = CEV_RT_HOSTED;
         *out_backend = CEV_RT_BACKEND_WIN32;
@@ -185,13 +180,33 @@ static bool parse_runtime_arg(const char *s,
     return false;
 }
 
+static bool parse_io_arg(const char *s, CevIoEngine *out_engine) {
+    if (strcmp(s, "auto") == 0) {
+        *out_engine = CEV_IO_ENGINE_AUTO;
+        return true;
+    }
+    if (strcmp(s, "io_uring") == 0) {
+        *out_engine = CEV_IO_ENGINE_IO_URING;
+        return true;
+    }
+    if (strcmp(s, "iocp") == 0) {
+        *out_engine = CEV_IO_ENGINE_IOCP;
+        return true;
+    }
+    if (strcmp(s, "offload") == 0) {
+        *out_engine = CEV_IO_ENGINE_OFFLOAD;
+        return true;
+    }
+    return false;
+}
+
 static void print_usage(FILE *out) {
     fprintf(out,
             "Usage:\n"
             "  cevc <file.cev> [-o <output>] [-O Debug|ReleaseSafe|ReleaseFast|ReleaseSmall]\n"
-            "       [--runtime=auto|posix|io_uring|win32|none] [--runtime-dir <dir>]\n"
-            "       [--cc <compiler>] [--c-src <file.c>] [--rt-stats | --no-rt-stats]\n"
-            "       [--link-libc | -lc] [--keep-ll]\n"
+            "       [--runtime=auto|posix|win32|none] [--io=auto|io_uring|iocp|offload]\n"
+            "       [--runtime-dir <dir>] [--cc <compiler>] [--c-src <file.c>]\n"
+            "       [--rt-stats | --no-rt-stats] [--link-libc | -lc] [--keep-ll]\n"
             "  cevc -c | --emit-obj <file.cev> [-o <out.o>] [-O <mode>] [--target <triple>] [--freestanding | --runtime=...]\n"
             "  cevc --emit-ll <file.cev> [-O <mode>] [--freestanding | --runtime=...] [-o <out.ll>]\n"
             "  cevc --dump-ast <file.cev>\n"
@@ -204,6 +219,7 @@ int main(int argc, char **argv) {
     CevOptMode opt_mode = CEV_OPT_DEBUG;
     CevRuntimeMode runtime_mode = CEV_RT_HOSTED;
     CevRtBackend rt_backend = CEV_RT_BACKEND_AUTO;
+    CevIoEngine io_engine = CEV_IO_ENGINE_AUTO;
     const char *input_path = NULL;
     const char *output_path = NULL;
     const char *cc_override = NULL;
@@ -233,7 +249,7 @@ int main(int argc, char **argv) {
             const char *rm = argv[i] + 10;
             if (!parse_runtime_arg(rm, &runtime_mode, &rt_backend)) {
                 fprintf(stderr,
-                        "cevc: unknown runtime '%s' (expected 'auto', 'posix', 'io_uring', 'win32', or 'none')\n",
+                        "cevc: unknown runtime '%s' (expected 'auto', 'posix', 'win32', or 'none'; use '--io=...' for IO engine)\n",
                         rm);
                 return 2;
             }
@@ -245,8 +261,28 @@ int main(int argc, char **argv) {
             const char *rm = argv[++i];
             if (!parse_runtime_arg(rm, &runtime_mode, &rt_backend)) {
                 fprintf(stderr,
-                        "cevc: unknown runtime '%s' (expected 'auto', 'posix', 'io_uring', 'win32', or 'none')\n",
+                        "cevc: unknown runtime '%s' (expected 'auto', 'posix', 'win32', or 'none'; use '--io=...' for IO engine)\n",
                         rm);
+                return 2;
+            }
+        } else if (strncmp(argv[i], "--io=", 5) == 0) {
+            const char *ie = argv[i] + 5;
+            if (!parse_io_arg(ie, &io_engine)) {
+                fprintf(stderr,
+                        "cevc: unknown IO engine '%s' (expected 'auto', 'io_uring', 'iocp', or 'offload')\n",
+                        ie);
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--io") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "cevc: missing argument after '--io'\n");
+                return 2;
+            }
+            const char *ie = argv[++i];
+            if (!parse_io_arg(ie, &io_engine)) {
+                fprintf(stderr,
+                        "cevc: unknown IO engine '%s' (expected 'auto', 'io_uring', 'iocp', or 'offload')\n",
+                        ie);
                 return 2;
             }
         } else if (strcmp(argv[i], "--keep-ll") == 0) {
@@ -455,8 +491,9 @@ int main(int argc, char **argv) {
                             : (opt_mode == CEV_OPT_DEBUG || opt_mode == CEV_OPT_RELEASE_SAFE);
                     if (!cev_driver_compile_ll(tmp_ll, exe_out, cc_override,
                                                runtime_dir_override, argv[0],
-                                               opt_mode, rt_backend, rt_stats_enabled,
-                                               link_libc, extra_c_srcs, extra_c_count)) {
+                                               opt_mode, rt_backend, io_engine,
+                                               rt_stats_enabled, link_libc,
+                                               extra_c_srcs, extra_c_count)) {
                         fprintf(stderr, "cevc: LLVM IR backend compilation failed\n");
                         exit_code = 1;
                     }

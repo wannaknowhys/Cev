@@ -319,10 +319,19 @@ static bool write_rt_ll_nostats(const char *src_path, const char *dst_path) {
 static const char *rt_backend_define_flag(CevRtBackend rt_backend) {
     switch (rt_backend) {
         case CEV_RT_BACKEND_POSIX: return " -DCEV_RT_BACKEND=CEV_RT_BACKEND_POSIX ";
-        case CEV_RT_BACKEND_IO_URING: return " -DCEV_RT_BACKEND=CEV_RT_BACKEND_IO_URING ";
         case CEV_RT_BACKEND_WIN32: return " -DCEV_RT_BACKEND=CEV_RT_BACKEND_WIN32 ";
         case CEV_RT_BACKEND_AUTO:
         default: return " -DCEV_RT_BACKEND=CEV_RT_BACKEND_AUTO ";
+    }
+}
+
+static const char *io_engine_define_flag(CevIoEngine io_engine) {
+    switch (io_engine) {
+        case CEV_IO_ENGINE_IO_URING: return " -DCEV_IO_ENGINE=CEV_IO_ENGINE_IO_URING ";
+        case CEV_IO_ENGINE_IOCP: return " -DCEV_IO_ENGINE=CEV_IO_ENGINE_IOCP ";
+        case CEV_IO_ENGINE_OFFLOAD: return " -DCEV_IO_ENGINE=CEV_IO_ENGINE_OFFLOAD ";
+        case CEV_IO_ENGINE_AUTO:
+        default: return " -DCEV_IO_ENGINE=CEV_IO_ENGINE_AUTO ";
     }
 }
 
@@ -332,6 +341,7 @@ static bool compile_rt_os_obj(const char *cc,
                               const char *obj_path,
                               const char *rt_opt_flag,
                               CevRtBackend rt_backend,
+                              CevIoEngine io_engine,
                               bool rt_stats_enabled) {
     char inner[4096];
     char inc_flag[1056];
@@ -348,6 +358,7 @@ static bool compile_rt_os_obj(const char *cc,
     append_raw(inner, sizeof(inner), &pos, rt_opt_flag);
     append_raw(inner, sizeof(inner), &pos, rt_stats_enabled ? " -DCEV_RT_STATS=1 " : " -DCEV_RT_STATS=0 ");
     append_raw(inner, sizeof(inner), &pos, rt_backend_define_flag(rt_backend));
+    append_raw(inner, sizeof(inner), &pos, io_engine_define_flag(io_engine));
     append_arg(inner, sizeof(inner), &pos, inc_flag, false);
     append_raw(inner, sizeof(inner), &pos, " ");
     append_arg(inner, sizeof(inner), &pos, os_c_path, false);
@@ -393,6 +404,7 @@ bool cev_driver_compile_ll(const char *ll_path,
                            const char *argv0,
                            CevOptMode opt_mode,
                            CevRtBackend rt_backend,
+                           CevIoEngine io_engine,
                            bool rt_stats_enabled,
                            bool link_libc,
                            const char *const *extra_c_srcs,
@@ -402,9 +414,18 @@ bool cev_driver_compile_ll(const char *ll_path,
     }
 
 #if defined(_WIN32)
-    if (rt_backend == CEV_RT_BACKEND_POSIX || rt_backend == CEV_RT_BACKEND_IO_URING) {
-        fprintf(stderr, "cevc: '--runtime=%s' is not supported on Windows targets\n",
-                rt_backend == CEV_RT_BACKEND_POSIX ? "posix" : "io_uring");
+    if (rt_backend == CEV_RT_BACKEND_POSIX) {
+        fprintf(stderr, "cevc: '--runtime=posix' is not supported on Windows targets\n");
+        return false;
+    }
+    if (io_engine == CEV_IO_ENGINE_IO_URING) {
+        fprintf(stderr, "cevc: '--io=io_uring' is only supported on Linux targets\n");
+        return false;
+    }
+    if (io_engine == CEV_IO_ENGINE_IOCP) {
+        fprintf(stderr,
+                "cevc: '--io=iocp' engine is not implemented yet "
+                "(use '--io=auto' or '--io=offload')\n");
         return false;
     }
 #else
@@ -412,16 +433,20 @@ bool cev_driver_compile_ll(const char *ll_path,
         fprintf(stderr, "cevc: '--runtime=win32' is only supported on Windows targets\n");
         return false;
     }
+    if (io_engine == CEV_IO_ENGINE_IOCP) {
+        fprintf(stderr, "cevc: '--io=iocp' is only supported on Windows targets\n");
+        return false;
+    }
 #if !defined(__linux__)
-    if (rt_backend == CEV_RT_BACKEND_IO_URING) {
-        fprintf(stderr, "cevc: '--runtime=io_uring' is only supported on Linux targets\n");
+    if (io_engine == CEV_IO_ENGINE_IO_URING) {
+        fprintf(stderr, "cevc: '--io=io_uring' is only supported on Linux targets\n");
         return false;
     }
 #else
-    if (rt_backend == CEV_RT_BACKEND_IO_URING) {
+    if (io_engine == CEV_IO_ENGINE_IO_URING) {
         fprintf(stderr,
-                "cevc: '--runtime=io_uring' backend is not implemented yet "
-                "(use '--runtime=auto' or '--runtime=posix')\n");
+                "cevc: '--io=io_uring' engine is not implemented yet "
+                "(use '--io=auto' or '--io=offload')\n");
         return false;
     }
 #endif
@@ -486,7 +511,7 @@ bool cev_driver_compile_ll(const char *ll_path,
 
     bool ok = compile_ll_obj(cc, ll_path, obj_prog, opt_flag) &&
               compile_ll_obj(cc, rt_ll_input, obj_rt, rt_opt_flag) &&
-              compile_rt_os_obj(cc, rt_dir, rt_os, obj_os, rt_opt_flag, rt_backend, rt_stats_enabled);
+              compile_rt_os_obj(cc, rt_dir, rt_os, obj_os, rt_opt_flag, rt_backend, io_engine, rt_stats_enabled);
     if (has_rt_ll_tmp) {
         remove(rt_ll_tmp);
     }
