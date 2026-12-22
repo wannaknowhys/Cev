@@ -266,8 +266,8 @@ static void *cev_heap_calloc(size_t count, size_t size) {
     if (count != 0u && size > (SIZE_MAX / count)) {
         return NULL;
     }
-    size_t total = count * size;
 #if defined(_WIN32)
+    size_t total = count * size;
     return HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, total == 0u ? 1u : total);
 #else
     return calloc(count == 0u ? 1u : count, size == 0u ? 1u : size);
