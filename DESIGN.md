@@ -189,7 +189,11 @@ owner = any-frame、lifetime = 该 `await` 表达式的作用域，结构上不�
   - 同构分支返回固定长度数组 `[N]T`；
   - 异构分支只提供解构绑定语法 `const (a, b) = await.all(f(), g());`（与未来若引入一等 tuple 100% 向前兼容）。
 - **分阶段实现**：先做无错误版 v0（基于统一的 §5.2 可重入 frame mailbox），§10 错误处理以 tagged union（`CevCqe.tag != 0`）后续接入，不返工调度器与 mailbox。
-- **进程退出语义**：`main` 正常返回后等待所有 `active_tasks`（含 `spawn` 出的 detached 任务及存活的 `any-frame`）排空再退出；收到强制 OS 信号（`SIGINT`/`SIGTERM`/`CTRL_C_EVENT`）时置 `shutdown = 1` 并唤醒 worker，紧急收敛后直接退出、不等排空。
+- **进程退出语义**：
+  - **主动退出**：`main` 正常返回后，必须等待所有 `active_tasks`（含 `spawn` 出的 detached 任务与存活的 `any-frame`）及 SQE/CQE 队列排空后再退出；
+  - **强制信号紧急退出（待接入 OS 信号处理器）**：接管 `SIGINT`/`SIGTERM`/`CTRL_C_EVENT` 等强制信号后，置 `shutdown = 1` 并唤醒 worker，尽快完成紧急清理后直接退出，**不等待** SQE/CQE 排空。
+- **重申无取消语义（§9）**：全语言不提供 task cancellation 原语（`await.any` 输家与超时后台任务均不被取消，而是自然跑完由自持有 `any-frame` 静默吸收）；唯一能主动“停下来”的机制只有 `stop` 一个 `stream`（向 source 注入 EOF completion）。
+- **临时定时器内建 `@sleep_ms(ms: u64)`**：当前作为最小异步定时原语挂在编译器内建（由 `CevRt` 懒启动实例级定时器最小堆线程驱动，经 CQE 唤醒调用者 frame；禁用于 `sync fn`），**将来随模块系统与标准库落地后迁移至 `std`** 并从编译器内建移除。
 
 ### any-frame（2026-10-07 用户拍板，2026-10-08 细化 any/all 语义）
 
@@ -1567,3 +1571,4 @@ Language
 - 2026-12-21（续4）：落地 Track 2 Heap Frame 三步优化（`cev-track2-frame-plan.md` + 6 项代码实查修正）：`ast.h`/`sema.c` 新增 `CEV_LOCAL_ADDR_TAKEN` 追根打标，新增 `compiler/core/frame_plan.{h,c}` 实现段图（`G_full`/`G_epoch`）3-bitset 活跃性、精确 spill/reload 与 `[W x i64]` First-Fit 字节偏移池复用，`codegen_ll.c` 接入三类槽、`entry:` `alloca` 影子与无悬垂偏移式局部左值赋值/下标降级（全部 103/103 测试通过，LLVM `-O2` 将标量/结构体影子槽全部提升为寄存器）。
 - 2026-12-21（续5）：补齐 Track 2 循环不变量 preheader spill 外提与纯冷透传变量 loop-exit reload 下沉（`frame_plan.{h,c}` + `codegen_ll.c`），将 `cold_loop` 单轮 `@yield()` 搬运从 5 spill + 5 reload 降至 2 spill + 3 reload（104/104 测试通过，含 0 迭代、条件写接循环与嵌套循环覆盖）。
 - 2026-12-21（续6）：落地极简 CFG-MIR 中间层（`mir.{h,c}`、`mir_dump.c`、`--dump-mir`），重写 `frame_plan`（CFG 支配树自然循环 + 边级 `edge_spills`/`edge_reloads` + 4 档稀疏预算表）与 `codegen_ll`（纯 MIR 驱动 + `min(align, 8)` 对齐修复 + 净删 751 行 AST 镜像代码），并为 `CevRtConfig`/`cev_os.c` 补齐跨平台显式大栈（默认 4 MiB 懒提交）及 `cev_rt_get_stats` 静止期调用契约，同步至 §11.3。
+- 2026-12-22：完成异步并发四步落地（`spawn` 脱离任务、无锁 MPSC 可重入 frame mailbox、`await.all`/`await.any` + 路线 A 解构、`@sleep_ms` 临时异步定时器与 1000x 并发/递归 fib/超时竞态压测）；同步修订 §5 记录强制 OS 信号紧急退出（不等 SQE/CQE 排空）、重申全语言无 cancellation 仅允许 `stop` 一个 `stream`，并标注 `@sleep_ms` 未来迁入 `std`。
