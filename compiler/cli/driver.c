@@ -390,13 +390,18 @@ static bool compile_rt_os_obj(const char *cc,
 static bool compile_c_obj(const char *cc,
                           const char *c_path,
                           const char *obj_path,
-                          const char *opt_flag) {
+                          const char *opt_flag,
+                          const char *extra_flags) {
     char inner[4096];
     size_t pos = 0u;
     inner[0] = '\0';
     append_arg(inner, sizeof(inner), &pos, cc, true);
     append_raw(inner, sizeof(inner), &pos, " -c -std=c11 ");
     append_raw(inner, sizeof(inner), &pos, opt_flag);
+    if (extra_flags != NULL && extra_flags[0] != '\0') {
+        append_raw(inner, sizeof(inner), &pos, " ");
+        append_raw(inner, sizeof(inner), &pos, extra_flags);
+    }
     append_raw(inner, sizeof(inner), &pos, " ");
     append_arg(inner, sizeof(inner), &pos, c_path, false);
     append_raw(inner, sizeof(inner), &pos, " -o ");
@@ -415,6 +420,7 @@ bool cev_driver_compile_ll(const char *ll_path,
                            const char *argv0,
                            CevOptMode opt_mode,
                            bool rt_stats_enabled,
+                           bool link_libc,
                            const char *const *extra_c_srcs,
                            size_t extra_c_count) {
     if (ll_path == NULL || exe_path == NULL) {
@@ -485,6 +491,32 @@ bool cev_driver_compile_ll(const char *ll_path,
         remove(rt_ll_tmp);
     }
 
+#ifdef _WIN32
+    char rt_nostdlib[1088];
+    char obj_nostdlib[1088];
+    bool has_obj_nostdlib = false;
+    if (ok && !link_libc) {
+        int nn1 = snprintf(rt_nostdlib, sizeof(rt_nostdlib), "%s/cev_win_nostdlib.c", rt_dir);
+        int nn2 = snprintf(obj_nostdlib, sizeof(obj_nostdlib), "%s.nostdlib.tmp.o", exe_path);
+        if (nn1 < 0 || (size_t)nn1 >= sizeof(rt_nostdlib) ||
+            nn2 < 0 || (size_t)nn2 >= sizeof(obj_nostdlib)) {
+            fprintf(stderr, "cevc: path too long\n");
+            ok = false;
+        } else {
+            ok = compile_c_obj(cc, rt_nostdlib, obj_nostdlib, rt_opt_flag, "-fno-builtin");
+            if (ok) {
+                has_obj_nostdlib = true;
+            } else {
+                remove(obj_nostdlib);
+            }
+        }
+    }
+    const char *c_extra_flags = link_libc ? "-D_DLL" : "-fno-builtin";
+#else
+    (void)link_libc;
+    const char *c_extra_flags = "";
+#endif
+
     for (size_t i = 0u; ok && i < extra_c_count; i++) {
         int ne = snprintf(extra_objs[i], sizeof(extra_objs[i]),
                           "%s.csrc.%zu.tmp.o", exe_path, i);
@@ -493,7 +525,7 @@ bool cev_driver_compile_ll(const char *ll_path,
             ok = false;
             break;
         }
-        ok = compile_c_obj(cc, extra_c_srcs[i], extra_objs[i], opt_flag);
+        ok = compile_c_obj(cc, extra_c_srcs[i], extra_objs[i], opt_flag, c_extra_flags);
         if (ok) {
             built_extras = i + 1u;
         } else {
@@ -506,19 +538,43 @@ bool cev_driver_compile_ll(const char *ll_path,
         size_t pos = 0u;
         inner[0] = '\0';
         append_arg(inner, sizeof(inner), &pos, cc, true);
+#ifdef _WIN32
+        if (!link_libc) {
+            append_raw(inner, sizeof(inner), &pos,
+                       " -nostdlib -Wl,/entry:cev_win_entry -Wl,/subsystem:console ");
+        } else {
+            append_raw(inner, sizeof(inner), &pos, " ");
+            append_raw(inner, sizeof(inner), &pos, opt_flag);
+            append_raw(inner, sizeof(inner), &pos, " ");
+        }
+#else
         append_raw(inner, sizeof(inner), &pos, " ");
         append_raw(inner, sizeof(inner), &pos, opt_flag);
         append_raw(inner, sizeof(inner), &pos, " ");
+#endif
         append_arg(inner, sizeof(inner), &pos, obj_prog, false);
         append_raw(inner, sizeof(inner), &pos, " ");
         append_arg(inner, sizeof(inner), &pos, obj_rt, false);
         append_raw(inner, sizeof(inner), &pos, " ");
         append_arg(inner, sizeof(inner), &pos, obj_os, false);
+#ifdef _WIN32
+        if (has_obj_nostdlib) {
+            append_raw(inner, sizeof(inner), &pos, " ");
+            append_arg(inner, sizeof(inner), &pos, obj_nostdlib, false);
+        }
+#endif
         for (size_t i = 0u; i < built_extras; i++) {
             append_raw(inner, sizeof(inner), &pos, " ");
             append_arg(inner, sizeof(inner), &pos, extra_objs[i], false);
         }
-#ifndef _WIN32
+#ifdef _WIN32
+        if (!link_libc) {
+            append_raw(inner, sizeof(inner), &pos, " -lkernel32");
+        } else {
+            /* Hybrid CRT: dynamic system UCRT (ucrtbase.dll) + static libvcruntime (zero vcruntime140.dll). */
+            append_raw(inner, sizeof(inner), &pos, " -Wl,/nodefaultlib:libucrt.lib -lucrt");
+        }
+#else
         append_raw(inner, sizeof(inner), &pos, " -pthread");
 #endif
         append_raw(inner, sizeof(inner), &pos, " -o ");
@@ -528,12 +584,23 @@ bool cev_driver_compile_ll(const char *ll_path,
             ok = false;
         } else {
             ok = run_cmd_line(inner);
+#ifdef _WIN32
+            if (!ok && !link_libc) {
+                fprintf(stderr,
+                        "cevc: hint: pass --link-libc if C code uses the C standard library\n");
+            }
+#endif
         }
     }
 
     for (size_t i = 0u; i < built_extras; i++) {
         remove(extra_objs[i]);
     }
+#ifdef _WIN32
+    if (has_obj_nostdlib) {
+        remove(obj_nostdlib);
+    }
+#endif
     remove(obj_prog);
     remove(obj_rt);
     remove(obj_os);

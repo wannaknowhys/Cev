@@ -153,7 +153,7 @@ def main() -> int:
         {
             "name": "14_c_ffi_offload_and_qsort",
             "file": repo_root / "tests" / "e2e" / "14_c_ffi_offload_and_qsort.cev",
-            "extra_args": ["--c-src", str(repo_root / "tests" / "e2e" / "14_ffi_helpers.c")],
+            "extra_args": ["--link-libc", "--c-src", str(repo_root / "tests" / "e2e" / "14_ffi_helpers.c")],
             "expect_rc": 0,
             "expect_stdout": (
                 "ffi: 7 5 42 100\n"
@@ -191,7 +191,7 @@ def main() -> int:
         {
             "name": "16_track2_frame_shadow_and_compact (Debug)",
             "file": repo_root / "tests" / "e2e" / "16_track2_frame_shadow_and_compact.cev",
-            "extra_args": ["-O", "Debug", "--c-src", str(repo_root / "tests" / "e2e" / "14_ffi_helpers.c")],
+            "extra_args": ["-O", "Debug", "--link-libc", "--c-src", str(repo_root / "tests" / "e2e" / "14_ffi_helpers.c")],
             "expect_rc": 0,
             "expect_stdout": (
                 "defer: 7\n"
@@ -202,7 +202,7 @@ def main() -> int:
         {
             "name": "16_track2_frame_shadow_and_compact (ReleaseSafe)",
             "file": repo_root / "tests" / "e2e" / "16_track2_frame_shadow_and_compact.cev",
-            "extra_args": ["-O", "ReleaseSafe", "--c-src", str(repo_root / "tests" / "e2e" / "14_ffi_helpers.c")],
+            "extra_args": ["-O", "ReleaseSafe", "--link-libc", "--c-src", str(repo_root / "tests" / "e2e" / "14_ffi_helpers.c")],
             "expect_rc": 0,
             "expect_stdout": (
                 "defer: 7\n"
@@ -213,7 +213,7 @@ def main() -> int:
         {
             "name": "16_track2_frame_shadow_and_compact (ReleaseFast)",
             "file": repo_root / "tests" / "e2e" / "16_track2_frame_shadow_and_compact.cev",
-            "extra_args": ["-O", "ReleaseFast", "--c-src", str(repo_root / "tests" / "e2e" / "14_ffi_helpers.c")],
+            "extra_args": ["-O", "ReleaseFast", "--link-libc", "--c-src", str(repo_root / "tests" / "e2e" / "14_ffi_helpers.c")],
             "expect_rc": 0,
             "expect_stdout": (
                 "defer: 7\n"
@@ -224,7 +224,7 @@ def main() -> int:
         {
             "name": "16_track2_frame_shadow_and_compact (ReleaseSmall)",
             "file": repo_root / "tests" / "e2e" / "16_track2_frame_shadow_and_compact.cev",
-            "extra_args": ["-O", "ReleaseSmall", "--c-src", str(repo_root / "tests" / "e2e" / "14_ffi_helpers.c")],
+            "extra_args": ["-O", "ReleaseSmall", "--link-libc", "--c-src", str(repo_root / "tests" / "e2e" / "14_ffi_helpers.c")],
             "expect_rc": 0,
             "expect_stdout": (
                 "defer: 7\n"
