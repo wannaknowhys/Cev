@@ -1,3 +1,5 @@
+// Verify array literals, .len on arrays/slices, and UTF-8 byte length on str literals.
+
 fn main() {
     var bytes: [3]u8 = [1, 2, 3];
     var nums = [10, 20, 30];

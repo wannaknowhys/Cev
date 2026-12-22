@@ -1,3 +1,6 @@
+// Compiler white-box test: Track 2 heap frame alloca shadows, cross-cut address-taken
+// locals, phased slot compaction, cold-loop spill hoisting, and nested @offload.
+
 extern fn cev_test_blocking_add(a: i32, b: i32) i32;
 
 struct Pair {

@@ -1,3 +1,5 @@
+// Verify compound assignment operators evaluate the LHS address exactly once.
+
 fn bump_idx(cnt: .* i32) usize {
     cnt.* += 1;
     return 0;

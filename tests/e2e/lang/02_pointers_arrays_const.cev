@@ -1,3 +1,5 @@
+// Verify postfix pointers (.&/.*), fixed arrays, and shallow const propagation.
+
 fn read_const(p: .* const i32) i32 {
     return p.*;
 }

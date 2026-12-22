@@ -1,0 +1,6 @@
+// Verify main() returning an explicit i32 process exit code (42).
+
+fn main() i32 {
+    @println("exit42");
+    return 42;
+}

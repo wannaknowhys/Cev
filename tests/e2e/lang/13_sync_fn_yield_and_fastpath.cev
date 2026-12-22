@@ -1,3 +1,6 @@
+// Verify sync fn contract, async fn @yield() suspension, Track 1 fast-path promotion,
+// left-to-right call evaluation order, and indirect function pointers.
+
 struct BigQuad {
     a: i64,
     b: i64,

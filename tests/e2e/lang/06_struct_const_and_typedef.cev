@@ -1,3 +1,5 @@
+// Verify structs, typedef aliases, null pointers, and shallow const pointer mutation.
+
 typedef NodePtr = .* Node;
 
 struct Vec2 {
@@ -24,7 +26,7 @@ fn main() {
     const sum = add_vec(v1, v2);
     @println("vec:", sum.x, sum.y);
 
-    var tail = Node{ val: 10, next: 0.@cast(NodePtr) };
+    var tail = Node{ val: 10, next: null };
     var head = Node{ val: 1, next: tail.& };
     touch_const_node(head.&);
     @println("nodes:", head.val, tail.val);

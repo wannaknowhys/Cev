@@ -1,3 +1,6 @@
+// Verify functions, wrapping (+%) and saturating (+|/-|/*|) arithmetic,
+// unary builtins (@neg/@bnot/@size), loops, and if/else control flow.
+
 fn add(a: i32, b: i32) i32 {
     return a + b;
 }

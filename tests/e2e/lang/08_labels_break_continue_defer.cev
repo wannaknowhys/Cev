@@ -1,3 +1,5 @@
+// Verify labeled loops, labeled value-producing blocks, break/continue, and defer.
+
 fn main() {
     var i = 0;
     var sum = 0;

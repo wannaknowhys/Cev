@@ -1,3 +1,6 @@
+// Compiler white-box test: CFG-MIR edge spills/reloads, sparse shadow budget
+// thresholds (128B ALLOCA_ONLY vs 36KiB FRAME_ONLY), and natural alignment.
+
 struct Chunk64 {
     a: [8]i64,
 }

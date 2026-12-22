@@ -1,3 +1,6 @@
+// Verify @mode_require(offload) runtime trap via indirect fn ptr in Debug/ReleaseSafe
+// and check elision in ReleaseFast/ReleaseSmall.
+
 fn must_be_offloaded() i32 {
     @mode_require(offload);
     return 77;

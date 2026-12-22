@@ -1,3 +1,6 @@
+// Verify extern sync fn direct C ABI calls, C qsort callback export, blocking extern fn
+// thread-pool offload, and @offload(...) single-thread TLS pinning.
+
 extern sync fn abs(x: i32) i32;
 extern sync fn strlen(s: .* const u8) usize;
 extern sync fn cev_test_qsort_i32(

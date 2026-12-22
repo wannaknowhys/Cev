@@ -1,3 +1,5 @@
+// Verify integer/char switch expressions, multi-pattern cases, and switch-in-loop break/defer.
+
 enum Event {
     Tick: i32,
     Stop,

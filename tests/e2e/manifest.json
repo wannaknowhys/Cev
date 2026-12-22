@@ -1,0 +1,312 @@
+{
+  "run_cases": [
+    {
+      "file": "examples/hello.cev",
+      "expect_rc": 0,
+      "expect_stdout": "Hello, Cev!\n"
+    },
+    {
+      "file": "tests/e2e/lang/01_fn_arith_control.cev",
+      "expect_rc": 0,
+      "expect_stdout": "wrap_u: 4 sat_u: 255 sat_sub: 0\nwrap_i: -128 sat_mul: 127\nacc: 6 picked: 100 neg: -100 bnot0: -1 sz: 4\n"
+    },
+    {
+      "file": "tests/e2e/lang/02_pointers_arrays_const.cev",
+      "expect_rc": 0,
+      "expect_stdout": "arr: 11 22\nx: 42 read_const: 42\nread_pp: 42\n"
+    },
+    {
+      "file": "tests/e2e/lang/03_defer_order.cev",
+      "expect_rc": 0,
+      "expect_stdout": "blk-body\nblk-defer-2\nblk-defer-1\nfn-defer-1\nfn-defer-2\nret: 77 after: 99\n"
+    },
+    {
+      "file": "tests/e2e/lang/04_main_exit_code.cev",
+      "expect_rc": 42,
+      "expect_stdout": "exit42\n"
+    },
+    {
+      "name": "05_overflow_trap",
+      "file": "tests/e2e/lang/05_overflow_trap.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe"
+      ],
+      "expect_nonzero": true,
+      "expect_stderr_sub": "integer overflow"
+    },
+    {
+      "file": "tests/e2e/lang/06_struct_const_and_typedef.cev",
+      "expect_rc": 0,
+      "expect_stdout": "vec: 8 10\nnodes: 1 99\n"
+    },
+    {
+      "file": "tests/e2e/lang/07_array_lit_and_len.cev",
+      "expect_rc": 0,
+      "expect_stdout": "bytes: 1 3 len: 3\nnums: 40 60 lit_len: 4\nstr_len: 5 6\n"
+    },
+    {
+      "file": "tests/e2e/lang/08_labels_break_continue_defer.cev",
+      "expect_rc": 0,
+      "expect_stdout": "dddd\nblk-defer\nsum: 4 rc: 1 2 picked: 104\n"
+    },
+    {
+      "file": "tests/e2e/lang/09_null_char_escapes_radix_ptr.cev",
+      "expect_rc": 0,
+      "expect_stdout": "null_chk: true true true true\nchars: 65 1 10 65 true\nstr: AB 3 97 0 98 0\nradix: 165 493\nptr: 77 8\n"
+    },
+    {
+      "file": "tests/e2e/lang/10_compound_assign_single_eval.cev",
+      "expect_rc": 0,
+      "expect_stdout": "single: 1 11 2\nops: 1 5\nwrap_sat_f: 4 255 0 4\n"
+    },
+    {
+      "file": "tests/e2e/lang/11_enum_tagged_union_switch.cev",
+      "expect_rc": 0,
+      "expect_stdout": "color: true true 2 1\nshape: 48 75 40 10 1 1\n"
+    },
+    {
+      "file": "tests/e2e/lang/12_switch_int_char_loop_break.cev",
+      "expect_rc": 0,
+      "expect_stdout": "ch: 1 2 3\nint: 99 10 0\nstop-defer acc: 6 i: 3\n"
+    },
+    {
+      "file": "tests/e2e/lang/13_sync_fn_yield_and_fastpath.cev",
+      "expect_rc": 0,
+      "expect_stdout": "sync: 55 42 42\ntrack2: 55 5 35 cev-ir\norder:12 sum: 30 fp: 13\nyield: 5000\n"
+    },
+    {
+      "name": "14_c_ffi_offload_and_qsort",
+      "file": "tests/e2e/lang/14_c_ffi_offload_and_qsort.cev",
+      "extra_args": [
+        "--link-libc",
+        "--c-src",
+        "@repo/tests/e2e/lang/14_ffi_helpers.c"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "ffi: 7 5 42 100\nsorted: -4 -2 0 1 3 5 7 9\n"
+    },
+    {
+      "name": "15_mode_require_fnptr",
+      "file": "tests/e2e/lang/15_mode_require_fnptr_modes.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe"
+      ],
+      "expect_nonzero": true,
+      "expect_stderr_sub": "function requires '@offload' mode"
+    },
+    {
+      "name": "15_mode_require_fnptr",
+      "file": "tests/e2e/lang/15_mode_require_fnptr_modes.cev",
+      "opt_modes": [
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "val: 77\n"
+    },
+    {
+      "name": "16_track2_frame_shadow_and_compact",
+      "file": "tests/e2e/compiler/16_track2_frame_shadow_and_compact.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "extra_args": [
+        "--link-libc",
+        "--c-src",
+        "@repo/tests/e2e/lang/14_ffi_helpers.c"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "defer: 7\nphased: 53 61 363 ret: 63\ncheck: 174 25 37 100 72 196 173 15 1434 1234 539 939\n"
+    },
+    {
+      "name": "17_mir_cfg_edge_and_budget",
+      "file": "tests/e2e/compiler/17_mir_cfg_edge_and_budget.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "mir_edge: 12352 35 42\n"
+    },
+    {
+      "name": "19_spawn_concurrency",
+      "file": "tests/e2e/lang/19_spawn_concurrency.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "expect_rc": 0,
+      "expect_stdout_chars_sorted": "BLLLLLLLLMT"
+    },
+    {
+      "name": "20_spawn_stress_1000",
+      "file": "tests/e2e/lang/20_spawn_stress_1000.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "STRESS_OK\n"
+    },
+    {
+      "name": "21_await_all_and_any",
+      "file": "tests/e2e/lang/21_await_all_and_any.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "AWAIT_BASIC_OK\n"
+    },
+    {
+      "name": "22_await_all_fib_stress",
+      "file": "tests/e2e/lang/22_await_all_fib_stress.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "AWAIT_ALL_FIB_OK\n"
+    },
+    {
+      "name": "23_await_any_race_stress",
+      "file": "tests/e2e/lang/23_await_any_race_stress.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "AWAIT_ANY_RACE_OK\n"
+    },
+    {
+      "name": "24_sleep_ms_and_timeout_race",
+      "file": "tests/e2e/lang/24_sleep_ms_and_timeout_race.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "SLEEP_TIMEOUT_OK\n"
+    }
+  ],
+  "ir_checks": [
+    {
+      "name": "IR layout: phased_reuse compacted to [2 x i64] with entry alloca shadows",
+      "file": "tests/e2e/compiler/16_track2_frame_shadow_and_compact.cev",
+      "contains": [
+        "%Frame_phased_reuse = type { %CevFrameHdr, [4 x i64], [2 x i64] }",
+        "define preserve_nonecc void @cev_fn_phased_reuse_step(ptr %w, ptr %frame) {\nentry:\n  %slot_"
+      ]
+    },
+    {
+      "name": "IR loop hoist: cold_loop spills n/cold1/cold2 once and skips cold reloads per iteration",
+      "file": "tests/e2e/compiler/16_track2_frame_shadow_and_compact.cev",
+      "within": {
+        "start": "define preserve_nonecc void @cev_fn_cold_loop_step(",
+        "end": "\n}\n"
+      },
+      "slices": [
+        {
+          "start": "\nbb_2:\n",
+          "end": "@cev_fast_yield",
+          "contains": [
+            "ptr %slot_3,",
+            "ptr %slot_4,"
+          ],
+          "not_contains": [
+            "ptr %slot_0,",
+            "ptr %slot_1,",
+            "ptr %slot_2,"
+          ]
+        },
+        {
+          "start": "\nresume_1:\n",
+          "end": "\n  br label %bb_",
+          "contains": [
+            "ptr %slot_0,",
+            "ptr %slot_3,",
+            "ptr %slot_4,"
+          ],
+          "not_contains": [
+            "ptr %slot_1,",
+            "ptr %slot_2,"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "IR budget: 128B non-cut local stays ALLOCA_ONLY; 36KiB falls back to FRAME_ONLY",
+      "file": "tests/e2e/compiler/17_mir_cfg_edge_and_budget.cev",
+      "line_checks": [
+        {
+          "prefix": "%Frame_large_alloca_ok = ",
+          "not_contains": [
+            "[16 x i64]"
+          ]
+        },
+        {
+          "prefix": "%Frame_huge_local_frame = ",
+          "contains": [
+            "%cev_s_Huge36K"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "IR align: shadow spills/reloads use min(align, 8) natural alignment",
+      "file": "tests/e2e/compiler/16_track2_frame_shadow_and_compact.cev",
+      "within": {
+        "start": "define preserve_nonecc void @cev_fn_cold_loop_step(",
+        "end": "\n}\n"
+      },
+      "slices": [
+        {
+          "start": "\nbb_2:\n",
+          "end": "@cev_fast_yield",
+          "contains": [
+            "load i32, ptr %slot_3, align 4",
+            "load i64, ptr %slot_4, align 8"
+          ]
+        },
+        {
+          "start": "\nresume_1:\n",
+          "end": "\n  br label %bb_",
+          "contains": [
+            "store i32",
+            "ptr %slot_0, align 4",
+            "ptr %slot_4, align 8"
+          ]
+        }
+      ]
+    }
+  ],
+  "freestanding": {
+    "source": "tests/e2e/compiler/18_freestanding_bare_metal.cev",
+    "harness_c": "tests/e2e/compiler/18_freestanding_harness.c",
+    "harness_expect_stdout": "bare_ok: 1080005003 1080005031\n",
+    "ir_forbidden_symbols": [
+      "@cev_rt_",
+      "@cev_os_",
+      "@cev_fast_",
+      "@cev_worker_next",
+      "define i32 @main("
+    ],
+    "ir_required_debug_symbols": [
+      "call void @llvm.trap()",
+      "define i32 @kmain("
+    ],
+    "negative_guardrail": {
+      "file": "examples/hello.cev",
+      "expect_stderr_sub": "--freestanding"
+    },
+    "cross_targets": [
+      "x86_64-unknown-none-elf",
+      "aarch64-unknown-none-elf"
+    ]
+  }
+}

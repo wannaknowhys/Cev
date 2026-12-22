@@ -1,4 +1,0 @@
-fn main() i32 {
-    @println("exit42");
-    return 42;
-}

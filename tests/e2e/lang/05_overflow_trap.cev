@@ -1,3 +1,5 @@
+// Verify signed integer overflow traps in Debug and ReleaseSafe builds.
+
 fn bump(x: i32) i32 {
     return x + 1;
 }
