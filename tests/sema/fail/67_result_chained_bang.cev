@@ -1,0 +1,11 @@
+// EXPECT-ERROR: chained '!!' unwrap is not allowed
+enum E : u8 { A }
+
+fn f() i32 ! E {
+    return .Ok(1);
+}
+
+fn bad() i32 ! E {
+    const x = f()!!;
+    return .Ok(x);
+}

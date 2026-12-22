@@ -156,6 +156,7 @@ static void emit_ll_type_to(CevBuf *out, const SemaType *t) {
     case STY_PTR:
     case STY_FN:
     case STY_NULL:
+    case STY_UNTYPED_DOT_VARIANT:
         cev_buf_puts(out, "ptr");
         break;
     case STY_ARRAY:
@@ -2857,7 +2858,15 @@ static const char *emit_ll_const_init(LlCg *cg, const CevExpr *e, const SemaType
     if (e == NULL) return "zeroinitializer";
     switch (e->kind) {
     case EXPR_POSTFIX_UNWRAP:
-        return emit_ll_const_init(cg, e->as.unary.target, ty);
+        return "zeroinitializer";
+    case EXPR_DOT_VARIANT: {
+        if (e->as.dot_variant.enum_decl != NULL && !e->as.dot_variant.enum_decl->has_payload) {
+            const CevEnumVariant *v = &e->as.dot_variant.enum_decl->variants[e->as.dot_variant.variant_idx];
+            return format_int_imm(cg, e->as.dot_variant.enum_decl->resolved_tag_type,
+                                  v->tag_signed, v->tag_unsigned);
+        }
+        return "zeroinitializer";
+    }
     case EXPR_NULL:
         return "null";
     case EXPR_BOOL:

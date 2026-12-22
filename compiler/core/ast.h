@@ -18,7 +18,8 @@ typedef enum {
     TY_PTR,
     TY_ARRAY,
     TY_CONST,
-    TY_FN
+    TY_FN,
+    TY_RESULT
 } CevTypeKind;
 
 struct CevType {
@@ -45,6 +46,10 @@ struct CevType {
             size_t param_count;
             CevType *ret_type; /* NULL means void */
         } fn_type;
+        struct {
+            CevType *ok_type;
+            CevType *err_type;
+        } result;
     } as;
 };
 
@@ -61,6 +66,7 @@ typedef enum {
     EXPR_CHAR,
     EXPR_BOOL,
     EXPR_NULL,
+    EXPR_DOT_VARIANT,    /* .Ok / .Ok(v) / .Err(e) / .Variant[(v)] */
     EXPR_IDENT,
     EXPR_STRUCT_LIT,     /* Name{ field: val, ... } */
     EXPR_ARRAY_LIT,      /* [e0, e1, ...] */
@@ -167,6 +173,13 @@ struct CevExpr {
             CevExpr *target;
             CevExpr *index;
         } index;
+        struct {
+            CevStr variant_name;
+            CevExpr *arg;
+            bool has_arg;
+            CevEnumDecl *enum_decl;
+            size_t variant_idx;
+        } dot_variant;
         struct {
             CevExpr *target;
             CevStr field;
@@ -382,6 +395,9 @@ struct CevEnumDecl {
     CevEnumVariant *variants;
     size_t variant_count;
     bool has_payload;            /* true if >= 1 variant has payload */
+    bool is_result;              /* true for synthesized T ! E error union */
+    SemaType *result_ok_type;    /* T (may be STY_VOID) */
+    SemaType *result_err_type;   /* E (never STY_VOID) */
     SemaType *resolved_type;
     CevSpan span;
 };

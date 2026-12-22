@@ -1,0 +1,5 @@
+// EXPECT-ERROR: cannot infer enum/result type
+fn bad() i32 {
+    const x = .Ok(1);
+    return 0;
+}

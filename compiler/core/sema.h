@@ -13,6 +13,7 @@ typedef enum {
     STY_UNTYPED_CHAR,
     STY_UNTYPED_FLOAT,
     STY_NULL,
+    STY_UNTYPED_DOT_VARIANT,
     STY_PTR,
     STY_ARRAY,
     STY_STRUCT,

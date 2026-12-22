@@ -1,0 +1,181 @@
+// Language guarantee:
+//   - T ! E error union with .Ok(v) / .Ok / .Err(e) construction and switch matching.
+//   - Postfix expr! unwraps Ok or propagates Err while running active defers in LIFO order.
+//   - Works across sync fn, Track 2 async fn, await / await.all / await.any,
+//     <=16B CQE fast-path and >16B sret fallback (Option A error payload budget).
+
+enum SmallErr : u8 {
+    Invalid,
+    Busy,
+    NotFound,
+}
+
+struct IoError {
+    kind: u32,
+    raw: i32,
+}
+
+struct BigErr {
+    a: u64,
+    b: u64,
+    c: u64,
+}
+
+global var g_trace: i32 = 0;
+
+sync fn checked_div(a: i32, b: i32) i32 ! SmallErr {
+    if (b == 0) {
+        return .Err(.Invalid);
+    }
+    return .Ok(a / b);
+}
+
+sync fn void_step(fail: bool) void ! SmallErr {
+    if (fail) {
+        return .Err(.Busy);
+    }
+    return .Ok;
+}
+
+sync fn chain_with_defers(fail_second: bool) i32 ! SmallErr {
+    g_trace = 0;
+    defer {
+        g_trace = g_trace * 10 + 1;
+    }
+    const x = checked_div(84, 2)!;
+    defer {
+        g_trace = g_trace * 10 + 2;
+    }
+    void_step(fail_second)!;
+    defer {
+        g_trace = g_trace * 10 + 3;
+    }
+    const y = checked_div(x, 2)!;
+    return .Ok(y);
+}
+
+sync fn if_expr_result(ok: bool) i32 ! SmallErr {
+    const r: i32 ! SmallErr = if (ok) .Ok(77) else .Err(.NotFound);
+    return r;
+}
+
+fn async_small(x: i32, fail: bool) i32 ! IoError {
+    @yield();
+    if (fail) {
+        return .Err(IoError{ kind: 2, raw: -13 });
+    }
+    return .Ok(x * 3);
+}
+
+fn async_big(ok: bool) i32 ! BigErr {
+    @yield();
+    if (@not(ok)) {
+        return .Err(BigErr{ a: 1001, b: 2002, c: 3003 });
+    }
+    return .Ok(99);
+}
+
+fn async_chain(fail: bool) i32 ! IoError {
+    const a = await async_small(10, false)!;
+    const b = await async_small(5, fail)!;
+    return .Ok(a + b);
+}
+
+fn async_race_fast_err() i32 ! SmallErr {
+    return .Err(.Busy);
+}
+
+fn async_race_slow_ok() i32 ! SmallErr {
+    @sleep_ms(50);
+    return .Ok(123);
+}
+
+fn main() i32 {
+    // 1. Sync Ok path with LIFO defers (3, 2, 1 => 321)
+    const r1 = chain_with_defers(false);
+    const v1 = switch (r1) {
+        case .Ok(v): v,
+        case .Err(_): -1,
+    };
+    if (v1 != 21) { return 1; }
+    if (g_trace != 321) { return 2; }
+
+    // 2. Sync Err propagation via ! runs active defers in LIFO order (2, 1 => 21)
+    const r2 = chain_with_defers(true);
+    const e2 = switch (r2) {
+        case .Ok(_): 0,
+        case .Err(e): switch (e) {
+            case .Invalid: 1,
+            case .Busy: 2,
+            case .NotFound: 3,
+        },
+    };
+    if (e2 != 2) { return 3; }
+    if (g_trace != 21) { return 4; }
+
+    // 3. if-expression dot-variant coercion
+    const r3 = if_expr_result(false);
+    const ok3 = switch (r3) {
+        case .Ok(_): 0,
+        case .Err(e): switch (e) {
+            case .NotFound: 1,
+            else: 0,
+        },
+    };
+    if (ok3 != 1) { return 5; }
+
+    // 4. Async <=16B struct error (IoError = 8B) + ! propagation
+    const a1 = await async_chain(false);
+    const av1 = switch (a1) {
+        case .Ok(v): v,
+        case .Err(_): -1,
+    };
+    if (av1 != 45) { return 6; }
+
+    const a2 = await async_chain(true);
+    const ae2 = switch (a2) {
+        case .Ok(_): 0,
+        case .Err(e): if (e.kind == 2 && e.raw == -13) 1 else 0,
+    };
+    if (ae2 != 1) { return 7; }
+
+    // 5. Async >16B error payload (BigErr = 24B -> sret fallback)
+    const b1 = await async_big(true);
+    const bv1 = switch (b1) {
+        case .Ok(v): v,
+        case .Err(_): -1,
+    };
+    if (bv1 != 99) { return 8; }
+
+    const b2 = await async_big(false);
+    const be2 = switch (b2) {
+        case .Ok(_): 0,
+        case .Err(e): if (e.a == 1001 && e.b == 2002 && e.c == 3003) 1 else 0,
+    };
+    if (be2 != 1) { return 9; }
+
+    // 6. await.all returning homogeneous T ! E
+    const all_res = await.all(async_small(2, false), async_small(3, true));
+    const s0 = switch (all_res[0]) {
+        case .Ok(v): v,
+        case .Err(_): -1,
+    };
+    const s1 = switch (all_res[1]) {
+        case .Ok(_): 0,
+        case .Err(e): e.raw,
+    };
+    if (s0 != 6 || s1 != -13) { return 10; }
+
+    // 7. await.any first-to-complete wins (returns T ! E as-is; fast Err beats slow Ok)
+    const any_res = await.any(async_race_fast_err(), async_race_slow_ok());
+    const any_ok = switch (any_res) {
+        case .Ok(_): 0,
+        case .Err(e): switch (e) {
+            case .Busy: 1,
+            else: 0,
+        },
+    };
+    if (any_ok != 1) { return 11; }
+
+    return 0;
+}

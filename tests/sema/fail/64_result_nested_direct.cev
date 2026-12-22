@@ -1,0 +1,7 @@
+// EXPECT-ERROR: nested error union
+enum E1 : u8 { A }
+enum E2 : u8 { B }
+
+fn bad() (i32 ! E1) ! E2 {
+    return .Err(.B);
+}

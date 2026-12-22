@@ -92,14 +92,28 @@ static CevStmt *parse_stmt(Parser *p);
 
 static bool can_start_type(CevTokenKind k) {
     return k == TOK_KW_CONST || k == TOK_DOT_STAR || k == TOK_LBRACKET ||
-           k == TOK_IDENT || k == TOK_KW_FN || k == TOK_KW_SYNC || k == TOK_KW_EXTERN;
+           k == TOK_IDENT || k == TOK_KW_FN || k == TOK_KW_SYNC || k == TOK_KW_EXTERN ||
+           k == TOK_LPAREN;
 }
 
-static CevType *parse_type(Parser *p) {
+static CevType *parse_type(Parser *p);
+
+static CevType *parse_type_atom(Parser *p) {
     if (p->fatal) {
         return NULL;
     }
     const CevToken *t = cur(p);
+
+    if (t->kind == TOK_LPAREN) {
+        advance(p);
+        CevType *inner = parse_type(p);
+        if (inner == NULL) return NULL;
+        if (!expect(p, TOK_RPAREN, "')' after parenthesized type")) {
+            return NULL;
+        }
+        inner->span = span_cover(t->span, prev_tok(p)->span);
+        return inner;
+    }
 
     if (t->kind == TOK_KW_EXTERN || t->kind == TOK_KW_SYNC || t->kind == TOK_KW_FN) {
         bool is_extern = false;
@@ -184,7 +198,7 @@ static CevType *parse_type(Parser *p) {
 
     if (t->kind == TOK_KW_CONST) {
         advance(p);
-        CevType *inner = parse_type(p);
+        CevType *inner = parse_type_atom(p);
         if (inner == NULL) {
             return NULL;
         }
@@ -198,7 +212,7 @@ static CevType *parse_type(Parser *p) {
 
     if (t->kind == TOK_DOT_STAR) {
         advance(p);
-        CevType *inner = parse_type(p);
+        CevType *inner = parse_type_atom(p);
         if (inner == NULL) {
             return NULL;
         }
@@ -222,7 +236,7 @@ static CevType *parse_type(Parser *p) {
         if (!expect(p, TOK_RBRACKET, "']'")) {
             return NULL;
         }
-        CevType *elem = parse_type(p);
+        CevType *elem = parse_type_atom(p);
         if (elem == NULL) {
             return NULL;
         }
@@ -248,6 +262,24 @@ static CevType *parse_type(Parser *p) {
     cev_diag_errorf(p->diags, t->span, "expected type expression, got '%s'",
                     cev_token_kind_name(t->kind));
     return NULL;
+}
+
+static CevType *parse_type(Parser *p) {
+    CevType *lhs = parse_type_atom(p);
+    if (lhs == NULL) return NULL;
+    while (cur(p)->kind == TOK_BANG) {
+        advance(p);
+        CevType *rhs = parse_type_atom(p);
+        if (rhs == NULL) return NULL;
+        CevType *node = alloc_node(p, sizeof(CevType));
+        if (node == NULL) return NULL;
+        node->kind = TY_RESULT;
+        node->span = span_cover(lhs->span, rhs->span);
+        node->as.result.ok_type = lhs;
+        node->as.result.err_type = rhs;
+        lhs = node;
+    }
+    return lhs;
 }
 
 static bool is_prefix_builtin(CevStr name) {
@@ -693,11 +725,24 @@ static CevExpr *parse_primary(Parser *p) {
         }
         CevExpr *inner = parse_postfix(p);
         if (inner == NULL) return NULL;
+        /* Re-associate trailing '!' so 'await f()!' parses as '(await f())!'. */
+        CevExpr *unwrap_top = NULL;
+        CevExpr *unwrap_bot = NULL;
+        while (inner->kind == EXPR_POSTFIX_UNWRAP) {
+            if (unwrap_top == NULL) unwrap_top = inner;
+            unwrap_bot = inner;
+            inner = inner->as.unary.target;
+        }
         CevExpr *node = alloc_node(p, sizeof(CevExpr));
         if (node == NULL) return NULL;
         node->kind = EXPR_AWAIT_SINGLE;
         node->span = span_cover(t->span, inner->span);
         node->as.await_single.expr = inner;
+        if (unwrap_top != NULL) {
+            unwrap_bot->as.unary.target = node;
+            unwrap_top->span = span_cover(t->span, unwrap_top->span);
+            return unwrap_top;
+        }
         return node;
     }
 
@@ -824,6 +869,38 @@ static CevExpr *parse_primary(Parser *p) {
         if (node == NULL) return NULL;
         node->kind = EXPR_NULL;
         node->span = t->span;
+        return node;
+    }
+
+    if (t->kind == TOK_DOT && peek(p, 1u)->kind == TOK_IDENT) {
+        advance(p); /* '.' */
+        const CevToken *vname = cur(p);
+        advance(p); /* variant name */
+        CevExpr *arg = NULL;
+        bool has_arg = false;
+        CevSpan end_sp = vname->span;
+        if (match(p, TOK_LPAREN)) {
+            if (cur(p)->kind == TOK_RPAREN) {
+                cev_diag_errorf(p->diags, cur(p)->span,
+                                "expected payload expression inside '.%.*s(...)' (omit '()' for payloadless variant)",
+                                (int)vname->text.len, vname->text.ptr);
+                return NULL;
+            }
+            arg = parse_expr(p);
+            if (arg == NULL) return NULL;
+            if (!expect(p, TOK_RPAREN, "')' after variant payload")) {
+                return NULL;
+            }
+            has_arg = true;
+            end_sp = prev_tok(p)->span;
+        }
+        CevExpr *node = alloc_node(p, sizeof(CevExpr));
+        if (node == NULL) return NULL;
+        node->kind = EXPR_DOT_VARIANT;
+        node->span = span_cover(t->span, end_sp);
+        node->as.dot_variant.variant_name = vname->text;
+        node->as.dot_variant.arg = arg;
+        node->as.dot_variant.has_arg = has_arg;
         return node;
     }
 

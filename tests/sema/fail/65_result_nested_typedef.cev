@@ -1,0 +1,8 @@
+// EXPECT-ERROR: nested error union
+enum E1 : u8 { A }
+enum E2 : u8 { B }
+typedef Inner = i32 ! E1;
+
+fn bad() Inner ! E2 {
+    return .Err(.B);
+}

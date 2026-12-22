@@ -1,0 +1,4 @@
+// EXPECT-ERROR: cannot be 'void'
+fn bad() i32 ! void {
+    return .Ok(1);
+}

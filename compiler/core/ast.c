@@ -64,6 +64,11 @@ static void dump_type(const CevType *t, CevBuf *out) {
             dump_type(t->as.fn_type.ret_type, out);
         }
         break;
+    case TY_RESULT:
+        dump_type(t->as.result.ok_type, out);
+        cev_buf_puts(out, " ! ");
+        dump_type(t->as.result.err_type, out);
+        break;
     }
 }
 
@@ -220,6 +225,15 @@ static void dump_expr(const CevExpr *e, CevBuf *out, int depth) {
         break;
     case EXPR_NULL:
         cev_buf_puts(out, "(null)");
+        break;
+    case EXPR_DOT_VARIANT:
+        cev_buf_puts(out, "(dot-variant .");
+        cev_buf_put_str(out, e->as.dot_variant.variant_name);
+        if (e->as.dot_variant.has_arg && e->as.dot_variant.arg != NULL) {
+            cev_buf_putc(out, ' ');
+            dump_expr(e->as.dot_variant.arg, out, depth);
+        }
+        cev_buf_putc(out, ')');
         break;
     case EXPR_IDENT:
         cev_buf_puts(out, "(ident ");

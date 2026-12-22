@@ -1,0 +1,12 @@
+// EXPECT-ERROR: error type mismatch in '!'
+enum E1 : u8 { A }
+enum E2 : u8 { B }
+
+fn f() i32 ! E1 {
+    return .Ok(1);
+}
+
+fn bad() i32 ! E2 {
+    const x = f()!;
+    return .Ok(x);
+}

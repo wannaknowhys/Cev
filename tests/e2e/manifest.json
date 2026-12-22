@@ -212,6 +212,16 @@
       ],
       "expect_rc": 42,
       "expect_stdout": "ON_EXIT_OK\n"
+    },
+    {
+      "name": "28_error_union_result",
+      "file": "tests/e2e/lang/28_error_union_result.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": ""
     }
   ],
   "ir_checks": [

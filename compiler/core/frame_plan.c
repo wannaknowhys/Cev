@@ -97,6 +97,7 @@ CevLlLayout cev_ll_type_layout(const SemaType *t) {
     case STY_PTR:
     case STY_FN:
     case STY_NULL:
+    case STY_UNTYPED_DOT_VARIANT:
         lo.size = 8u;
         lo.align = 8u;
         return lo;

@@ -1,0 +1,10 @@
+// EXPECT-ERROR: can only be used inside a function returning 'T ! E'
+enum E : u8 { A }
+
+fn f() i32 ! E {
+    return .Ok(1);
+}
+
+fn bad() i32 {
+    return f()!;
+}

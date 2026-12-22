@@ -1,0 +1,6 @@
+// EXPECT-ERROR: takes no payload
+enum E : u8 { A }
+
+fn bad() void ! E {
+    return .Ok(1);
+}

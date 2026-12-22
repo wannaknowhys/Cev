@@ -1,0 +1,31 @@
+enum Err : u8 {
+    Bad,
+    Io,
+}
+
+fn parse_num(x: i32) i32 ! Err {
+    if (x < 0) {
+        return .Err(.Bad);
+    }
+    return .Ok(x + 1);
+}
+
+fn step(x: i32) void ! Err {
+    const v = parse_num(x)!;
+    if (v == 0) {
+        return .Err(Err.Io);
+    }
+    return .Ok;
+}
+
+fn ptr_res(p: .* i32) .* i32 ! Err {
+    return .Ok(p);
+}
+
+fn main() i32 {
+    const r: i32 ! Err = parse_num(41);
+    return switch (r) {
+        case .Ok(v): v - 42,
+        case .Err(e): 1,
+    };
+}

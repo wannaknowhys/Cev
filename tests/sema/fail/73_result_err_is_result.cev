@@ -1,0 +1,6 @@
+// EXPECT-ERROR: cannot be an error union
+enum E1 : u8 { A }
+
+fn bad() i32 ! (u8 ! E1) {
+    return .Ok(1);
+}

@@ -48,6 +48,7 @@ static void dump_type(CevBuf *out, const SemaType *t) {
     case STY_UNTYPED_CHAR:  cev_buf_puts(out, "untyped_char"); break;
     case STY_UNTYPED_FLOAT: cev_buf_puts(out, "untyped_float"); break;
     case STY_NULL:          cev_buf_puts(out, "null"); break;
+    case STY_UNTYPED_DOT_VARIANT: cev_buf_puts(out, "dot_variant"); break;
     }
 }
 

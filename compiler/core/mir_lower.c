@@ -975,6 +975,26 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
         op.type = e->sema_type;
         return op;
     }
+    case EXPR_DOT_VARIANT: {
+        MirOperand pay_op;
+        memset(&pay_op, 0, sizeof(pay_op));
+        if (e->as.dot_variant.has_arg) {
+            pay_op = lower_expr(b, e->as.dot_variant.arg);
+            if (b->oom || is_terminated(b)) return empty;
+        }
+        MirLocalId dst = new_temp(b, e->sema_type);
+        MirInst in;
+        memset(&in, 0, sizeof(in));
+        in.kind = MIR_INST_ENUM_INIT;
+        in.span = e->span;
+        in.as.enum_init.dst = dst;
+        in.as.enum_init.decl = e->as.dot_variant.enum_decl;
+        in.as.enum_init.variant_idx = (uint32_t)e->as.dot_variant.variant_idx;
+        in.as.enum_init.has_payload = e->as.dot_variant.has_arg;
+        in.as.enum_init.payload = pay_op;
+        emit_inst(b, in);
+        return make_local_op(b, dst);
+    }
     case EXPR_STR: {
         MirOperand op;
         memset(&op, 0, sizeof(op));
@@ -1081,8 +1101,108 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
         emit_inst(b, in);
         return make_local_op(b, dst);
     }
-    case EXPR_POSTFIX_UNWRAP:
-        return lower_expr(b, e->as.unary.target);
+    case EXPR_POSTFIX_UNWRAP: {
+        CevExpr *target = e->as.unary.target;
+        MirOperand res_op = lower_expr(b, target);
+        if (b->oom || is_terminated(b)) return empty;
+
+        MirLocalId res_loc = operand_to_local(b, res_op, e->span, false);
+        const CevEnumDecl *res_decl = target->sema_type->as.enm.decl;
+        const CevEnumDecl *ret_decl = b->fn->decl->resolved_ret_type->as.enm.decl;
+
+        MirLocalId tag_loc = new_temp(b, res_decl->resolved_tag_type);
+        MirInst ti;
+        memset(&ti, 0, sizeof(ti));
+        ti.kind = MIR_INST_ENUM_TAG;
+        ti.span = e->span;
+        ti.as.enum_tag.dst = tag_loc;
+        ti.as.enum_tag.decl = res_decl;
+        ti.as.enum_tag.src = make_local_op(b, res_loc);
+        emit_inst(b, ti);
+
+        MirBlockId ok_bb = new_block(b);
+        MirBlockId err_bb = new_block(b);
+        MirSwitchCase *sc = mir_alloc(b, sizeof(MirSwitchCase), sizeof(void *));
+        if (b->oom || sc == NULL) return empty;
+        sc[0].is_signed = false;
+        sc[0].s_val = 0;
+        sc[0].u_val = 0u;
+        sc[0].target_bb = ok_bb;
+
+        MirTerm swt;
+        memset(&swt, 0, sizeof(swt));
+        swt.kind = MIR_TERM_SWITCH_INT;
+        swt.span = e->span;
+        swt.as.switch_int.discr = make_local_op(b, tag_loc);
+        swt.as.switch_int.cases = sc;
+        swt.as.switch_int.case_count = 1u;
+        swt.as.switch_int.default_bb = err_bb;
+        set_term(b, swt);
+
+        /* Error propagation path: extract Err payload, re-wrap in fn's return result, run defers, return. */
+        b->cur_bb = err_bb;
+        MirPlace res_place = make_local_place(b, res_loc);
+        MirProj err_proj;
+        memset(&err_proj, 0, sizeof(err_proj));
+        err_proj.kind = MIR_PROJ_ENUM_PAYLOAD;
+        err_proj.as.variant_idx = 1u;
+        err_proj.result_type = res_decl->result_err_type;
+        MirPlace err_pay_place = place_append_proj(b, res_place, err_proj);
+
+        MirLocalId err_val_loc = new_temp(b, res_decl->result_err_type);
+        MirInst eld;
+        memset(&eld, 0, sizeof(eld));
+        eld.kind = MIR_INST_LOAD;
+        eld.span = e->span;
+        eld.as.load.dst = err_val_loc;
+        eld.as.load.src = err_pay_place;
+        emit_inst(b, eld);
+
+        MirLocalId ret_loc = new_temp(b, b->fn->decl->resolved_ret_type);
+        MirInst ein;
+        memset(&ein, 0, sizeof(ein));
+        ein.kind = MIR_INST_ENUM_INIT;
+        ein.span = e->span;
+        ein.as.enum_init.dst = ret_loc;
+        ein.as.enum_init.decl = ret_decl;
+        ein.as.enum_init.variant_idx = 1u;
+        ein.as.enum_init.has_payload = true;
+        ein.as.enum_init.payload = make_local_op(b, err_val_loc);
+        emit_inst(b, ein);
+
+        emit_defers_up_to(b, NULL, true);
+        if (!b->oom && !is_terminated(b)) {
+            MirTerm rt;
+            memset(&rt, 0, sizeof(rt));
+            rt.kind = MIR_TERM_RETURN;
+            rt.span = e->span;
+            rt.as.ret.has_val = true;
+            rt.as.ret.val = make_local_op(b, ret_loc);
+            set_term(b, rt);
+        }
+
+        /* Ok path: extract Ok payload (or return empty for void ! E). */
+        b->cur_bb = ok_bb;
+        if (e->sema_type == NULL || e->sema_type->kind == STY_VOID) {
+            return empty;
+        }
+        MirProj ok_proj;
+        memset(&ok_proj, 0, sizeof(ok_proj));
+        ok_proj.kind = MIR_PROJ_ENUM_PAYLOAD;
+        ok_proj.as.variant_idx = 0u;
+        ok_proj.result_type = e->sema_type;
+        MirPlace ok_pay_place = place_append_proj(b, res_place, ok_proj);
+
+        MirLocalId ok_val_loc = new_temp(b, e->sema_type);
+        MirInst old;
+        memset(&old, 0, sizeof(old));
+        old.kind = MIR_INST_LOAD;
+        old.span = e->span;
+        old.as.load.dst = ok_val_loc;
+        old.as.load.src = ok_pay_place;
+        emit_inst(b, old);
+        return make_local_op(b, ok_val_loc);
+    }
     case EXPR_POSTFIX_FIELD: {
         if (e->as.field.is_enum_val) {
             MirLocalId dst = new_temp(b, e->sema_type);

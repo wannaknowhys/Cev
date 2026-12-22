@@ -1,0 +1,11 @@
+// EXPECT-ERROR: not allowed inside 'defer'
+enum E : u8 { A }
+
+fn cleanup() void ! E {
+    return .Ok;
+}
+
+fn bad() void ! E {
+    defer cleanup()!;
+    return .Ok;
+}
