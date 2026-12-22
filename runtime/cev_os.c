@@ -43,6 +43,13 @@ _Static_assert(offsetof(CevFrameHdr, size_class) == 28, "CevFrameHdr.size_class 
 _Static_assert(offsetof(CevFrameHdr, flags) == 29, "CevFrameHdr.flags offset");
 _Static_assert(offsetof(CevFrameHdr, parent_slot) == 30, "CevFrameHdr.parent_slot offset");
 _Static_assert(offsetof(CevFrameHdr, inbox) == 32, "CevFrameHdr.inbox offset");
+_Static_assert(sizeof(CevMboxNode) == 64, "CevMboxNode must be 64 bytes");
+_Static_assert(offsetof(CevMboxNode, freelist_next) == 16, "CevMboxNode.freelist_next offset");
+_Static_assert(offsetof(CevMboxNode, size_class) == 28, "CevMboxNode.size_class offset");
+_Static_assert(offsetof(CevMboxNode, cqe) == 32, "CevMboxNode.cqe offset");
+_Static_assert(sizeof(CevReentrantHdr) == 32, "CevReentrantHdr must be 32 bytes");
+_Static_assert(offsetof(CevReentrantHdr, mbox_head) == 0, "CevReentrantHdr.mbox_head offset");
+_Static_assert(offsetof(CevReentrantHdr, local_queue) == 8, "CevReentrantHdr.local_queue offset");
 
 _Static_assert(sizeof(CevRing) == 128, "CevRing must be 128 bytes");
 _Static_assert(offsetof(CevRing, slots) == 0, "CevRing.slots offset");

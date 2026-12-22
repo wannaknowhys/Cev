@@ -11,6 +11,10 @@ declare preserve_nonecc void @cev_fast_call_sqe(ptr, ptr)
 declare preserve_nonecc void @cev_fast_ret_cqe(ptr, ptr)
 declare preserve_nonecc void @cev_fast_yield(ptr, ptr)
 declare preserve_nonecc void @cev_worker_next(ptr, ptr)
+declare preserve_nonecc void @cev_reentrant_enter(ptr, ptr)
+declare preserve_nonecc void @cev_reentrant_yield(ptr, ptr)
+declare preserve_nonecc void @cev_deliver_cqe(ptr, ptr, i32, i16, i64, i64)
+declare preserve_nonecc ptr @cev_frame_alloc(ptr, i64)
 declare void @cev_os_offload_sqe(ptr)
 declare void @cev_os_offload_thunk(ptr, ptr, ptr, ptr)
 declare void @test_blk_thunk_cb(ptr, ptr, ptr)
@@ -527,4 +531,230 @@ s2:
   store i64 0, ptr %dp1_p, align 8
   musttail call preserve_nonecc void @cev_fast_ret_cqe(ptr %w, ptr %frame)
   ret void
+}
+
+; ---------------------------------------------------------------------------
+; Reentrant frame MPSC mailbox & any-frame lifecycle tests
+; ---------------------------------------------------------------------------
+
+define preserve_nonecc void @task_reentrant_child_step(ptr %w, ptr %frame) {
+entry:
+  %ip_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 3
+  %ip = load i32, ptr %ip_p, align 8
+  %is0 = icmp eq i32 %ip, 0
+  br i1 %is0, label %s0, label %s1
+
+s0:
+  store i32 1, ptr %ip_p, align 8
+  musttail call preserve_nonecc void @cev_fast_yield(ptr %w, ptr %frame)
+  ret void
+
+s1:
+  %val_p = getelementptr inbounds i8, ptr %frame, i64 64
+  %val = load i64, ptr %val_p, align 8
+  %cqe_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 14
+  %tag_p = getelementptr inbounds %CevCqe, ptr %cqe_p, i32 0, i32 1
+  store i32 0, ptr %tag_p, align 8
+  %p0_p = getelementptr inbounds %CevCqe, ptr %cqe_p, i32 0, i32 4, i32 0
+  store i64 %val, ptr %p0_p, align 8
+  %p1_p = getelementptr inbounds %CevCqe, ptr %cqe_p, i32 0, i32 4, i32 1
+  store i64 0, ptr %p1_p, align 8
+  musttail call preserve_nonecc void @cev_fast_ret_cqe(ptr %w, ptr %frame)
+  ret void
+}
+
+define preserve_nonecc void @task_reentrant_any_step(ptr %w, ptr %frame) {
+entry:
+  ; Assert single-owner mutual exclusion via atomic in_flight counter at +120.
+  %if_p = getelementptr inbounds i8, ptr %frame, i64 120
+  %old_if = atomicrmw add ptr %if_p, i64 1 seq_cst, align 8
+  %had_race = icmp ne i64 %old_if, 0
+  br i1 %had_race, label %rec_race, label %process
+
+rec_race:
+  %rp_p = getelementptr inbounds i8, ptr %frame, i64 128
+  %rp = load ptr, ptr %rp_p, align 8
+  %r_ign = atomicrmw add ptr %rp, i64 1 seq_cst, align 8
+  br label %process
+
+process:
+  %in0_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 7, i32 4, i32 0
+  %val = load i64, ptr %in0_p, align 8
+
+  %tot_p = getelementptr inbounds i8, ptr %frame, i64 96
+  %tot = load i64, ptr %tot_p, align 8
+  %cmp_p = getelementptr inbounds i8, ptr %frame, i64 104
+  %cmp0 = load i64, ptr %cmp_p, align 8
+  %cmp1 = add i64 %cmp0, 1
+  store i64 %cmp1, ptr %cmp_p, align 8
+  %sum_p = getelementptr inbounds i8, ptr %frame, i64 112
+  %sum0 = load i64, ptr %sum_p, align 8
+  %sum1 = add i64 %sum0, %val
+  store i64 %sum1, ptr %sum_p, align 8
+
+  %mode_p = getelementptr inbounds i8, ptr %frame, i64 136
+  %mode = load i64, ptr %mode_p, align 8
+  %is_any = icmp eq i64 %mode, 1
+  br i1 %is_any, label %handle_any, label %after_mode
+
+handle_any:
+  %del_p = getelementptr inbounds i8, ptr %frame, i64 144
+  %del = load i64, ptr %del_p, align 8
+  %is_first = icmp eq i64 %del, 0
+  br i1 %is_first, label %any_win, label %any_loser
+
+any_win:
+  store i64 1, ptr %del_p, align 8
+  %par_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 1
+  %par = load ptr, ptr %par_p, align 8
+  %ps_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 6
+  %ps = load i16, ptr %ps_p, align 2
+  store ptr null, ptr %par_p, align 8
+  %fl_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 5
+  %fl0 = load i8, ptr %fl_p, align 1
+  %fl1 = or i8 %fl0, 2
+  store i8 %fl1, ptr %fl_p, align 1
+  call preserve_nonecc void @cev_deliver_cqe(ptr %w, ptr %par, i32 0, i16 %ps, i64 %val, i64 0)
+  br label %after_mode
+
+any_loser:
+  %lp_p = getelementptr inbounds i8, ptr %frame, i64 152
+  %lp = load ptr, ptr %lp_p, align 8
+  %l_ign = atomicrmw add ptr %lp, i64 1 seq_cst, align 8
+  br label %after_mode
+
+after_mode:
+  %dec_if = atomicrmw sub ptr %if_p, i64 1 seq_cst, align 8
+  %all_done = icmp eq i64 %cmp1, %tot
+  br i1 %all_done, label %finish, label %keep_alive
+
+finish:
+  br i1 %is_any, label %finish_any, label %finish_all
+
+finish_all:
+  call preserve_nonecc void @cev_frame_complete(ptr %w, ptr %frame, i32 0, i64 %sum1, i64 %cmp1)
+  musttail call preserve_nonecc void @cev_worker_next(ptr %w, ptr null)
+  ret void
+
+finish_any:
+  call preserve_nonecc void @cev_frame_complete(ptr %w, ptr %frame, i32 0, i64 0, i64 0)
+  musttail call preserve_nonecc void @cev_worker_next(ptr %w, ptr null)
+  ret void
+
+keep_alive:
+  musttail call preserve_nonecc void @cev_reentrant_yield(ptr %w, ptr %frame)
+  ret void
+}
+
+define preserve_nonecc void @task_reentrant_driver_step(ptr %w, ptr %frame) {
+entry:
+  %ip_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 3
+  %ip = load i32, ptr %ip_p, align 8
+  %is0 = icmp eq i32 %ip, 0
+  br i1 %is0, label %s0, label %s1
+
+s0:
+  %n_p = getelementptr inbounds i8, ptr %frame, i64 64
+  %n = load i64, ptr %n_p, align 8
+  %mode_p = getelementptr inbounds i8, ptr %frame, i64 72
+  %mode = load i64, ptr %mode_p, align 8
+  %rp_p = getelementptr inbounds i8, ptr %frame, i64 80
+  %rp = load ptr, ptr %rp_p, align 8
+  %lp_p = getelementptr inbounds i8, ptr %frame, i64 88
+  %lp = load ptr, ptr %lp_p, align 8
+
+  %af = call preserve_nonecc ptr @cev_frame_alloc(ptr %w, i64 256)
+  %af_fn = getelementptr inbounds %CevFrameHdr, ptr %af, i32 0, i32 0
+  store ptr @task_reentrant_any_step, ptr %af_fn, align 8
+  %af_par = getelementptr inbounds %CevFrameHdr, ptr %af, i32 0, i32 1
+  store ptr %frame, ptr %af_par, align 8
+  %af_fl = getelementptr inbounds %CevFrameHdr, ptr %af, i32 0, i32 5
+  store i8 28, ptr %af_fl, align 1
+  %af_ps = getelementptr inbounds %CevFrameHdr, ptr %af, i32 0, i32 6
+  store i16 0, ptr %af_ps, align 2
+
+  ; Hold ownership (mbox_head = SENTINEL = 1) while spawning children.
+  %af_mh = getelementptr inbounds i8, ptr %af, i64 64
+  %sent = inttoptr i64 1 to ptr
+  store ptr %sent, ptr %af_mh, align 8
+  %af_lq = getelementptr inbounds i8, ptr %af, i64 72
+  store ptr null, ptr %af_lq, align 8
+
+  %af_tot = getelementptr inbounds i8, ptr %af, i64 96
+  store i64 %n, ptr %af_tot, align 8
+  %af_cmp = getelementptr inbounds i8, ptr %af, i64 104
+  store i64 0, ptr %af_cmp, align 8
+  %af_sum = getelementptr inbounds i8, ptr %af, i64 112
+  store i64 0, ptr %af_sum, align 8
+  %af_if = getelementptr inbounds i8, ptr %af, i64 120
+  store i64 0, ptr %af_if, align 8
+  %af_rp = getelementptr inbounds i8, ptr %af, i64 128
+  store ptr %rp, ptr %af_rp, align 8
+  %af_md = getelementptr inbounds i8, ptr %af, i64 136
+  store i64 %mode, ptr %af_md, align 8
+  %af_dl = getelementptr inbounds i8, ptr %af, i64 144
+  store i64 0, ptr %af_dl, align 8
+  %af_lp = getelementptr inbounds i8, ptr %af, i64 152
+  store ptr %lp, ptr %af_lp, align 8
+
+  ; Count any-frame in rt->active_tasks (CEV_FRM_F_COUNTED).
+  %rt_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 0
+  %rt = load ptr, ptr %rt_p, align 8
+  %act_p = getelementptr inbounds i8, ptr %rt, i64 256
+  %act_ign = atomicrmw add ptr %act_p, i64 1 seq_cst, align 8
+
+  %sqe = alloca %CevSqe, align 8
+  %op_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 0
+  %fl_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 1
+  %sl_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 2
+  %kd_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 3
+  %tg_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 4
+  %ud_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 5
+  %ax_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 6
+  %a0_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 7, i32 0
+  %fn_i = ptrtoint ptr @task_reentrant_child_step to i64
+  %af_i = ptrtoint ptr %af to i64
+  br label %spawn_loop
+
+spawn_loop:
+  %i = phi i64 [ 1, %s0 ], [ %i1, %spawn_loop ]
+  store i16 1, ptr %op_p, align 8
+  store i16 0, ptr %fl_p, align 2
+  %i16 = trunc i64 %i to i16
+  store i16 %i16, ptr %sl_p, align 4
+  store i16 0, ptr %kd_p, align 2
+  store i64 %fn_i, ptr %tg_p, align 8
+  store i64 %af_i, ptr %ud_p, align 8
+  store i64 128, ptr %ax_p, align 8
+  store i64 %i, ptr %a0_p, align 8
+  call preserve_nonecc void @cev_sq_submit_new(ptr %w, ptr %sqe)
+  %i1 = add i64 %i, 1
+  %more = icmp sle i64 %i1, %n
+  br i1 %more, label %spawn_loop, label %suspend
+
+suspend:
+  store i32 1, ptr %ip_p, align 8
+  musttail call preserve_nonecc void @cev_reentrant_enter(ptr %w, ptr %af)
+  ret void
+
+s1:
+  %in0_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 7, i32 4, i32 0
+  %in0 = load i64, ptr %in0_p, align 8
+  %in1_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 7, i32 4, i32 1
+  %in1 = load i64, ptr %in1_p, align 8
+  %cqe_d = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 14
+  %dt_p = getelementptr inbounds %CevCqe, ptr %cqe_d, i32 0, i32 1
+  store i32 0, ptr %dt_p, align 8
+  %dp0_p = getelementptr inbounds %CevCqe, ptr %cqe_d, i32 0, i32 4, i32 0
+  store i64 %in0, ptr %dp0_p, align 8
+  %dp1_p = getelementptr inbounds %CevCqe, ptr %cqe_d, i32 0, i32 4, i32 1
+  store i64 %in1, ptr %dp1_p, align 8
+  musttail call preserve_nonecc void @cev_fast_ret_cqe(ptr %w, ptr %frame)
+  ret void
+}
+
+define i64 @test_get_reentrant_driver_fn() {
+entry:
+  %a = ptrtoint ptr @task_reentrant_driver_step to i64
+  ret i64 %a
 }

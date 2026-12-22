@@ -97,6 +97,25 @@ typedef struct CevFrameHdr {
     CevCqe inbox;        /* offset 32: 32-byte completion receiver (CevCqe or <=32B hw CQE) */
 } CevFrameHdr;
 
+/* 64-byte intrusive MPSC mailbox node (fits size-class 0 slab; matches CevFrameHdr freelist/size_class/inbox). */
+typedef struct CevMboxNode {
+    void *mbox_next;     /* offset 0: atomic MPSC link (1 = SENTINEL) */
+    uint64_t reserved0;  /* offset 8 */
+    void *freelist_next; /* offset 16: matches CevFrameHdr.next_ready */
+    uint32_t reserved1;  /* offset 24 */
+    uint8_t size_class;  /* offset 28: matches CevFrameHdr.size_class */
+    uint8_t flags;       /* offset 29 */
+    uint16_t reserved2;  /* offset 30 */
+    CevCqe cqe;          /* offset 32: delivered 32-byte CQE */
+} CevMboxNode;
+
+/* 32-byte MPSC mailbox header placed at offset 64 of every reentrant frame (CEV_FRM_F_REENTRANT). */
+typedef struct CevReentrantHdr {
+    void *mbox_head;     /* offset 0 (frame +64): atomic MPSC stack head (NULL=IDLE, 1=SENTINEL, ptr=ACTIVE) */
+    void *local_queue;   /* offset 8 (frame +72): consumer-private FIFO drain list */
+    uint64_t reserved[2];/* offset 16..32 (frame +80..96) */
+} CevReentrantHdr;
+
 /* 128-byte Vyukov bounded MPMC inline ring descriptor (separate cache lines for prod/cons). */
 typedef struct CevRing {
     void *slots;         /* offset 0: contiguous array of inline elements */

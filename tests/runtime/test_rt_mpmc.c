@@ -12,6 +12,7 @@ extern uint64_t test_get_stress_fn(void);
 extern uint64_t test_get_fast_fib_fn(void);
 extern uint64_t test_get_yield_loop_fn(void);
 extern uint64_t test_get_offload_mix_fn(void);
+extern uint64_t test_get_reentrant_driver_fn(void);
 
 void test_blk_thunk_cb(CevWorker *w_ded, void *args_ptr, CevCqe *out_cqe) {
     (void)args_ptr;
@@ -536,6 +537,118 @@ static int case_lazy_blocking_pool_sqe_and_thunk(void) {
     return 0;
 }
 
+
+static int case_reentrant_mailbox_fanin_all(void) {
+    CevRt rt;
+    CevRtConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.num_workers = 4u;
+    cfg.sq_capacity = 256u;
+    cfg.cq_capacity = 256u;
+    if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
+        return fail_msg("reentrant_mailbox_fanin_all init failed");
+    }
+
+    _Atomic uint64_t races = 0u;
+    _Atomic uint64_t losers = 0u;
+    const uint64_t n = 128u;
+    CevSqe sqe = make_call_sqe(test_get_reentrant_driver_fn(), CEV_SQE_F_ROOT, 0u,
+                               n, 0u, (uint64_t)(uintptr_t)&races, (uint64_t)(uintptr_t)&losers);
+    if (cev_rt_submit(&rt, &sqe) != CEV_RT_OK) {
+        cev_rt_destroy(&rt);
+        return fail_msg("reentrant_mailbox_fanin_all submit failed");
+    }
+
+    CevCqe res;
+    memset(&res, 0, sizeof(res));
+    if (cev_rt_run(&rt, &res) != CEV_RT_OK) {
+        cev_rt_destroy(&rt);
+        return fail_msg("reentrant_mailbox_fanin_all run failed");
+    }
+    CevRtStats st;
+    cev_rt_get_stats(&rt, &st);
+    cev_rt_destroy(&rt);
+
+    const uint64_t want_sum = n * (n + 1u) / 2u;
+    if (res.payload[0] != want_sum || res.payload[1] != n) {
+        fprintf(stderr, "[FAIL] reentrant_mailbox_fanin_all sum=%llu cnt=%llu want=%llu/%llu\n",
+                (unsigned long long)res.payload[0], (unsigned long long)res.payload[1],
+                (unsigned long long)want_sum, (unsigned long long)n);
+        return 1;
+    }
+    if (atomic_load(&races) != 0u) {
+        fprintf(stderr, "[FAIL] reentrant_mailbox_fanin_all races=%llu\n",
+                (unsigned long long)atomic_load(&races));
+        return 1;
+    }
+    if (st.frames_allocated != st.frames_freed) {
+        fprintf(stderr, "[FAIL] reentrant_mailbox_fanin_all leak alloc=%llu free=%llu\n",
+                (unsigned long long)st.frames_allocated, (unsigned long long)st.frames_freed);
+        return 1;
+    }
+    printf("[PASS] reentrant_mailbox_fanin_all (n=%llu sum=%llu races=0 alloc=%llu)\n",
+           (unsigned long long)n, (unsigned long long)res.payload[0],
+           (unsigned long long)st.frames_allocated);
+    return 0;
+}
+
+static int case_reentrant_any_early_return_and_loser_drain(void) {
+    CevRt rt;
+    CevRtConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.num_workers = 4u;
+    cfg.sq_capacity = 256u;
+    cfg.cq_capacity = 256u;
+    if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
+        return fail_msg("reentrant_any_loser_drain init failed");
+    }
+
+    _Atomic uint64_t races = 0u;
+    _Atomic uint64_t losers = 0u;
+    const uint64_t n = 64u;
+    CevSqe sqe = make_call_sqe(test_get_reentrant_driver_fn(), CEV_SQE_F_ROOT, 0u,
+                               n, 1u, (uint64_t)(uintptr_t)&races, (uint64_t)(uintptr_t)&losers);
+    if (cev_rt_submit(&rt, &sqe) != CEV_RT_OK) {
+        cev_rt_destroy(&rt);
+        return fail_msg("reentrant_any_loser_drain submit failed");
+    }
+
+    CevCqe res;
+    memset(&res, 0, sizeof(res));
+    if (cev_rt_run(&rt, &res) != CEV_RT_OK) {
+        cev_rt_destroy(&rt);
+        return fail_msg("reentrant_any_loser_drain run failed");
+    }
+    CevRtStats st;
+    cev_rt_get_stats(&rt, &st);
+    cev_rt_destroy(&rt);
+
+    if (res.payload[0] < 1u || res.payload[0] > n) {
+        fprintf(stderr, "[FAIL] reentrant_any_loser_drain winner=%llu out of range 1..%llu\n",
+                (unsigned long long)res.payload[0], (unsigned long long)n);
+        return 1;
+    }
+    if (atomic_load(&losers) != n - 1u) {
+        fprintf(stderr, "[FAIL] reentrant_any_loser_drain losers=%llu want=%llu\n",
+                (unsigned long long)atomic_load(&losers), (unsigned long long)(n - 1u));
+        return 1;
+    }
+    if (atomic_load(&races) != 0u) {
+        fprintf(stderr, "[FAIL] reentrant_any_loser_drain races=%llu\n",
+                (unsigned long long)atomic_load(&races));
+        return 1;
+    }
+    if (st.frames_allocated != st.frames_freed) {
+        fprintf(stderr, "[FAIL] reentrant_any_loser_drain leak alloc=%llu free=%llu\n",
+                (unsigned long long)st.frames_allocated, (unsigned long long)st.frames_freed);
+        return 1;
+    }
+    printf("[PASS] reentrant_any_early_return_and_loser_drain (winner=%llu losers=%llu races=0 alloc=%llu)\n",
+           (unsigned long long)res.payload[0], (unsigned long long)atomic_load(&losers),
+           (unsigned long long)st.frames_allocated);
+    return 0;
+}
+
 int main(void) {
     int fails = 0;
     fails += case_single_worker_fact();
@@ -547,11 +660,13 @@ int main(void) {
     fails += case_timeslice_preemption_fast_fib();
     fails += case_fast_yield_cooperative_loop();
     fails += case_lazy_blocking_pool_sqe_and_thunk();
+    fails += case_reentrant_mailbox_fanin_all();
+    fails += case_reentrant_any_early_return_and_loser_drain();
 
     if (fails != 0) {
         fprintf(stderr, "\nSummary: %d runtime test case(s) failed\n", fails);
         return 1;
     }
-    printf("\nSummary: 9/9 runtime tests passed\n");
+    printf("\nSummary: 11/11 runtime tests passed\n");
     return 0;
 }
