@@ -1,0 +1,19 @@
+// E2E test: emergency signal (SIGTERM on POSIX / CTRL_BREAK_EVENT on Windows)
+// unwinds the runtime immediately without draining pending tasks, skips
+// sync fn on_exit, and exits with 143.
+
+fn bg_sleeper() {
+    @sleep_ms(10000);
+}
+
+fn main() i32 {
+    spawn bg_sleeper();
+    @println("READY");
+    @sleep_ms(10000);
+    return 0;
+}
+
+sync fn on_exit(code: i32) i32 {
+    @println("ON_EXIT_SHOULD_NOT_RUN");
+    return 99;
+}

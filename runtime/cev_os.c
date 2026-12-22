@@ -653,7 +653,7 @@ static void cev_blk_worker_loop(CevWorker *w_ded) {
             cev_cond_wait(&os->blk_cv, &os->blk_lock);
             os->blk_idle -= 1u;
         }
-        if (os->blk_head == NULL && os->blk_shutdown != 0) {
+        if (os->blk_shutdown != 0) {
             cev_mutex_unlock(&os->blk_lock);
             break;
         }
@@ -816,7 +816,7 @@ static void cev_timer_worker_loop(CevRt *rt) {
         while (os->timer_count == 0u && os->timer_shutdown == 0) {
             cev_cond_wait(&os->timer_cv, &os->timer_lock);
         }
-        if (os->timer_count == 0u && os->timer_shutdown != 0) {
+        if (os->timer_shutdown != 0) {
             cev_mutex_unlock(&os->timer_lock);
             break;
         }

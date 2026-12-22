@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -308,6 +310,79 @@ def run_freestanding_checks(
     return 5, failures
 
 
+
+def run_emergency_signal_check(
+    cevc_path: Path,
+    cc_path: str | None,
+    repo_root: Path,
+    out_dir: Path,
+    exe_ext: str,
+    cfg: dict[str, Any],
+) -> tuple[int, int]:
+    name = cfg["name"]
+    src = repo_root / cfg["file"]
+    out_exe = out_dir / f"27_emergency_exit_skips_on_exit{exe_ext}"
+    cmd = [str(cevc_path), "-O", "Debug", str(src), "-o", str(out_exe)]
+    if cc_path:
+        cmd += ["--cc", cc_path]
+    comp = run_cmd(cmd)
+    if comp.returncode != 0 or not out_exe.is_file():
+        print(f"[FAIL] {name} (compile rc={comp.returncode}, stderr={comp.stderr.strip()!r})")
+        return 1, 1
+
+    popen_kwargs: dict[str, Any] = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen([str(out_exe)], **popen_kwargs)
+    try:
+        assert proc.stdout is not None
+        ready = proc.stdout.readline().strip()
+        if ready != cfg["ready_line"]:
+            proc.kill()
+            proc.communicate(timeout=2.0)
+            print(f"[FAIL] {name} (expected ready line {cfg['ready_line']!r}, got {ready!r})")
+            return 1, 1
+
+        t0 = time.monotonic()
+        if os.name == "nt":
+            proc.send_signal(signal.CTRL_BREAK_EVENT)
+        else:
+            proc.send_signal(signal.SIGTERM)
+
+        max_sec = float(cfg["max_shutdown_sec"])
+        rem_out, rem_err = proc.communicate(timeout=max_sec)
+        elapsed = time.monotonic() - t0
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate(timeout=2.0)
+        print(f"[FAIL] {name} (did not unwind within {cfg['max_shutdown_sec']}s)")
+        return 1, 1
+    except OSError as exc:
+        proc.kill()
+        proc.communicate(timeout=2.0)
+        print(f"[FAIL] {name} (signal delivery error: {exc})")
+        return 1, 1
+
+    if proc.returncode != cfg["expect_rc"]:
+        print(f"[FAIL] {name} (expected rc={cfg['expect_rc']}, got rc={proc.returncode}, stderr={rem_err.strip()!r})")
+        return 1, 1
+    if cfg["forbidden_stdout"] in rem_out:
+        print(f"[FAIL] {name} (on_exit ran during emergency exit: stdout={rem_out!r})")
+        return 1, 1
+
+    print(f"[PASS] {name} ({elapsed * 1000.0:.0f}ms)")
+    return 1, 0
+
+
 def main() -> int:
     if len(sys.argv) < 2 or len(sys.argv) > 3:
         print("Usage: run_e2e_tests.py <path-to-cevc> [cc-path]", file=sys.stderr)
@@ -330,9 +405,12 @@ def main() -> int:
     n1, f1 = run_compile_and_exec_cases(cevc_path, cc_path, repo_root, out_dir, exe_ext, manifest["run_cases"])
     n2, f2 = run_ir_checks(cevc_path, repo_root, manifest["ir_checks"])
     n3, f3 = run_freestanding_checks(cevc_path, cc_path, repo_root, out_dir, exe_ext, manifest["freestanding"])
+    n4, f4 = (0, 0)
+    if "emergency_signal" in manifest:
+        n4, f4 = run_emergency_signal_check(cevc_path, cc_path, repo_root, out_dir, exe_ext, manifest["emergency_signal"])
 
-    total = n1 + n2 + n3
-    failures = f1 + f2 + f3
+    total = n1 + n2 + n3 + n4
+    failures = f1 + f2 + f3 + f4
     print(f"\nSummary: {total - failures}/{total} e2e tests passed")
     return 0 if failures == 0 else 1
 

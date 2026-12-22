@@ -328,5 +328,13 @@
       "x86_64-unknown-none-elf",
       "aarch64-unknown-none-elf"
     ]
+  },
+  "emergency_signal": {
+    "name": "Emergency signal: unwinds without draining, skips on_exit, returns 143",
+    "file": "tests/e2e/lang/27_emergency_exit_skips_on_exit.cev",
+    "ready_line": "READY",
+    "forbidden_stdout": "ON_EXIT_SHOULD_NOT_RUN",
+    "expect_rc": 143,
+    "max_shutdown_sec": 3.0
   }
 }
