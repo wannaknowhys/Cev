@@ -834,6 +834,7 @@ CQE { result, userdata/frame }
 - 限定：Q2 若纳入 freestanding/bare-metal，zig 的 hosted 假设
   （libc、默认 linker script）反而碍事，彼时切 raw LLVM + 自写 linker script——
   窄接口现在就把这条路留好了。
+- **早期 C 转译后端已退役（2026-12-22 拍板）：文本 LLVM IR 为唯一编译器后端**。v0 阶段的 C 转译后端仅用于早期语法闭环验证；由于运行时核心（`runtime/cev_rt.ll`）原生依赖 `preserve_nonecc` / `musttail` LLVM IR，C 后端既无法提供无 LLVM 退路，也不再跟进异步并发与原子原语，故正式移除（`codegen_c.{h,c}`、`--backend` / `--emit-c` / `--keep-c` 及 driver C 路径），不再维护双后端。
 
 - **匿名成员提升（2026-10-15 用户拍板，方案 b）**：外部（FFI 镜像的）C 类型
   做 C11 式匿名成员提升，方便写 binding；提升隔离在 FFI 边界，
@@ -1615,3 +1616,4 @@ Language
 - 2026-12-22：完成异步并发四步落地（`spawn` 脱离任务、无锁 MPSC 可重入 frame mailbox、`await.all`/`await.any` + 路线 A 解构、`@sleep_ms` 临时异步定时器与 1000x 并发/递归 fib/超时竞态压测）；同步修订 §5 记录强制 OS 信号紧急退出（不等 SQE/CQE 排空）、重申全语言无 cancellation 仅允许 `stop` 一个 `stream`，并标注 `@sleep_ms` 未来迁入 `std`。
 - 2026-12-22（续）：落地顶层静态存储 `global var/const`（仅常量或零初始化）、6 个最小原子内建（`@atomic_load/store/fetch_add/fetch_sub/swap/cas`）与 Route A 静态局部指针逃逸检查（145/145 测试全绿）；整理 `DESIGN.md` 结构，将可见性与 `global` 留于 §6.1、Route A 逃逸检查归位至 §9、并新增 §13.2 汇总原子原语及未来类型/内存序/内嵌汇编扩展护栏（不写入未定型语法）。
 - 2026-12-22（续2）：补齐并发与表面规范明文——§14.1 明确定义内存模型与 `spawn`/completion/`@offload`/单帧迁移 happens-before 保证，§9 明文标注 Route A 不透明形参透传的已知边界与 `move` 延后节点，§13.1 补齐多空格推荐排版风格及 `@size`/`@tag`/一元内建说明，强制 `global var` 必须位于所有 `fn` 声明之前而 `global const` 允许顶层任意位置（`parser.c` + 负向/正向测试），并同步在 e2e `13`/`16`/`17` 文件头区分语言保证与编译器实现阈值。
+- 2026-12-22（续3）：正式退役早期 C 转译后端（删除 `compiler/core/codegen_c.{h,c}`、移除 `cev_unit_emit_c`、`cev_driver_compile_c` 与 CLI `--backend`/`--emit-c`/`--keep-c`，切换 `run_sema_tests.py` 至 `--emit-ll`），在 §11 明文确立文本 LLVM IR 为唯一编译器后端。

@@ -235,45 +235,6 @@ static const char *opt_mode_cc_flag(CevOptMode mode) {
     return "-O0";
 }
 
-bool cev_driver_compile_c(const char *c_path,
-                          const char *exe_path,
-                          const char *cc_override,
-                          CevOptMode opt_mode,
-                          const char *const *extra_c_srcs,
-                          size_t extra_c_count) {
-    if (c_path == NULL || exe_path == NULL) {
-        return false;
-    }
-
-    const char *cc = resolve_compiler(cc_override, false);
-    if (cc == NULL) {
-        fprintf(stderr,
-                "cevc: no C compiler found (set --cc, CC env var, or add clang/cc/gcc/zig to PATH)\n");
-        return false;
-    }
-
-    char inner[4096];
-    size_t pos = 0u;
-    inner[0] = '\0';
-
-    append_arg(inner, sizeof(inner), &pos, cc, true);
-    append_raw(inner, sizeof(inner), &pos, " -std=c11 ");
-    append_raw(inner, sizeof(inner), &pos, opt_mode_cc_flag(opt_mode));
-    append_raw(inner, sizeof(inner), &pos, " ");
-    append_arg(inner, sizeof(inner), &pos, c_path, false);
-    for (size_t i = 0u; i < extra_c_count; i++) {
-        append_raw(inner, sizeof(inner), &pos, " ");
-        append_arg(inner, sizeof(inner), &pos, extra_c_srcs[i], false);
-    }
-    append_raw(inner, sizeof(inner), &pos, " -o ");
-    append_arg(inner, sizeof(inner), &pos, exe_path, false);
-    if (pos >= sizeof(inner)) {
-        fprintf(stderr, "cevc: compiler command line too long\n");
-        return false;
-    }
-    return run_cmd_line(inner);
-}
-
 static bool compile_ll_obj(const char *cc, const char *ll_path, const char *obj_path, const char *opt_flag) {
     char inner[4096];
     size_t pos = 0u;

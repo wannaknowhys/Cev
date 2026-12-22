@@ -15,15 +15,9 @@ typedef enum {
     MODE_DUMP_TOKENS,
     MODE_DUMP_AST,
     MODE_DUMP_MIR,
-    MODE_EMIT_C,
     MODE_EMIT_LL,
     MODE_EMIT_OBJ
 } CliMode;
-
-typedef enum {
-    BACKEND_LL = 0,
-    BACKEND_C
-} CliBackend;
 
 static char *read_entire_file(const char *path, size_t *out_len) {
     FILE *fp = fopen(path, "rb");
@@ -176,11 +170,10 @@ static void print_usage(FILE *out) {
     fprintf(out,
             "Usage:\n"
             "  cevc <file.cev> [-o <output>] [-O Debug|ReleaseSafe|ReleaseFast|ReleaseSmall]\n"
-            "       [--backend ll|c] [--cc <compiler>] [--runtime-dir <dir>] [--c-src <file.c>]\n"
-            "       [--rt-stats | --no-rt-stats] [--link-libc | -lc] [--keep-ll] [--keep-c]\n"
+            "       [--cc <compiler>] [--runtime-dir <dir>] [--c-src <file.c>]\n"
+            "       [--rt-stats | --no-rt-stats] [--link-libc | -lc] [--keep-ll]\n"
             "  cevc -c | --emit-obj <file.cev> [-o <out.o>] [-O <mode>] [--target <triple>] [--freestanding | --runtime=none|hosted]\n"
             "  cevc --emit-ll <file.cev> [-O <mode>] [--freestanding | --runtime=none|hosted] [-o <out.ll>]\n"
-            "  cevc --emit-c <file.cev> [-o <out.c>]\n"
             "  cevc --dump-ast <file.cev>\n"
             "  cevc --dump-mir <file.cev>\n"
             "  cevc --dump-tokens <file.cev>\n");
@@ -188,7 +181,6 @@ static void print_usage(FILE *out) {
 
 int main(int argc, char **argv) {
     CliMode mode = MODE_BUILD;
-    CliBackend backend = BACKEND_LL;
     CevOptMode opt_mode = CEV_OPT_DEBUG;
     CevRuntimeMode runtime_mode = CEV_RT_HOSTED;
     const char *input_path = NULL;
@@ -198,7 +190,6 @@ int main(int argc, char **argv) {
     const char *runtime_dir_override = NULL;
     const char *extra_c_srcs[16];
     size_t extra_c_count = 0u;
-    bool keep_c = false;
     bool keep_ll = false;
     int rt_stats_override = -1; /* -1: auto by opt_mode, 0: force off, 1: force on */
     bool link_libc = false;
@@ -210,8 +201,6 @@ int main(int argc, char **argv) {
             mode = MODE_DUMP_MIR;
         } else if (strcmp(argv[i], "--dump-tokens") == 0) {
             mode = MODE_DUMP_TOKENS;
-        } else if (strcmp(argv[i], "--emit-c") == 0) {
-            mode = MODE_EMIT_C;
         } else if (strcmp(argv[i], "--emit-ll") == 0) {
             mode = MODE_EMIT_LL;
         } else if (strcmp(argv[i], "-c") == 0 || strcmp(argv[i], "--emit-obj") == 0) {
@@ -238,8 +227,6 @@ int main(int argc, char **argv) {
                         rm);
                 return 2;
             }
-        } else if (strcmp(argv[i], "--keep-c") == 0) {
-            keep_c = true;
         } else if (strcmp(argv[i], "--keep-ll") == 0) {
             keep_ll = true;
         } else if (strcmp(argv[i], "--rt-stats") == 0) {
@@ -282,20 +269,6 @@ int main(int argc, char **argv) {
                 return 2;
             }
             extra_c_srcs[extra_c_count++] = argv[++i];
-        } else if (strcmp(argv[i], "--backend") == 0) {
-            if (i + 1 >= argc) {
-                fprintf(stderr, "cevc: missing argument after '--backend'\n");
-                return 2;
-            }
-            const char *b = argv[++i];
-            if (strcmp(b, "ll") == 0) {
-                backend = BACKEND_LL;
-            } else if (strcmp(b, "c") == 0) {
-                backend = BACKEND_C;
-            } else {
-                fprintf(stderr, "cevc: unknown backend '%s' (expected 'll' or 'c')\n", b);
-                return 2;
-            }
         } else if (strcmp(argv[i], "--runtime-dir") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "cevc: missing argument after '--runtime-dir'\n");
@@ -428,24 +401,11 @@ int main(int argc, char **argv) {
                 free(tmp_ll);
             }
         }
-    } else if (mode == MODE_EMIT_C) {
-        CevStr c_src = {NULL, 0u};
-        if (!cev_unit_emit_c(unit, &c_src)) {
-            print_diagnostics(unit, input_path, src, src_len, stderr);
-            exit_code = 1;
-        } else if (output_path != NULL) {
-            if (!write_entire_file(output_path, c_src)) {
-                fprintf(stderr, "cevc: failed to write '%s'\n", output_path);
-                exit_code = 1;
-            }
-        } else {
-            fwrite(c_src.ptr, 1u, c_src.len, stdout);
-        }
     } else if (runtime_mode == CEV_RT_NONE) {
         fprintf(stderr,
                 "cevc: '--freestanding' / '--runtime=none' cannot link a hosted executable; use '-c' / '--emit-obj' or '--emit-ll'\n");
         exit_code = 2;
-    } else if (backend == BACKEND_LL) {
+    } else {
         CevStr ll_src = {NULL, 0u};
         if (!cev_unit_emit_ll(unit, &ll_src)) {
             print_diagnostics(unit, input_path, src, src_len, stderr);
@@ -483,40 +443,6 @@ int main(int argc, char **argv) {
                     }
                 }
                 free(tmp_ll);
-            }
-        }
-    } else {
-        CevStr c_src = {NULL, 0u};
-        if (!cev_unit_emit_c(unit, &c_src)) {
-            print_diagnostics(unit, input_path, src, src_len, stderr);
-            exit_code = 1;
-        } else {
-#ifdef _WIN32
-            const char *exe_out = output_path != NULL ? output_path : "a.exe";
-#else
-            const char *exe_out = output_path != NULL ? output_path : "a.out";
-#endif
-            size_t tmp_len = strlen(exe_out) + 8u;
-            char *tmp_c = malloc(tmp_len);
-            if (tmp_c == NULL) {
-                fprintf(stderr, "cevc: out of memory\n");
-                exit_code = 1;
-            } else {
-                snprintf(tmp_c, tmp_len, "%s.tmp.c", exe_out);
-                if (!write_entire_file(tmp_c, c_src)) {
-                    fprintf(stderr, "cevc: failed to write temporary C file '%s'\n", tmp_c);
-                    exit_code = 1;
-                } else {
-                    if (!cev_driver_compile_c(tmp_c, exe_out, cc_override,
-                                              opt_mode, extra_c_srcs, extra_c_count)) {
-                        fprintf(stderr, "cevc: C backend compilation failed\n");
-                        exit_code = 1;
-                    }
-                    if (!keep_c) {
-                        remove(tmp_c);
-                    }
-                }
-                free(tmp_c);
             }
         }
     }

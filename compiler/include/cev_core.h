@@ -84,7 +84,6 @@ bool cev_unit_check(CevUnit *unit);
 bool cev_unit_dump_tokens(CevUnit *unit, CevStr *out);
 bool cev_unit_dump_ast(CevUnit *unit, CevStr *out);
 bool cev_unit_dump_mir(CevUnit *unit, CevStr *out);
-bool cev_unit_emit_c(CevUnit *unit, CevStr *out);
 bool cev_unit_emit_ll(CevUnit *unit, CevStr *out);
 
 size_t cev_unit_diag_count(const CevUnit *unit);

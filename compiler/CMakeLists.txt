@@ -16,7 +16,6 @@ add_library(cev_core STATIC
     core/mir_lower.c
     core/mir_dump.c
     core/frame_plan.c
-    core/codegen_c.c
     core/codegen_ll.c
     core/unit.c
 )

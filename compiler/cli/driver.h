@@ -7,18 +7,6 @@
 #include <stddef.h>
 
 /*
- * Compile a C11 source file `c_path` into an executable `exe_path`.
- * If `cc_override` is non-NULL, uses that compiler; otherwise checks `CC`
- * environment variable and PATH candidates (`clang`, `cc`, `gcc`, `zig cc`).
- */
-bool cev_driver_compile_c(const char *c_path,
-                          const char *exe_path,
-                          const char *cc_override,
-                          CevOptMode opt_mode,
-                          const char *const *extra_c_srcs,
-                          size_t extra_c_count);
-
-/*
  * Compile a textual LLVM IR file `ll_path` and link it with the Cev baseline
  * runtime (`runtime/cev_rt.ll` and `runtime/cev_os.c`) and optional C sources
  * into `exe_path`.

@@ -3,7 +3,6 @@
 #include "arena.h"
 #include "ast.h"
 #include "buf.h"
-#include "codegen_c.h"
 #include "codegen_ll.h"
 #include "diag.h"
 #include "lexer.h"
@@ -223,22 +222,6 @@ bool cev_unit_dump_mir(CevUnit *unit, CevStr *out) {
     cev_mir_dump_buf(&mir, &buf);
     if (buf.oom) {
         unit->diags.oom = true;
-        return false;
-    }
-    *out = cev_buf_finish(&buf);
-    return true;
-}
-
-bool cev_unit_emit_c(CevUnit *unit, CevStr *out) {
-    if (unit == NULL || out == NULL) {
-        return false;
-    }
-    if (!unit->checked && !cev_unit_check(unit)) {
-        return false;
-    }
-    CevBuf buf;
-    cev_buf_init(&buf, &unit->arena);
-    if (!cev_codegen_c(&unit->prog, &unit->arena, &unit->diags, &buf)) {
         return false;
     }
     *out = cev_buf_finish(&buf);

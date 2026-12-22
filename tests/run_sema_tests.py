@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run negative semantic tests for cevc --emit-c."""
+"""Run negative semantic tests for cevc --emit-ll."""
 from __future__ import annotations
 
 import subprocess
@@ -32,7 +32,7 @@ def main() -> int:
     for f in fail_files:
         expected = extract_expected_error(f)
         proc = subprocess.run(
-            [str(cevc_path), "--emit-c", str(f)],
+            [str(cevc_path), "--emit-ll", str(f)],
             capture_output=True,
             text=True,
             encoding="utf-8",
