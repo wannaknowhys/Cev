@@ -292,10 +292,75 @@ static bool compile_ll_obj(const char *cc, const char *ll_path, const char *obj_
     return run_cmd_line(inner);
 }
 
+static const char *rt_opt_cc_flag(CevOptMode opt_mode) {
+    switch (opt_mode) {
+        case CEV_OPT_RELEASE_FAST:
+            return "-O3";
+        case CEV_OPT_RELEASE_SMALL:
+            return "-Os";
+        case CEV_OPT_DEBUG:
+        case CEV_OPT_RELEASE_SAFE:
+        default:
+            return "-O2";
+    }
+}
+
+static bool write_rt_ll_nostats(const char *src_path, const char *dst_path) {
+    FILE *in = fopen(src_path, "rb");
+    if (in == NULL) {
+        fprintf(stderr, "cevc: failed to open runtime IR '%s'\n", src_path);
+        return false;
+    }
+    if (fseek(in, 0, SEEK_END) != 0) {
+        fclose(in);
+        return false;
+    }
+    long sz = ftell(in);
+    if (sz < 0 || fseek(in, 0, SEEK_SET) != 0) {
+        fclose(in);
+        return false;
+    }
+    char *buf = (char *)malloc((size_t)sz + 1u);
+    if (buf == NULL) {
+        fclose(in);
+        return false;
+    }
+    size_t rd = fread(buf, 1u, (size_t)sz, in);
+    fclose(in);
+    buf[rd] = '\0';
+
+    static const char k_needle[] = "@cev_rt_stats_compiled = internal constant i1 true";
+    static const char k_repl[] = "@cev_rt_stats_compiled = internal constant i1 false";
+    char *hit = strstr(buf, k_needle);
+    if (hit == NULL) {
+        free(buf);
+        fprintf(stderr, "cevc: stats toggle marker not found in '%s'\n", src_path);
+        return false;
+    }
+
+    FILE *out = fopen(dst_path, "wb");
+    if (out == NULL) {
+        free(buf);
+        fprintf(stderr, "cevc: failed to write temporary runtime IR '%s'\n", dst_path);
+        return false;
+    }
+    size_t prefix = (size_t)(hit - buf);
+    size_t suffix_off = prefix + sizeof(k_needle) - 1u;
+    size_t suffix_len = rd - suffix_off;
+    bool ok = (fwrite(buf, 1u, prefix, out) == prefix) &&
+              (fwrite(k_repl, 1u, sizeof(k_repl) - 1u, out) == sizeof(k_repl) - 1u) &&
+              (fwrite(buf + suffix_off, 1u, suffix_len, out) == suffix_len);
+    fclose(out);
+    free(buf);
+    return ok;
+}
+
 static bool compile_rt_os_obj(const char *cc,
                               const char *rt_dir,
                               const char *os_c_path,
-                              const char *obj_path) {
+                              const char *obj_path,
+                              const char *rt_opt_flag,
+                              bool rt_stats_enabled) {
     char inner[4096];
     char inc_flag[1056];
     int inc_n = snprintf(inc_flag, sizeof(inc_flag), "-I%s", rt_dir);
@@ -307,7 +372,9 @@ static bool compile_rt_os_obj(const char *cc,
     size_t pos = 0u;
     inner[0] = '\0';
     append_arg(inner, sizeof(inner), &pos, cc, true);
-    append_raw(inner, sizeof(inner), &pos, " -c -std=c11 -O2 ");
+    append_raw(inner, sizeof(inner), &pos, " -c -std=c11 ");
+    append_raw(inner, sizeof(inner), &pos, rt_opt_flag);
+    append_raw(inner, sizeof(inner), &pos, rt_stats_enabled ? " -DCEV_RT_STATS=1 " : " -DCEV_RT_STATS=0 ");
     append_arg(inner, sizeof(inner), &pos, inc_flag, false);
     append_raw(inner, sizeof(inner), &pos, " ");
     append_arg(inner, sizeof(inner), &pos, os_c_path, false);
@@ -347,6 +414,7 @@ bool cev_driver_compile_ll(const char *ll_path,
                            const char *runtime_dir_override,
                            const char *argv0,
                            CevOptMode opt_mode,
+                           bool rt_stats_enabled,
                            const char *const *extra_c_srcs,
                            size_t extra_c_count) {
     if (ll_path == NULL || exe_path == NULL) {
@@ -386,6 +454,7 @@ bool cev_driver_compile_ll(const char *ll_path,
     }
 
     const char *opt_flag = opt_mode_cc_flag(opt_mode);
+    const char *rt_opt_flag = rt_opt_cc_flag(opt_mode);
     char extra_objs[16][1088];
     if (extra_c_count > 16u) {
         fprintf(stderr, "cevc: too many '--c-src' inputs (max 16)\n");
@@ -393,9 +462,28 @@ bool cev_driver_compile_ll(const char *ll_path,
     }
     size_t built_extras = 0u;
 
+    char rt_ll_tmp[1088];
+    const char *rt_ll_input = rt_ll;
+    bool has_rt_ll_tmp = false;
+    if (!rt_stats_enabled) {
+        int nt = snprintf(rt_ll_tmp, sizeof(rt_ll_tmp), "%s.rt.tmp.ll", exe_path);
+        if (nt < 0 || (size_t)nt >= sizeof(rt_ll_tmp)) {
+            fprintf(stderr, "cevc: path too long\n");
+            return false;
+        }
+        if (!write_rt_ll_nostats(rt_ll, rt_ll_tmp)) {
+            return false;
+        }
+        rt_ll_input = rt_ll_tmp;
+        has_rt_ll_tmp = true;
+    }
+
     bool ok = compile_ll_obj(cc, ll_path, obj_prog, opt_flag) &&
-              compile_ll_obj(cc, rt_ll, obj_rt, "-O2") &&
-              compile_rt_os_obj(cc, rt_dir, rt_os, obj_os);
+              compile_ll_obj(cc, rt_ll_input, obj_rt, rt_opt_flag) &&
+              compile_rt_os_obj(cc, rt_dir, rt_os, obj_os, rt_opt_flag, rt_stats_enabled);
+    if (has_rt_ll_tmp) {
+        remove(rt_ll_tmp);
+    }
 
     for (size_t i = 0u; ok && i < extra_c_count; i++) {
         int ne = snprintf(extra_objs[i], sizeof(extra_objs[i]),

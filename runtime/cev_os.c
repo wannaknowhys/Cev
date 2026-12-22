@@ -89,6 +89,33 @@ _Static_assert(offsetof(CevRt, slice_ticks) == 304, "CevRt.slice_ticks offset");
 _Static_assert(offsetof(CevRt, root_cqe) == 320, "CevRt.root_cqe offset");
 _Static_assert(sizeof(CevRtConfig) == 28, "CevRtConfig must be 28 bytes");
 
+/*
+ * Runtime statistics toggle.
+ * Public ABI structs (CevWorker, CevRt, CevRtConfig, CevRtStats) and the
+ * exported cev_rt_get_stats() symbol remain byte-for-byte identical regardless
+ * of CEV_RT_STATS so executables and shared libraries built with different
+ * stats settings remain ABI-compatible on Windows and POSIX.
+ */
+#ifndef CEV_RT_STATS
+#define CEV_RT_STATS 1
+#endif
+
+#if CEV_RT_STATS
+/* Single-writer relaxed increment: zero lock prefix on x86-64/ARM64, race-free under C11/TSan. */
+#define CEV_STAT_INC_LOCAL(field)                                                      \
+    do {                                                                               \
+        uint64_t _cev_v = atomic_load_explicit((_Atomic uint64_t *)&(field),           \
+                                               memory_order_relaxed);                  \
+        atomic_store_explicit((_Atomic uint64_t *)&(field), _cev_v + 1u,               \
+                              memory_order_relaxed);                                   \
+    } while (0)
+#define CEV_STAT_READ_LOCAL(field)                                                     \
+    atomic_load_explicit((_Atomic uint64_t *)&(field), memory_order_relaxed)
+#else
+#define CEV_STAT_INC_LOCAL(field) ((void)0)
+#define CEV_STAT_READ_LOCAL(field) ((uint64_t)0u)
+#endif
+
 #define CEV_SLAB_CHUNK_BYTES 65536u
 #define CEV_DEFAULT_WORKERS 4u
 #define CEV_DEFAULT_SQ_CAP 1024u
@@ -327,7 +354,9 @@ void *cev_os_slab_refill(CevWorker *w, int32_t cls) {
     cev_mutex_lock(&os->aux_lock);
     chunk->next = os->chunks_head;
     os->chunks_head = chunk;
+#if CEV_RT_STATS
     os->slab_chunks_allocated += 1u;
+#endif
     cev_mutex_unlock(&os->aux_lock);
 
     return block;
@@ -380,7 +409,9 @@ void cev_os_overflow_push(CevRt *rt, void *frame) {
         os->ov_head = f;
         os->ov_tail = f;
     }
+#if CEV_RT_STATS
     os->overflow_pushes += 1u;
+#endif
     atomic_fetch_add_explicit((_Atomic int32_t *)&rt->overflow_count, 1, memory_order_release);
     cev_mutex_unlock(&os->aux_lock);
 
@@ -514,7 +545,9 @@ static void cev_blk_worker_loop(CevWorker *w_ded) {
         if (os->blk_head == NULL) {
             os->blk_tail = NULL;
         }
+#if CEV_RT_STATS
         os->offload_jobs_executed += 1u;
+#endif
         cev_mutex_unlock(&os->blk_lock);
 
         if (job->kind == CEV_BLK_SQE) {
@@ -610,7 +643,7 @@ void cev_os_offload_sqe(CevWorker *w) {
     }
     job->kind = CEV_BLK_SQE;
     job->sqe = w->scratch_sqe;
-    w->sqes_pushed += 1u;
+    CEV_STAT_INC_LOCAL(w->sqes_pushed);
     cev_blk_enqueue_job(w->rt, job);
 }
 
@@ -629,7 +662,7 @@ void cev_os_offload_thunk(CevWorker *w,
     job->caller_frame = caller_frame;
     job->thunk = thunk;
     job->args_ptr = args_ptr;
-    w->sqes_pushed += 1u;
+    CEV_STAT_INC_LOCAL(w->sqes_pushed);
     cev_blk_enqueue_job(w->rt, job);
 }
 
@@ -765,10 +798,12 @@ int cev_rt_submit(CevRt *rt, const CevSqe *sqe) {
         return CEV_RT_ERR_INVALID;
     }
 
+#if CEV_RT_STATS
     CevOsState *os = (CevOsState *)rt->os_state;
     cev_mutex_lock(&os->aux_lock);
     os->host_sqes_pushed += 1u;
     cev_mutex_unlock(&os->aux_lock);
+#endif
 
     /* Fast path: lock-free push straight into the SQ MPMC ring. */
     if (cev_rt_host_try_push_sq(rt, sqe) != 0) {
@@ -796,9 +831,11 @@ int cev_rt_submit(CevRt *rt, const CevSqe *sqe) {
         f->parent_slot = sqe->slot;
         memcpy((uint8_t *)f + sizeof(*f), sqe->args, sizeof(sqe->args));
 
+#if CEV_RT_STATS
         cev_mutex_lock(&os->aux_lock);
         os->host_frames_allocated += 1u;
         cev_mutex_unlock(&os->aux_lock);
+#endif
 
         atomic_fetch_add_explicit((_Atomic int64_t *)&rt->active_tasks, 1, memory_order_seq_cst);
         cev_os_overflow_push(rt, f);
@@ -859,44 +896,50 @@ void cev_rt_get_stats(const CevRt *rt, CevRtStats *out_stats) {
     if (rt == NULL || rt->os_state == NULL || out_stats == NULL) {
         return;
     }
-    const CevOsState *os = (const CevOsState *)rt->os_state;
     memset(out_stats, 0, sizeof(*out_stats));
 
+#if CEV_RT_STATS
+    CevOsState *os = (CevOsState *)rt->os_state;
+
     for (uint32_t i = 0u; i < rt->num_workers; ++i) {
-        out_stats->frames_allocated += rt->workers[i].frames_allocated;
-        out_stats->frames_freed += rt->workers[i].frames_freed;
-        out_stats->steps_executed += rt->workers[i].steps_executed;
-        out_stats->sqes_pushed += rt->workers[i].sqes_pushed;
-        out_stats->cqes_pushed += rt->workers[i].cqes_pushed;
-        out_stats->preemptions += rt->workers[i].preemptions;
-        out_stats->fast_calls += rt->workers[i].fast_calls;
-        out_stats->fast_returns += rt->workers[i].fast_returns;
-        out_stats->fast_yields += rt->workers[i].fast_yields;
+        CevWorker *w = &rt->workers[i];
+        out_stats->frames_allocated += CEV_STAT_READ_LOCAL(w->frames_allocated);
+        out_stats->frames_freed += CEV_STAT_READ_LOCAL(w->frames_freed);
+        out_stats->steps_executed += CEV_STAT_READ_LOCAL(w->steps_executed);
+        out_stats->sqes_pushed += CEV_STAT_READ_LOCAL(w->sqes_pushed);
+        out_stats->cqes_pushed += CEV_STAT_READ_LOCAL(w->cqes_pushed);
+        out_stats->preemptions += CEV_STAT_READ_LOCAL(w->preemptions);
+        out_stats->fast_calls += CEV_STAT_READ_LOCAL(w->fast_calls);
+        out_stats->fast_returns += CEV_STAT_READ_LOCAL(w->fast_returns);
+        out_stats->fast_yields += CEV_STAT_READ_LOCAL(w->fast_yields);
     }
 
-    cev_mutex_lock(&((CevOsState *)os)->blk_lock);
+    cev_mutex_lock(&os->blk_lock);
     uint32_t blk_n = os->blk_spawned;
     out_stats->blocking_threads_spawned = blk_n;
     out_stats->offload_jobs_executed = os->offload_jobs_executed;
     for (uint32_t i = 0u; i < blk_n; ++i) {
-        const CevWorker *bw = os->blk_slots[i].worker;
+        CevWorker *bw = os->blk_slots[i].worker;
         if (bw != NULL) {
-            out_stats->frames_allocated += bw->frames_allocated;
-            out_stats->frames_freed += bw->frames_freed;
-            out_stats->steps_executed += bw->steps_executed;
-            out_stats->sqes_pushed += bw->sqes_pushed;
-            out_stats->cqes_pushed += bw->cqes_pushed;
-            out_stats->fast_calls += bw->fast_calls;
-            out_stats->fast_returns += bw->fast_returns;
-            out_stats->fast_yields += bw->fast_yields;
+            out_stats->frames_allocated += CEV_STAT_READ_LOCAL(bw->frames_allocated);
+            out_stats->frames_freed += CEV_STAT_READ_LOCAL(bw->frames_freed);
+            out_stats->steps_executed += CEV_STAT_READ_LOCAL(bw->steps_executed);
+            out_stats->sqes_pushed += CEV_STAT_READ_LOCAL(bw->sqes_pushed);
+            out_stats->cqes_pushed += CEV_STAT_READ_LOCAL(bw->cqes_pushed);
+            out_stats->fast_calls += CEV_STAT_READ_LOCAL(bw->fast_calls);
+            out_stats->fast_returns += CEV_STAT_READ_LOCAL(bw->fast_returns);
+            out_stats->fast_yields += CEV_STAT_READ_LOCAL(bw->fast_yields);
         }
     }
-    cev_mutex_unlock(&((CevOsState *)os)->blk_lock);
+    cev_mutex_unlock(&os->blk_lock);
 
+    cev_mutex_lock(&os->aux_lock);
     out_stats->frames_allocated += os->host_frames_allocated;
     out_stats->sqes_pushed += os->host_sqes_pushed;
     out_stats->slab_chunks_allocated = os->slab_chunks_allocated;
     out_stats->overflow_pushes = os->overflow_pushes;
+    cev_mutex_unlock(&os->aux_lock);
+#endif
 }
 
 void cev_rt_destroy(CevRt *rt) {

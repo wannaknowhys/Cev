@@ -164,7 +164,7 @@ static void print_usage(FILE *out) {
             "Usage:\n"
             "  cevc <file.cev> [-o <output>] [-O Debug|ReleaseSafe|ReleaseFast|ReleaseSmall]\n"
             "       [--backend ll|c] [--cc <compiler>] [--runtime-dir <dir>] [--c-src <file.c>]\n"
-            "       [--keep-ll] [--keep-c]\n"
+            "       [--rt-stats | --no-rt-stats] [--keep-ll] [--keep-c]\n"
             "  cevc --emit-ll <file.cev> [-O <mode>] [-o <out.ll>]\n"
             "  cevc --emit-c <file.cev> [-o <out.c>]\n"
             "  cevc --dump-ast <file.cev>\n"
@@ -184,6 +184,7 @@ int main(int argc, char **argv) {
     size_t extra_c_count = 0u;
     bool keep_c = false;
     bool keep_ll = false;
+    int rt_stats_override = -1; /* -1: auto by opt_mode, 0: force off, 1: force on */
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--dump-ast") == 0) {
@@ -200,6 +201,10 @@ int main(int argc, char **argv) {
             keep_c = true;
         } else if (strcmp(argv[i], "--keep-ll") == 0) {
             keep_ll = true;
+        } else if (strcmp(argv[i], "--rt-stats") == 0) {
+            rt_stats_override = 1;
+        } else if (strcmp(argv[i], "--no-rt-stats") == 0) {
+            rt_stats_override = 0;
         } else if (strcmp(argv[i], "--release") == 0) {
             fprintf(stderr,
                     "cevc: ambiguous '--release' is not supported; use '-O ReleaseSafe', '-O ReleaseFast', or '-O ReleaseSmall'\n");
@@ -375,9 +380,14 @@ int main(int argc, char **argv) {
                     fprintf(stderr, "cevc: failed to write temporary LLVM IR file '%s'\n", tmp_ll);
                     exit_code = 1;
                 } else {
+                    bool rt_stats_enabled =
+                        (rt_stats_override >= 0)
+                            ? (rt_stats_override != 0)
+                            : (opt_mode == CEV_OPT_DEBUG || opt_mode == CEV_OPT_RELEASE_SAFE);
                     if (!cev_driver_compile_ll(tmp_ll, exe_out, cc_override,
                                                runtime_dir_override, argv[0],
-                                               opt_mode, extra_c_srcs, extra_c_count)) {
+                                               opt_mode, rt_stats_enabled,
+                                               extra_c_srcs, extra_c_count)) {
                         fprintf(stderr, "cevc: LLVM IR backend compilation failed\n");
                         exit_code = 1;
                     }

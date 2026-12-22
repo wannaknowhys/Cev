@@ -30,6 +30,25 @@
 
 declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)
 
+; Compile-time stats toggle (driver flips `true` -> `false` when stats are disabled).
+; Public %CevWorker layout remains 100% invariant regardless of this flag.
+@cev_rt_stats_compiled = internal constant i1 true
+
+; Single-writer monotonic increment: compiles to plain load+add+store (no lock prefix)
+; when enabled, and folds to 0 instructions under -O2/-O3/-Os when disabled.
+define internal void @cev_stat_inc(ptr %p) alwaysinline {
+entry:
+  %on = load i1, ptr @cev_rt_stats_compiled
+  br i1 %on, label %inc, label %done
+inc:
+  %v = load atomic i64, ptr %p monotonic, align 8
+  %v1 = add i64 %v, 1
+  store atomic i64 %v1, ptr %p monotonic, align 8
+  br label %done
+done:
+  ret void
+}
+
 ; Slow-path OS helpers in runtime/cev_os.c (ccc).
 declare ptr @cev_os_slab_refill(ptr, i32)
 declare ptr @cev_os_oversize_alloc(ptr, i64)
@@ -190,9 +209,7 @@ fail:
 define preserve_nonecc ptr @cev_frame_alloc(ptr %w, i64 %bytes) {
 entry:
   %fa_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 7
-  %fa = load i64, ptr %fa_p, align 8
-  %fa1 = add i64 %fa, 1
-  store i64 %fa1, ptr %fa_p, align 8
+  call void @cev_stat_inc(ptr %fa_p)
 
   %c0 = icmp ule i64 %bytes, 64
   br i1 %c0, label %cls_sel, label %chk1
@@ -254,9 +271,7 @@ init_hdr:
 define preserve_nonecc void @cev_frame_free(ptr %w, ptr %frame) {
 entry:
   %ff_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 8
-  %ff = load i64, ptr %ff_p, align 8
-  %ff1 = add i64 %ff, 1
-  store i64 %ff1, ptr %ff_p, align 8
+  call void @cev_stat_inc(ptr %ff_p)
 
   %sc_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 4
   %sc = load i8, ptr %sc_p, align 4
@@ -341,9 +356,7 @@ entry:
   %rt_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 0
   %rt = load ptr, ptr %rt_p, align 8
   %sp_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 10
-  %sp = load i64, ptr %sp_p, align 8
-  %sp1 = add i64 %sp, 1
-  store i64 %sp1, ptr %sp_p, align 8
+  call void @cev_stat_inc(ptr %sp_p)
 
   %sqe = alloca %CevSqe, align 8
   %op_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 0
@@ -407,9 +420,7 @@ entry:
   %old = atomicrmw add ptr %act_p, i64 1 seq_cst, align 8
 
   %sp_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 10
-  %sp = load i64, ptr %sp_p, align 8
-  %sp1 = add i64 %sp, 1
-  store i64 %sp1, ptr %sp_p, align 8
+  call void @cev_stat_inc(ptr %sp_p)
 
   %sq_ring = getelementptr inbounds %CevRt, ptr %rt, i32 0, i32 0
   %pushed = call preserve_nonecc i1 @cev_ring_try_push(ptr %sq_ring, ptr %sqe, i64 64)
@@ -455,9 +466,7 @@ entry:
   call preserve_nonecc void @cev_frame_free(ptr %w, ptr %frame)
 
   %cp_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 11
-  %cp = load i64, ptr %cp_p, align 8
-  %cp1 = add i64 %cp, 1
-  store i64 %cp1, ptr %cp_p, align 8
+  call void @cev_stat_inc(ptr %cp_p)
 
   %cqe = alloca %CevCqe, align 8
   %c_ud_p = getelementptr inbounds %CevCqe, ptr %cqe, i32 0, i32 0
@@ -554,14 +563,10 @@ entry:
 
 fast_hop:
   %fc_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 15
-  %fc = load i64, ptr %fc_p, align 8
-  %fc1 = add i64 %fc, 1
-  store i64 %fc1, ptr %fc_p, align 8
+  call void @cev_stat_inc(ptr %fc_p)
 
   %st_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 9
-  %st = load i64, ptr %st_p, align 8
-  %st1 = add i64 %st, 1
-  store i64 %st1, ptr %st_p, align 8
+  call void @cev_stat_inc(ptr %st_p)
 
   %sqe_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 13
   %callee = call preserve_nonecc ptr @cev_materialize_sqe(ptr %w, ptr %sqe_p, i1 false)
@@ -572,9 +577,7 @@ fast_hop:
 
 preempt:
   %pr_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 12
-  %pr = load i64, ptr %pr_p, align 8
-  %pr1 = add i64 %pr, 1
-  store i64 %pr1, ptr %pr_p, align 8
+  call void @cev_stat_inc(ptr %pr_p)
 
   %sqe_src = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 13
   %sqe_copy = alloca %CevSqe, align 8
@@ -627,14 +630,10 @@ fast_ret:
   call void @llvm.memcpy.p0.p0.i64(ptr align 8 %inbox_p, ptr align 8 %cqe_p, i64 32, i1 false)
 
   %fr_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 16
-  %fr = load i64, ptr %fr_p, align 8
-  %fr1 = add i64 %fr, 1
-  store i64 %fr1, ptr %fr_p, align 8
+  call void @cev_stat_inc(ptr %fr_p)
 
   %st_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 9
-  %st = load i64, ptr %st_p, align 8
-  %st1 = add i64 %st, 1
-  store i64 %st1, ptr %st_p, align 8
+  call void @cev_stat_inc(ptr %st_p)
 
   %pfn_p = getelementptr inbounds %CevFrameHdr, ptr %parent, i32 0, i32 0
   %pfn = load ptr, ptr %pfn_p, align 8
@@ -643,9 +642,7 @@ fast_ret:
 
 preempt:
   %pr_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 12
-  %pr = load i64, ptr %pr_p, align 8
-  %pr1 = add i64 %pr, 1
-  store i64 %pr1, ptr %pr_p, align 8
+  call void @cev_stat_inc(ptr %pr_p)
   br label %slow_complete
 
 slow_complete:
@@ -670,9 +667,7 @@ entry:
 
 keep_going:
   %fy_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 17
-  %fy = load i64, ptr %fy_p, align 8
-  %fy1 = add i64 %fy, 1
-  store i64 %fy1, ptr %fy_p, align 8
+  call void @cev_stat_inc(ptr %fy_p)
 
   %fn_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 0
   %fn = load ptr, ptr %fn_p, align 8
@@ -681,9 +676,7 @@ keep_going:
 
 preempt:
   %pr_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 12
-  %pr = load i64, ptr %pr_p, align 8
-  %pr1 = add i64 %pr, 1
-  store i64 %pr1, ptr %pr_p, align 8
+  call void @cev_stat_inc(ptr %pr_p)
 
   call preserve_nonecc void @cev_sq_schedule_frame(ptr %w, ptr %frame)
   musttail call preserve_nonecc void @cev_worker_next(ptr %w, ptr null)
@@ -752,9 +745,7 @@ dispatch_cq:
   %inbox_p = getelementptr inbounds %CevFrameHdr, ptr %parent, i32 0, i32 7
   call void @llvm.memcpy.p0.p0.i64(ptr align 8 %inbox_p, ptr align 8 %cqe_buf, i64 32, i1 false)
   %st_cq_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 9
-  %st_cq = load i64, ptr %st_cq_p, align 8
-  %st_cq1 = add i64 %st_cq, 1
-  store i64 %st_cq1, ptr %st_cq_p, align 8
+  call void @cev_stat_inc(ptr %st_cq_p)
   %fn_cq_p = getelementptr inbounds %CevFrameHdr, ptr %parent, i32 0, i32 0
   %fn_cq = load ptr, ptr %fn_cq_p, align 8
   musttail call preserve_nonecc void %fn_cq(ptr %w, ptr %parent)
@@ -767,9 +758,7 @@ try_sq:
 dispatch_sq:
   %frame_sq = call preserve_nonecc ptr @cev_materialize_sqe(ptr %w, ptr %sqe_buf, i1 true)
   %st_sq_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 9
-  %st_sq = load i64, ptr %st_sq_p, align 8
-  %st_sq1 = add i64 %st_sq, 1
-  store i64 %st_sq1, ptr %st_sq_p, align 8
+  call void @cev_stat_inc(ptr %st_sq_p)
   %fn_sq_p = getelementptr inbounds %CevFrameHdr, ptr %frame_sq, i32 0, i32 0
   %fn_sq = load ptr, ptr %fn_sq_p, align 8
   musttail call preserve_nonecc void %fn_sq(ptr %w, ptr %frame_sq)
@@ -788,9 +777,7 @@ pop_overflow:
 
 dispatch_ov:
   %st_ov_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 9
-  %st_ov = load i64, ptr %st_ov_p, align 8
-  %st_ov1 = add i64 %st_ov, 1
-  store i64 %st_ov1, ptr %st_ov_p, align 8
+  call void @cev_stat_inc(ptr %st_ov_p)
   %fn_ov_p = getelementptr inbounds %CevFrameHdr, ptr %ov_frame, i32 0, i32 0
   %fn_ov = load ptr, ptr %fn_ov_p, align 8
   musttail call preserve_nonecc void %fn_ov(ptr %w, ptr %ov_frame)
@@ -856,9 +843,7 @@ define void @cev_rt_dedicated_run_sqe(ptr %w, ptr %sqe) {
 entry:
   %frame = call preserve_nonecc ptr @cev_materialize_sqe(ptr %w, ptr %sqe, i1 true)
   %st_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 9
-  %st = load i64, ptr %st_p, align 8
-  %st1 = add i64 %st, 1
-  store i64 %st1, ptr %st_p, align 8
+  call void @cev_stat_inc(ptr %st_p)
   %fn_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 0
   %fn = load ptr, ptr %fn_p, align 8
   call preserve_nonecc void %fn(ptr %w, ptr %frame)
@@ -870,9 +855,7 @@ entry:
   %rt_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 0
   %rt = load ptr, ptr %rt_p, align 8
   %cp_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 11
-  %cp = load i64, ptr %cp_p, align 8
-  %cp1 = add i64 %cp, 1
-  store i64 %cp1, ptr %cp_p, align 8
+  call void @cev_stat_inc(ptr %cp_p)
 
   %has_parent = icmp ne ptr %parent, null
   br i1 %has_parent, label %deliver, label %dec_active

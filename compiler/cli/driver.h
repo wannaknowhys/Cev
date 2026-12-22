@@ -29,6 +29,7 @@ bool cev_driver_compile_ll(const char *ll_path,
                            const char *runtime_dir_override,
                            const char *argv0,
                            CevOptMode opt_mode,
+                           bool rt_stats_enabled,
                            const char *const *extra_c_srcs,
                            size_t extra_c_count);
 

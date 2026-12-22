@@ -193,9 +193,11 @@ int cev_rt_submit(CevRt *rt, const CevSqe *sqe);
 int cev_rt_run(CevRt *rt, CevCqe *out_root_cqe);
 /*
  * Aggregate per-worker and host runtime statistics into out_stats.
- * Contract: must be called while workers are quiescent (after cev_rt_run()
- * returns and before cev_rt_destroy()), because worker-local counters are
- * non-atomic hot-path fields.
+ * Safe to call both while workers are running (lock-free relaxed atomic
+ * snapshot; cross-field totals are approximate) and after cev_rt_run() returns
+ * (exact totals). When compiled with CEV_RT_STATS=0 (default for ReleaseFast /
+ * ReleaseSmall or --no-rt-stats), this symbol and all public struct layouts
+ * remain ABI-identical and out_stats is zero-filled.
  */
 void cev_rt_get_stats(const CevRt *rt, CevRtStats *out_stats);
 void cev_rt_destroy(CevRt *rt);
