@@ -220,6 +220,7 @@ int main(int argc, char **argv) {
     CevRuntimeMode runtime_mode = CEV_RT_HOSTED;
     CevRtBackend rt_backend = CEV_RT_BACKEND_AUTO;
     CevIoEngine io_engine = CEV_IO_ENGINE_AUTO;
+    bool io_explicit = false;
     const char *input_path = NULL;
     const char *output_path = NULL;
     const char *cc_override = NULL;
@@ -248,9 +249,14 @@ int main(int argc, char **argv) {
         } else if (strncmp(argv[i], "--runtime=", 10) == 0) {
             const char *rm = argv[i] + 10;
             if (!parse_runtime_arg(rm, &runtime_mode, &rt_backend)) {
-                fprintf(stderr,
-                        "cevc: unknown runtime '%s' (expected 'auto', 'posix', 'win32', or 'none'; use '--io=...' for IO engine)\n",
-                        rm);
+                if (strcmp(rm, "io_uring") == 0) {
+                    fprintf(stderr,
+                            "cevc: unknown runtime 'io_uring' (did you mean '--io=io_uring'?)\n");
+                } else {
+                    fprintf(stderr,
+                            "cevc: unknown runtime '%s' (expected 'auto', 'posix', 'win32', or 'none'; use '--io=...' for IO engine)\n",
+                            rm);
+                }
                 return 2;
             }
         } else if (strcmp(argv[i], "--runtime") == 0) {
@@ -260,9 +266,14 @@ int main(int argc, char **argv) {
             }
             const char *rm = argv[++i];
             if (!parse_runtime_arg(rm, &runtime_mode, &rt_backend)) {
-                fprintf(stderr,
-                        "cevc: unknown runtime '%s' (expected 'auto', 'posix', 'win32', or 'none'; use '--io=...' for IO engine)\n",
-                        rm);
+                if (strcmp(rm, "io_uring") == 0) {
+                    fprintf(stderr,
+                            "cevc: unknown runtime 'io_uring' (did you mean '--io=io_uring'?)\n");
+                } else {
+                    fprintf(stderr,
+                            "cevc: unknown runtime '%s' (expected 'auto', 'posix', 'win32', or 'none'; use '--io=...' for IO engine)\n",
+                            rm);
+                }
                 return 2;
             }
         } else if (strncmp(argv[i], "--io=", 5) == 0) {
@@ -273,6 +284,7 @@ int main(int argc, char **argv) {
                         ie);
                 return 2;
             }
+            io_explicit = true;
         } else if (strcmp(argv[i], "--io") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "cevc: missing argument after '--io'\n");
@@ -285,6 +297,7 @@ int main(int argc, char **argv) {
                         ie);
                 return 2;
             }
+            io_explicit = true;
         } else if (strcmp(argv[i], "--keep-ll") == 0) {
             keep_ll = true;
         } else if (strcmp(argv[i], "--rt-stats") == 0) {
@@ -370,6 +383,12 @@ int main(int argc, char **argv) {
 
     if (input_path == NULL) {
         print_usage(stderr);
+        return 2;
+    }
+
+    if (io_explicit && (runtime_mode == CEV_RT_NONE || mode == MODE_EMIT_OBJ)) {
+        fprintf(stderr,
+                "cevc: '--io' cannot be used with '--runtime=none' / '--freestanding' or '-c' (no hosted runtime linked)\n");
         return 2;
     }
 

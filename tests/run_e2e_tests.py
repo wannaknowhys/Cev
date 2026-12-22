@@ -458,8 +458,26 @@ def main() -> int:
     if "emergency_signal" in manifest:
         n4, f4 = run_emergency_signal_check(cevc_path, cc_path, repo_root, out_dir, exe_ext, manifest["emergency_signal"])
 
-    total = n1 + n2 + n3 + n4
-    failures = f1 + f2 + f3 + f4
+    n5, f5 = (0, 0)
+    if "cli_guardrails" in manifest:
+        plat = "win32" if os.name == "nt" else "posix"
+        for g in manifest["cli_guardrails"]:
+            if g.get("platform", "any") not in ("any", plat):
+                continue
+            n5 += 1
+            g_args = [
+                str(out_dir / a[len("@out/"):]) if a.startswith("@out/") else resolve_arg(a, repo_root)
+                for a in g["args"]
+            ]
+            g_proc = run_cmd([str(cevc_path)] + g_args)
+            if g_proc.returncode != 0 and g["expect_stderr_sub"] in g_proc.stderr:
+                print(f"[PASS] {g['name']}")
+            else:
+                print(f"[FAIL] {g['name']} (rc={g_proc.returncode}, stderr={g_proc.stderr.strip()!r})")
+                f5 += 1
+
+    total = n1 + n2 + n3 + n4 + n5
+    failures = f1 + f2 + f3 + f4 + f5
     print(f"\nSummary: {total - failures}/{total} e2e tests passed")
     return 0 if failures == 0 else 1
 

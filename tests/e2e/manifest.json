@@ -340,5 +340,81 @@
     "forbidden_stdout": "ON_EXIT_SHOULD_NOT_RUN",
     "expect_rc": 143,
     "max_shutdown_sec": 3.0
-  }
+  },
+  "cli_guardrails": [
+    {
+      "name": "CLI guardrail: --runtime=io_uring gives migration hint",
+      "args": [
+        "--runtime=io_uring",
+        "@repo/examples/hello.cev"
+      ],
+      "expect_stderr_sub": "did you mean '--io=io_uring'",
+      "platform": "any"
+    },
+    {
+      "name": "CLI guardrail: --runtime=none rejects explicit --io",
+      "args": [
+        "--runtime=none",
+        "--io=offload",
+        "--emit-ll",
+        "@repo/tests/e2e/compiler/18_freestanding_bare_metal.cev"
+      ],
+      "expect_stderr_sub": "'--io' cannot be used",
+      "platform": "any"
+    },
+    {
+      "name": "CLI guardrail: -c rejects explicit --io",
+      "args": [
+        "-c",
+        "--io=offload",
+        "@repo/tests/e2e/compiler/18_freestanding_bare_metal.cev"
+      ],
+      "expect_stderr_sub": "'--io' cannot be used",
+      "platform": "any"
+    },
+    {
+      "name": "CLI guardrail: Windows rejects --io=io_uring",
+      "args": [
+        "--io=io_uring",
+        "@repo/examples/hello.cev",
+        "-o",
+        "@out/cli_bad_1.exe"
+      ],
+      "expect_stderr_sub": "only supported on Linux",
+      "platform": "win32"
+    },
+    {
+      "name": "CLI guardrail: Windows rejects unimplemented --io=iocp",
+      "args": [
+        "--io=iocp",
+        "@repo/examples/hello.cev",
+        "-o",
+        "@out/cli_bad_2.exe"
+      ],
+      "expect_stderr_sub": "not implemented yet",
+      "platform": "win32"
+    },
+    {
+      "name": "CLI guardrail: Linux rejects --io=iocp",
+      "args": [
+        "--io=iocp",
+        "@repo/examples/hello.cev",
+        "-o",
+        "@out/cli_bad_1"
+      ],
+      "expect_stderr_sub": "only supported on Windows",
+      "platform": "posix"
+    },
+    {
+      "name": "CLI guardrail: Linux rejects unimplemented --io=io_uring",
+      "args": [
+        "--io=io_uring",
+        "@repo/examples/hello.cev",
+        "-o",
+        "@out/cli_bad_2"
+      ],
+      "expect_stderr_sub": "not implemented yet",
+      "platform": "posix"
+    }
+  ]
 }

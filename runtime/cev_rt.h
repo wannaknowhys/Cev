@@ -186,6 +186,14 @@ typedef struct CevRtConfig {
     uint32_t blocking_stack_size;  /* 0 -> CEV_DEFAULT_BLOCKING_STACK_BYTES (4 MiB) */
 } CevRtConfig;
 
+/* Active IO engine reported in CevRtStats.io_engine_active. */
+typedef enum CevIoActiveEngine {
+    CEV_IO_ACTIVE_NONE = 0,
+    CEV_IO_ACTIVE_OFFLOAD = 1,
+    CEV_IO_ACTIVE_IO_URING = 2,
+    CEV_IO_ACTIVE_IOCP = 3
+} CevIoActiveEngine;
+
 /* Aggregated runtime statistics snapshot. */
 typedef struct CevRtStats {
     uint64_t frames_allocated;
@@ -201,6 +209,11 @@ typedef struct CevRtStats {
     uint64_t fast_yields;
     uint64_t blocking_threads_spawned;
     uint64_t offload_jobs_executed;
+    uint32_t io_engine_active;
+    uint32_t _io_pad;
+    uint64_t io_uring_ops;
+    uint64_t io_iocp_ops;
+    uint64_t io_offload_ops;
 } CevRtStats;
 
 /* Thunk executed on a dedicated blocking-pool OS thread (ccc). */

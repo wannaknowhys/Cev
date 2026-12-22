@@ -1,5 +1,5 @@
 /*
- * Hosted runtime orthogonal selection axes (DESIGN.md section 11.3):
+ * Hosted runtime orthogonal selection axes (DESIGN.md section 11.4):
  * Axis 1 - Platform backend (--runtime=auto|posix|win32|none):
  *   threads, park/wake, page allocator, OS signals, timer base.
  * - CEV_RT_BACKEND_AUTO (default): selects Win32 on Windows, POSIX on Unix.
@@ -325,6 +325,12 @@ typedef struct CevOsState {
 
     /* Non-zero emergency signal exit code (0 = normal shutdown). */
     int32_t emergency_exit_code;
+
+    /* IO engine observability (DESIGN.md section 11.4). */
+    uint32_t io_engine_active;
+    uint64_t io_uring_ops;
+    uint64_t io_iocp_ops;
+    uint64_t io_offload_ops;
 } CevOsState;
 
 static void *cev_heap_alloc(size_t size) {
@@ -1382,6 +1388,10 @@ void cev_rt_get_stats(const CevRt *rt, CevRtStats *out_stats) {
     out_stats->sqes_pushed += os->host_sqes_pushed;
     out_stats->slab_chunks_allocated = os->slab_chunks_allocated;
     out_stats->overflow_pushes = os->overflow_pushes;
+    out_stats->io_engine_active = os->io_engine_active;
+    out_stats->io_uring_ops = os->io_uring_ops;
+    out_stats->io_iocp_ops = os->io_iocp_ops;
+    out_stats->io_offload_ops = os->io_offload_ops;
     cev_mutex_unlock(&os->aux_lock);
 #endif
 }
