@@ -359,7 +359,84 @@ def main() -> int:
         and "ptr %slot_0, align 4" in cl_resume_reload
         and "ptr %slot_4, align 8" in cl_resume_reload
     )
-    ir_total = 4
+    # Verify --freestanding / --runtime=none guardrails on 18_freestanding_bare_metal.cev.
+    fs_src = repo_root / "tests" / "e2e" / "18_freestanding_bare_metal.cev"
+    fs_dbg = subprocess.run(
+        [str(cevc_path), "--freestanding", "--emit-ll", "-O", "Debug", str(fs_src)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    fs_small = subprocess.run(
+        [str(cevc_path), "--runtime=none", "--emit-ll", "-O", "ReleaseSmall", str(fs_src)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    forbidden_syms = ("@cev_rt_", "@cev_os_", "@cev_fast_", "@cev_worker_next", "define i32 @main(")
+    fs_ir_ok = (
+        fs_dbg.returncode == 0
+        and fs_small.returncode == 0
+        and all(sym not in fs_dbg.stdout for sym in forbidden_syms)
+        and all(sym not in fs_small.stdout for sym in forbidden_syms)
+        and "call void @llvm.trap()" in fs_dbg.stdout
+        and "define i32 @kmain(" in fs_dbg.stdout
+    )
+
+    fs_obj = out_dir / "18_freestanding_bare_metal.o"
+    fs_obj_cmd = [
+        str(cevc_path),
+        "--freestanding",
+        "-c",
+        "-O",
+        "ReleaseSmall",
+        str(fs_src),
+        "-o",
+        str(fs_obj),
+    ]
+    if cc_path:
+        fs_obj_cmd += ["--cc", cc_path]
+    fs_obj_proc = subprocess.run(
+        fs_obj_cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    fs_undef_syms: list[str] = []
+    fs_nm_ok = False
+    if fs_obj_proc.returncode == 0 and fs_obj.is_file():
+        nm_exe = "llvm-nm"
+        if cc_path:
+            cand = Path(cc_path).resolve().parent / ("llvm-nm.exe" if os.name == "nt" else "llvm-nm")
+            if cand.is_file():
+                nm_exe = str(cand)
+        nm_proc = subprocess.run(
+            [nm_exe, "-u", str(fs_obj)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if nm_proc.returncode == 0:
+            fs_undef_syms = [ln.strip() for ln in nm_proc.stdout.splitlines() if ln.strip()]
+            fs_nm_ok = len(fs_undef_syms) == 0
+
+    fs_neg_proc = subprocess.run(
+        [str(cevc_path), "--freestanding", "--emit-ll", str(repo_root / "examples" / "hello.cev")],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    fs_neg_ok = (
+        fs_neg_proc.returncode != 0
+        and "--freestanding" in fs_neg_proc.stderr
+    )
+
+    ir_total = 7
     if ir_ok:
         print("[PASS] IR layout: phased_reuse compacted to [2 x i64] with entry alloca shadows")
     else:
@@ -391,6 +468,27 @@ def main() -> int:
         print("[PASS] IR align: shadow spills/reloads use min(align, 8) natural alignment")
     else:
         print("[FAIL] IR align check failed")
+        failures += 1
+    if fs_ir_ok:
+        print("[PASS] Freestanding IR: zero @cev_rt_/@cev_os_ symbols; traps lower to @llvm.trap()")
+    else:
+        print(f"[FAIL] Freestanding IR check failed (dbg_rc={fs_dbg.returncode}, small_rc={fs_small.returncode})")
+        if fs_dbg.stderr:
+            print(fs_dbg.stderr.rstrip())
+        if fs_small.stderr:
+            print(fs_small.stderr.rstrip())
+        failures += 1
+    if fs_obj_proc.returncode == 0 and fs_nm_ok:
+        print("[PASS] Freestanding obj: compiles via -c -ffreestanding with 0 undefined symbols")
+    else:
+        print(f"[FAIL] Freestanding obj check failed (rc={fs_obj_proc.returncode}, undef={fs_undef_syms})")
+        if fs_obj_proc.stderr:
+            print(fs_obj_proc.stderr.rstrip())
+        failures += 1
+    if fs_neg_ok:
+        print("[PASS] Freestanding guardrail: rejects async fn / @println under --freestanding")
+    else:
+        print(f"[FAIL] Freestanding negative guardrail failed (rc={fs_neg_proc.returncode}, stderr={fs_neg_proc.stderr.strip()!r})")
         failures += 1
 
     total = len(cases) + ir_total

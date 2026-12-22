@@ -42,6 +42,7 @@ typedef struct {
     CevArena *arena;
     CevDiagList *diags;
     CevProgram *prog;
+    CevRuntimeMode runtime_mode;
     SemaScope *scope;
     TargetFrame *targets;
     size_t next_target_id;
@@ -2183,6 +2184,13 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
     case EXPR_BUILTIN_CALL: {
         CevStr name = e->as.builtin.name;
         if (cev_str_eq_cstr(name, "@print") || cev_str_eq_cstr(name, "@println")) {
+            if (s->runtime_mode == CEV_RT_NONE) {
+                cev_diag_errorf(
+                    s->diags, e->span,
+                    "builtin '%.*s' requires hosted runtime (not available with '--runtime=none' / '--freestanding')",
+                    (int)name.len, name.ptr);
+                return NULL;
+            }
             for (size_t i = 0u; i < e->as.builtin.arg_count; i++) {
                 CevExpr *arg = e->as.builtin.args[i];
                 SemaType *at = check_expr(s, arg);
@@ -2201,6 +2209,12 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             return e->sema_type;
         }
         if (cev_str_eq_cstr(name, "@yield")) {
+            if (s->runtime_mode == CEV_RT_NONE) {
+                cev_diag_errorf(
+                    s->diags, e->span,
+                    "builtin '@yield' requires hosted runtime (not available with '--runtime=none' / '--freestanding')");
+                return NULL;
+            }
             if (e->as.builtin.arg_count != 0u) {
                 cev_diag_errorf(s->diags, e->span,
                                 "builtin '@yield' expects 0 arguments, got %zu",
@@ -2217,6 +2231,12 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             return e->sema_type;
         }
         if (cev_str_eq_cstr(name, "@mode_require")) {
+            if (s->runtime_mode == CEV_RT_NONE) {
+                cev_diag_errorf(
+                    s->diags, e->span,
+                    "builtin '@mode_require' requires hosted runtime (not available with '--runtime=none' / '--freestanding')");
+                return NULL;
+            }
             if (e != s->allow_mode_require_expr) {
                 cev_diag_errorf(s->diags, e->span,
                                 "'@mode_require' must be the first statement of a function body");
@@ -2247,6 +2267,12 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             return e->sema_type;
         }
         if (cev_str_eq_cstr(name, "@offload")) {
+            if (s->runtime_mode == CEV_RT_NONE) {
+                cev_diag_errorf(
+                    s->diags, e->span,
+                    "builtin '@offload' requires hosted runtime (not available with '--runtime=none' / '--freestanding')");
+                return NULL;
+            }
             if (e->as.builtin.arg_count != 1u) {
                 cev_diag_errorf(s->diags, e->span,
                                 "builtin '@offload' expects 1 call expression argument, got %zu",
@@ -3151,7 +3177,10 @@ static void run_coloring_pass(CevProgram *prog, CevArena *arena, CevDiagList *di
     }
 }
 
-bool cev_sema_check(CevProgram *prog, CevArena *arena, CevDiagList *diags) {
+bool cev_sema_check(CevProgram *prog,
+                    CevArena *arena,
+                    CevDiagList *diags,
+                    CevRuntimeMode runtime_mode) {
     if (prog == NULL || arena == NULL || diags == NULL) {
         return false;
     }
@@ -3161,6 +3190,7 @@ bool cev_sema_check(CevProgram *prog, CevArena *arena, CevDiagList *diags) {
     s.arena = arena;
     s.diags = diags;
     s.prog = prog;
+    s.runtime_mode = runtime_mode;
     s.next_target_id = 1u;
     init_builtin_types(&s);
     if (diags->oom) return false;
@@ -3426,7 +3456,14 @@ bool cev_sema_check(CevProgram *prog, CevArena *arena, CevDiagList *diags) {
                 check_c_abi_type(&s, fn->params[k].resolved_type, false, fn->params[k].span);
             }
         }
-        if (cev_str_eq_cstr(fn->name, "main")) {
+        if (s.runtime_mode == CEV_RT_NONE) {
+            if (!fn->is_sync) {
+                cev_diag_errorf(
+                    diags, fn->span,
+                    "async function '%.*s' is not allowed with '--runtime=none' / '--freestanding' (declare as 'sync fn')",
+                    (int)fn->name.len, fn->name.ptr);
+            }
+        } else if (cev_str_eq_cstr(fn->name, "main")) {
             if (fn->is_extern) {
                 cev_diag_errorf(diags, fn->span,
                                 "entry function 'main' cannot be declared 'extern'");

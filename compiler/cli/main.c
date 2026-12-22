@@ -16,7 +16,8 @@ typedef enum {
     MODE_DUMP_AST,
     MODE_DUMP_MIR,
     MODE_EMIT_C,
-    MODE_EMIT_LL
+    MODE_EMIT_LL,
+    MODE_EMIT_OBJ
 } CliMode;
 
 typedef enum {
@@ -159,13 +160,26 @@ static bool parse_opt_mode(const char *s, CevOptMode *out_mode) {
     return false;
 }
 
+static bool parse_runtime_mode(const char *s, CevRuntimeMode *out_mode) {
+    if (strcmp(s, "hosted") == 0) {
+        *out_mode = CEV_RT_HOSTED;
+        return true;
+    }
+    if (strcmp(s, "none") == 0) {
+        *out_mode = CEV_RT_NONE;
+        return true;
+    }
+    return false;
+}
+
 static void print_usage(FILE *out) {
     fprintf(out,
             "Usage:\n"
             "  cevc <file.cev> [-o <output>] [-O Debug|ReleaseSafe|ReleaseFast|ReleaseSmall]\n"
             "       [--backend ll|c] [--cc <compiler>] [--runtime-dir <dir>] [--c-src <file.c>]\n"
             "       [--rt-stats | --no-rt-stats] [--link-libc | -lc] [--keep-ll] [--keep-c]\n"
-            "  cevc --emit-ll <file.cev> [-O <mode>] [-o <out.ll>]\n"
+            "  cevc -c | --emit-obj <file.cev> [-o <out.o>] [-O <mode>] [--freestanding | --runtime=none|hosted]\n"
+            "  cevc --emit-ll <file.cev> [-O <mode>] [--freestanding | --runtime=none|hosted] [-o <out.ll>]\n"
             "  cevc --emit-c <file.cev> [-o <out.c>]\n"
             "  cevc --dump-ast <file.cev>\n"
             "  cevc --dump-mir <file.cev>\n"
@@ -176,6 +190,7 @@ int main(int argc, char **argv) {
     CliMode mode = MODE_BUILD;
     CliBackend backend = BACKEND_LL;
     CevOptMode opt_mode = CEV_OPT_DEBUG;
+    CevRuntimeMode runtime_mode = CEV_RT_HOSTED;
     const char *input_path = NULL;
     const char *output_path = NULL;
     const char *cc_override = NULL;
@@ -198,6 +213,30 @@ int main(int argc, char **argv) {
             mode = MODE_EMIT_C;
         } else if (strcmp(argv[i], "--emit-ll") == 0) {
             mode = MODE_EMIT_LL;
+        } else if (strcmp(argv[i], "-c") == 0 || strcmp(argv[i], "--emit-obj") == 0) {
+            mode = MODE_EMIT_OBJ;
+        } else if (strcmp(argv[i], "--freestanding") == 0) {
+            runtime_mode = CEV_RT_NONE;
+        } else if (strncmp(argv[i], "--runtime=", 10) == 0) {
+            const char *rm = argv[i] + 10;
+            if (!parse_runtime_mode(rm, &runtime_mode)) {
+                fprintf(stderr,
+                        "cevc: unknown runtime mode '%s' (expected 'hosted' or 'none')\n",
+                        rm);
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--runtime") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "cevc: missing argument after '--runtime'\n");
+                return 2;
+            }
+            const char *rm = argv[++i];
+            if (!parse_runtime_mode(rm, &runtime_mode)) {
+                fprintf(stderr,
+                        "cevc: unknown runtime mode '%s' (expected 'hosted' or 'none')\n",
+                        rm);
+                return 2;
+            }
         } else if (strcmp(argv[i], "--keep-c") == 0) {
             keep_c = true;
         } else if (strcmp(argv[i], "--keep-ll") == 0) {
@@ -308,6 +347,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     cev_unit_set_opt_mode(unit, opt_mode);
+    cev_unit_set_runtime_mode(unit, runtime_mode);
 
     int exit_code = 0;
 
@@ -348,6 +388,36 @@ int main(int argc, char **argv) {
         } else {
             fwrite(ll_src.ptr, 1u, ll_src.len, stdout);
         }
+    } else if (mode == MODE_EMIT_OBJ) {
+        CevStr ll_src = {NULL, 0u};
+        if (!cev_unit_emit_ll(unit, &ll_src)) {
+            print_diagnostics(unit, input_path, src, src_len, stderr);
+            exit_code = 1;
+        } else {
+            const char *obj_out = output_path != NULL ? output_path : "a.o";
+            size_t tmp_len = strlen(obj_out) + 10u;
+            char *tmp_ll = malloc(tmp_len);
+            if (tmp_ll == NULL) {
+                fprintf(stderr, "cevc: out of memory\n");
+                exit_code = 1;
+            } else {
+                snprintf(tmp_ll, tmp_len, "%s.tmp.ll", obj_out);
+                if (!write_entire_file(tmp_ll, ll_src)) {
+                    fprintf(stderr, "cevc: failed to write temporary LLVM IR file '%s'\n", tmp_ll);
+                    exit_code = 1;
+                } else {
+                    if (!cev_driver_compile_ll_obj(tmp_ll, obj_out, cc_override,
+                                                   opt_mode, runtime_mode == CEV_RT_NONE)) {
+                        fprintf(stderr, "cevc: object compilation failed\n");
+                        exit_code = 1;
+                    }
+                    if (!keep_ll) {
+                        remove(tmp_ll);
+                    }
+                }
+                free(tmp_ll);
+            }
+        }
     } else if (mode == MODE_EMIT_C) {
         CevStr c_src = {NULL, 0u};
         if (!cev_unit_emit_c(unit, &c_src)) {
@@ -361,6 +431,10 @@ int main(int argc, char **argv) {
         } else {
             fwrite(c_src.ptr, 1u, c_src.len, stdout);
         }
+    } else if (runtime_mode == CEV_RT_NONE) {
+        fprintf(stderr,
+                "cevc: '--freestanding' / '--runtime=none' cannot link a hosted executable; use '-c' / '--emit-obj' or '--emit-ll'\n");
+        exit_code = 2;
     } else if (backend == BACKEND_LL) {
         CevStr ll_src = {NULL, 0u};
         if (!cev_unit_emit_ll(unit, &ll_src)) {

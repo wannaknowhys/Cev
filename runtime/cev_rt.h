@@ -212,7 +212,18 @@ void cev_rt_dedicated_complete_thunk(CevWorker *w_ded,
                                      uint64_t p0,
                                      uint64_t p1);
 
-/* Slow-path OS helpers implemented in runtime/cev_os.c and called from cev_rt.ll (ccc). */
+/*
+ * ===========================================================================
+ * rt-machine Contract (Dependency Inversion Boundary)
+ * ===========================================================================
+ * Platform-agnostic rt-core (runtime/cev_rt.ll) depends ONLY on these
+ * cev_os_* hooks provided by a target rt-machine backend (e.g. runtime/cev_os.c
+ * for hosted OS targets, or a user-supplied bare-metal rt-machine).
+ * Pure --freestanding / --runtime=none programs emit zero references to any
+ * rt-core or rt-machine symbols.
+ */
+
+/* Required rt-machine hooks called by rt-core (runtime/cev_rt.ll) (ccc). */
 void *cev_os_slab_refill(CevWorker *w, int32_t cls);
 void *cev_os_oversize_alloc(CevWorker *w, int64_t bytes);
 void cev_os_oversize_free(CevWorker *w, void *frame);
@@ -222,13 +233,19 @@ void cev_os_wake_one(CevRt *rt);
 void cev_os_wake_all(CevRt *rt);
 void cev_os_worker_park(CevWorker *w);
 int32_t cev_os_check_timeslice(CevWorker *w);
+
+/* Optional rt-machine offload hooks (required only when @offload is used) (ccc). */
 void cev_os_offload_sqe(CevWorker *w);
 void cev_os_offload_thunk(CevWorker *w,
                           void *caller_frame,
                           CevOffloadThunkFn thunk,
                           void *args_ptr);
 
-/* Runtime print and trap helpers for compiled Cev LLVM IR programs (ccc). */
+/*
+ * Hosted-only compiled-program helpers (ccc).
+ * Not emitted or referenced under --freestanding / --runtime=none
+ * (where safety traps lower directly to @llvm.trap()).
+ */
 void cev_rt_print_str(const char *ptr, uint64_t len);
 void cev_rt_print_i64(int64_t v);
 void cev_rt_print_u64(uint64_t v);

@@ -48,6 +48,11 @@ typedef enum {
     CEV_OPT_RELEASE_SMALL = 3
 } CevOptMode;
 
+typedef enum {
+    CEV_RT_HOSTED = 0,
+    CEV_RT_NONE = 1
+} CevRuntimeMode;
+
 typedef struct CevUnit CevUnit;
 
 /*
@@ -64,6 +69,9 @@ void cev_unit_destroy(CevUnit *unit);
 
 void cev_unit_set_opt_mode(CevUnit *unit, CevOptMode mode);
 CevOptMode cev_unit_get_opt_mode(const CevUnit *unit);
+
+void cev_unit_set_runtime_mode(CevUnit *unit, CevRuntimeMode mode);
+CevRuntimeMode cev_unit_get_runtime_mode(const CevUnit *unit);
 
 bool cev_unit_lex(CevUnit *unit);
 bool cev_unit_parse(CevUnit *unit);

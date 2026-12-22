@@ -1,0 +1,54 @@
+// Minimal bare-metal / freestanding sync fn compilation test.
+// Must compile under --freestanding / --runtime=none with zero runtime/CRT symbols.
+
+struct MmioReg {
+    addr: u64,
+    mask: u32,
+    val: u32,
+}
+
+enum BootStatus {
+    Ok,
+    Err: u32,
+}
+
+sync fn mix_u32(a: u32, b: u32) u32 {
+    const x: u32 = a +% (b *% 2654435761);
+    return x ^ (x >> 16);
+}
+
+sync fn sum_checked(n: i32) i32 {
+    var acc: i32 = 0;
+    var i: i32 = 0;
+    while (i < n) {
+        acc = acc + i;
+        i = i + 1;
+    }
+    return acc;
+}
+
+sync fn decode_status(st: BootStatus) u32 {
+    return switch (st) {
+        case BootStatus.Ok: 0,
+        case .Err(code): code,
+    };
+}
+
+extern sync fn kmain(seed: u32, out_reg: .* MmioReg) u32 {
+    var table: [4]u32 = [1, 2, 3, 4];
+    var h: u32 = seed;
+    var i: usize = 0;
+    while (i < 4) {
+        h = mix_u32(h, table[i]);
+        i = i + 1;
+    }
+    const s: i32 = sum_checked(8);
+    if (out_reg != null) {
+        out_reg.*.val = h +% s.@cast(u32);
+    }
+    var st: BootStatus = BootStatus.Ok;
+    if (h == 0) {
+        st = BootStatus.Err(7);
+    }
+    return h +% decode_status(st);
+}

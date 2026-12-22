@@ -606,3 +606,37 @@ bool cev_driver_compile_ll(const char *ll_path,
     remove(obj_os);
     return ok;
 }
+
+bool cev_driver_compile_ll_obj(const char *ll_path,
+                               const char *obj_path,
+                               const char *cc_override,
+                               CevOptMode opt_mode,
+                               bool freestanding) {
+    if (ll_path == NULL || obj_path == NULL) {
+        return false;
+    }
+    const char *cc = resolve_compiler(cc_override, true);
+    if (cc == NULL) {
+        fprintf(stderr, "cevc: no Clang compiler found for LLVM IR backend (pass --cc clang)\n");
+        return false;
+    }
+    const char *opt_flag = opt_mode_cc_flag(opt_mode);
+    char inner[4096];
+    size_t pos = 0u;
+    inner[0] = '\0';
+    append_arg(inner, sizeof(inner), &pos, cc, true);
+    append_raw(inner, sizeof(inner), &pos, " -c -Wno-override-module ");
+    if (freestanding) {
+        append_raw(inner, sizeof(inner), &pos, "-ffreestanding -fno-builtin ");
+    }
+    append_raw(inner, sizeof(inner), &pos, opt_flag);
+    append_raw(inner, sizeof(inner), &pos, " ");
+    append_arg(inner, sizeof(inner), &pos, ll_path, false);
+    append_raw(inner, sizeof(inner), &pos, " -o ");
+    append_arg(inner, sizeof(inner), &pos, obj_path, false);
+    if (pos >= sizeof(inner)) {
+        fprintf(stderr, "cevc: compiler command line too long\n");
+        return false;
+    }
+    return run_cmd_line(inner);
+}

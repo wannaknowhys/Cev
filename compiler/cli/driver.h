@@ -34,4 +34,14 @@ bool cev_driver_compile_ll(const char *ll_path,
                            const char *const *extra_c_srcs,
                            size_t extra_c_count);
 
+/*
+ * Compile a textual LLVM IR file `ll_path` into a relocatable object file
+ * `obj_path` without linking any runtime or CRT (used by `-c` / `--emit-obj`).
+ */
+bool cev_driver_compile_ll_obj(const char *ll_path,
+                               const char *obj_path,
+                               const char *cc_override,
+                               CevOptMode opt_mode,
+                               bool freestanding);
+
 #endif /* CEV_CLI_DRIVER_H */
