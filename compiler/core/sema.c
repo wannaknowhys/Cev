@@ -3279,7 +3279,35 @@ typedef struct {
     NonOffloadEdge *non_offload_edges;
     size_t non_offload_count;
     size_t non_offload_cap;
+    NonOffloadEdge *async_roots;
+    size_t async_root_count;
+    size_t async_root_cap;
 } FnColorInfo;
+
+static void color_add_async_root(FnColorInfo *info,
+                                 size_t idx,
+                                 CevSpan span,
+                                 CevArena *arena,
+                                 CevDiagList *diags) {
+    if (info->async_root_count == info->async_root_cap) {
+        size_t new_cap = info->async_root_cap == 0u ? 4u : info->async_root_cap * 2u;
+        NonOffloadEdge *next = cev_arena_alloc(
+            arena, new_cap * sizeof(NonOffloadEdge), sizeof(void *));
+        if (next == NULL) {
+            diags->oom = true;
+            return;
+        }
+        if (info->async_root_count > 0u) {
+            memcpy(next, info->async_roots,
+                   info->async_root_count * sizeof(NonOffloadEdge));
+        }
+        info->async_roots = next;
+        info->async_root_cap = new_cap;
+    }
+    info->async_roots[info->async_root_count].callee_idx = idx;
+    info->async_roots[info->async_root_count].call_span = span;
+    info->async_root_count++;
+}
 
 static void color_add_non_offload_edge(FnColorInfo *info,
                                        size_t idx,
@@ -3476,6 +3504,7 @@ static void color_walk_expr(const CevProgram *prog,
                     size_t cidx = find_fn_index(prog, callee);
                     if (cidx < prog->fn_count) {
                         prog->fns[cidx]->lower_as_frame = true;
+                        color_add_async_root(info, cidx, c->span, arena, diags);
                     }
                 }
             }
@@ -3525,6 +3554,7 @@ static void color_walk_stmt(const CevProgram *prog,
                 size_t cidx = find_fn_index(prog, callee);
                 if (cidx < prog->fn_count) {
                     prog->fns[cidx]->lower_as_frame = true;
+                    color_add_async_root(info, cidx, st->as.spawn_stmt.call->span, arena, diags);
                 }
             }
         }
@@ -3641,44 +3671,92 @@ static void run_coloring_pass(CevProgram *prog, CevArena *arena, CevDiagList *di
         }
     }
 
-    /* Static verification: reject direct non-offloaded call chains from main to @mode_require(offload). */
-    size_t main_idx = prog->fn_count;
-    for (size_t i = 0u; i < prog->fn_count; i++) {
-        if (cev_str_eq_cstr(prog->fns[i]->name, "main")) {
-            main_idx = i;
-            break;
+    /*
+     * Static verification: reject direct non-offloaded call chains to @mode_require(offload)
+     * from all non-offloaded roots:
+     *   1) main (when present),
+     *   2) all spawn / await.all / await.any target functions (which always execute on
+     *      regular async workers even when launched from inside an @offload block),
+     *   3) in library units without main, all non-extern, non-sync, non-requires_offload fns.
+     */
+    if (prog->fn_count > 0u) {
+        size_t main_idx = prog->fn_count;
+        for (size_t i = 0u; i < prog->fn_count; i++) {
+            if (cev_str_eq_cstr(prog->fns[i]->name, "main")) {
+                main_idx = i;
+                break;
+            }
         }
-    }
-    if (main_idx < prog->fn_count) {
         uint8_t *visited = cev_arena_alloc(arena, prog->fn_count * sizeof(uint8_t), 1u);
+        uint8_t *reported = cev_arena_alloc(arena, prog->fn_count * sizeof(uint8_t), 1u);
         size_t *queue = cev_arena_alloc(arena, prog->fn_count * sizeof(size_t), sizeof(void *));
-        if (visited == NULL || queue == NULL) {
+        if (visited == NULL || reported == NULL || queue == NULL) {
             diags->oom = true;
             return;
         }
         memset(visited, 0, prog->fn_count * sizeof(uint8_t));
+        memset(reported, 0, prog->fn_count * sizeof(uint8_t));
         size_t qh = 0u, qt = 0u;
-        visited[main_idx] = 1u;
-        queue[qt++] = main_idx;
-        while (qh < qt) {
-            size_t u = queue[qh++];
-            const FnColorInfo *ui = &infos[u];
-            for (size_t e_i = 0u; e_i < ui->non_offload_count; e_i++) {
-                size_t v = ui->non_offload_edges[e_i].callee_idx;
-                CevFnDecl *target = prog->fns[v];
-                if (target->requires_offload) {
-                    cev_diag_errorf_note(
-                        diags,
-                        ui->non_offload_edges[e_i].call_span,
-                        target->span,
-                        "function declares '@mode_require(offload)' here",
-                        "function '%.*s' requires '@offload' mode; wrap call in '@offload(...)'",
-                        (int)target->name.len, target->name.ptr);
-                    continue;
+        if (main_idx < prog->fn_count) {
+            visited[main_idx] = 1u;
+            queue[qt++] = main_idx;
+        } else {
+            for (size_t i = 0u; i < prog->fn_count; i++) {
+                const CevFnDecl *fn = prog->fns[i];
+                if (!fn->is_extern && !fn->is_sync && !fn->requires_offload) {
+                    visited[i] = 1u;
+                    queue[qt++] = i;
                 }
-                if (!visited[v]) {
-                    visited[v] = 1u;
-                    queue[qt++] = v;
+            }
+        }
+        for (int pass = 0; pass < 2; pass++) {
+            if (pass == 1) {
+                for (size_t i = 0u; i < prog->fn_count; i++) {
+                    const FnColorInfo *fi = &infos[i];
+                    for (size_t r_i = 0u; r_i < fi->async_root_count; r_i++) {
+                        size_t r = fi->async_roots[r_i].callee_idx;
+                        CevFnDecl *target = prog->fns[r];
+                        if (target->requires_offload) {
+                            if (!reported[r]) {
+                                reported[r] = 1u;
+                                cev_diag_errorf_note(
+                                    diags,
+                                    fi->async_roots[r_i].call_span,
+                                    target->span,
+                                    "function declares '@mode_require(offload)' here",
+                                    "function '%.*s' requires '@offload' mode; cannot launch directly on async worker",
+                                    (int)target->name.len, target->name.ptr);
+                            }
+                            continue;
+                        }
+                        if (!visited[r]) {
+                            visited[r] = 1u;
+                            queue[qt++] = r;
+                        }
+                    }
+                }
+            }
+            while (qh < qt) {
+                size_t u = queue[qh++];
+                const FnColorInfo *ui = &infos[u];
+                for (size_t e_i = 0u; e_i < ui->non_offload_count; e_i++) {
+                    size_t v = ui->non_offload_edges[e_i].callee_idx;
+                    CevFnDecl *target = prog->fns[v];
+                    if (target->requires_offload) {
+                        reported[v] = 1u;
+                        cev_diag_errorf_note(
+                            diags,
+                            ui->non_offload_edges[e_i].call_span,
+                            target->span,
+                            "function declares '@mode_require(offload)' here",
+                            "function '%.*s' requires '@offload' mode; wrap call in '@offload(...)'",
+                            (int)target->name.len, target->name.ptr);
+                        continue;
+                    }
+                    if (!visited[v]) {
+                        visited[v] = 1u;
+                        queue[qt++] = v;
+                    }
                 }
             }
         }

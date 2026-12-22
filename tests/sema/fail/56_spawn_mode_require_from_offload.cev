@@ -1,0 +1,13 @@
+// EXPECT-ERROR: requires '@offload' mode
+fn tls_work() {
+    @mode_require(offload);
+}
+
+fn offloaded_batch() {
+    @mode_require(offload);
+    spawn tls_work();
+}
+
+fn main() {
+    @offload(offloaded_batch());
+}
