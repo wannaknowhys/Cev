@@ -258,6 +258,19 @@ def main() -> int:
             "expect_rc": 0,
             "expect_stdout_chars_sorted": "BLLLLLLLLMT",
         },
+        {
+            "name": "20_spawn_stress_1000 (Debug)",
+            "file": repo_root / "tests" / "e2e" / "20_spawn_stress_1000.cev",
+            "expect_rc": 0,
+            "expect_stdout": "STRESS_OK\n",
+        },
+        {
+            "name": "20_spawn_stress_1000 (ReleaseFast)",
+            "file": repo_root / "tests" / "e2e" / "20_spawn_stress_1000.cev",
+            "extra_args": ["-O", "ReleaseFast"],
+            "expect_rc": 0,
+            "expect_stdout": "STRESS_OK\n",
+        },
     ]
 
     failures = 0

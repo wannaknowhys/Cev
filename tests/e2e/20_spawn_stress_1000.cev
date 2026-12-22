@@ -1,0 +1,109 @@
+// Stress test: 1000x concurrent spawn of iterative fib(90) with yields,
+// 200x concurrent spawn of recursive async fib(12) (~93k frames),
+// and 1000x fire-and-forget spawns drained on main return.
+
+fn fib_iter(n: u64) u64 {
+    var a: u64 = 0;
+    var b: u64 = 1;
+    var i: u64 = 0;
+    while (i < n) {
+        if ((i & 15) == 0) {
+            @yield();
+        }
+        const next: u64 = a + b;
+        a = b;
+        b = next;
+        i += 1;
+    }
+    return a;
+}
+
+fn fib_iter_job(n: u64, out: .*u64) {
+    out.* = fib_iter(n);
+}
+
+fn fib_rec(n: u64) u64 {
+    if (n <= 1) {
+        return n;
+    }
+    const x: u64 = fib_rec(n - 1);
+    const y: u64 = fib_rec(n - 2);
+    return x + y;
+}
+
+fn fib_rec_job(n: u64, out: .*u64) {
+    out.* = fib_rec(n);
+}
+
+fn fire_and_forget_job(n: u64) u64 {
+    return fib_iter(n);
+}
+
+fn main() i32 {
+    // Expected fib(90) = 2880067194370816120
+    const expected_90: u64 = 2880067194370816120;
+    const expected_12: u64 = 144;
+
+    var iter_res: [1000]u64;
+    var rec_res: [200]u64;
+
+    var i: i32 = 0;
+    while (i < 1000) {
+        iter_res[i] = 0;
+        i += 1;
+    }
+    i = 0;
+    while (i < 200) {
+        rec_res[i] = 0;
+        i += 1;
+    }
+
+    i = 0;
+    while (i < 1000) {
+        spawn fib_iter_job(90, iter_res[i].&);
+        i += 1;
+    }
+
+    i = 0;
+    while (i < 200) {
+        spawn fib_rec_job(12, rec_res[i].&);
+        i += 1;
+    }
+
+    // Wait for all 1000 iterative + 200 recursive spawns to complete
+    var done: i32 = 0;
+    while (done < 1000) {
+        if (iter_res[done] != 0) {
+            if (iter_res[done] != expected_90) {
+                @println("FAIL iter mismatch");
+                return 1;
+            }
+            done += 1;
+        } else {
+            @yield();
+        }
+    }
+
+    done = 0;
+    while (done < 200) {
+        if (rec_res[done] != 0) {
+            if (rec_res[done] != expected_12) {
+                @println("FAIL rec mismatch");
+                return 2;
+            }
+            done += 1;
+        } else {
+            @yield();
+        }
+    }
+
+    // Also fire 1000 detached spawns right before main returns to stress drain
+    i = 0;
+    while (i < 1000) {
+        spawn fire_and_forget_job(50);
+        i += 1;
+    }
+
+    @println("STRESS_OK");
+    return 0;
+}
