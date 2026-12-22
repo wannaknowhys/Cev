@@ -1,3 +1,37 @@
+/*
+ * Hosted runtime OS backend selection (DESIGN.md section 11.1):
+ * - CEV_RT_BACKEND_AUTO (default): binary-redistribution mode. On Linux, both
+ *   raw-syscall io_uring (zero liburing.so dependency) and POSIX fallback are
+ *   compiled in and probed at runtime in cev_rt_init().
+ * - CEV_RT_BACKEND_POSIX: strict portable POSIX without io_uring.
+ * - CEV_RT_BACKEND_IO_URING: strict Linux io_uring with no fallback.
+ * - CEV_RT_BACKEND_WIN32: strict Windows native backend.
+ */
+#define CEV_RT_BACKEND_AUTO     0
+#define CEV_RT_BACKEND_POSIX    1
+#define CEV_RT_BACKEND_IO_URING 2
+#define CEV_RT_BACKEND_WIN32    3
+
+#ifndef CEV_RT_BACKEND
+#define CEV_RT_BACKEND CEV_RT_BACKEND_AUTO
+#endif
+
+#if defined(_WIN32)
+#if CEV_RT_BACKEND == CEV_RT_BACKEND_POSIX || CEV_RT_BACKEND == CEV_RT_BACKEND_IO_URING
+#error "CEV_RT_BACKEND_POSIX and CEV_RT_BACKEND_IO_URING are not supported on Windows"
+#endif
+#else
+#if CEV_RT_BACKEND == CEV_RT_BACKEND_WIN32
+#error "CEV_RT_BACKEND_WIN32 is only supported on Windows"
+#endif
+#if CEV_RT_BACKEND == CEV_RT_BACKEND_IO_URING && !defined(__linux__)
+#error "CEV_RT_BACKEND_IO_URING is only supported on Linux"
+#endif
+#if CEV_RT_BACKEND == CEV_RT_BACKEND_IO_URING
+#error "CEV_RT_BACKEND_IO_URING is not implemented yet; use CEV_RT_BACKEND_AUTO or CEV_RT_BACKEND_POSIX"
+#endif
+#endif
+
 #if defined(_WIN32)
 #define UNICODE
 #define _UNICODE

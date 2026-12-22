@@ -6,6 +6,13 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+typedef enum {
+    CEV_RT_BACKEND_AUTO = 0,
+    CEV_RT_BACKEND_POSIX,
+    CEV_RT_BACKEND_IO_URING,
+    CEV_RT_BACKEND_WIN32
+} CevRtBackend;
+
 /*
  * Compile a textual LLVM IR file `ll_path` and link it with the Cev baseline
  * runtime (`runtime/cev_rt.ll` and `runtime/cev_os.c`) and optional C sources
@@ -17,6 +24,7 @@ bool cev_driver_compile_ll(const char *ll_path,
                            const char *runtime_dir_override,
                            const char *argv0,
                            CevOptMode opt_mode,
+                           CevRtBackend rt_backend,
                            bool rt_stats_enabled,
                            bool link_libc,
                            const char *const *extra_c_srcs,

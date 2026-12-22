@@ -154,13 +154,32 @@ static bool parse_opt_mode(const char *s, CevOptMode *out_mode) {
     return false;
 }
 
-static bool parse_runtime_mode(const char *s, CevRuntimeMode *out_mode) {
-    if (strcmp(s, "hosted") == 0) {
+static bool parse_runtime_arg(const char *s,
+                              CevRuntimeMode *out_mode,
+                              CevRtBackend *out_backend) {
+    if (strcmp(s, "auto") == 0 || strcmp(s, "hosted") == 0) {
         *out_mode = CEV_RT_HOSTED;
+        *out_backend = CEV_RT_BACKEND_AUTO;
+        return true;
+    }
+    if (strcmp(s, "posix") == 0) {
+        *out_mode = CEV_RT_HOSTED;
+        *out_backend = CEV_RT_BACKEND_POSIX;
+        return true;
+    }
+    if (strcmp(s, "io_uring") == 0) {
+        *out_mode = CEV_RT_HOSTED;
+        *out_backend = CEV_RT_BACKEND_IO_URING;
+        return true;
+    }
+    if (strcmp(s, "win32") == 0) {
+        *out_mode = CEV_RT_HOSTED;
+        *out_backend = CEV_RT_BACKEND_WIN32;
         return true;
     }
     if (strcmp(s, "none") == 0) {
         *out_mode = CEV_RT_NONE;
+        *out_backend = CEV_RT_BACKEND_AUTO;
         return true;
     }
     return false;
@@ -170,10 +189,11 @@ static void print_usage(FILE *out) {
     fprintf(out,
             "Usage:\n"
             "  cevc <file.cev> [-o <output>] [-O Debug|ReleaseSafe|ReleaseFast|ReleaseSmall]\n"
-            "       [--cc <compiler>] [--runtime-dir <dir>] [--c-src <file.c>]\n"
-            "       [--rt-stats | --no-rt-stats] [--link-libc | -lc] [--keep-ll]\n"
-            "  cevc -c | --emit-obj <file.cev> [-o <out.o>] [-O <mode>] [--target <triple>] [--freestanding | --runtime=none|hosted]\n"
-            "  cevc --emit-ll <file.cev> [-O <mode>] [--freestanding | --runtime=none|hosted] [-o <out.ll>]\n"
+            "       [--runtime=auto|posix|io_uring|win32|none] [--runtime-dir <dir>]\n"
+            "       [--cc <compiler>] [--c-src <file.c>] [--rt-stats | --no-rt-stats]\n"
+            "       [--link-libc | -lc] [--keep-ll]\n"
+            "  cevc -c | --emit-obj <file.cev> [-o <out.o>] [-O <mode>] [--target <triple>] [--freestanding | --runtime=...]\n"
+            "  cevc --emit-ll <file.cev> [-O <mode>] [--freestanding | --runtime=...] [-o <out.ll>]\n"
             "  cevc --dump-ast <file.cev>\n"
             "  cevc --dump-mir <file.cev>\n"
             "  cevc --dump-tokens <file.cev>\n");
@@ -183,6 +203,7 @@ int main(int argc, char **argv) {
     CliMode mode = MODE_BUILD;
     CevOptMode opt_mode = CEV_OPT_DEBUG;
     CevRuntimeMode runtime_mode = CEV_RT_HOSTED;
+    CevRtBackend rt_backend = CEV_RT_BACKEND_AUTO;
     const char *input_path = NULL;
     const char *output_path = NULL;
     const char *cc_override = NULL;
@@ -207,11 +228,12 @@ int main(int argc, char **argv) {
             mode = MODE_EMIT_OBJ;
         } else if (strcmp(argv[i], "--freestanding") == 0) {
             runtime_mode = CEV_RT_NONE;
+            rt_backend = CEV_RT_BACKEND_AUTO;
         } else if (strncmp(argv[i], "--runtime=", 10) == 0) {
             const char *rm = argv[i] + 10;
-            if (!parse_runtime_mode(rm, &runtime_mode)) {
+            if (!parse_runtime_arg(rm, &runtime_mode, &rt_backend)) {
                 fprintf(stderr,
-                        "cevc: unknown runtime mode '%s' (expected 'hosted' or 'none')\n",
+                        "cevc: unknown runtime '%s' (expected 'auto', 'posix', 'io_uring', 'win32', or 'none')\n",
                         rm);
                 return 2;
             }
@@ -221,9 +243,9 @@ int main(int argc, char **argv) {
                 return 2;
             }
             const char *rm = argv[++i];
-            if (!parse_runtime_mode(rm, &runtime_mode)) {
+            if (!parse_runtime_arg(rm, &runtime_mode, &rt_backend)) {
                 fprintf(stderr,
-                        "cevc: unknown runtime mode '%s' (expected 'hosted' or 'none')\n",
+                        "cevc: unknown runtime '%s' (expected 'auto', 'posix', 'io_uring', 'win32', or 'none')\n",
                         rm);
                 return 2;
             }
@@ -433,8 +455,8 @@ int main(int argc, char **argv) {
                             : (opt_mode == CEV_OPT_DEBUG || opt_mode == CEV_OPT_RELEASE_SAFE);
                     if (!cev_driver_compile_ll(tmp_ll, exe_out, cc_override,
                                                runtime_dir_override, argv[0],
-                                               opt_mode, rt_stats_enabled, link_libc,
-                                               extra_c_srcs, extra_c_count)) {
+                                               opt_mode, rt_backend, rt_stats_enabled,
+                                               link_libc, extra_c_srcs, extra_c_count)) {
                         fprintf(stderr, "cevc: LLVM IR backend compilation failed\n");
                         exit_code = 1;
                     }
