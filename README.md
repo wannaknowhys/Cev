@@ -1,0 +1,108 @@
+# Cev
+
+> **Experimental**: Cev is under active development. Language syntax, standard library APIs, runtime internals, and CLI flags have no stability guarantees.
+
+Cev is a statically typed systems programming language with an explicit `sync`/`async` split, a completion-based work-stealing runtime (`preserve_nonecc` + `musttail`), and a text LLVM IR backend (`cevc`).
+
+## Architecture & Build Model
+
+Building and running a Cev program currently happens in two stages:
+
+1. **Compiler (`cevc`)**: Pure ISO C11, defined in [`compiler/CMakeLists.txt`](compiler/CMakeLists.txt) (no third-party libraries). CMake builds only `cevc`.
+2. **User programs**: At compile time, `cevc` lowers `.cev` sources to LLVM IR (`.ll`) and invokes `clang` to compile and link them together with `runtime/` (`cev_rt.ll`, `cev_os.c`, `cev_alloc.c`) and `std/`.
+
+Because of stage 2, **Clang/LLVM is a runtime dependency of `cevc`, not only a build dependency**. (A self-contained toolchain with an embedded LLVM backend is a possible future direction, so the root build scripts keep the bootstrap interface thin.)
+
+## Prerequisites
+
+- **CMake >= 3.16** (with a C11 compiler and generator such as Ninja, Make, or MSVC)
+- **Clang/LLVM >= 19** in `PATH` (required at runtime by `cevc` for `preserve_nonecc` and `musttail` lowering)
+- **Python 3** in `PATH` (only required to run the test suites)
+
+Verified toolchains:
+- **Windows**: Clang 22.1.8 (`x86_64-pc-windows-msvc`), CMake 4.2.1, Python 3.12
+- **Linux**: Alpine Linux (musl, kernel 7.3), Clang 23.1.8, Python 3
+
+## Build
+
+The root scripts `build.bat` (Windows) and `build.sh` (Linux) are the standard entry points. They default to `Release` (`--debug` switches to `Debug`) and output to `build/`.
+
+### Windows
+
+```bat
+build.bat
+```
+
+### Linux
+
+```sh
+./build.sh
+```
+
+A thin forwarding [`CMakeLists.txt`](CMakeLists.txt) is also provided at the repository root, so standard `cmake -S . -B build && cmake --build build` works as well.
+
+## Quickstart
+
+Compile and run [`examples/hello.cev`](examples/hello.cev):
+
+### Windows
+
+```bat
+build\cevc.exe examples\hello.cev -o build\hello.exe
+build\hello.exe
+```
+
+*(If using a multi-config MSVC generator, the compiler binary is at `build\Release\cevc.exe`.)*
+
+### Linux
+
+```sh
+./build/cevc examples/hello.cev -o build/hello
+./build/hello
+```
+
+Expected output:
+
+```text
+Hello, Cev!
+```
+
+## Running Tests
+
+Run all four test suites (syntax, sema, runtime, e2e) via the root scripts:
+
+### Windows
+
+```bat
+build.bat test
+```
+
+### Linux
+
+```sh
+./build.sh test
+```
+
+Individual runners can also be invoked directly once `cevc` is built:
+
+```sh
+python3 tests/run_syntax_tests.py <path-to-cevc>
+python3 tests/run_sema_tests.py <path-to-cevc>
+python3 tests/run_runtime_tests.py
+python3 tests/run_e2e_tests.py <path-to-cevc>
+```
+
+Note: On Linux containers with `seccomp` blocking `io_uring_setup`, the `io_uring` e2e cases detect `EPERM` via a direct syscall probe and report `[SKIP]` automatically.
+
+## Current Status
+
+- **Completed**: Phase B async I/O and `std/fs` are closed end-to-end across Linux (`io_uring` + offload fallback) and Windows (`IOCP` + offload fallback), along with the initial `std/mem` allocator foundation and P0 compiler/runtime safety fixes.
+- **Known limitations**: Escape checking is scoped to Route A obvious local/parameter escapes (not a full borrow checker); the runtime still depends on `libc` for parts of OS/allocation plumbing; `std/` covers only core `mem` and `fs` so far.
+
+## Documentation
+
+*Note: Design and tracking documents below are currently written in Chinese.*
+
+- [`DESIGN.md`](DESIGN.md) — Working architecture and language design specification (including §1 safety model boundaries)
+- [`TODO.md`](TODO.md) — Active roadmap and backlog
+- [`DONE.md`](DONE.md) — Historical archive of completed milestones
