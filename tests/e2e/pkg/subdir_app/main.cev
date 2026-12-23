@@ -1,0 +1,4 @@
+fn main() i32 {
+    @println("subdir:", sub_helper());
+    return 0;
+}

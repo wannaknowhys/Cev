@@ -1,0 +1,12 @@
+// EXPECT-ERROR: cannot pass pointer to local variable
+fn worker(p: .*i32) void {
+    p.* = 1;
+}
+
+fn main() i32 {
+    var x: i32 = 0;
+    spawn worker(b: {
+        break :b x.&;
+    });
+    return x;
+}

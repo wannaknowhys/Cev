@@ -1,5 +1,5 @@
 // EXPECT-ERROR: exported 'extern' function definition with a body must be declared 'extern sync fn'
-extern fn bad_callback(x: i32) i32 {
+extern await fn bad_callback(x: i32) i32 {
     return x;
 }
 

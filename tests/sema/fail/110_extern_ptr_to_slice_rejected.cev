@@ -1,0 +1,6 @@
+// EXPECT-ERROR: fat-pointer type
+extern sync fn bad_c(p: .*[]i32) void;
+
+fn main() i32 {
+    return 0;
+}

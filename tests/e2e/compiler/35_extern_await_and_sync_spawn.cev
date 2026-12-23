@@ -1,0 +1,38 @@
+// Verify extern await fn (direct & indirect) in await/await.all/await.any/spawn,
+// await @sleep_ms(1), and spawn inside sync fn via worker TLS.
+global var g_spawned: i32 = 0;
+
+extern await fn cev_test_blocking_add(a: i32, b: i32) i32;
+
+fn async_bump(v: i32) {
+    @yield();
+    const _prev = @atomic_fetch_add(g_spawned.&, v);
+}
+
+sync fn fire_from_sync(v: i32) {
+    spawn async_bump(v);
+}
+
+fn main() {
+    const d1: i32 = await cev_test_blocking_add(10, 20);
+    await @sleep_ms(1);
+
+    const fp: extern await fn(i32, i32) i32 = cev_test_blocking_add;
+    const d2: i32 = await fp(3, 4);
+
+    const (a1, a2) = await.all(cev_test_blocking_add(1, 2), fp(5, 6));
+    const r_any: i32 = await.any(cev_test_blocking_add(7, 8), fp(7, 8));
+
+    spawn cev_test_blocking_add(100, 200);
+    fire_from_sync(11);
+    fire_from_sync(31);
+
+    // Wait briefly for spawned tasks
+    var tries: i32 = 0;
+    while (@atomic_load(g_spawned.&) < 42 && tries < 200) {
+        @sleep_ms(1);
+        tries += 1;
+    }
+
+    @println("d1:", d1, "d2:", d2, "all:", a1, a2, "any:", r_any, "sync_spawn:", @atomic_load(g_spawned.&));
+}

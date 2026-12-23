@@ -1,0 +1,11 @@
+// EXPECT-ERROR: cannot 'spawn' a function returning Result
+enum MyErr { Fail }
+
+fn fallible() i32 ! MyErr {
+    return .Fail;
+}
+
+fn main() i32 {
+    spawn fallible();
+    return 0;
+}

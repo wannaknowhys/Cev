@@ -1,6 +1,6 @@
 extern sync fn abs(x: i32) i32;
 extern sync fn strlen(.* const u8) usize;
-extern fn blocking_work(a: i32, b: i32) i32;
+extern await fn blocking_work(a: i32, b: i32) i32;
 
 extern sync fn my_cmp(a: .* const u8, b: .* const u8) i32 {
     const pa = a.@cast(.* const i32);

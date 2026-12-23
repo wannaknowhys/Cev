@@ -53,24 +53,24 @@
 
 目标：落地拍板后的三档 FFI 语法、放开 `sync` 内 `spawn`、完善包递归与语义一致性。
 
-- [ ] **`extern await fn` 三档显式 FFI 语法与语义**
+- [x] **`extern await fn` 三档显式 FFI 语法与语义**
   - 语法：`extern sync fn`（原地直调）、`extern await fn`（池化阻塞）、禁止裸 `extern fn`（显式报错）；禁止 `extern await fn` 带函数体；禁止非 `extern` 的 `await fn`。
   - 函数指针类型支持 `extern await fn(...) T`。
   - 调用点放开 `await ext()` 与 `await @sleep_ms(...)`，与裸调用等价；**单 `await` 不再单独置 `has_async_op`**（保持与裸调用染色一致，不误伤 Track 1 优化）。
   - `await.all` / `await.any` / `spawn` 支持 `extern await fn`（含直接符号与间接函数指针的自动 offload thunk 包装）。
   - 迁移现有测试与示例中裸 `extern fn` 为 `extern await fn`。
-- [ ] **`sync` 内允许 `spawn`（#11）**
+- [x] **`sync` 内允许 `spawn`（#11）**
   - 放开普通 `sync fn` 内 `spawn`（`on_exit` 与 `freestanding` 继续编译期禁止）。
   - 运行时通过 worker TLS 获取 `CevRt`/`CevWorker` 提交 SQE；若在非 Cev runtime 线程调用（TLS 为空），直接 trap 报错。
   - Route A 局部指针逃逸拦截照常生效。
-- [ ] **包模型与 CLI 护栏**
+- [x] **包模型与 CLI 护栏**
   - **#21**：实现包内子文件夹 `.cev` 递归发现；遇含 `cev.pkg` 的子目录停止穿透；按相对路径确定性排序；平台后缀筛选与重复符号诊断统一生效。
   - **#22**：单文件入口同样执行平台后缀校验（或明确与目标平台一致）。
   - **#24**：`cev.pkg` 未知键/重复键报错（不再静默吞）。
   - **#25**：未知平台后缀（如 `_freebsd`）拒绝而非无条件选中。
   - **#26（残余）**：`--freestanding` 下拒绝加载平台专属后缀文件（仅无后缀）。
   - **#28**：无 `main` 的 library 包在 hosted 链接模式给出包级诊断，不落到链接器 `undefined main`。
-- [ ] **语义一致性与可见性修复**
+- [x] **语义一致性与可见性修复**
   - **#4**：私有函数发射 `define internal`；禁止跨包访问私有类型字段/构造；禁止两包定义同名 `extern` 导致重复符号。
   - **#9（有效部分）**：Route A 穿透 `block { break :blk x.&; }` 表达式。
   - **#10（有效部分）**：拦截 `spawn` 与 `await.all` 裸丢弃 `T ! E`。

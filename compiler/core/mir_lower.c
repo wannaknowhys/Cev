@@ -1101,6 +1101,11 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
                 uint32_t fi = find_struct_field_idx(sd, e->as.struct_lit.fields[i].name);
                 MirOperand fv = lower_expr(b, e->as.struct_lit.fields[i].value);
                 if (b->oom || is_terminated(b)) return empty;
+                if (i + 1u < e->as.struct_lit.field_count) {
+                    MirLocalId snap = operand_to_local(b, fv, e->as.struct_lit.fields[i].value->span, true);
+                    if (b->oom) return empty;
+                    fv = make_local_op(b, snap);
+                }
                 vals[fi] = fv;
             }
         }
@@ -1125,6 +1130,11 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
             for (uint32_t i = 0u; i < ec; i++) {
                 MirOperand ev = lower_expr(b, e->as.array_lit.elems[i]);
                 if (b->oom || is_terminated(b)) return empty;
+                if (i + 1u < ec) {
+                    MirLocalId snap = operand_to_local(b, ev, e->as.array_lit.elems[i]->span, true);
+                    if (b->oom) return empty;
+                    ev = make_local_op(b, snap);
+                }
                 elems[i] = ev;
             }
         }
@@ -1162,11 +1172,13 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
     case EXPR_POSTFIX_SLICE: {
         const CevExpr *tgt = e->as.slice.target;
         const SemaType *tt = tgt->sema_type;
+        bool has_lo = (e->as.slice.lo != NULL);
+        bool has_hi = (e->as.slice.hi != NULL);
         MirOperand base_op;
         uint8_t base_kind = 0u;
         uint64_t arr_len = 0u;
         if (tt->kind == STY_ARRAY) {
-            MirPlace bp = lower_place(b, tgt, false);
+            MirPlace bp = lower_place(b, tgt, has_lo || has_hi);
             if (b->oom || is_terminated(b)) return empty;
             SemaType *pty = mir_alloc(b, sizeof(SemaType), sizeof(void *));
             if (pty == NULL) return empty;
@@ -1187,22 +1199,35 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
         } else if (tt->kind == STY_SLICE || tt->kind == STY_STR) {
             base_op = lower_expr(b, tgt);
             if (b->oom || is_terminated(b)) return empty;
+            if (has_lo || has_hi) {
+                MirLocalId snap = operand_to_local(b, base_op, tgt->span, true);
+                if (b->oom) return empty;
+                base_op = make_local_op(b, snap);
+            }
             base_kind = 1u;
         } else {
             base_op = lower_expr(b, tgt);
             if (b->oom || is_terminated(b)) return empty;
+            if (has_lo || has_hi) {
+                MirLocalId snap = operand_to_local(b, base_op, tgt->span, true);
+                if (b->oom) return empty;
+                base_op = make_local_op(b, snap);
+            }
             base_kind = 2u;
         }
         MirOperand lo_op;
         memset(&lo_op, 0, sizeof(lo_op));
-        bool has_lo = (e->as.slice.lo != NULL);
         if (has_lo) {
             lo_op = lower_expr(b, e->as.slice.lo);
             if (b->oom || is_terminated(b)) return empty;
+            if (has_hi) {
+                MirLocalId snap = operand_to_local(b, lo_op, e->as.slice.lo->span, true);
+                if (b->oom) return empty;
+                lo_op = make_local_op(b, snap);
+            }
         }
         MirOperand hi_op;
         memset(&hi_op, 0, sizeof(hi_op));
-        bool has_hi = (e->as.slice.hi != NULL);
         if (has_hi) {
             hi_op = lower_expr(b, e->as.slice.hi);
             if (b->oom || is_terminated(b)) return empty;
@@ -1523,8 +1548,14 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
                 args = mir_alloc(b, (size_t)argc * sizeof(MirOperand), sizeof(void *));
                 if (args == NULL) return empty;
                 for (uint32_t i = 0u; i < argc; i++) {
-                    args[i] = lower_expr(b, e->as.builtin.args[i]);
+                    MirOperand av = lower_expr(b, e->as.builtin.args[i]);
                     if (b->oom || is_terminated(b)) return empty;
+                    if (i + 1u < argc) {
+                        MirLocalId snap = operand_to_local(b, av, e->as.builtin.args[i]->span, true);
+                        if (b->oom) return empty;
+                        av = make_local_op(b, snap);
+                    }
+                    args[i] = av;
                 }
             }
             MirInst in;
@@ -1729,7 +1760,7 @@ static void lower_stmt(MirBuilder *b, const CevStmt *st) {
             break;
         }
         bool is_compound = (st->as.assign.op != TOK_ASSIGN);
-        MirPlace dst = lower_place(b, st->as.assign.lhs, is_compound);
+        MirPlace dst = lower_place(b, st->as.assign.lhs, true);
         if (b->oom || is_terminated(b)) break;
 
         if (!is_compound) {

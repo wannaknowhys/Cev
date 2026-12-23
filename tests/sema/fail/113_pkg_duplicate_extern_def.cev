@@ -1,0 +1,10 @@
+// EXPECT-ERROR: duplicate extern function definition 'dup_c_sym'
+const d = import "./pkg_fixtures/dup_extern";
+
+extern sync fn dup_c_sym() i32 {
+    return 2;
+}
+
+fn main() i32 {
+    return d.dup_c_sym();
+}

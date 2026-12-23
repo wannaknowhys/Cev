@@ -1,0 +1,4 @@
+// Must be skipped as unsupported OS suffix (#25); would cause duplicate symbol if loaded.
+sync fn sub_helper() i32 {
+    return 999;
+}

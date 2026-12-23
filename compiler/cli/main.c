@@ -561,8 +561,10 @@ int main(int argc, char **argv) {
     const char *root_pkg_name = "main";
     char pkg_err[512];
 
+    CevTargetOs pkg_target_os = (runtime_mode == CEV_RT_NONE) ? CEV_TARGET_OS_NONE : target_os;
+
     if (input_is_dir) {
-        if (!cev_pkg_load_dir(input_path, target_os, &root_pkg, pkg_err, sizeof(pkg_err))) {
+        if (!cev_pkg_load_dir(input_path, pkg_target_os, &root_pkg, pkg_err, sizeof(pkg_err))) {
             fprintf(stderr, "cevc: %s\n", pkg_err);
             return 1;
         }
@@ -578,6 +580,11 @@ int main(int argc, char **argv) {
         root_dir = root_pkg.canonical_dir;
         root_pkg_name = root_pkg.pkg_name;
     } else {
+        if (!cev_pkg_file_matches_target(input_path, pkg_target_os)) {
+            fprintf(stderr, "cevc: source file '%s' has a platform suffix incompatible with the selected target\n",
+                    input_path);
+            return 1;
+        }
         single_src = read_entire_file(input_path, &single_src_len);
         if (single_src == NULL) {
             fprintf(stderr, "cevc: failed to read '%s'\n", input_path);
@@ -592,7 +599,7 @@ int main(int argc, char **argv) {
             int mn = snprintf(manifest_path, sizeof(manifest_path), "%s/cev.pkg", root_dir_buf);
             if (mn > 0 && (size_t)mn < sizeof(manifest_path) &&
                 cev_pkg_file_exists(manifest_path)) {
-                if (!cev_pkg_load_dir(root_dir_buf, target_os, &root_pkg, pkg_err, sizeof(pkg_err))) {
+                if (!cev_pkg_load_dir(root_dir_buf, pkg_target_os, &root_pkg, pkg_err, sizeof(pkg_err))) {
                     fprintf(stderr, "cevc: %s\n", pkg_err);
                     free(single_src);
                     return 1;
@@ -641,7 +648,7 @@ int main(int argc, char **argv) {
     }
 
     CevPkgLoaderCtx pkg_loader_ctx;
-    cev_pkg_loader_init(&pkg_loader_ctx, argv[0], std_dir_override, target_os);
+    cev_pkg_loader_init(&pkg_loader_ctx, argv[0], std_dir_override, pkg_target_os);
     cev_unit_set_pkg_loader(unit, root_dir, root_pkg_name,
                             cev_pkg_loader_cb, &pkg_loader_ctx);
 
@@ -745,7 +752,12 @@ int main(int argc, char **argv) {
                         (rt_stats_override >= 0)
                             ? (rt_stats_override != 0)
                             : (opt_mode == CEV_OPT_DEBUG || opt_mode == CEV_OPT_RELEASE_SAFE);
-                    if (!cev_driver_compile_ll(tmp_ll, exe_out, cc_override, target_triple,
+        if (runtime_mode != CEV_RT_NONE &&
+            (ll_src.ptr == NULL || strstr(ll_src.ptr, "define i32 @main()") == NULL)) {
+            fprintf(stderr,
+                    "cevc: cannot build executable: no 'main' entry function found (use '-c' or '--emit-ll' for library packages)\n");
+            exit_code = 1;
+        } else             if (!cev_driver_compile_ll(tmp_ll, exe_out, cc_override, target_triple,
                                                runtime_dir_override, argv[0],
                                                opt_mode, rt_backend, io_engine,
                                                rt_stats_enabled, link_libc,

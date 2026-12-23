@@ -1,4 +1,4 @@
-// Verify extern sync fn direct C ABI calls, C qsort callback export, blocking extern fn
+// Verify extern sync fn direct C ABI calls, C qsort callback export, blocking extern await fn
 // thread-pool offload, and @offload(...) single-thread TLS pinning.
 
 extern sync fn abs(x: i32) i32;
@@ -9,10 +9,10 @@ extern sync fn cev_test_qsort_i32(
     cmp: extern sync fn(.* const u8, .* const u8) i32
 );
 
-extern fn cev_test_blocking_add(a: i32, b: i32) i32;
-extern fn cev_test_tls_reset();
-extern fn cev_test_tls_add(x: u64) u64;
-extern fn cev_test_thread_id() u64;
+extern await fn cev_test_blocking_add(a: i32, b: i32) i32;
+extern await fn cev_test_tls_reset();
+extern await fn cev_test_tls_add(x: u64) u64;
+extern await fn cev_test_thread_id() u64;
 
 extern sync fn cmp_i32_asc(a: .* const u8, b: .* const u8) i32 {
     const pa = a.@cast(.* const i32);

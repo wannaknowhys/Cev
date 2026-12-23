@@ -672,13 +672,70 @@ void cev_os_worker_park(CevWorker *w) {
 }
 
 #if defined(_WIN32)
+static _Atomic uint32_t g_tls_worker_slot = TLS_OUT_OF_INDEXES;
+
+static DWORD cev_tls_worker_key(void) {
+    DWORD key = (DWORD)atomic_load_explicit(&g_tls_worker_slot, memory_order_acquire);
+    if (key != TLS_OUT_OF_INDEXES) {
+        return key;
+    }
+    DWORD created = TlsAlloc();
+    if (created == TLS_OUT_OF_INDEXES) {
+        cev_rt_trap("TlsAlloc failed for worker TLS");
+    }
+    uint32_t expected = TLS_OUT_OF_INDEXES;
+    if (atomic_compare_exchange_strong_explicit(
+            &g_tls_worker_slot, &expected, (uint32_t)created,
+            memory_order_acq_rel, memory_order_acquire)) {
+        return created;
+    }
+    TlsFree(created);
+    return (DWORD)expected;
+}
+
+static void cev_tls_set_worker(CevWorker *w) {
+    TlsSetValue(cev_tls_worker_key(), w);
+}
+
+static CevWorker *cev_tls_get_worker(void) {
+    DWORD key = (DWORD)atomic_load_explicit(&g_tls_worker_slot, memory_order_acquire);
+    if (key == TLS_OUT_OF_INDEXES) return NULL;
+    return (CevWorker *)TlsGetValue(key);
+}
+#else
+static _Thread_local CevWorker *g_tls_worker = NULL;
+
+static void cev_tls_set_worker(CevWorker *w) {
+    g_tls_worker = w;
+}
+
+static CevWorker *cev_tls_get_worker(void) {
+    return g_tls_worker;
+}
+#endif
+
+CevWorker *cev_os_current_worker(void) {
+    CevWorker *w = cev_tls_get_worker();
+    if (w == NULL) {
+        cev_rt_trap("cannot 'spawn' outside Cev runtime worker thread");
+    }
+    return w;
+}
+
+#if defined(_WIN32)
 static DWORD WINAPI cev_thread_proc(LPVOID arg) {
-    cev_rt_worker_enter((CevWorker *)arg);
+    CevWorker *w = (CevWorker *)arg;
+    cev_tls_set_worker(w);
+    cev_rt_worker_enter(w);
+    cev_tls_set_worker(NULL);
     return 0u;
 }
 #else
 static void *cev_thread_proc(void *arg) {
-    cev_rt_worker_enter((CevWorker *)arg);
+    CevWorker *w = (CevWorker *)arg;
+    cev_tls_set_worker(w);
+    cev_rt_worker_enter(w);
+    cev_tls_set_worker(NULL);
     return NULL;
 }
 #endif
@@ -737,6 +794,7 @@ static void cev_thread_join(CevThread t) {
 static void cev_blk_worker_loop(CevWorker *w_ded) {
     CevRt *rt = w_ded->rt;
     CevOsState *os = (CevOsState *)rt->os_state;
+    cev_tls_set_worker(w_ded);
 
     for (;;) {
         cev_mutex_lock(&os->blk_lock);
@@ -1355,7 +1413,9 @@ int cev_rt_run(CevRt *rt, CevCqe *out_root_cqe) {
     }
 
     /* Run worker 0 directly on the calling thread; crosses ccc -> preserve_nonecc once. */
+    cev_tls_set_worker(&rt->workers[0]);
     cev_rt_worker_enter(&rt->workers[0]);
+    cev_tls_set_worker(NULL);
 
     cev_os_wake_all(rt);
     for (uint32_t i = 1u; i < rt->num_workers; ++i) {

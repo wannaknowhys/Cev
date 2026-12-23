@@ -38,6 +38,7 @@ typedef struct {
 
 CevTargetOs cev_pkg_host_os(void);
 CevTargetOs cev_pkg_resolve_target_os(const char *target_triple, CevRuntimeMode runtime_mode);
+bool cev_pkg_file_matches_target(const char *path, CevTargetOs target_os);
 
 void cev_pkg_loader_init(CevPkgLoaderCtx *ctx,
                          const char *argv0,

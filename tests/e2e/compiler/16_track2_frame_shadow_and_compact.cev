@@ -5,7 +5,7 @@
 // Compiler implementation note: Track 2 frame layout, shadow alloca promotion, and slot
 // compaction are current cevc codegen details subject to future tuning.
 
-extern fn cev_test_blocking_add(a: i32, b: i32) i32;
+extern await fn cev_test_blocking_add(a: i32, b: i32) i32;
 
 struct Pair {
     a: i32,

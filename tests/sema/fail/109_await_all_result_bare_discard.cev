@@ -1,0 +1,11 @@
+// EXPECT-ERROR: cannot be silently discarded
+enum MyErr { Fail }
+
+fn fallible() i32 ! MyErr {
+    return 1;
+}
+
+fn main() i32 {
+    await.all(fallible(), fallible());
+    return 0;
+}

@@ -1,0 +1,4 @@
+// Must NOT be loaded by subdir_app because nested_pkg has its own cev.pkg (#21).
+sync fn sub_helper() i32 {
+    return 888;
+}

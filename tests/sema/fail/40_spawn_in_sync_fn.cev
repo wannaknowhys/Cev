@@ -1,13 +1,9 @@
-// EXPECT-ERROR: cannot use 'spawn' inside 'sync' function
-fn bg() {
-    @yield();
-}
+// EXPECT-ERROR: cannot use 'spawn' inside lifecycle hook 'on_exit'
+fn bg() {}
 
-sync fn bad() i32 {
+sync fn on_exit(code: i32) i32 {
     spawn bg();
-    return 0;
+    return code;
 }
 
-fn main() i32 {
-    return bad();
-}
+fn main() {}

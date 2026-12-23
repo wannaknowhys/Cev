@@ -310,7 +310,8 @@ typedef enum {
     SUF_WIN32,
     SUF_LINUX,
     SUF_MACOS,
-    SUF_POSIX
+    SUF_POSIX,
+    SUF_UNSUPPORTED
 } PlatSuffix;
 
 static bool has_suffix(const char *str, size_t len, const char *suf) {
@@ -350,6 +351,19 @@ static bool classify_cev_file(const char *filename, size_t *out_base_len, PlatSu
         *out_suf = SUF_MACOS;
         return true;
     }
+    {
+        static const char *const unsupported[] = {
+            "_freebsd", "_openbsd", "_netbsd", "_dragonfly",
+            "_solaris", "_android", "_ios", "_wasm", "_wasi", "_windows"
+        };
+        for (size_t i = 0u; i < sizeof(unsupported) / sizeof(unsupported[0]); i++) {
+            if (has_suffix(filename, stem_len, unsupported[i])) {
+                *out_base_len = stem_len - strlen(unsupported[i]);
+                *out_suf = SUF_UNSUPPORTED;
+                return true;
+            }
+        }
+    }
     *out_base_len = stem_len;
     *out_suf = SUF_NONE;
     return true;
@@ -384,6 +398,9 @@ static bool file_selected_for_target(const char *filename,
     if (suf == SUF_NONE) {
         return true;
     }
+    if (suf == SUF_UNSUPPORTED) {
+        return false;
+    }
     switch (target_os) {
     case CEV_TARGET_OS_NONE:
     case CEV_TARGET_OS_UNKNOWN:
@@ -402,6 +419,35 @@ static bool file_selected_for_target(const char *filename,
             return !has_specific_override(all_names, all_count, filename, base_len, SUF_MACOS);
         }
         return false;
+    }
+    return false;
+}
+
+bool cev_pkg_file_matches_target(const char *path, CevTargetOs target_os) {
+    if (path == NULL) return false;
+    const char *base = path;
+    for (const char *p = path; *p != '\0'; p++) {
+        if (*p == '/' || *p == '\\') {
+            base = p + 1;
+        }
+    }
+    size_t blen = 0u;
+    PlatSuffix suf = SUF_NONE;
+    if (!classify_cev_file(base, &blen, &suf)) {
+        return true;
+    }
+    if (suf == SUF_NONE) return true;
+    if (suf == SUF_UNSUPPORTED) return false;
+    switch (target_os) {
+    case CEV_TARGET_OS_NONE:
+    case CEV_TARGET_OS_UNKNOWN:
+        return false;
+    case CEV_TARGET_OS_WIN32:
+        return suf == SUF_WIN32;
+    case CEV_TARGET_OS_LINUX:
+        return suf == SUF_LINUX || suf == SUF_POSIX;
+    case CEV_TARGET_OS_MACOS:
+        return suf == SUF_MACOS || suf == SUF_POSIX;
     }
     return false;
 }
@@ -481,6 +527,12 @@ static bool parse_cev_pkg_manifest(const char *manifest_path,
         }
 
         if (klen == 4u && memcmp(kstart, "name", 4u) == 0) {
+            if (found_name) {
+                snprintf(err_buf, err_cap, "invalid '%s' line %u: duplicate 'name' key",
+                         manifest_path, line_no);
+                free(text);
+                return false;
+            }
             if (vlen == 0u) {
                 snprintf(err_buf, err_cap, "invalid 'cev.pkg': 'name' cannot be empty");
                 free(text);
@@ -494,6 +546,11 @@ static bool parse_cev_pkg_manifest(const char *manifest_path,
             memcpy(out_name, vstart, vlen);
             out_name[vlen] = '\0';
             found_name = true;
+        } else {
+            snprintf(err_buf, err_cap, "invalid '%s' line %u: unknown key '%.*s'",
+                     manifest_path, line_no, (int)klen, kstart);
+            free(text);
+            return false;
         }
         line_no++;
     }
@@ -516,6 +573,194 @@ void cev_owned_pkg_free(CevOwnedPkg *pkg) {
     }
     free(pkg->files);
     memset(pkg, 0, sizeof(*pkg));
+}
+
+static bool collect_pkg_cev_files_rec(const char *root_dir,
+                                      const char *rel_prefix,
+                                      char ***out_names,
+                                      size_t *out_count,
+                                      size_t *out_cap,
+                                      bool *out_oom) {
+    char *cur_dir = (rel_prefix == NULL || rel_prefix[0] == '\0')
+                        ? dup_cstr(root_dir)
+                        : join_path2(root_dir, rel_prefix);
+    if (cur_dir == NULL) {
+        *out_oom = true;
+        return false;
+    }
+
+#if defined(_WIN32)
+    char *pattern = join_path2(cur_dir, "*");
+    if (pattern == NULL) {
+        free(cur_dir);
+        *out_oom = true;
+        return false;
+    }
+    wchar_t *wpat = utf8_to_wide_alloc(pattern);
+    free(pattern);
+    if (wpat == NULL) {
+        free(cur_dir);
+        *out_oom = true;
+        return false;
+    }
+
+    WIN32_FIND_DATAW fdata;
+    HANDLE h = FindFirstFileW(wpat, &fdata);
+    free(wpat);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            char *u8name = wide_to_utf8_alloc(fdata.cFileName);
+            if (u8name == NULL) {
+                FindClose(h);
+                free(cur_dir);
+                *out_oom = true;
+                return false;
+            }
+            if (u8name[0] == '.') {
+                free(u8name);
+                continue;
+            }
+            char *rel_entry = (rel_prefix == NULL || rel_prefix[0] == '\0')
+                                  ? dup_cstr(u8name)
+                                  : join_path2(rel_prefix, u8name);
+            free(u8name);
+            if (rel_entry == NULL) {
+                FindClose(h);
+                free(cur_dir);
+                *out_oom = true;
+                return false;
+            }
+            if ((fdata.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u) {
+                char *sub_full = join_path2(root_dir, rel_entry);
+                if (sub_full == NULL) {
+                    free(rel_entry);
+                    FindClose(h);
+                    free(cur_dir);
+                    *out_oom = true;
+                    return false;
+                }
+                char *sub_manifest = join_path2(sub_full, "cev.pkg");
+                free(sub_full);
+                if (sub_manifest == NULL) {
+                    free(rel_entry);
+                    FindClose(h);
+                    free(cur_dir);
+                    *out_oom = true;
+                    return false;
+                }
+                bool is_subpkg = cev_pkg_file_exists(sub_manifest);
+                free(sub_manifest);
+                if (!is_subpkg) {
+                    if (!collect_pkg_cev_files_rec(root_dir, rel_entry, out_names, out_count, out_cap, out_oom)) {
+                        free(rel_entry);
+                        FindClose(h);
+                        free(cur_dir);
+                        return false;
+                    }
+                }
+                free(rel_entry);
+                continue;
+            }
+            size_t dummy_len = 0u;
+            PlatSuffix dummy_suf = SUF_NONE;
+            if (!classify_cev_file(rel_entry, &dummy_len, &dummy_suf)) {
+                free(rel_entry);
+                continue;
+            }
+            if (*out_count == *out_cap) {
+                size_t nc = *out_cap == 0u ? 8u : (*out_cap * 2u);
+                char **nn = realloc(*out_names, nc * sizeof(char *));
+                if (nn == NULL) {
+                    free(rel_entry);
+                    FindClose(h);
+                    free(cur_dir);
+                    *out_oom = true;
+                    return false;
+                }
+                *out_names = nn;
+                *out_cap = nc;
+            }
+            (*out_names)[(*out_count)++] = rel_entry;
+        } while (FindNextFileW(h, &fdata));
+        FindClose(h);
+    }
+#else
+    DIR *dp = opendir(cur_dir);
+    if (dp == NULL) {
+        free(cur_dir);
+        return true;
+    }
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        char *rel_entry = (rel_prefix == NULL || rel_prefix[0] == '\0')
+                              ? dup_cstr(de->d_name)
+                              : join_path2(rel_prefix, de->d_name);
+        if (rel_entry == NULL) {
+            closedir(dp);
+            free(cur_dir);
+            *out_oom = true;
+            return false;
+        }
+        char *full = join_path2(root_dir, rel_entry);
+        if (full == NULL) {
+            free(rel_entry);
+            closedir(dp);
+            free(cur_dir);
+            *out_oom = true;
+            return false;
+        }
+        if (cev_pkg_is_dir(full)) {
+            char *sub_manifest = join_path2(full, "cev.pkg");
+            free(full);
+            if (sub_manifest == NULL) {
+                free(rel_entry);
+                closedir(dp);
+                free(cur_dir);
+                *out_oom = true;
+                return false;
+            }
+            bool is_subpkg = cev_pkg_file_exists(sub_manifest);
+            free(sub_manifest);
+            if (!is_subpkg) {
+                if (!collect_pkg_cev_files_rec(root_dir, rel_entry, out_names, out_count, out_cap, out_oom)) {
+                    free(rel_entry);
+                    closedir(dp);
+                    free(cur_dir);
+                    return false;
+                }
+            }
+            free(rel_entry);
+            continue;
+        }
+        bool is_reg = cev_pkg_file_exists(full);
+        free(full);
+        size_t dummy_len = 0u;
+        PlatSuffix dummy_suf = SUF_NONE;
+        if (!is_reg || !classify_cev_file(rel_entry, &dummy_len, &dummy_suf)) {
+            free(rel_entry);
+            continue;
+        }
+        if (*out_count == *out_cap) {
+            size_t nc = *out_cap == 0u ? 8u : (*out_cap * 2u);
+            char **nn = realloc(*out_names, nc * sizeof(char *));
+            if (nn == NULL) {
+                free(rel_entry);
+                closedir(dp);
+                free(cur_dir);
+                *out_oom = true;
+                return false;
+            }
+            *out_names = nn;
+            *out_cap = nc;
+        }
+        (*out_names)[(*out_count)++] = rel_entry;
+    }
+    closedir(dp);
+#endif
+
+    free(cur_dir);
+    return true;
 }
 
 bool cev_pkg_load_dir(const char *dir_path,
@@ -556,79 +801,15 @@ bool cev_pkg_load_dir(const char *dir_path,
     char **names = NULL;
     size_t name_count = 0u;
 
-#if defined(_WIN32)
-    char *pattern = join_path2(canon, "*.cev");
-    if (pattern == NULL) goto oom;
-    wchar_t *wpat = utf8_to_wide_alloc(pattern);
-    free(pattern);
-    if (wpat == NULL) goto oom;
-
-    WIN32_FIND_DATAW fdata;
-    HANDLE h = FindFirstFileW(wpat, &fdata);
-    free(wpat);
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            if ((fdata.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u) continue;
-            char *u8name = wide_to_utf8_alloc(fdata.cFileName);
-            if (u8name == NULL) {
-                FindClose(h);
-                goto oom;
-            }
-            if (all_count == all_cap) {
-                size_t nc = all_cap == 0u ? 8u : all_cap * 2u;
-                char **nn = realloc(all_names, nc * sizeof(char *));
-                if (nn == NULL) {
-                    free(u8name);
-                    FindClose(h);
-                    goto oom;
-                }
-                all_names = nn;
-                all_cap = nc;
-            }
-            all_names[all_count++] = u8name;
-        } while (FindNextFileW(h, &fdata));
-        FindClose(h);
-    }
-#else
-    DIR *dp = opendir(canon);
-    if (dp == NULL) {
-        snprintf(err_buf, err_cap, "failed to open package directory '%s'", canon);
+    bool rec_oom = false;
+    if (!collect_pkg_cev_files_rec(canon, NULL, &all_names, &all_count, &all_cap, &rec_oom)) {
+        if (rec_oom) goto oom;
+        snprintf(err_buf, err_cap, "failed to scan package directory '%s'", canon);
         free(canon);
+        for (size_t k = 0u; k < all_count; k++) free(all_names[k]);
+        free(all_names);
         return false;
     }
-    struct dirent *de;
-    while ((de = readdir(dp)) != NULL) {
-        size_t dummy_len = 0u;
-        PlatSuffix dummy_suf = SUF_NONE;
-        if (!classify_cev_file(de->d_name, &dummy_len, &dummy_suf)) continue;
-        char *full = join_path2(canon, de->d_name);
-        if (full == NULL) {
-            closedir(dp);
-            goto oom;
-        }
-        bool is_reg = cev_pkg_file_exists(full);
-        free(full);
-        if (!is_reg) continue;
-        if (all_count == all_cap) {
-            size_t nc = all_cap == 0u ? 8u : all_cap * 2u;
-            char **nn = realloc(all_names, nc * sizeof(char *));
-            if (nn == NULL) {
-                closedir(dp);
-                goto oom;
-            }
-            all_names = nn;
-            all_cap = nc;
-        }
-        all_names[all_count] = dup_cstr(de->d_name);
-        if (all_names[all_count] == NULL) {
-            closedir(dp);
-            goto oom;
-        }
-        all_count++;
-    }
-    closedir(dp);
-#endif
-
     if (all_count > 1u) {
         qsort(all_names, all_count, sizeof(char *), cmp_cstr_ptr);
         for (size_t i = 0u; i < all_count; i++) {

@@ -1,0 +1,6 @@
+// EXPECT-ERROR: unknown key 'version'
+const b = import "./pkg_fixtures/unknown_key_manifest";
+
+fn main() i32 {
+    return b.f();
+}

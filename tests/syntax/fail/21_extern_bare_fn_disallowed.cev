@@ -1,0 +1,2 @@
+// EXPECT-ERROR: expected 'sync' or 'await' after 'extern'
+extern fn bad_bare(x: i32) i32;

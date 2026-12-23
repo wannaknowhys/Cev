@@ -1,0 +1,7 @@
+// EXPECT-ERROR: cannot access field 'val' of private struct 'Secret'
+const p = import "./pkg_fixtures/priv_struct_leak";
+
+fn main() i32 {
+    const s = p.make_secret();
+    return s.val;
+}

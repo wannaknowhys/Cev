@@ -1,5 +1,5 @@
 // EXPECT-ERROR: cannot call non-sync function 'slow_c' from 'sync fn'
-extern fn slow_c(x: i32) i32;
+extern await fn slow_c(x: i32) i32;
 
 sync fn fast() i32 {
     return slow_c(1);

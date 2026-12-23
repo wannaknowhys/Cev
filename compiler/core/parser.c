@@ -94,7 +94,7 @@ static CevStmt *parse_stmt(Parser *p);
 static bool can_start_type(CevTokenKind k) {
     return k == TOK_KW_CONST || k == TOK_DOT_STAR || k == TOK_LBRACKET ||
            k == TOK_IDENT || k == TOK_KW_FN || k == TOK_KW_SYNC || k == TOK_KW_EXTERN ||
-           k == TOK_LPAREN;
+           k == TOK_KW_AWAIT || k == TOK_LPAREN;
 }
 
 static CevType *parse_type(Parser *p);
@@ -116,6 +116,12 @@ static CevType *parse_type_atom(Parser *p) {
         return inner;
     }
 
+    if (t->kind == TOK_KW_AWAIT) {
+        cev_diag_errorf(p->diags, t->span,
+                        "cannot use 'await' on non-extern function type (normal 'fn' is already async; use 'extern await fn')");
+        return NULL;
+    }
+
     if (t->kind == TOK_KW_EXTERN || t->kind == TOK_KW_SYNC || t->kind == TOK_KW_FN) {
         bool is_extern = false;
         bool is_sync = false;
@@ -125,8 +131,15 @@ static CevType *parse_type_atom(Parser *p) {
             if (cur(p)->kind == TOK_KW_SYNC) {
                 is_sync = true;
                 advance(p);
+            } else if (cur(p)->kind == TOK_KW_AWAIT) {
+                is_sync = false;
+                advance(p);
+            } else {
+                cev_diag_errorf(p->diags, cur(p)->span,
+                                "expected 'sync' or 'await' after 'extern' (use 'extern sync fn' or 'extern await fn')");
+                return NULL;
             }
-            if (!expect(p, TOK_KW_FN, "'fn' after 'extern'")) {
+            if (!expect(p, TOK_KW_FN, "'fn' after 'extern sync'/'extern await'")) {
                 return NULL;
             }
         } else if (t->kind == TOK_KW_SYNC) {
@@ -1904,12 +1917,24 @@ static CevFnDecl *parse_fn_decl(Parser *p) {
     const CevToken *kw = cur(p);
     bool is_extern = false;
     bool is_sync = false;
+    if (cur(p)->kind == TOK_KW_AWAIT) {
+        cev_diag_errorf(p->diags, cur(p)->span,
+                        "cannot use 'await' on non-extern function (normal 'fn' is already async; use 'extern await fn' for blocking C functions)");
+        return NULL;
+    }
     if (cur(p)->kind == TOK_KW_EXTERN) {
         is_extern = true;
         advance(p);
         if (cur(p)->kind == TOK_KW_SYNC) {
             is_sync = true;
             advance(p);
+        } else if (cur(p)->kind == TOK_KW_AWAIT) {
+            is_sync = false;
+            advance(p);
+        } else {
+            cev_diag_errorf(p->diags, cur(p)->span,
+                            "expected 'sync' or 'await' after 'extern' (use 'extern sync fn' or 'extern await fn')");
+            return NULL;
         }
     } else if (cur(p)->kind == TOK_KW_SYNC) {
         is_sync = true;

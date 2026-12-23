@@ -1,0 +1,2 @@
+// EXPECT-ERROR: cannot use 'await' on non-extern function
+await fn bad_await() {}

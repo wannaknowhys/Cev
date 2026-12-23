@@ -53,6 +53,7 @@ typedef struct {
     CevFnDecl *cur_fn;
     SemaType *cur_ret_type;
     const CevExpr *allow_mode_require_expr;
+    const CevExpr *allow_sync_spawn_call;
     uint8_t *typedef_state; /* 0 = unvisited, 1 = visiting, 2 = done */
     bool *local_has_local_ptr;
     size_t local_has_local_ptr_cap;
@@ -229,7 +230,7 @@ static void format_type_name(const SemaType *t, char *buf, size_t cap, size_t *p
     case STY_FN:
         if (t->as.fn.is_extern) {
             n = snprintf(buf + *pos, cap - *pos, "%s",
-                         t->as.fn.is_sync ? "extern sync fn(...)" : "extern fn(...)");
+                         t->as.fn.is_sync ? "extern sync fn(...)" : "extern await fn(...)");
         } else {
             n = snprintf(buf + *pos, cap - *pos, "%s",
                          t->as.fn.is_sync ? "sync fn(...)" : "fn(...)");
@@ -1031,6 +1032,75 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
     return NULL;
 }
 
+static bool check_c_abi_pointee(Sema *s,
+                                const SemaType *t,
+                                CevSpan span,
+                                const void **visited,
+                                size_t depth) {
+    if (t == NULL) return true;
+    switch (t->kind) {
+    case STY_VOID:
+    case STY_BOOL:
+    case STY_INT:
+    case STY_FLOAT:
+        return true;
+    case STY_STR:
+    case STY_SLICE:
+        cev_diag_errorf(
+            s->diags, span,
+            "C ABI 'extern' pointer cannot reference Cev fat-pointer type '%s'; pass '.ptr' and '.len' explicitly",
+            type_str(s, t));
+        return false;
+    case STY_PTR:
+        return check_c_abi_pointee(s, t->as.ptr.inner, span, visited, depth);
+    case STY_ARRAY:
+        return check_c_abi_pointee(s, t->as.array.elem, span, visited, depth);
+    case STY_FN:
+        if (!t->as.fn.is_extern) {
+            cev_diag_errorf(
+                s->diags, span,
+                "C ABI 'extern' pointer cannot reference internal Cev function pointer '%s'; use 'extern sync fn(...)'",
+                type_str(s, t));
+            return false;
+        }
+        return true;
+    case STY_STRUCT: {
+        const CevStructDecl *sd = t->as.strct.decl;
+        if (sd == NULL) return true;
+        for (size_t i = 0u; i < depth; i++) {
+            if (visited[i] == sd) return true;
+        }
+        if (depth >= 64u) return true;
+        visited[depth] = sd;
+        for (size_t i = 0u; i < sd->field_count; i++) {
+            const SemaType *ft = sd->fields[i].resolved_type;
+            if (ft != NULL && !check_c_abi_pointee(s, ft, span, visited, depth + 1u)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    case STY_ENUM: {
+        const CevEnumDecl *ed = t->as.enm.decl;
+        if (ed == NULL || !ed->has_payload) return true;
+        for (size_t i = 0u; i < depth; i++) {
+            if (visited[i] == ed) return true;
+        }
+        if (depth >= 64u) return true;
+        visited[depth] = ed;
+        for (size_t i = 0u; i < ed->variant_count; i++) {
+            const SemaType *pt = ed->variants[i].resolved_payload;
+            if (pt != NULL && !check_c_abi_pointee(s, pt, span, visited, depth + 1u)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    default:
+        return true;
+    }
+}
+
 static bool check_c_abi_type(Sema *s, const SemaType *t, bool allow_void, CevSpan span) {
     if (t == NULL) return false;
     switch (t->kind) {
@@ -1043,8 +1113,11 @@ static bool check_c_abi_type(Sema *s, const SemaType *t, bool allow_void, CevSpa
     case STY_BOOL:
     case STY_INT:
     case STY_FLOAT:
-    case STY_PTR:
         return true;
+    case STY_PTR: {
+        const void *visited[64];
+        return check_c_abi_pointee(s, t->as.ptr.inner, span, visited, 0u);
+    }
     case STY_ENUM:
         if (t->as.enm.decl->has_payload) {
             cev_diag_errorf(
@@ -1192,7 +1265,7 @@ static bool coerce_expr(Sema *s, CevExpr *e, SemaType *target) {
     }
 
     if (e->sema_type->kind == STY_NULL) {
-        if (target->kind == STY_PTR) {
+        if (target->kind == STY_PTR || target->kind == STY_FN) {
             if (e->kind == EXPR_IF) {
                 if (!coerce_expr(s, e->as.if_expr.then_branch, target) ||
                     (e->as.if_expr.else_branch != NULL &&
@@ -1708,10 +1781,10 @@ static SemaType *check_binary(Sema *s, CevExpr *e) {
 
     if ((op == TOK_EQ_EQ || op == TOK_NEQ) &&
         (lt->kind == STY_NULL || rt->kind == STY_NULL)) {
-        if (lt->kind == STY_NULL && rt->kind == STY_PTR) {
+        if (lt->kind == STY_NULL && (rt->kind == STY_PTR || rt->kind == STY_FN)) {
             if (!coerce_expr(s, lhs, rt)) return NULL;
             lt = lhs->sema_type;
-        } else if (rt->kind == STY_NULL && lt->kind == STY_PTR) {
+        } else if (rt->kind == STY_NULL && (lt->kind == STY_PTR || lt->kind == STY_FN)) {
             if (!coerce_expr(s, rhs, lt)) return NULL;
             rt = rhs->sema_type;
         } else {
@@ -1764,7 +1837,7 @@ static SemaType *check_binary(Sema *s, CevExpr *e) {
             return NULL;
         }
         if ((op == TOK_EQ_EQ || op == TOK_NEQ) &&
-            !(is_numeric(lt) || lt->kind == STY_BOOL || lt->kind == STY_PTR ||
+            !(is_numeric(lt) || lt->kind == STY_BOOL || lt->kind == STY_PTR || lt->kind == STY_FN ||
               (lt->kind == STY_ENUM && !lt->as.enm.decl->has_payload))) {
             cev_diag_errorf(s->diags, e->span,
                             "equality comparison not supported for '%s'",
@@ -2400,14 +2473,72 @@ static bool expr_may_contain_local_ptr(const Sema *s, const CevExpr *e) {
             if (expr_may_contain_local_ptr(s, e->as.switch_expr.arms[i].body)) return true;
         }
         return false;
-    case EXPR_BLOCK:
+    case EXPR_BLOCK: {
         if (e->as.block.stmt_count > 0u) {
             const CevStmt *last = e->as.block.stmts[e->as.block.stmt_count - 1u];
-            if (last != NULL && last->kind == STMT_EXPR) {
-                return expr_may_contain_local_ptr(s, last->as.expr_stmt.expr);
+            if (last != NULL && last->kind == STMT_EXPR &&
+                expr_may_contain_local_ptr(s, last->as.expr_stmt.expr)) {
+                return true;
+            }
+        }
+        /* Also walk block body for any 'break :blk val;' targeting this block. */
+        size_t target_id = e->as.block.codegen_id;
+        /* Iterative/recursive scan over statements targeting this block_id. */
+        const CevStmt *stack[128];
+        size_t sp = 0u;
+        for (size_t i = 0u; i < e->as.block.stmt_count && sp < 128u; i++) {
+            stack[sp++] = e->as.block.stmts[i];
+        }
+        while (sp > 0u) {
+            const CevStmt *st = stack[--sp];
+            if (st == NULL) continue;
+            if (st->kind == STMT_BREAK && st->as.brk.target_id == target_id &&
+                st->as.brk.value != NULL) {
+                if (expr_may_contain_local_ptr(s, st->as.brk.value)) return true;
+            } else if (st->kind == STMT_WHILE && st->as.while_stmt.body != NULL &&
+                       st->as.while_stmt.body->kind == EXPR_BLOCK) {
+                for (size_t i = 0u; i < st->as.while_stmt.body->as.block.stmt_count && sp < 128u; i++) {
+                    stack[sp++] = st->as.while_stmt.body->as.block.stmts[i];
+                }
+            } else if (st->kind == STMT_EXPR && st->as.expr_stmt.expr != NULL) {
+                const CevExpr *se = st->as.expr_stmt.expr;
+                if (se->kind == EXPR_BLOCK) {
+                    for (size_t i = 0u; i < se->as.block.stmt_count && sp < 128u; i++) {
+                        stack[sp++] = se->as.block.stmts[i];
+                    }
+                } else if (se->kind == EXPR_IF) {
+                    const CevExpr *branches[2] = {se->as.if_expr.then_branch, se->as.if_expr.else_branch};
+                    for (int bi = 0; bi < 2; bi++) {
+                        const CevExpr *br = branches[bi];
+                        while (br != NULL && br->kind == EXPR_IF) {
+                            if (br->as.if_expr.then_branch != NULL &&
+                                br->as.if_expr.then_branch->kind == EXPR_BLOCK) {
+                                for (size_t i = 0u; i < br->as.if_expr.then_branch->as.block.stmt_count && sp < 128u; i++) {
+                                    stack[sp++] = br->as.if_expr.then_branch->as.block.stmts[i];
+                                }
+                            }
+                            br = br->as.if_expr.else_branch;
+                        }
+                        if (br != NULL && br->kind == EXPR_BLOCK) {
+                            for (size_t i = 0u; i < br->as.block.stmt_count && sp < 128u; i++) {
+                                stack[sp++] = br->as.block.stmts[i];
+                            }
+                        }
+                    }
+                } else if (se->kind == EXPR_SWITCH) {
+                    for (size_t ai = 0u; ai < se->as.switch_expr.arm_count; ai++) {
+                        const CevExpr *ab = se->as.switch_expr.arms[ai].body;
+                        if (ab != NULL && ab->kind == EXPR_BLOCK) {
+                            for (size_t i = 0u; i < ab->as.block.stmt_count && sp < 128u; i++) {
+                                stack[sp++] = ab->as.block.stmts[i];
+                            }
+                        }
+                    }
+                }
             }
         }
         return false;
+    }
     default:
         return false;
     }
@@ -2528,6 +2659,13 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             return NULL;
         }
         CevStructDecl *sd = ty->as.strct.decl;
+        if (sd->pkg_id != s->cur_pkg_id && !sd->is_pub) {
+            CevStr pn = pkg_display_name(s, sd->pkg_id);
+            cev_diag_errorf(s->diags, e->span,
+                            "cannot construct private struct '%.*s' from package '%.*s'",
+                            (int)sd->name.len, sd->name.ptr, (int)pn.len, pn.ptr);
+            return NULL;
+        }
         bool *seen = NULL;
         if (sd->field_count > 0u) {
             seen = cev_arena_alloc(s->arena, sd->field_count * sizeof(bool), 1u);
@@ -3024,6 +3162,14 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         }
         if (tt->kind == STY_STRUCT) {
             const CevStructDecl *sd = tt->as.strct.decl;
+            if (sd->pkg_id != s->cur_pkg_id && !sd->is_pub) {
+                CevStr pn = pkg_display_name(s, sd->pkg_id);
+                cev_diag_errorf(s->diags, e->span,
+                                "cannot access field '%.*s' of private struct '%.*s' from package '%.*s'",
+                                (int)e->as.field.field.len, e->as.field.field.ptr,
+                                (int)sd->name.len, sd->name.ptr, (int)pn.len, pn.ptr);
+                return NULL;
+            }
             for (size_t i = 0u; i < sd->field_count; i++) {
                 if (cev_str_eq(sd->fields[i].name, e->as.field.field)) {
                     SemaType *ft = sd->fields[i].resolved_type;
@@ -3049,7 +3195,7 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         SemaType *dst_ty = resolve_type(s, e->as.cast.type);
         if (src_ty == NULL || dst_ty == NULL) return NULL;
         if (is_untyped_kind(src_ty->kind)) {
-            if (src_ty->kind == STY_NULL && dst_ty->kind == STY_PTR) {
+            if (src_ty->kind == STY_NULL && (dst_ty->kind == STY_PTR || dst_ty->kind == STY_FN)) {
                 if (!coerce_expr(s, e->as.cast.target, dst_ty)) return NULL;
                 e->as.cast.resolved_type = dst_ty;
                 e->sema_type = dst_ty;
@@ -3293,7 +3439,7 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             cev_diag_errorf(s->diags, e->as.call.callee->span, "called object is not a function");
             return NULL;
         }
-        if (s->cur_fn != NULL && s->cur_fn->is_sync && !ct->as.fn.is_sync) {
+        if (s->cur_fn != NULL && s->cur_fn->is_sync && !ct->as.fn.is_sync && e != s->allow_sync_spawn_call) {
             if (ct->as.fn.decl != NULL) {
                 cev_diag_errorf_note(
                     s->diags, e->span, ct->as.fn.decl->span,
@@ -3672,6 +3818,13 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             return NULL;
         }
         CevExpr *inner = e->as.await_single.expr;
+        if (inner != NULL && inner->kind == EXPR_BUILTIN_CALL &&
+            cev_str_eq_cstr(inner->as.builtin.name, "@sleep_ms")) {
+            SemaType *rt = check_expr(s, inner);
+            if (rt == NULL) return NULL;
+            e->sema_type = rt;
+            return rt;
+        }
         if (inner == NULL || inner->kind != EXPR_CALL) {
             cev_diag_errorf(s->diags, e->span, "expected async function call after 'await'");
             return NULL;
@@ -3679,8 +3832,8 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         SemaType *rt = check_expr(s, inner);
         if (rt == NULL) return NULL;
         SemaType *ct = inner->as.call.callee->sema_type;
-        if (ct == NULL || ct->kind != STY_FN || ct->as.fn.is_sync || ct->as.fn.is_extern) {
-            cev_diag_errorf(s->diags, inner->span, "'await' requires an async function call");
+        if (ct == NULL || ct->kind != STY_FN || ct->as.fn.is_sync) {
+            cev_diag_errorf(s->diags, inner->span, "'await' requires an async function or 'extern await fn' call");
             return NULL;
         }
         e->sema_type = rt;
@@ -3718,9 +3871,9 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             SemaType *rt = check_expr(s, c);
             if (rt == NULL) return NULL;
             SemaType *ct = c->as.call.callee->sema_type;
-            if (ct == NULL || ct->kind != STY_FN || ct->as.fn.is_sync || ct->as.fn.is_extern) {
+            if (ct == NULL || ct->kind != STY_FN || ct->as.fn.is_sync) {
                 cev_diag_errorf(s->diags, c->span,
-                                "'%s' requires async function calls (cannot pass sync or extern function)", kw);
+                                "'%s' requires async or 'extern await fn' calls (cannot pass sync function)", kw);
                 return NULL;
             }
             if (is_any) {
@@ -3828,9 +3981,9 @@ static bool check_stmt(Sema *s, CevStmt *st) {
             SemaType *rt = check_expr(s, c);
             if (rt == NULL) return false;
             SemaType *ct = c->as.call.callee->sema_type;
-            if (ct == NULL || ct->kind != STY_FN || ct->as.fn.is_sync || ct->as.fn.is_extern) {
+            if (ct == NULL || ct->kind != STY_FN || ct->as.fn.is_sync) {
                 cev_diag_errorf(s->diags, c->span,
-                                "'await.all' requires async function calls (cannot pass sync or extern function)");
+                                "'await.all' requires async or 'extern await fn' calls (cannot pass sync function)");
                 return false;
             }
             if (rt->kind == STY_VOID) {
@@ -4004,10 +4157,15 @@ static bool check_stmt(Sema *s, CevStmt *st) {
         return ok;
     }
     case STMT_SPAWN: {
-        if (s->cur_fn != NULL && s->cur_fn->is_sync) {
+        if (s->runtime_mode == CEV_RT_NONE) {
             cev_diag_errorf(s->diags, st->span,
-                            "cannot use 'spawn' inside 'sync' function '%.*s'",
-                            (int)s->cur_fn->name.len, s->cur_fn->name.ptr);
+                            "cannot use 'spawn' with '--runtime=none' / '--freestanding'");
+            return false;
+        }
+        if (s->cur_fn != NULL && s->cur_fn->pkg_id == 0u &&
+            cev_str_eq_cstr(s->cur_fn->name, "on_exit")) {
+            cev_diag_errorf(s->diags, st->span,
+                            "cannot use 'spawn' inside lifecycle hook 'on_exit'");
             return false;
         }
         CevExpr *call = st->as.spawn_stmt.call;
@@ -4015,21 +4173,28 @@ static bool check_stmt(Sema *s, CevStmt *st) {
             cev_diag_errorf(s->diags, st->span, "expected function call after 'spawn'");
             return false;
         }
-        if (check_expr(s, call) == NULL) return false;
+        const CevExpr *prev_spawn_call = s->allow_sync_spawn_call;
+        s->allow_sync_spawn_call = call;
+        SemaType *spawn_res_ty = check_expr(s, call);
+        s->allow_sync_spawn_call = prev_spawn_call;
+        if (spawn_res_ty == NULL) return false;
         SemaType *ct = call->as.call.callee->sema_type;
         if (ct == NULL || ct->kind != STY_FN) {
             cev_diag_errorf(s->diags, call->span,
-                            "'spawn' target must be an async function call");
+                            "'spawn' target must be an async or 'extern await fn' call");
             return false;
         }
         if (ct->as.fn.is_sync) {
             cev_diag_errorf(s->diags, call->span,
-                            "cannot 'spawn' a 'sync' function; 'spawn' requires an async function");
+                            "cannot 'spawn' a 'sync' function; 'spawn' requires an async or 'extern await fn' function");
             return false;
         }
-        if (ct->as.fn.is_extern) {
+        if (spawn_res_ty->kind == STY_ENUM &&
+            spawn_res_ty->as.enm.decl != NULL &&
+            spawn_res_ty->as.enm.decl->is_result) {
             cev_diag_errorf(s->diags, call->span,
-                            "cannot 'spawn' an 'extern' function");
+                            "cannot 'spawn' a function returning Result ('%s'); handle the error inside the task or use 'await'",
+                            type_str(s, spawn_res_ty));
             return false;
         }
         for (size_t ai = 0u; ai < call->as.call.arg_count; ai++) {
@@ -4186,9 +4351,14 @@ static bool check_stmt(Sema *s, CevStmt *st) {
         if (check_expr(s, ex) == NULL) return false;
         if (!finalize_default_type(s, ex)) return false;
         if (ex->sema_type != NULL &&
-            ex->sema_type->kind == STY_ENUM &&
-            ex->sema_type->as.enm.decl != NULL &&
-            ex->sema_type->as.enm.decl->is_result) {
+            ((ex->sema_type->kind == STY_ENUM &&
+              ex->sema_type->as.enm.decl != NULL &&
+              ex->sema_type->as.enm.decl->is_result) ||
+             (ex->sema_type->kind == STY_ARRAY &&
+              ex->sema_type->as.array.elem != NULL &&
+              ex->sema_type->as.array.elem->kind == STY_ENUM &&
+              ex->sema_type->as.array.elem->as.enm.decl != NULL &&
+              ex->sema_type->as.array.elem->as.enm.decl->is_result))) {
             cev_diag_errorf(s->diags, ex->span,
                             "Result value ('%s') cannot be silently discarded; handle it or explicitly discard with '_ = ...;'",
                             type_str(s, ex->sema_type));
@@ -4200,30 +4370,37 @@ static bool check_stmt(Sema *s, CevStmt *st) {
     return false;
 }
 
+static bool block_always_returns(const CevExpr *block);
+
+static bool expr_always_returns(const CevExpr *e) {
+    if (e == NULL) return false;
+    if (e->kind == EXPR_BLOCK) {
+        return block_always_returns(e);
+    }
+    if (e->kind == EXPR_IF) {
+        return e->as.if_expr.else_branch != NULL &&
+               expr_always_returns(e->as.if_expr.then_branch) &&
+               expr_always_returns(e->as.if_expr.else_branch);
+    }
+    if (e->kind == EXPR_SWITCH) {
+        if (e->as.switch_expr.arm_count == 0u) return false;
+        for (size_t j = 0u; j < e->as.switch_expr.arm_count; j++) {
+            if (!expr_always_returns(e->as.switch_expr.arms[j].body)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
 static bool block_always_returns(const CevExpr *block) {
     if (block == NULL || block->kind != EXPR_BLOCK) return false;
     for (size_t i = 0u; i < block->as.block.stmt_count; i++) {
         const CevStmt *st = block->as.block.stmts[i];
         if (st->kind == STMT_RETURN) return true;
-        if (st->kind == STMT_EXPR && st->as.expr_stmt.expr->kind == EXPR_IF) {
-            const CevExpr *ie = st->as.expr_stmt.expr;
-            if (ie->as.if_expr.else_branch != NULL &&
-                block_always_returns(ie->as.if_expr.then_branch) &&
-                block_always_returns(ie->as.if_expr.else_branch)) {
-                return true;
-            }
-        }
-        if (st->kind == STMT_EXPR && st->as.expr_stmt.expr->kind == EXPR_SWITCH) {
-            const CevExpr *sw = st->as.expr_stmt.expr;
-            bool all_ret = sw->as.switch_expr.arm_count > 0u;
-            for (size_t j = 0u; j < sw->as.switch_expr.arm_count; j++) {
-                const CevExpr *b = sw->as.switch_expr.arms[j].body;
-                if (b->kind != EXPR_BLOCK || !block_always_returns(b)) {
-                    all_ret = false;
-                    break;
-                }
-            }
-            if (all_ret) return true;
+        if (st->kind == STMT_EXPR && expr_always_returns(st->as.expr_stmt.expr)) {
+            return true;
         }
     }
     return false;
@@ -4539,8 +4716,6 @@ static void color_walk_expr(const CevProgram *prog,
         }
         break;
     case EXPR_AWAIT_SINGLE:
-        info->own_ops++;
-        info->has_async_op = true;
         color_walk_expr(prog, info, e->as.await_single.expr, arena, diags);
         break;
     case EXPR_AWAIT_ALL:
@@ -5145,6 +5320,38 @@ bool cev_sema_check(CevProgram *prog,
                 cev_diag_errorf(diags, fn->params[k].span, "parameter cannot have type 'void'");
             } else if (fn->is_extern && fn->params[k].resolved_type != NULL) {
                 check_c_abi_type(&s, fn->params[k].resolved_type, false, fn->params[k].span);
+            }
+        }
+        if (fn->is_extern) {
+            for (size_t j = 0u; j < i; j++) {
+                const CevFnDecl *prev = prog->fns[j];
+                if (!prev->is_extern || !cev_str_eq(prev->name, fn->name)) continue;
+                if (prev->pkg_id == fn->pkg_id) continue; /* same-pkg duplicate already reported */
+                if (prev->body != NULL && fn->body != NULL) {
+                    cev_diag_errorf_note(diags, fn->span, prev->span,
+                                         "previous extern function definition here",
+                                         "duplicate extern function definition '%.*s' across packages",
+                                         (int)fn->name.len, fn->name.ptr);
+                } else {
+                    bool sig_ok = (prev->is_sync == fn->is_sync) &&
+                                  (prev->param_count == fn->param_count) &&
+                                  (prev->resolved_ret_type != NULL && fn->resolved_ret_type != NULL &&
+                                   same_base_type(prev->resolved_ret_type, fn->resolved_ret_type, true));
+                    for (size_t k = 0u; sig_ok && k < fn->param_count; k++) {
+                        if (prev->params[k].resolved_type == NULL ||
+                            fn->params[k].resolved_type == NULL ||
+                            !same_base_type(prev->params[k].resolved_type,
+                                            fn->params[k].resolved_type, true)) {
+                            sig_ok = false;
+                        }
+                    }
+                    if (!sig_ok) {
+                        cev_diag_errorf_note(diags, fn->span, prev->span,
+                                             "previous extern declaration here",
+                                             "conflicting extern declaration '%.*s' across packages",
+                                             (int)fn->name.len, fn->name.ptr);
+                    }
+                }
             }
         }
         if (cev_str_eq_cstr(fn->name, "main") || cev_str_eq_cstr(fn->name, "on_exit")) {

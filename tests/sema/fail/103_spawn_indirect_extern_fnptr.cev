@@ -1,7 +1,7 @@
-// EXPECT-ERROR: cannot 'spawn' an 'extern' function
-extern fn ext_work() i32;
+// EXPECT-ERROR: cannot 'spawn' a 'sync' function
+extern sync fn ext_sync_work() i32;
 
 fn main() {
-    const p: extern fn() i32 = ext_work;
+    const p: extern sync fn() i32 = ext_sync_work;
     spawn p();
 }

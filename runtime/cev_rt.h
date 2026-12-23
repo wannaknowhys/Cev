@@ -234,6 +234,11 @@ int cev_rt_emergency_exit_code(const CevRt *rt);
  */
 void cev_rt_emergency_exit_now(int code);
 /*
+ * Return the current thread's active CevWorker* (for sync fn -> spawn).
+ * Traps if called outside any Cev runtime worker or dedicated thread.
+ */
+CevWorker *cev_os_current_worker(void);
+/*
  * Request an immediate emergency shutdown of rt with the given non-zero exit
  * code. Safe to invoke from asynchronous signal / console control handlers.
  */

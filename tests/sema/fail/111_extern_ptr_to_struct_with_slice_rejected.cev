@@ -1,0 +1,10 @@
+// EXPECT-ERROR: fat-pointer type
+struct Wrap {
+    s: str,
+}
+
+extern sync fn bad_c(p: .*Wrap) void;
+
+fn main() i32 {
+    return 0;
+}

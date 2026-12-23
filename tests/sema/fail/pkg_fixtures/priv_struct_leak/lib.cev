@@ -1,0 +1,7 @@
+struct Secret {
+    val: i32,
+}
+
+pub sync fn make_secret() Secret {
+    return Secret { val: 42 };
+}

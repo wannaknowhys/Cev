@@ -300,6 +300,29 @@
       "file": "tests/e2e/compiler/34_size_no_eval.cev",
       "expect_rc": 0,
       "expect_stdout": "sz: 8 calls: 0\n"
+    },
+    {
+      "name": "35_extern_await_and_sync_spawn",
+      "file": "tests/e2e/compiler/35_extern_await_and_sync_spawn.cev",
+      "expect_rc": 0,
+      "expect_stdout": "d1: 30 d2: 7 all: 3 11 any: 15 sync_spawn: 42\n",
+      "extra_args": [
+        "--link-libc",
+        "--c-src",
+        "@repo/tests/e2e/lang/14_ffi_helpers.c"
+      ]
+    },
+    {
+      "name": "36_ltr_snapshots_and_semantic_fixes",
+      "file": "tests/e2e/compiler/36_ltr_snapshots_and_semantic_fixes.cev",
+      "expect_rc": 0,
+      "expect_stdout": "assign: 200 30 arr: 5 6 pair: 10 11 slice: 1 22 print: 7 8\nsem: -1 0 1 2 1 1 42 1\n"
+    },
+    {
+      "name": "37_pkg_subdir_recursion",
+      "file": "tests/e2e/pkg/subdir_app",
+      "expect_rc": 0,
+      "expect_stdout": "subdir: 77\n"
     }
   ],
   "ir_checks": [
@@ -307,7 +330,7 @@
       "name": "IR CQE result: str ! IoError (16B Ok payload) returns inline via CevCqe.tag + payload[2] with zero sret",
       "file": "tests/e2e/lang/28_error_union_result.cev",
       "within": {
-        "start": "define preserve_nonecc void @cev_fn_async_str_result_step(",
+        "start": "define internal preserve_nonecc void @cev_fn_async_str_result_step(",
         "end": "\n}\n"
       },
       "contains": [
@@ -323,7 +346,7 @@
       "name": "IR CQE result: BigErr (>16B payload) falls back to sret while populating CevCqe.tag",
       "file": "tests/e2e/lang/28_error_union_result.cev",
       "within": {
-        "start": "define preserve_nonecc void @cev_fn_async_big_step(",
+        "start": "define internal preserve_nonecc void @cev_fn_async_big_step(",
         "end": "\n}\n"
       },
       "contains": [
@@ -336,14 +359,14 @@
       "file": "tests/e2e/compiler/16_track2_frame_shadow_and_compact.cev",
       "contains": [
         "%Frame_phased_reuse = type { %CevFrameHdr, [4 x i64], [2 x i64] }",
-        "define preserve_nonecc void @cev_fn_phased_reuse_step(ptr %w, ptr %frame) {\nentry:\n  %slot_"
+        "define internal preserve_nonecc void @cev_fn_phased_reuse_step(ptr %w, ptr %frame) {\nentry:\n  %slot_"
       ]
     },
     {
       "name": "IR loop hoist: cold_loop spills n/cold1/cold2 once and skips cold reloads per iteration",
       "file": "tests/e2e/compiler/16_track2_frame_shadow_and_compact.cev",
       "within": {
-        "start": "define preserve_nonecc void @cev_fn_cold_loop_step(",
+        "start": "define internal preserve_nonecc void @cev_fn_cold_loop_step(",
         "end": "\n}\n"
       },
       "slices": [
@@ -397,7 +420,7 @@
       "name": "IR align: shadow spills/reloads use min(align, 8) natural alignment",
       "file": "tests/e2e/compiler/16_track2_frame_shadow_and_compact.cev",
       "within": {
-        "start": "define preserve_nonecc void @cev_fn_cold_loop_step(",
+        "start": "define internal preserve_nonecc void @cev_fn_cold_loop_step(",
         "end": "\n}\n"
       },
       "slices": [
@@ -428,7 +451,7 @@
         "x86_64-pc-windows-msvc"
       ],
       "within": {
-        "start": "define preserve_nonecc i32 @cev_fn_os_code(ptr %w)",
+        "start": "define internal preserve_nonecc i32 @cev_fn_os_code(ptr %w)",
         "end": "\n}\n"
       },
       "contains": [
@@ -443,7 +466,7 @@
         "x86_64-unknown-linux-gnu"
       ],
       "within": {
-        "start": "define preserve_nonecc i32 @cev_fn_os_code(ptr %w)",
+        "start": "define internal preserve_nonecc i32 @cev_fn_os_code(ptr %w)",
         "end": "\n}\n"
       },
       "contains": [
@@ -458,7 +481,7 @@
         "aarch64-apple-darwin"
       ],
       "within": {
-        "start": "define preserve_nonecc i32 @cev_fn_os_code(ptr %w)",
+        "start": "define internal preserve_nonecc i32 @cev_fn_os_code(ptr %w)",
         "end": "\n}\n"
       },
       "contains": [
@@ -473,7 +496,7 @@
         "x86_64-unknown-linux-gnu"
       ],
       "within": {
-        "start": "define preserve_nonecc i32 @cev_fn_os_code(ptr %w)",
+        "start": "define internal preserve_nonecc i32 @cev_fn_os_code(ptr %w)",
         "end": "\n}\n"
       },
       "contains": [
@@ -488,7 +511,7 @@
         "aarch64-apple-darwin"
       ],
       "within": {
-        "start": "define preserve_nonecc i32 @cev_fn_os_code(ptr %w)",
+        "start": "define internal preserve_nonecc i32 @cev_fn_os_code(ptr %w)",
         "end": "\n}\n"
       },
       "contains": [
@@ -503,7 +526,7 @@
         "x86_64-pc-windows-msvc"
       ],
       "within": {
-        "start": "define preserve_nonecc i32 @cev_fn_os_code(ptr %w)",
+        "start": "define internal preserve_nonecc i32 @cev_fn_os_code(ptr %w)",
         "end": "\n}\n"
       },
       "contains": [
@@ -755,6 +778,37 @@
         "--emit-ll"
       ],
       "expect_stderr_sub": "has no '.cev' source files",
+      "platform": "any"
+    },
+    {
+      "name": "CLI guardrail: single-file entry rejects mismatched platform suffix",
+      "args": [
+        "--target",
+        "x86_64-unknown-linux-gnu",
+        "--emit-ll",
+        "@repo/tests/e2e/pkg/plat/os_win32.cev"
+      ],
+      "expect_stderr_sub": "has a platform suffix incompatible with the selected target",
+      "platform": "any"
+    },
+    {
+      "name": "CLI guardrail: freestanding skips platform-specific suffix files",
+      "args": [
+        "--freestanding",
+        "--emit-ll",
+        "@repo/tests/e2e/pkg/plat"
+      ],
+      "expect_stderr_sub": "use of undeclared identifier 'os_code'",
+      "platform": "any"
+    },
+    {
+      "name": "CLI guardrail: library package without main rejected in hosted build",
+      "args": [
+        "@repo/tests/e2e/pkg/math",
+        "-o",
+        "@out/cli_no_main"
+      ],
+      "expect_stderr_sub": "no 'main' entry function found",
       "platform": "any"
     }
   ]
