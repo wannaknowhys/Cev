@@ -31,13 +31,56 @@ static bool run_shell_quiet_probe(const char *cc) {
     return system(cmd) == 0;
 }
 
+static bool env_cc_supports_llvm_ir(const char *spec) {
+    if (spec == NULL) return false;
+    while (*spec == ' ' || *spec == '\t') spec++;
+    if (*spec == '\0') return false;
+    const char *tok_end = spec;
+    while (*tok_end != '\0' && *tok_end != ' ' && *tok_end != '\t') tok_end++;
+    const char *base = spec;
+    for (const char *p = spec; p < tok_end; p++) {
+        if (*p == '/' || *p == '\\') base = p + 1;
+    }
+    size_t blen = (size_t)(tok_end - base);
+    if (blen >= 4u &&
+        (base[blen - 4u] == '.') &&
+        (base[blen - 3u] == 'e' || base[blen - 3u] == 'E') &&
+        (base[blen - 2u] == 'x' || base[blen - 2u] == 'X') &&
+        (base[blen - 1u] == 'e' || base[blen - 1u] == 'E')) {
+        blen -= 4u;
+    }
+    if (blen == 5u && memcmp(base, "clang", 5u) == 0) {
+        return true;
+    }
+    if (blen > 6u && memcmp(base, "clang-", 6u) == 0) {
+        bool all_digits = true;
+        for (size_t i = 6u; i < blen; i++) {
+            if (base[i] < '0' || base[i] > '9') {
+                all_digits = false;
+                break;
+            }
+        }
+        if (all_digits) return true;
+    }
+    if (blen == 3u && memcmp(base, "zig", 3u) == 0) {
+        const char *p = tok_end;
+        while (*p == ' ' || *p == '\t') p++;
+        if (p[0] == 'c' && p[1] == 'c' && (p[2] == '\0' || p[2] == ' ' || p[2] == '\t')) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static const char *resolve_compiler(const char *cc_override, bool prefer_clang) {
     if (cc_override != NULL && cc_override[0] != '\0') {
         return cc_override;
     }
     const char *env_cc = getenv("CC");
     if (env_cc != NULL && env_cc[0] != '\0') {
-        return env_cc;
+        if (!prefer_clang || env_cc_supports_llvm_ir(env_cc)) {
+            return env_cc;
+        }
     }
     if (prefer_clang) {
         static const char *const ll_candidates[] = {

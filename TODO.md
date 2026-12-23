@@ -7,10 +7,12 @@
 
 ## 1. 近期明确“放行”与边界待收口项
 
-- [ ] **第一刀：Package v1 五件套 + `T ! E` v1 + `CevIoReq` 通道（`offload`/`io_uring`/`IOCP`）+ `std/fs`（当前主线，`DESIGN.md` §11.4）**
-  - Package v1 五件套：`cev.pkg` 解析、顶层 `const name = import "...";`、`pub` 可见性、跨包 mangling、单平台后缀文件筛选（`*_linux.cev` / `*_win32.cev` / `*_posix.cev`）；包级 `init()`/`fini()` 延后至首个需要包级状态的包（如 `std/net`）。
-  - 两阶段错误处理 v1：`T ! E` 错误联合（`.Ok`/`.Err` 构造、`switch` 观察、后缀 `expr!` 解包、禁止嵌套）、静态空 handler 链零开销值化消除。
-  - `std/fs` + 原生异步 IO 引擎：`open`/`read_at`/`write_at`/`close`（含 `IoError` 5 kind + raw code、`close Busy`），以及 `rt` 通用 `CevIoReq` 通道 + `offload` / Linux raw-syscall `io_uring`（含 `eventfd` 消 20ms park 轮询）/ Windows IOCP 三引擎对照验收（当前通用 IO 提交通道尚未建立，`--io=auto`/`offload` 仅通过 CLI 校验）。
+- [ ] **Step 3：`CevIoReq` 通道（`offload` / `io_uring` / `IOCP`）+ `std/fs` 第一刀（当前主线，`DESIGN.md` §11.4）**
+  - Package v1、`T ! E` v1、前缀 `-x`、`errdefer` 与 Slice `[] T` v1 均已落地并归档至 `DONE.md`；`std/fs` 第一刀直接使用 `[] u8` / `[] const u8` 切片签名（`open` / `read_at` / `write_at` / `close`、含 `IoError` 5 kind + raw code、`close Busy`、`direct` 不静默降级）。
+  - 建立 `rt` 通用 `CevIoReq` 通道，分步验收 `offload` → Linux raw-syscall `io_uring`（含 `eventfd` 消 20ms park 轮询）→ Windows IOCP 三引擎对照（当前通用 IO 提交通道尚未建立，`--io=auto`/`offload` 仅通过 CLI 校验）。
+
+- [ ] **显式内存分配器 `std/mem`（Zig `Allocator` 接口 + 精简 mimalloc 骨干，`DESIGN.md` §11.5）**
+  - 与 `std/fs` 第一刀解耦，可按需独立或紧接推进；落地 `Allocator` 胖句柄（`ctx` + `vtable{alloc, resize, free}`）、`FixedBufferAllocator` / `ArenaAllocator` / `PageAllocator` 及精简 mimalloc 三骨干默认通用分配器（完整保留 MIT 许可归属），为 Direct I/O 对齐缓冲及后续标准容器提供底座。
 
 - [ ] **POSIX worker park 20ms 轮询替换与 Linux 零 libc `_start` 垫片**（`runtime/cev_os.c`、`compiler/cli/driver.c`）
   - 现状：POSIX worker park 因信号处理器不可调用 `pthread_cond_signal`，暂用 20ms `CLOCK_MONOTONIC` timedwait 轮询紧急退出（Windows 侧为真等待）；Linux hosted 目标当前默认链接宿主 libc，`--link-libc` 仅在 Windows 侧生效。
@@ -66,8 +68,8 @@
   - 具名 `switch` 的 `continue :label val`（Milestone 4 延后项）。
   - 跨挂起点具名块清理链完善。
 
-- [ ] **两阶段错误处理与后缀 `!` 解包**（`DESIGN.md` §10 / §18 Q8）
-  - 基于 tagged union（`CevCqe.tag != 0`）的错误 completion 约定、调用点强制抢救与值化降级。
+- [ ] **两阶段错误处理 v2：静态空 handler 链零开销值化消除**（`DESIGN.md` §10 / §18 Q8）
+  - `T ! E` v1 与后缀 `!` / `errdefer` 已落地归档；后续补齐静态空 handler 链的值化降级优化。
 
 - [ ] **Runtime 两级队列与原生 OS 异步 I/O 环**（`DESIGN.md` §11.1 / §18 Q2）
   - 每核 Local SQ/CQ + Global 溢出两级队列及偏好 Hint。

@@ -385,6 +385,96 @@
           ]
         }
       ]
+    },
+    {
+      "name": "Target suffix: win32 target selects os_win32.cev (1)",
+      "file": "tests/e2e/pkg/plat",
+      "extra_args": [
+        "--target",
+        "x86_64-pc-windows-msvc"
+      ],
+      "within": {
+        "start": "define preserve_nonecc i32 @cev_fn_os_code(ptr %w)",
+        "end": "\n}\n"
+      },
+      "contains": [
+        "store i32 1, ptr %slot_0"
+      ]
+    },
+    {
+      "name": "Target suffix: linux target selects os_linux.cev over os_posix.cev (2)",
+      "file": "tests/e2e/pkg/plat",
+      "extra_args": [
+        "--target",
+        "x86_64-unknown-linux-gnu"
+      ],
+      "within": {
+        "start": "define preserve_nonecc i32 @cev_fn_os_code(ptr %w)",
+        "end": "\n}\n"
+      },
+      "contains": [
+        "store i32 2, ptr %slot_0"
+      ]
+    },
+    {
+      "name": "Target suffix: macos target selects os_macos.cev over os_posix.cev (3)",
+      "file": "tests/e2e/pkg/plat",
+      "extra_args": [
+        "--target",
+        "aarch64-apple-darwin"
+      ],
+      "within": {
+        "start": "define preserve_nonecc i32 @cev_fn_os_code(ptr %w)",
+        "end": "\n}\n"
+      },
+      "contains": [
+        "store i32 3, ptr %slot_0"
+      ]
+    },
+    {
+      "name": "Target suffix: linux target falls back to os_posix.cev (99)",
+      "file": "tests/e2e/pkg/plat_posix_fallback",
+      "extra_args": [
+        "--target",
+        "x86_64-unknown-linux-gnu"
+      ],
+      "within": {
+        "start": "define preserve_nonecc i32 @cev_fn_os_code(ptr %w)",
+        "end": "\n}\n"
+      },
+      "contains": [
+        "store i32 99, ptr %slot_0"
+      ]
+    },
+    {
+      "name": "Target suffix: macos target falls back to os_posix.cev (99)",
+      "file": "tests/e2e/pkg/plat_posix_fallback",
+      "extra_args": [
+        "--target",
+        "aarch64-apple-darwin"
+      ],
+      "within": {
+        "start": "define preserve_nonecc i32 @cev_fn_os_code(ptr %w)",
+        "end": "\n}\n"
+      },
+      "contains": [
+        "store i32 99, ptr %slot_0"
+      ]
+    },
+    {
+      "name": "Target suffix: win32 target ignores os_posix.cev and selects os_win32.cev (1)",
+      "file": "tests/e2e/pkg/plat_posix_fallback",
+      "extra_args": [
+        "--target",
+        "x86_64-pc-windows-msvc"
+      ],
+      "within": {
+        "start": "define preserve_nonecc i32 @cev_fn_os_code(ptr %w)",
+        "end": "\n}\n"
+      },
+      "contains": [
+        "store i32 1, ptr %slot_0"
+      ]
     }
   ],
   "freestanding": {
@@ -551,6 +641,15 @@
         "@repo/tests/e2e/pkg/plat"
       ],
       "expect_stderr_sub": "common.cev:",
+      "platform": "any"
+    },
+    {
+      "name": "CLI guardrail: conflicting _macos and _darwin platform files rejected",
+      "args": [
+        "--emit-ll",
+        "@repo/tests/e2e/pkg/plat_macos_conflict"
+      ],
+      "expect_stderr_sub": "conflicting macOS platform files",
       "platform": "any"
     }
   ]

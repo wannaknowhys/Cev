@@ -616,6 +616,29 @@ bool cev_pkg_load_dir(const char *dir_path,
     closedir(dp);
 #endif
 
+    if (all_count > 1u) {
+        qsort(all_names, all_count, sizeof(char *), cmp_cstr_ptr);
+        for (size_t i = 0u; i < all_count; i++) {
+            size_t bi = 0u;
+            PlatSuffix si = SUF_NONE;
+            if (!classify_cev_file(all_names[i], &bi, &si) || si != SUF_MACOS) continue;
+            for (size_t j = i + 1u; j < all_count; j++) {
+                size_t bj = 0u;
+                PlatSuffix sj = SUF_NONE;
+                if (!classify_cev_file(all_names[j], &bj, &sj) || sj != SUF_MACOS) continue;
+                if (bi == bj && memcmp(all_names[i], all_names[j], bi) == 0) {
+                    snprintf(err_buf, err_cap,
+                             "conflicting macOS platform files in package '%s': '%s' and '%s' map to the same target",
+                             pkg_name, all_names[i], all_names[j]);
+                    free(canon);
+                    for (size_t k = 0u; k < all_count; k++) free(all_names[k]);
+                    free(all_names);
+                    return false;
+                }
+            }
+        }
+    }
+
     if (all_count > 0u) {
         names = malloc(all_count * sizeof(char *));
         if (names == NULL) goto oom;

@@ -910,7 +910,7 @@ CQE { result, userdata/frame }
       2. **三链表模型（`free` / `local_free` / 原子无锁 `thread_free` LIFO）**：跨线程释放不加互斥锁，仅以原子 CAS 挂回所属页的 `thread_free`，由所属线程在缺槽时批量回收；
       3. **段对齐页头（Segment Alignment）**：向 OS 申请固定边界对齐的大段（如 64 KiB / 2 MiB），`free(ptr)` 通过位掩码 O(1) 定位段/页头，无需全局哈希表。
     - 与 `runtime/` 现有 worker-local slab 保持同一心智模型，后续可进一步探索按 Cev worker 槽位分片。
-- **排期定位**：作为 `std` 容器与算法库的前置底座，排在「Slice `[]T` v1」之后、紧接进入「`std/fs` 与异步 I/O 引擎」，并与后续泛型共同解锁 `Vec` / `Map` 等标准容器；引用计数 + 弱引用（服务于 mailbox / 自持有异步结构）留待 Allocator 与泛型就位后在 `std` 层补齐。
+- **排期定位**：Slice `[]T` v1 已落地；`std/fs` 第一刀（§11.4）使用切片签名且不强依赖堆分配器，与 `std/mem` Allocator 解耦，可按需先后推进；随后 Allocator 与泛型共同解锁 `Vec` / `Map` 等标准容器，引用计数 + 弱引用（服务于 mailbox / 自持有异步结构）留待其后在 `std` 层补齐。
 
 ---
 

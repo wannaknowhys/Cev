@@ -56,3 +56,14 @@
   - 支持 `T ! E` 类型、`.Ok(v)` / `.Ok` / `.Err(e)`、穷尽 `switch`、后缀 `expr!` 传播（含 `defer` LIFO 展开与 `await f()!` 结合）、禁止嵌套与 Option A 载荷分级（`<= 16B` CQE 快路径 / `> 16B` `sret` 回退）；新增语法、10 个负向 sema 测试（`64`–`73`）与端到端测试 `28_error_union_result`。
 - [x] **Step 2B：Package v1 五件套**
   - 落地 `cev.pkg` 最小清单解析、文件级 `const alias = import "spec";` 与跨包限定引用、`pub` 跨包可见性控制（同包多文件私有共享）、`p<id>_<pkg>__<name>` 跨包符号修饰（`pkg_id == 0` 与 `extern fn` 不修饰且 IR 去重）、单平台后缀文件筛选（`*_win32.cev`/`*_linux.cev`/`*_posix.cev`/`*_macos.cev`/`*_darwin.cev`）与 CLI 目录/单文件加载；Windows（`33/33` syntax、`80/80` sema、`11/11` runtime、`63/63` e2e）与 Alpine Linux（`33/33` syntax、`80/80` sema、`11/11` runtime、`64/64` e2e）双平台零警告通过。
+
+## 2026-12-22 — 目标驱动双轴校验、前缀 `-x` / `errdefer` / 窄版未使用检查与 Slice `[]T` v1
+
+- [x] **Commit A：§13.3 规格定稿、目标驱动 `--runtime`/`--io` 交叉校验与多文件包精确诊断**
+  - 统一按 `--target`（未指定时回退宿主）校验 `--runtime` / `--io` 合法性，消除按宿主宏误判交叉编译的问题；多文件包诊断精确归属到具体源文件路径；`DESIGN.md §11.4` 同步升级为 `[] u8` / `[] const u8` 切片签名。
+- [x] **Commit B1：前缀一元 `-x`、块级 LIFO `errdefer` 与窄版未使用值检查**
+  - 放行前缀 `-x`（脱糖 `@neg` / 无类型整数字面量折叠）；落地块级 LIFO `errdefer`（按引用捕获、原生支持 `await`、覆盖显式 `.Err` / `expr!` 传播 / 动态 `return res;` tag 分支）；落地窄版未使用值检查（禁止裸丢弃 `T ! E`、要求 `_ = expr;`、未使用局部 `const`/`var` 报错、`_` 前缀豁免）。
+- [x] **Commit B2：切片 `[] T` / `[] const T` v1、`str` 下标/切片/互转与 Zig 模型越界检查**
+  - 落地 16B `{ ptr, len }` 切片（`.ptr`/`.len`、下标、切片构造 `x[lo..hi]`、`p[lo..hi]`、空切片 `[]` 对齐非空哨兵 `inttoptr(align_of(T))`、非 `inbounds` 子切片 GEP、仅最外层协变、禁止右值数组切片与 `extern fn` 按值传切片、Route A 局部切片逃逸追踪）；
+  - 落地 `str` 字节下标 `s[i]`、切片 `s[lo..hi]` 与零成本 `.@cast([] const u8)` / `bytes.@cast(str)`；
+  - 落地 Zig 模型统一越界检查（`Debug`/`ReleaseSafe` 对数组、切片与 `str` 检查负索引与越界并 trap，`ReleaseFast`/`ReleaseSmall` 省略，常量负索引编译期报错）；Windows（`77/77` e2e）与 Alpine Linux（`78/78` e2e）双平台零警告通过。

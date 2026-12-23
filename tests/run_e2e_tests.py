@@ -21,14 +21,61 @@ def resolve_arg(arg: str, repo_root: Path) -> str:
     return arg
 
 
+def _is_llvm_ir_cc(cc_spec: str) -> bool:
+    tokens = cc_spec.strip().split()
+    if not tokens:
+        return False
+    stem = Path(tokens[0]).stem.lower()
+    if stem == "clang" or re.fullmatch(r"clang-\d+", stem):
+        return True
+    if stem == "zig" and len(tokens) >= 2 and tokens[1] == "cc":
+        return True
+    return False
+
+
+def _find_highest_versioned_tool(prefix: str) -> str | None:
+    pattern = re.compile(rf"^{re.escape(prefix)}-(\d+)(\.exe)?$", re.IGNORECASE)
+    best_ver = -1
+    best_path: str | None = None
+    seen_dirs: set[str] = set()
+    for raw_dir in os.environ.get("PATH", "").split(os.pathsep):
+        if not raw_dir or raw_dir in seen_dirs:
+            continue
+        seen_dirs.add(raw_dir)
+        d = Path(raw_dir)
+        if not d.is_dir():
+            continue
+        try:
+            entries = list(d.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            m = pattern.fullmatch(entry.name)
+            if not m:
+                continue
+            if os.name == "nt" and not entry.name.lower().endswith(".exe"):
+                continue
+            if not entry.is_file() or not os.access(entry, os.X_OK):
+                continue
+            ver = int(m.group(1))
+            if ver > best_ver:
+                best_ver = ver
+                best_path = str(entry)
+    return best_path
+
+
 def detect_cc_path(explicit_cc: str | None) -> str | None:
     if explicit_cc:
         return explicit_cc
     env_cc = os.environ.get("CC")
-    if env_cc:
+    if env_cc and _is_llvm_ir_cc(env_cc):
         return env_cc
-    if shutil.which("clang"):
-        return None
+    found_clang = shutil.which("clang")
+    if found_clang:
+        return found_clang
+    ver_clang = _find_highest_versioned_tool("clang")
+    if ver_clang:
+        return ver_clang
     candidates = (
         [
             Path(r"C:\Program Files\LLVM\bin\clang.exe"),
@@ -78,11 +125,9 @@ def find_llvm_nm(cc_path: str | None) -> str:
     if found:
         return found
 
-    # Common Debian/Ubuntu versioned LLVM package names.
-    for ver in range(25, 13, -1):
-        found_ver = shutil.which(f"llvm-nm-{ver}")
-        if found_ver:
-            return found_ver
+    ver_nm = _find_highest_versioned_tool("llvm-nm")
+    if ver_nm:
+        return ver_nm
 
     fallback_nm = shutil.which("nm")
     if fallback_nm:
