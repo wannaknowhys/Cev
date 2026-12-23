@@ -229,6 +229,11 @@ int cev_rt_run(CevRt *rt, CevCqe *out_root_cqe);
  */
 int cev_rt_emergency_exit_code(const CevRt *rt);
 /*
+ * Immediately terminate the hosted process with the given emergency exit code
+ * without joining worker/dedicated threads or destroying runtime memory.
+ */
+void cev_rt_emergency_exit_now(int code);
+/*
  * Request an immediate emergency shutdown of rt with the given non-zero exit
  * code. Safe to invoke from asynchronous signal / console control handlers.
  */

@@ -294,6 +294,12 @@
       ],
       "expect_nonzero": true,
       "expect_stderr_sub": "index out of bounds"
+    },
+    {
+      "name": "34_size_no_eval",
+      "file": "tests/e2e/compiler/34_size_no_eval.cev",
+      "expect_rc": 0,
+      "expect_stdout": "sz: 8 calls: 0\n"
     }
   ],
   "ir_checks": [
@@ -740,6 +746,15 @@
         "@repo/examples/hello.cev"
       ],
       "expect_stderr_sub": "unsupported or unrecognized target triple",
+      "platform": "any"
+    },
+    {
+      "name": "CLI guardrail: empty root package rejected",
+      "args": [
+        "@repo/tests/e2e/pkg/empty_pkg",
+        "--emit-ll"
+      ],
+      "expect_stderr_sub": "has no '.cev' source files",
       "platform": "any"
     }
   ]

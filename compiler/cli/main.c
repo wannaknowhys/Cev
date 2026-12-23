@@ -567,6 +567,11 @@ int main(int argc, char **argv) {
             return 1;
         }
         has_root_pkg = true;
+        if (root_pkg.file_count == 0u || root_pkg.files == NULL) {
+            fprintf(stderr, "cevc: package '%s' has no '.cev' source files\n", input_path);
+            cev_owned_pkg_free(&root_pkg);
+            return 1;
+        }
         primary_filename = root_pkg.files[0].filename;
         src = root_pkg.files[0].src;
         src_len = root_pkg.files[0].src_len;

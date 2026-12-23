@@ -442,11 +442,23 @@ static uint64_t cev_os_ms_to_ticks(uint64_t ms) {
     LARGE_INTEGER f;
     QueryPerformanceFrequency(&f);
     uint64_t freq = (uint64_t)f.QuadPart;
+    if (freq == 0u) return 1u;
     uint64_t sec = ms / 1000ULL;
     uint64_t rem = ms % 1000ULL;
-    uint64_t ticks = sec * freq + (rem * freq) / 1000ULL;
+    if (sec > UINT64_MAX / freq) {
+        return UINT64_MAX;
+    }
+    uint64_t sec_ticks = sec * freq;
+    uint64_t rem_ticks = (rem > UINT64_MAX / freq) ? UINT64_MAX : ((rem * freq) / 1000ULL);
+    if (rem_ticks > UINT64_MAX - sec_ticks) {
+        return UINT64_MAX;
+    }
+    uint64_t ticks = sec_ticks + rem_ticks;
     return ticks > 0u ? ticks : 1u;
 #else
+    if (ms > UINT64_MAX / 1000000ULL) {
+        return UINT64_MAX;
+    }
     return ms * 1000000ULL;
 #endif
 }
@@ -932,7 +944,9 @@ void cev_os_timer_arm(CevWorker *w, void *frame, uint64_t ms) {
     }
     CevRt *rt = w->rt;
     CevOsState *os = (CevOsState *)rt->os_state;
-    uint64_t deadline = cev_os_now_ticks() + cev_os_ms_to_ticks(ms);
+    uint64_t now = cev_os_now_ticks();
+    uint64_t delta = cev_os_ms_to_ticks(ms);
+    uint64_t deadline = (delta > UINT64_MAX - now) ? UINT64_MAX : (now + delta);
 
     cev_mutex_lock(&os->timer_lock);
     if (os->timer_started == 0) {
@@ -1211,6 +1225,15 @@ int cev_rt_emergency_exit_code(const CevRt *rt) {
         (const _Atomic int32_t *)&os->emergency_exit_code, memory_order_acquire);
 }
 
+void cev_rt_emergency_exit_now(int code) {
+#if defined(_WIN32)
+    TerminateProcess(GetCurrentProcess(), (UINT)code);
+    ExitProcess((UINT)code);
+#else
+    _exit(code);
+#endif
+}
+
 #if defined(_WIN32)
 static BOOL WINAPI cev_console_ctrl_handler(DWORD ctrl_type) {
     int code = 0;
@@ -1298,13 +1321,17 @@ int cev_rt_run(CevRt *rt, CevCqe *out_root_cqe) {
     if (rt == NULL || rt->os_state == NULL) {
         return CEV_RT_ERR_INVALID;
     }
-    if (atomic_load_explicit((_Atomic int64_t *)&rt->active_tasks, memory_order_seq_cst) <= 0) {
-        return CEV_RT_OK;
-    }
 
     CevOsState *os = (CevOsState *)rt->os_state;
     atomic_store_explicit((_Atomic int32_t *)&os->emergency_exit_code, 0, memory_order_seq_cst);
     atomic_store_explicit((_Atomic int32_t *)&rt->shutdown, 0, memory_order_seq_cst);
+    atomic_store_explicit((_Atomic uint64_t *)&rt->root_done, 0u, memory_order_seq_cst);
+    memset(&rt->root_cqe, 0, sizeof(rt->root_cqe));
+
+    if (atomic_load_explicit((_Atomic int64_t *)&rt->active_tasks, memory_order_seq_cst) <= 0) {
+        return CEV_RT_OK;
+    }
+
     cev_signal_handlers_install(rt);
 
     uint64_t now = cev_os_now_ticks();

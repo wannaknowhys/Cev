@@ -1,0 +1,13 @@
+// EXPECT-ERROR: 'return' is not allowed inside 'defer'
+fn bad() i32 {
+    defer {
+        if (true) {
+            return 2;
+        }
+    }
+    return 1;
+}
+
+fn main() {
+    const _v = bad();
+}

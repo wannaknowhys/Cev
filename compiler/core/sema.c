@@ -2900,6 +2900,14 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                 }
                 CevFnDecl *fn = lookup_fn_in_pkg(s, target_pkg, e->as.field.field);
                 if (fn != NULL) {
+                    if (target_pkg != s->cur_pkg_id &&
+                        (cev_str_eq_cstr(fn->name, "main") || cev_str_eq_cstr(fn->name, "on_exit"))) {
+                        cev_diag_errorf(s->diags, e->span,
+                                        "cannot access %s '%.*s' from package '%.*s'",
+                                        cev_str_eq_cstr(fn->name, "main") ? "entry function" : "lifecycle hook",
+                                        (int)fn->name.len, fn->name.ptr, (int)pn.len, pn.ptr);
+                        return NULL;
+                    }
                     if (target_pkg != s->cur_pkg_id && !fn->is_pub) {
                         cev_diag_errorf(s->diags, e->span,
                                         "cannot access private function '%.*s' from package '%.*s'",
@@ -3233,6 +3241,16 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             if (resolve_import_alias(s, callee->as.field.target->as.ident.name, &target_pkg)) {
                 CevFnDecl *direct = lookup_fn_in_pkg(s, target_pkg, callee->as.field.field);
                 if (direct != NULL) {
+                    if (target_pkg != s->cur_pkg_id &&
+                        (cev_str_eq_cstr(direct->name, "main") || cev_str_eq_cstr(direct->name, "on_exit"))) {
+                        CevStr pn = pkg_display_name(s, target_pkg);
+                        cev_diag_errorf(s->diags, callee->span,
+                                        "cannot call %s '%.*s' from package '%.*s'",
+                                        cev_str_eq_cstr(direct->name, "main") ? "entry function" : "lifecycle hook",
+                                        (int)direct->name.len, direct->name.ptr,
+                                        (int)pn.len, pn.ptr);
+                        return NULL;
+                    }
                     if (target_pkg != s->cur_pkg_id && !direct->is_pub) {
                         CevStr pn = pkg_display_name(s, target_pkg);
                         cev_diag_errorf(s->diags, callee->span,
@@ -3358,6 +3376,12 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                                 (int)s->cur_fn->name.len, s->cur_fn->name.ptr);
                 return NULL;
             }
+            if (s->cur_fn != NULL && s->cur_fn->requires_offload) {
+                cev_diag_errorf(s->diags, e->span,
+                                "cannot call '@yield' inside '@mode_require(offload)' function '%.*s' (would break dedicated thread affinity)",
+                                (int)s->cur_fn->name.len, s->cur_fn->name.ptr);
+                return NULL;
+            }
             e->sema_type = s->ty_void;
             return e->sema_type;
         }
@@ -3437,6 +3461,12 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             if (s->cur_fn != NULL && s->cur_fn->is_sync) {
                 cev_diag_errorf(s->diags, e->span,
                                 "cannot call '@sleep_ms' inside 'sync fn' '%.*s'",
+                                (int)s->cur_fn->name.len, s->cur_fn->name.ptr);
+                return NULL;
+            }
+            if (s->cur_fn != NULL && s->cur_fn->requires_offload) {
+                cev_diag_errorf(s->diags, e->span,
+                                "cannot call '@sleep_ms' inside '@mode_require(offload)' function '%.*s' (would break dedicated thread affinity)",
                                 (int)s->cur_fn->name.len, s->cur_fn->name.ptr);
                 return NULL;
             }
@@ -3635,6 +3665,12 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                             (int)s->cur_fn->name.len, s->cur_fn->name.ptr);
             return NULL;
         }
+        if (s->cur_fn != NULL && s->cur_fn->requires_offload) {
+            cev_diag_errorf(s->diags, e->span,
+                            "cannot use 'await' inside '@mode_require(offload)' function '%.*s' (would break dedicated thread affinity)",
+                            (int)s->cur_fn->name.len, s->cur_fn->name.ptr);
+            return NULL;
+        }
         CevExpr *inner = e->as.await_single.expr;
         if (inner == NULL || inner->kind != EXPR_CALL) {
             cev_diag_errorf(s->diags, e->span, "expected async function call after 'await'");
@@ -3643,8 +3679,7 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         SemaType *rt = check_expr(s, inner);
         if (rt == NULL) return NULL;
         SemaType *ct = inner->as.call.callee->sema_type;
-        if (ct == NULL || ct->kind != STY_FN || ct->as.fn.is_sync ||
-            (ct->as.fn.decl != NULL && ct->as.fn.decl->is_extern)) {
+        if (ct == NULL || ct->kind != STY_FN || ct->as.fn.is_sync || ct->as.fn.is_extern) {
             cev_diag_errorf(s->diags, inner->span, "'await' requires an async function call");
             return NULL;
         }
@@ -3660,6 +3695,18 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                             kw, (int)s->cur_fn->name.len, s->cur_fn->name.ptr);
             return NULL;
         }
+        if (s->cur_fn != NULL && s->cur_fn->requires_offload) {
+            cev_diag_errorf(s->diags, e->span,
+                            "cannot use '%s' inside '@mode_require(offload)' function '%.*s' (would break dedicated thread affinity)",
+                            kw, (int)s->cur_fn->name.len, s->cur_fn->name.ptr);
+            return NULL;
+        }
+        if (e->as.await_group.call_count > 65535u) {
+            cev_diag_errorf(s->diags, e->span,
+                            "too many branches in '%s' (%zu; max 65535)",
+                            kw, e->as.await_group.call_count);
+            return NULL;
+        }
         SemaType *first_t = NULL;
         for (size_t i = 0u; i < e->as.await_group.call_count; i++) {
             CevExpr *c = e->as.await_group.calls[i];
@@ -3671,8 +3718,7 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             SemaType *rt = check_expr(s, c);
             if (rt == NULL) return NULL;
             SemaType *ct = c->as.call.callee->sema_type;
-            if (ct == NULL || ct->kind != STY_FN || ct->as.fn.is_sync ||
-                (ct->as.fn.decl != NULL && ct->as.fn.decl->is_extern)) {
+            if (ct == NULL || ct->kind != STY_FN || ct->as.fn.is_sync || ct->as.fn.is_extern) {
                 cev_diag_errorf(s->diags, c->span,
                                 "'%s' requires async function calls (cannot pass sync or extern function)", kw);
                 return NULL;
@@ -3754,6 +3800,18 @@ static bool check_stmt(Sema *s, CevStmt *st) {
                             (int)s->cur_fn->name.len, s->cur_fn->name.ptr);
             return false;
         }
+        if (s->cur_fn != NULL && s->cur_fn->requires_offload) {
+            cev_diag_errorf(s->diags, init->span,
+                            "cannot use 'await.all' inside '@mode_require(offload)' function '%.*s' (would break dedicated thread affinity)",
+                            (int)s->cur_fn->name.len, s->cur_fn->name.ptr);
+            return false;
+        }
+        if (init->as.await_group.call_count > 65535u) {
+            cev_diag_errorf(s->diags, init->span,
+                            "too many branches in 'await.all' (%zu; max 65535)",
+                            init->as.await_group.call_count);
+            return false;
+        }
         if (st->as.destruct_var.binding_count != init->as.await_group.call_count) {
             cev_diag_errorf(s->diags, st->span,
                             "destructuring binding count (%zu) does not match 'await.all' argument count (%zu)",
@@ -3770,8 +3828,7 @@ static bool check_stmt(Sema *s, CevStmt *st) {
             SemaType *rt = check_expr(s, c);
             if (rt == NULL) return false;
             SemaType *ct = c->as.call.callee->sema_type;
-            if (ct == NULL || ct->kind != STY_FN || ct->as.fn.is_sync ||
-                (ct->as.fn.decl != NULL && ct->as.fn.decl->is_extern)) {
+            if (ct == NULL || ct->kind != STY_FN || ct->as.fn.is_sync || ct->as.fn.is_extern) {
                 cev_diag_errorf(s->diags, c->span,
                                 "'await.all' requires async function calls (cannot pass sync or extern function)");
                 return false;
@@ -3890,6 +3947,13 @@ static bool check_stmt(Sema *s, CevStmt *st) {
         return true;
     }
     case STMT_RETURN: {
+        for (TargetFrame *p = s->targets; p != NULL; p = p->parent) {
+            if (p->in_defer) {
+                cev_diag_errorf(s->diags, st->span,
+                                "'return' is not allowed inside 'defer'");
+                return false;
+            }
+        }
         CevExpr *val = st->as.ret.value;
         if (s->cur_ret_type->kind == STY_VOID) {
             if (val != NULL) {
@@ -3907,6 +3971,14 @@ static bool check_stmt(Sema *s, CevStmt *st) {
         return coerce_expr(s, val, s->cur_ret_type);
     }
     case STMT_DEFER: {
+        for (TargetFrame *p = s->targets; p != NULL; p = p->parent) {
+            if (p->in_defer) {
+                cev_diag_errorf(s->diags, st->span,
+                                "nested '%s' is not allowed inside 'defer'",
+                                st->as.defer_stmt.is_errdefer ? "errdefer" : "defer");
+                return false;
+            }
+        }
         if (st->as.defer_stmt.is_errdefer) {
             if (s->cur_ret_type == NULL ||
                 s->cur_ret_type->kind != STY_ENUM ||
@@ -3955,7 +4027,7 @@ static bool check_stmt(Sema *s, CevStmt *st) {
                             "cannot 'spawn' a 'sync' function; 'spawn' requires an async function");
             return false;
         }
-        if (ct->as.fn.decl != NULL && ct->as.fn.decl->is_extern) {
+        if (ct->as.fn.is_extern) {
             cev_diag_errorf(s->diags, call->span,
                             "cannot 'spawn' an 'extern' function");
             return false;
@@ -5075,6 +5147,25 @@ bool cev_sema_check(CevProgram *prog,
                 check_c_abi_type(&s, fn->params[k].resolved_type, false, fn->params[k].span);
             }
         }
+        if (cev_str_eq_cstr(fn->name, "main") || cev_str_eq_cstr(fn->name, "on_exit")) {
+            bool is_main_name = cev_str_eq_cstr(fn->name, "main");
+            if (fn->is_extern) {
+                cev_diag_errorf(diags, fn->span,
+                                "%s '%.*s' cannot be declared 'extern'",
+                                is_main_name ? "entry function" : "lifecycle hook",
+                                (int)fn->name.len, fn->name.ptr);
+            }
+            if (fn->is_pub) {
+                cev_diag_errorf(diags, fn->span,
+                                "%s '%.*s' cannot be declared 'pub'",
+                                is_main_name ? "entry function" : "lifecycle hook",
+                                (int)fn->name.len, fn->name.ptr);
+            }
+            if (!is_main_name && fn->pkg_id != 0u) {
+                cev_diag_errorf(diags, fn->span,
+                                "lifecycle hook 'on_exit' is only allowed in the root executable package");
+            }
+        }
         if (s.runtime_mode == CEV_RT_NONE) {
             if (!fn->is_sync) {
                 cev_diag_errorf(
@@ -5082,17 +5173,13 @@ bool cev_sema_check(CevProgram *prog,
                     "async function '%.*s' is not allowed with '--runtime=none' / '--freestanding' (declare as 'sync fn')",
                     (int)fn->name.len, fn->name.ptr);
             }
-            if (fn->pkg_id == 0u && cev_str_eq_cstr(fn->name, "on_exit")) {
+            if (cev_str_eq_cstr(fn->name, "on_exit")) {
                 cev_diag_errorf(
                     diags, fn->span,
                     "lifecycle hook 'on_exit' is not allowed with '--runtime=none' / '--freestanding'");
             }
         } else if (fn->pkg_id == 0u && cev_str_eq_cstr(fn->name, "main")) {
             main_fn = fn;
-            if (fn->is_extern) {
-                cev_diag_errorf(diags, fn->span,
-                                "entry function 'main' cannot be declared 'extern'");
-            }
             if (fn->is_sync) {
                 cev_diag_errorf(diags, fn->span,
                                 "entry function 'main' cannot be declared 'sync'");
@@ -5109,10 +5196,6 @@ bool cev_sema_check(CevProgram *prog,
             }
         } else if (fn->pkg_id == 0u && cev_str_eq_cstr(fn->name, "on_exit")) {
             on_exit_fn = fn;
-            if (fn->is_extern) {
-                cev_diag_errorf(diags, fn->span,
-                                "lifecycle hook 'on_exit' cannot be declared 'extern'");
-            }
             if (!fn->is_sync) {
                 cev_diag_errorf(diags, fn->span,
                                 "lifecycle hook 'on_exit' must be declared 'sync fn'");

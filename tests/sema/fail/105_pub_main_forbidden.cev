@@ -1,0 +1,3 @@
+// EXPECT-ERROR: entry function 'main' cannot be declared 'pub'
+pub fn main() {
+}

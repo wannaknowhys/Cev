@@ -662,6 +662,17 @@ bool cev_pkg_load_dir(const char *dir_path,
         }
     }
 
+    if (name_count == 0u) {
+        snprintf(err_buf, err_cap,
+                 "package '%s' in '%s' has no '.cev' source files selected for target",
+                 pkg_name, dir_path);
+        free(names);
+        free(canon);
+        for (size_t k = 0u; k < all_count; k++) free(all_names[k]);
+        free(all_names);
+        return false;
+    }
+
     if (name_count > 1u) {
         qsort(names, name_count, sizeof(char *), cmp_cstr_ptr);
     }

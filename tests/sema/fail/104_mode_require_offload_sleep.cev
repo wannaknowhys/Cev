@@ -1,0 +1,9 @@
+// EXPECT-ERROR: would break dedicated thread affinity
+fn bad_offload() {
+    @mode_require(offload);
+    @sleep_ms(1);
+}
+
+fn main() {
+    @offload(bad_offload());
+}

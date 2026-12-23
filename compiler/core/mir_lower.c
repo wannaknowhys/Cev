@@ -1409,8 +1409,6 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
         return make_local_op(b, dst);
     }
     case EXPR_POSTFIX_SIZE: {
-        (void)lower_expr(b, e->as.unary.target);
-        if (b->oom || is_terminated(b)) return empty;
         MirLocalId dst = new_temp(b, e->sema_type);
         MirInst in;
         memset(&in, 0, sizeof(in));

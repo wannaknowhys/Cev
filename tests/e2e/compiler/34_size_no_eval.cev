@@ -1,0 +1,12 @@
+// Verify expr.@size does not evaluate its operand at runtime.
+global var g_calls: i32 = 0;
+
+sync fn side_effect() i64 {
+    g_calls += 1;
+    return 123;
+}
+
+fn main() {
+    const sz: usize = side_effect().@size;
+    @println("sz:", sz, "calls:", g_calls);
+}
