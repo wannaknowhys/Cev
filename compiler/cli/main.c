@@ -122,13 +122,21 @@ static void print_diagnostics(const CevUnit *unit,
     for (size_t i = 0u; i < n; i++) {
         const CevDiag *d = cev_unit_diag_get(unit, i);
         const char *sev = (d->severity == CEV_DIAG_WARNING) ? "warning" : "error";
+        const char *d_file = filename;
+        const char *d_src = src;
+        size_t d_len = src_len;
+        (void)cev_unit_get_source(unit, d->span.file_id, &d_file, &d_src, &d_len);
         fprintf(out, "%s:%u:%u: %s: %s\n",
-                filename, d->span.line, d->span.col, sev, d->msg);
-        render_snippet(src, src_len, d->span, '^', out);
+                d_file, d->span.line, d->span.col, sev, d->msg);
+        render_snippet(d_src, d_len, d->span, '^', out);
         if (d->has_note && d->note_msg != NULL) {
+            const char *n_file = filename;
+            const char *n_src = src;
+            size_t n_len = src_len;
+            (void)cev_unit_get_source(unit, d->note_span.file_id, &n_file, &n_src, &n_len);
             fprintf(out, "%s:%u:%u: note: %s\n",
-                    filename, d->note_span.line, d->note_span.col, d->note_msg);
-            render_snippet(src, src_len, d->note_span, '~', out);
+                    n_file, d->note_span.line, d->note_span.col, d->note_msg);
+            render_snippet(n_src, n_len, d->note_span, '~', out);
         }
     }
     if (cev_unit_oom(unit)) {
@@ -433,6 +441,54 @@ int main(int argc, char **argv) {
     }
 
     CevTargetOs target_os = cev_pkg_resolve_target_os(target_triple, runtime_mode);
+
+    /* Cross-validate --runtime and --io against resolved target OS. */
+    if (runtime_mode != CEV_RT_NONE) {
+        const char *os_name = "unknown";
+        switch (target_os) {
+            case CEV_TARGET_OS_WIN32: os_name = "win32"; break;
+            case CEV_TARGET_OS_LINUX: os_name = "linux"; break;
+            case CEV_TARGET_OS_MACOS: os_name = "macos"; break;
+            case CEV_TARGET_OS_NONE:  os_name = "none";  break;
+        }
+        if (rt_backend == CEV_RT_BACKEND_WIN32 && target_os != CEV_TARGET_OS_WIN32) {
+            fprintf(stderr,
+                    "cevc: target OS is '%s' but '--runtime=win32' was requested; "
+                    "for Windows cross-compilation pass '--target x86_64-pc-windows-msvc'\n",
+                    os_name);
+            return 2;
+        }
+        if (rt_backend == CEV_RT_BACKEND_POSIX &&
+            (target_os == CEV_TARGET_OS_WIN32 || target_os == CEV_TARGET_OS_NONE)) {
+            fprintf(stderr,
+                    "cevc: target OS is '%s' but '--runtime=posix' was requested; "
+                    "for Linux cross-compilation pass '--target x86_64-unknown-linux-gnu'\n",
+                    os_name);
+            return 2;
+        }
+        if (mode == MODE_BUILD) {
+            if (io_engine == CEV_IO_ENGINE_IO_URING) {
+                if (target_os != CEV_TARGET_OS_LINUX) {
+                    fprintf(stderr, "cevc: '--io=io_uring' is only supported on Linux targets (target OS is '%s')\n", os_name);
+                    return 2;
+                }
+                fprintf(stderr,
+                        "cevc: '--io=io_uring' engine is not implemented yet "
+                        "(use '--io=auto' or '--io=offload')\n");
+                return 2;
+            }
+            if (io_engine == CEV_IO_ENGINE_IOCP) {
+                if (target_os != CEV_TARGET_OS_WIN32) {
+                    fprintf(stderr, "cevc: '--io=iocp' is only supported on Windows targets (target OS is '%s')\n", os_name);
+                    return 2;
+                }
+                fprintf(stderr,
+                        "cevc: '--io=iocp' engine is not implemented yet "
+                        "(use '--io=auto' or '--io=offload')\n");
+                return 2;
+            }
+        }
+    }
 
     CevOwnedPkg root_pkg;
     memset(&root_pkg, 0, sizeof(root_pkg));

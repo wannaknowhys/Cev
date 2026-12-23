@@ -9,6 +9,7 @@ typedef struct {
     size_t pos;
     uint32_t line;
     uint32_t col;
+    uint32_t file_id;
     CevArena *arena;
     CevDiagList *diags;
     CevTokenList *tokens;
@@ -83,6 +84,7 @@ static bool push_token(Lexer *lx, CevTokenKind kind, size_t start_pos, uint32_t 
     tok->span.len = (uint32_t)tok_len;
     tok->span.line = line;
     tok->span.col = col;
+    tok->span.file_id = lx->file_id;
     return true;
 }
 
@@ -118,7 +120,7 @@ static void skip_ws_and_comments(Lexer *lx) {
                 advance_char(lx);
             }
             if (!closed) {
-                CevSpan sp = {(uint32_t)start_pos, 2u, start_line, start_col};
+                CevSpan sp = {(uint32_t)start_pos, 2u, start_line, start_col, lx->file_id};
                 cev_diag_errorf(lx->diags, sp, "unterminated block comment");
                 return;
             }
@@ -179,7 +181,7 @@ static bool lex_prefixed_int(Lexer *lx,
         while (lx->pos < lx->len && is_ident_cont((unsigned char)peek_at(lx, 0u))) {
             advance_char(lx);
         }
-        CevSpan sp = {(uint32_t)start_pos, (uint32_t)(lx->pos - start_pos), line, col};
+        CevSpan sp = {(uint32_t)start_pos, (uint32_t)(lx->pos - start_pos), line, col, lx->file_id};
         cev_diag_errorf(lx->diags, sp, "invalid %s integer literal", radix_name);
         return push_token(lx, TOK_ERROR, start_pos, line, col);
     }
@@ -246,7 +248,7 @@ static bool lex_string(Lexer *lx, size_t start_pos, uint32_t line, uint32_t col)
         }
         advance_char(lx);
     }
-    CevSpan sp = {(uint32_t)start_pos, (uint32_t)(lx->pos - start_pos), line, col};
+    CevSpan sp = {(uint32_t)start_pos, (uint32_t)(lx->pos - start_pos), line, col, lx->file_id};
     cev_diag_errorf(lx->diags, sp, "unterminated string literal");
     return push_token(lx, TOK_ERROR, start_pos, line, col);
 }
@@ -271,7 +273,7 @@ static bool lex_char(Lexer *lx, size_t start_pos, uint32_t line, uint32_t col) {
         }
         advance_char(lx);
     }
-    CevSpan sp = {(uint32_t)start_pos, (uint32_t)(lx->pos - start_pos), line, col};
+    CevSpan sp = {(uint32_t)start_pos, (uint32_t)(lx->pos - start_pos), line, col, lx->file_id};
     cev_diag_errorf(lx->diags, sp, "unterminated character literal");
     return push_token(lx, TOK_ERROR, start_pos, line, col);
 }
@@ -293,7 +295,7 @@ static bool lex_one(Lexer *lx) {
     if (c == '@') {
         advance_char(lx);
         if (!is_ident_start((unsigned char)peek_at(lx, 0u))) {
-            CevSpan sp = {(uint32_t)start_pos, 1u, line, col};
+            CevSpan sp = {(uint32_t)start_pos, 1u, line, col, lx->file_id};
             cev_diag_errorf(lx->diags, sp, "expected builtin identifier after '@'");
             return push_token(lx, TOK_ERROR, start_pos, line, col);
         }
@@ -448,7 +450,7 @@ static bool lex_one(Lexer *lx) {
         return push_token(lx, TOK_GT, start_pos, line, col);
 
     default: {
-        CevSpan sp = {(uint32_t)start_pos, 1u, line, col};
+        CevSpan sp = {(uint32_t)start_pos, 1u, line, col, lx->file_id};
         cev_diag_errorf(lx->diags, sp, "unexpected character '%c' (0x%02x)",
                         isprint((unsigned char)c) ? c : '?', (unsigned char)c);
         return push_token(lx, TOK_ERROR, start_pos, line, col);
@@ -456,11 +458,12 @@ static bool lex_one(Lexer *lx) {
     }
 }
 
-bool cev_lex(const char *src,
-             size_t src_len,
-             CevArena *arena,
-             CevDiagList *diags,
-             CevTokenList *out_tokens) {
+bool cev_lex_file(const char *src,
+                  size_t src_len,
+                  uint32_t file_id,
+                  CevArena *arena,
+                  CevDiagList *diags,
+                  CevTokenList *out_tokens) {
     if (src == NULL || arena == NULL || diags == NULL || out_tokens == NULL) {
         return false;
     }
@@ -475,6 +478,7 @@ bool cev_lex(const char *src,
     lx.pos = 0u;
     lx.line = 1u;
     lx.col = 1u;
+    lx.file_id = file_id;
     lx.arena = arena;
     lx.diags = diags;
     lx.tokens = out_tokens;
@@ -585,4 +589,12 @@ const char *cev_token_kind_name(CevTokenKind kind) {
     case TOK_TILDE: return "~";
     }
     return "<unknown>";
+}
+
+bool cev_lex(const char *src,
+             size_t src_len,
+             CevArena *arena,
+             CevDiagList *diags,
+             CevTokenList *out_tokens) {
+    return cev_lex_file(src, src_len, 0u, arena, diags, out_tokens);
 }

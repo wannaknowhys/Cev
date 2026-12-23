@@ -132,6 +132,13 @@ bool cev_lex(const char *src,
              CevDiagList *diags,
              CevTokenList *out_tokens);
 
+bool cev_lex_file(const char *src,
+                  size_t src_len,
+                  uint32_t file_id,
+                  CevArena *arena,
+                  CevDiagList *diags,
+                  CevTokenList *out_tokens);
+
 const char *cev_token_kind_name(CevTokenKind kind);
 
 #endif /* CEV_LEXER_H */

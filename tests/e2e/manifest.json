@@ -477,6 +477,41 @@
       ],
       "expect_stderr_sub": "'--io' cannot be used",
       "platform": "any"
+    },
+    {
+      "name": "CLI guardrail: Linux target rejects --runtime=win32",
+      "args": [
+        "--target",
+        "x86_64-unknown-linux-gnu",
+        "--runtime=win32",
+        "--emit-ll",
+        "@repo/examples/hello.cev"
+      ],
+      "expect_stderr_sub": "target OS is 'linux' but '--runtime=win32' was requested",
+      "platform": "any"
+    },
+    {
+      "name": "CLI guardrail: Windows target rejects --runtime=posix",
+      "args": [
+        "--target",
+        "x86_64-pc-windows-msvc",
+        "--runtime=posix",
+        "--emit-ll",
+        "@repo/examples/hello.cev"
+      ],
+      "expect_stderr_sub": "target OS is 'win32' but '--runtime=posix' was requested",
+      "platform": "any"
+    },
+    {
+      "name": "CLI guardrail: multi-file pkg diag attributes exact file",
+      "args": [
+        "--target",
+        "x86_64-unknown-none-elf",
+        "--emit-ll",
+        "@repo/tests/e2e/pkg/plat"
+      ],
+      "expect_stderr_sub": "common.cev:",
+      "platform": "any"
     }
   ]
 }

@@ -87,7 +87,7 @@ void cev_diag_errorf(CevDiagList *list, CevSpan span, const char *fmt, ...) {
     const char *msg = copy_fmt(list, fmt, args);
     va_end(args);
 
-    CevSpan empty = {0u, 0u, 0u, 0u};
+    CevSpan empty = {0u, 0u, 0u, 0u, 0u};
     push_diag(list, span, msg, false, empty, NULL);
 }
 

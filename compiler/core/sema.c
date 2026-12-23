@@ -654,7 +654,7 @@ static CevEnumDecl *resolve_enum_name_in_pkg(Sema *s,
 }
 
 static CevEnumDecl *resolve_enum_name(Sema *s, CevStr name) {
-    return resolve_enum_name_in_pkg(s, s->cur_pkg_id, name, false, (CevSpan){0, 0, 0, 0}, NULL);
+    return resolve_enum_name_in_pkg(s, s->cur_pkg_id, name, false, (CevSpan){0, 0, 0, 0, 0}, NULL);
 }
 
 static bool find_enum_variant(const CevEnumDecl *ed, CevStr vname, size_t *out_idx) {

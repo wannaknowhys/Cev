@@ -43,6 +43,10 @@ struct CevUnit {
     ExtraRootSrc *extra_root_srcs;
     size_t extra_root_count;
     size_t extra_root_cap;
+    /* All parsed source buffers indexed by CevSpan.file_id (0 = primary file). */
+    ExtraRootSrc *all_sources;
+    size_t all_source_count;
+    size_t all_source_cap;
 };
 
 static char *arena_dup_cstr(CevArena *arena, CevDiagList *diags, const char *s) {
@@ -263,9 +267,31 @@ static bool parse_and_merge_source(PkgMerger *m,
     if (fn_copy == NULL || src_copy == NULL) {
         return false;
     }
+    uint32_t file_id = 0u;
+    {
+        CevUnit *u = m->unit;
+        if (u->all_source_count == u->all_source_cap) {
+            size_t nc = (u->all_source_cap == 0u) ? 8u : u->all_source_cap * 2u;
+            ExtraRootSrc *ns = (ExtraRootSrc *)cev_arena_alloc(&u->arena, nc * sizeof(ExtraRootSrc), 8u);
+            if (ns == NULL) {
+                diags->oom = true;
+                return false;
+            }
+            if (u->all_source_count > 0u) {
+                memcpy(ns, u->all_sources, u->all_source_count * sizeof(ExtraRootSrc));
+            }
+            u->all_sources = ns;
+            u->all_source_cap = nc;
+        }
+        file_id = (uint32_t)u->all_source_count;
+        u->all_sources[u->all_source_count].filename = fn_copy;
+        u->all_sources[u->all_source_count].src = src_copy;
+        u->all_sources[u->all_source_count].src_len = src_len;
+        u->all_source_count++;
+    }
     CevTokenList toks;
     memset(&toks, 0, sizeof(toks));
-    if (!cev_lex(src_copy, src_len, arena, diags, &toks)) {
+    if (!cev_lex_file(src_copy, src_len, file_id, arena, diags, &toks)) {
         return false;
     }
     CevProgram sub_prog;
@@ -499,6 +525,14 @@ CevUnit *cev_unit_create(const char *filename,
         return NULL;
     }
     cev_diag_init(&unit->diags, &unit->arena);
+    unit->all_sources = (ExtraRootSrc *)cev_arena_alloc(&unit->arena, 8u * sizeof(ExtraRootSrc), 8u);
+    if (unit->all_sources != NULL) {
+        unit->all_source_cap = 8u;
+        unit->all_sources[0].filename = unit->filename;
+        unit->all_sources[0].src = unit->src;
+        unit->all_sources[0].src_len = unit->src_len;
+        unit->all_source_count = 1u;
+    }
     return unit;
 }
 
@@ -732,4 +766,28 @@ bool cev_unit_oom(const CevUnit *unit) {
         return true;
     }
     return unit->diags.oom;
+}
+
+bool cev_unit_get_source(const CevUnit *unit,
+                         uint32_t file_id,
+                         const char **out_filename,
+                         const char **out_src,
+                         size_t *out_len) {
+    if (unit == NULL) {
+        return false;
+    }
+    if ((size_t)file_id < unit->all_source_count && unit->all_sources != NULL) {
+        const ExtraRootSrc *e = &unit->all_sources[file_id];
+        if (out_filename != NULL) *out_filename = e->filename;
+        if (out_src != NULL) *out_src = e->src;
+        if (out_len != NULL) *out_len = e->src_len;
+        return true;
+    }
+    if (file_id == 0u) {
+        if (out_filename != NULL) *out_filename = unit->filename;
+        if (out_src != NULL) *out_src = unit->src;
+        if (out_len != NULL) *out_len = unit->src_len;
+        return true;
+    }
+    return false;
 }

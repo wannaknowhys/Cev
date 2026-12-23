@@ -710,7 +710,7 @@ failure、资源回收从此有了真正的语义归属。
   推论：spawn/start 的参数一律 move——spawned frame 生命周期独立于 spawner，
   不能赌 spawner 先不走（`start` 后面可能接 `await any`，输家 detach 活过
   starter，故 `start` 按 spawn-like 处理）。
-- **Route A 静态局部指针逃逸检查（2026-12-22 落地）**：在 `spawn` 与 `await.any` 实参位，编译期拦截源自当前函数局部变量的指针（含 `local.&`、局部字段/元素 `.&`、局部数组 `.ptr`、结构体/数组/enum 字面量包装、以及经局部指针变量单调传递的别名）；**已知有意边界**：不拦截不透明函数形参指针（经中间辅助函数透传局部指针属于调用者自负，拒绝保姆式过度限制），完整 `move` 所有权语义延后至首个 owned 资源类型引入时落地；普通调用、`await` 与 `await.all` 维持零拷贝局部借用。
+- **Route A 静态局部指针逃逸检查（2026-12-22 落地）**：在 `spawn` 与 `await.any` 实参位，编译期拦截源自当前函数局部变量的指针（含 `local.&`、局部字段/元素 `.&`、局部数组 `.ptr`、结构体/数组/enum 字面量包装、局部数组切片 `arr[..]`/子切片，以及经局部指针/切片变量单调传递的别名）；**原则（「不是 Rust，合理尽力」）与已知有意边界**：拦得住的明显悬垂就拦，绝不建设借用检查器；经中间辅助函数形参透传、装入结构体再传出等不透明路径明文归为已知边界（调用者自负），完整 `move` 所有权语义延后至首个 owned 资源类型引入时落地；普通调用、`await` 与 `await.all` 维持零拷贝局部借用。
 - **owner 不能先于 owned 消亡**（一般原则，2026-10-17）：消亡请求是异步的，
   completion 在 owned frame 清零时到达。实例：**包卸载是异步的**——包里的
   function frame 未消失不能完成卸载（正如栈没空时 unload library 会跑飞）；
@@ -884,7 +884,7 @@ CQE { result, userdata/frame }
 
 - **正交双轴与单二进制分发契约**：将“OS 平台底座”与“异步 IO 完成引擎”彻底解耦为两条正交轴：
   - **轴一 `--runtime=auto|win32|posix|none`**（`-DCEV_RT_BACKEND=...`，`--freestanding` 等价 `none`，兼容旧别名 `hosted`→`auto`）：仅负责平台底座（线程、park/wake、页分配、OS 信号、定时器底座）。
-  - **轴二 `--io=auto|io_uring|iocp|offload`**（`-DCEV_IO_ENGINE=...`，未来可扩展 `epoll`/`kqueue`）：负责异步 IO 完成引擎。`--io=auto`（默认）面向单二进制分发——Linux 同时编入零 `liburing.so` 依赖的 raw-syscall `io_uring` 与 `offload` 兜底，在 `cev_rt_init()` 启动期一次性探测（`ENOSYS`/`EPERM`/`EACCES` 无缝降级且通过 `CevRtStats` 引擎计数可观测）；Windows 走 `iocp`；显式指定不可用引擎直接报错、绝不静默降级；`--runtime=none` / `--freestanding` 或任何不链接 hosted runtime 的模式（`-c`/`--emit-obj`、`--emit-ll`、`--dump-*`）下显式传入 `--io=...` 直接 CLI 报错。
+  - **轴二 `--io=auto|io_uring|iocp|offload`**（`-DCEV_IO_ENGINE=...`，未来可扩展 `epoll`/`kqueue`）：负责异步 IO 完成引擎。`--io=auto`（默认）面向单二进制分发——Linux 同时编入零 `liburing.so` 依赖的 raw-syscall `io_uring` 与 `offload` 兜底，在 `cev_rt_init()` 启动期一次性探测（`ENOSYS`/`EPERM`/`EACCES` 无缝降级且通过 `CevRtStats` 引擎计数可观测）；Windows 走 `iocp`；显式指定不可用引擎直接报错、绝不静默降级；**目标平台与 `--runtime`/`--io` 统一按 `--target`（未指定时回退宿主）交叉校验**：`--runtime=auto` 永远跟随目标平台，显式 `--runtime=win32|posix` 或 `--io=iocp|io_uring` 与目标平台不匹配时直接报错并提示正确 `--target` 组合（不再按宿主机宏判断）；`--runtime=none` / `--freestanding` 或任何不链接 hosted runtime 的模式（`-c`/`--emit-obj`、`--emit-ll`、`--dump-*`）下显式传入 `--io=...` 直接 CLI 报错。
   - *[当前实现状态]* 通用 IO 提交通道尚未建立（`--io=auto`/`--io=offload` 当前仅通过 CLI 校验，尚无实际 IO 分发路径；`CevRtStats` 中 `io_engine_active` / `io_ops_*` 仅完成字段占位，保持 `NONE`/`0`，待 Step 3 通道落地时同步接线并纳入 E2E 断言）；`--runtime=auto` 在 Linux 侧运行 POSIX 底座（`CLOCK_MONOTONIC` 条件变量、`sa_flags=0` 有意不设 `SA_RESTART`、worker park 暂为 20ms timedwait 轮询，待 `eventfd` 替换）。
 - **通用 IO 提交通道（`CevIoReq` 内部 ABI）与四条不变量**：
   - 职责切分：环管理、CQE 收割、worker 唤醒、`active_tasks` drain 计数、紧急退出安全收尾与 `eventfd` 唤醒归 `rt`；具体 op 语义翻译（`read_at`/`write_at`、错误码映射、短读/EOF 呈现、`File` 句柄封装）归 `std`；裸 `io_uring_sqe`/NVMe/RDMA 直通保留在 `std/sys` 专用通道。
@@ -894,7 +894,7 @@ CQE { result, userdata/frame }
   - 调用方分配的 buffer 自提交起到 CQE 到达前处于**冻结态**（不得读写、释放或重复提交）；已提交 op **不可取消**。调用方若用 `await.any` + `@sleep_ms` 做有界等待，输掉的 IO op 仍会自然完成、其 buffer 仍冻结至对应 CQE，竞速不释放 buffer。第一刀 IO 提交点暂以契约明文约定，不新增额外 sema escape 检查（`await` 形由 frame 寿命保护，`spawn` 入口已有 Route A 拦截）。
 - **`std/fs` 第一刀表面与 Package v1 范围**：
   - 第一刀先落单个标准包 `std/fs`（`IoError` 放包内，不提前猜 `std/core`；包级 `init`/`fini` 延后至首个需要包级状态的包如 `std/net`），Package v1 实现五件套：`cev.pkg` 解析、顶层 `const name = import "...";`、`pub` 可见性、跨包 mangling、按 `--target`（未指定时回退宿主）驱动的单平台后缀文件筛选（`*_linux.cev`/`*_win32.cev`/`*_macos.cev`/`*_darwin.cev`/`*_posix.cev`；Linux/macOS 下具体平台文件按同前缀覆盖 `_posix` 兜底，无 OS 目标如 `--target *-none-*` 或 `--freestanding` 仅加载无后缀文件）。
-  - `std/fs` 核心 async 原语（第一刀无内置切片，缓冲区采用显式 `ptr + len`；路径统一为 UTF-8 `str`，含内嵌 `\0` 或非法 UTF-8 返回 `.Invalid`，Win32 侧转 UTF-16 调 `CreateFileW`，POSIX 侧补 NUL 调 `open`/`openat`）：`open(path: str, opts: OpenOptions) File ! IoError`（其中 `pub enum OpenMode { ReadOnly, WriteCreateTrunc, ReadWriteCreate }`（不放 `AppendCreate`，避免与显式 `offset` 语义打架；未来原子追加单独提供无 offset 的 `append` 原语），`pub struct OpenOptions { mode: OpenMode, direct: bool, write_through: bool }`；`direct: true` 对应 Linux `O_DIRECT` / Windows `FILE_FLAG_NO_BUFFERING` / macOS `F_NOCACHE`，`write_through: true` 对应 Linux `O_DSYNC` / Windows `FILE_FLAG_WRITE_THROUGH`；`direct: true` 下 buffer 地址、`len` 与 `offset` 须按底层扇区对齐，不做隐式 bounce/staging 拷贝，也不对 `EINVAL`（如 `tmpfs`/虚拟盘不支持）做静默降级回 buffered——不对齐或不支持直接由内核错误映射为 `.Err(IoError{ kind: .Invalid, ... })`，由调用方显式决定是否回退；跨平台对齐内存分配与纯对齐算术归 `std/mem`、`std/fs` 可提供对齐粒度查询，应用层 staging 池与搬运策略留给业务层；可辅以 `open_mode(path: str, mode: OpenMode)` 快捷函数）、`read_at(f: .* File, buf: .* u8, len: usize, offset: u64) usize ! IoError`、`write_at(f: .* File, buf: .* u8 const, len: usize, offset: u64) usize ! IoError`、`close(f: .* File) void ! IoError`（显式 offset，无共享文件游标；短读/短写/EOF=`.Ok(0)` 均为正常 completion）。`File` 为不透明值包装（内部持有 OS 句柄，`close` 时将句柄置为无效哨兵 `-1`，单份句柄下 double-close 与 close 后读写在全档位确定性拦截；move 语义落地前按单所有权契约约定禁止按值复制活动句柄，不引入全局带锁句柄表，待后续自定义哨兵 niche 与线性/move 语义落地后自然承接）。
+  - `std/fs` 核心 async 原语（随 Slice `[]T` v1 落地，缓冲区采用 `[] u8` / `[] const u8` 切片；路径统一为 UTF-8 `str`，含内嵌 `\0` 或非法 UTF-8 返回 `.Invalid`，Win32 侧转 UTF-16 调 `CreateFileW`，POSIX 侧补 NUL 调 `open`/`openat`）：`open(path: str, opts: OpenOptions) File ! IoError`（其中 `pub enum OpenMode { ReadOnly, WriteCreateTrunc, ReadWriteCreate }`（不放 `AppendCreate`，避免与显式 `offset` 语义打架；未来原子追加单独提供无 offset 的 `append` 原语），`pub struct OpenOptions { mode: OpenMode, direct: bool, write_through: bool }`；`direct: true` 对应 Linux `O_DIRECT` / Windows `FILE_FLAG_NO_BUFFERING` / macOS `F_NOCACHE`，`write_through: true` 对应 Linux `O_DSYNC` / Windows `FILE_FLAG_WRITE_THROUGH`；`direct: true` 下 buffer 地址、`len` 与 `offset` 须按底层扇区对齐，不做隐式 bounce/staging 拷贝，也不对 `EINVAL`（如 `tmpfs`/虚拟盘不支持）做静默降级回 buffered——不对齐或不支持直接由内核错误映射为 `.Err(IoError{ kind: .Invalid, ... })`，由调用方显式决定是否回退；跨平台对齐内存分配与纯对齐算术归 `std/mem`、`std/fs` 可提供对齐粒度查询，应用层 staging 池与搬运策略留给业务层；可辅以 `open_mode(path: str, mode: OpenMode)` 快捷函数）、`read_at(f: .* File, buf: [] u8, offset: u64) usize ! IoError`、`write_at(f: .* File, buf: [] const u8, offset: u64) usize ! IoError`、`close(f: .* File) void ! IoError`（显式 offset，无共享文件游标；短读/短写/EOF=`.Ok(0)` 均为正常 completion）。`File` 为不透明值包装（内部持有 OS 句柄，`close` 时将句柄置为无效哨兵 `-1`，单份句柄下 double-close 与 close 后读写在全档位确定性拦截；move 语义落地前按单所有权契约约定禁止按值复制活动句柄，不引入全局带锁句柄表，待后续自定义哨兵 niche 与线性/move 语义落地后自然承接）。
   - `IoError` 结构：`kind` 枚举（`NotFound | Permission | Busy | Invalid | Other`）+ 原始 OS 错误码 `raw: i32`；**有在飞 op 时 `close` 返回 `.Err(IoError{ kind: .Busy, ... })`**，不隐式等待也不隐式取消。
 
 ### 11.5 显式内存分配器（`std/mem` Allocator 草案：Zig 接口层 + 精简 mimalloc 骨干）（2026-12-22 草案）
@@ -1066,6 +1066,25 @@ native boundary → explicit conversion → dynamic value
   - **与 MIR / Track 2 帧布局的配合**：若汇编操作数涉及当前函数局部变量地址，必须经由 MIR `MIR_INST_ADDR_OF` 触发 `MIR_LOCAL_FLAG_ADDR_TAKEN`，确保该局部固定在稳定帧槽中而非裸寄存器。
   - **跨平台配套**：内嵌汇编天生绑定目标 ISA，工程落地时需与目标架构条件编译能力配套。
 
+### 13.3 切片 `[]T` v1、前缀 `-x`、`errdefer` 与窄版未使用检查（2026-12-22 拍板）
+
+- **切片 `[] T` / `[] const T`**：
+  - **布局与属性**：固定 16 字节胖指针 `{ ptr: .* T, len: usize }`（LLVM IR `{ ptr, i64 }`，与 `str` 同构），提供只读 `.ptr` 与 `.len`；可放入 `struct`、`enum` 载荷、`global var/const`；**禁止出现在 `extern fn` C FFI 签名中**（C 边界继续显式传 `ptr + len`）。
+  - **构造与可寻址性**：支持 `arr[lo..hi]` / `arr[lo..]` / `arr[..hi]` / `arr[..]`（数组永不隐式退化）、切片再切片 `s[lo..hi]`、指针显式构造 `p[lo..hi]`（必须提供上界 `hi`）；**禁止对右值临时数组切片**（如 `[1, 2, 3][..]` 或 `make_arr()[..]` 直接编译期报错）。
+  - **空切片字面量 `[]`**：仅在期望类型为 `[] T` / `[] const T` 时合法（无上下文直接报 sema 错）；`len = 0`，`ptr` 为对齐非空哨兵 `inttoptr(align_of(T))`（误解引用立即 segfault，符合应炸尽炸；代码生成上再切片禁发 `inbounds` GEP、零长拷贝不调 `memcpy`，防止优化器借哨兵指针生成 poison）。
+  - **最外层有限协变**：仅允许最外层 `[] T` → `[] const T` 隐式转换，**严禁递归协变**（如 `[] [] T` → `[] [] const T`、`.* [] T` → `.* [] const T` 一律报错）。
+  - **`str` 语义钉死**：`str` 是 **UTF-8 约定、非编译器强制不变量**（字面量仍在 `.rodata` 末尾补 `\0`）；`str` 支持 `s[i]`（只读 `u8`）与 `s[lo..hi]`（按物理字节切出 `str`，不承诺 `\0`），支持零成本显式互转 `s.@cast([] const u8)` 与 `bytes.@cast(str)`，OS/FFI/解析边界显式校验 UTF-8。
+  - **Zig 模型越界检查**：`Debug` / `ReleaseSafe` 下，**定长数组 `[N] T` 与切片 `[] T`/`str` 的下标及切片边界均做运行时检查**（负数有符号下标同步拦截 trap，常量负数直接编译期报错），越界走 `cev_rt_trap`（freestanding 下 `@llvm.trap()`）；`ReleaseFast` / `ReleaseSmall` 两档省略运行时检查（slab frame 内数组越界写进相邻槽位 ASan 无法替代，故检查归属语言语义层）。
+- **前缀一元 `-x`**：
+  - 仅放行前缀 `-`（保留 `@not` 避开 `!foo()!` 与后缀 `!` 撞车，保留 `@bnot`）；后缀结合力高于前缀，`-foo()!` 解析为 `-(foo()!)`；允许 `-x` 与 `- x`，紧邻无类型整数字面量（如 `-128`）仍做常量折叠，其余脱糖为 `@neg(x)`。
+- **`errdefer`**：
+  - 纯编译期语法糖（无运行时栈展开），仅允许在返回 `T ! E` 的函数内使用；与 `defer` 共用**块级 LIFO 清理栈**——正常离开块时注销不跑，仅在函数以 `.Err` 返回（显式 `return .Err(...)`、后缀 `expr!` 传播失败、或动态 `return res;` 运行时 tag 为 `.Err`）时沿活跃块链逆序执行。
+  - **按引用捕获**：`defer` 与 `errdefer` 均捕获变量本身而非注册时刻的快照，清理执行时看到最新值（循环内注册同理）。
+  - **原生支持 `await`**：经 CFG-MIR `lower_stmt` 直接降级，清理体内可调用 `async fn`（如 `std/fs` 的 `close`）；禁止 `return` / `break` / `continue` / `!` 传播出清理体；v1 暂不引入 `|err|` 捕获语法。
+- **窄版未使用值检查**：
+  - 仅检查两类错误：① **`T ! E` 裸语句丢弃报错**，显式忽略必须写 `_ = expr;`（裸丢弃属于隐式忽略，`_ =` 才是显式选择）；② **未使用的局部 `const`/`var` 绑定报错**（`_` 开头名称豁免）。
+  - 函数参数、`import` 别名与普通非 `Result` 表达式语句丢弃暂不限制（当前无 warning 通道，避免误伤接口占位参数）。
+
 ---
 
 ## 14. 并发模型：事件 + 资源，而不是线程 + 锁
@@ -1226,7 +1245,7 @@ Language
       全程无隐式 terminate。待定：跨包错误表示（tag 全集/统一表示）；
       err 值的处置元数据格式；诊断钩子（debug 构建记录被丢弃的 spawn 错误？）。
       已决（2026-10-08）：语言不提供 abort/exit 原语（平台库的事）；
-      不做 must-use 强制（显式丢弃是程序员的明确选择，语言只管显式性不管正确性，
+      不对普通值做 must-use 强制，但 `T ! E` 禁止裸语句静默丢弃、显式丢弃须写 `_ = expr;`（裸丢弃是不显式，`_ =` 才是显式选择，详见 §13.3；
        accidental 漏检留给 linter）。
 - [ ] **Q9 Module 间通信**：只有 mailbox 吗？是否允许共享内存？
       如果允许，同步原语是什么（还是坚持"事件+资源"，不用 mutex）？
@@ -1676,3 +1695,4 @@ Language
 - 2026-12-22（续3）：正式退役早期 C 转译后端（删除 `compiler/core/codegen_c.{h,c}`、移除 `cev_unit_emit_c`、`cev_driver_compile_c` 与 CLI `--backend`/`--emit-c`/`--keep-c`，切换 `run_sema_tests.py` 至 `--emit-ll`），在 §11 明文确立文本 LLVM IR 为唯一编译器后端。
 - 2026-12-22（续4）：扩展 `@mode_require(offload)` 静态 BFS 根集合覆盖全部 `spawn`/`await.all`/`await.any` 目标与无 `main` 库入口（147/147 测试全绿）；在 §5 统筹定稿包级 `init`/`fini`、进程级唯一签名 `sync fn on_exit(code: i32) i32`、排空汇合条件（`fini` 完成 ∧ `active_tasks == 0`）、`on_exit` 资源边界与强制信号紧急退出（含二次信号立即 `_exit` 强退）。
 - 2026-12-22（续5）：新增 §11.5 显式内存分配器草案（无 GC 立场；Zig 风格显式 `Allocator` 接口/组合层 + 剥离外部包袱后的精简 mimalloc 三骨干默认通用分配器，并明文遵守 MIT 许可归属）。
+- 2026-12-22（续6）：拍板并写入 §13.3（Slice `[]T` v1、空切片 `[]` 对齐非空哨兵、`str` UTF-8 约定、Zig 模型数组/切片统一越界检查、前缀 `-x`、块级按引用捕获且支持 `await` 的 `errdefer`、以及窄版未使用检查 `T ! E` 须 `_ =` + 未使用局部绑定报错），同步更新 §9 Route A「不是 Rust、合理尽力」边界与 §11.4 目标驱动 `--runtime`/`--io` 校验及 `std/fs` 切片签名。

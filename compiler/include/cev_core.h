@@ -25,6 +25,7 @@ typedef struct {
     uint32_t len;
     uint32_t line;
     uint32_t col;
+    uint32_t file_id;
 } CevSpan;
 
 typedef enum {
@@ -120,6 +121,13 @@ bool cev_unit_emit_ll(CevUnit *unit, CevStr *out);
 size_t cev_unit_diag_count(const CevUnit *unit);
 const CevDiag *cev_unit_diag_get(const CevUnit *unit, size_t index);
 bool cev_unit_oom(const CevUnit *unit);
+
+/* Retrieve filename and source buffer for a diagnostic span's file_id (0 = primary file). */
+bool cev_unit_get_source(const CevUnit *unit,
+                         uint32_t file_id,
+                         const char **out_filename,
+                         const char **out_src,
+                         size_t *out_len);
 
 #ifdef __cplusplus
 }
