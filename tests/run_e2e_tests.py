@@ -22,11 +22,13 @@ def resolve_arg(arg: str, repo_root: Path) -> str:
 def detect_cc_path(explicit_cc: str | None) -> str | None:
     if explicit_cc:
         return explicit_cc
+    env_cc = os.environ.get("CC")
+    if env_cc:
+        return env_cc
     if shutil.which("clang"):
         return None
     candidates = (
         [
-            # local clang fallback
             Path(r"C:\Program Files\LLVM\bin\clang.exe"),
             Path(r"C:\LLVM\bin\clang.exe"),
         ]

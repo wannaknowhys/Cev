@@ -241,6 +241,19 @@
       ],
       "expect_rc": 0,
       "expect_stdout": ""
+    },
+    {
+      "name": "29_packages_std_import",
+      "file": "tests/e2e/pkg/std_user",
+      "opt_modes": [
+        "Debug"
+      ],
+      "extra_args": [
+        "--std-dir",
+        "tests/e2e/pkg/std_root"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": ""
     }
   ],
   "ir_checks": [

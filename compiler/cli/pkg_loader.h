@@ -6,6 +6,13 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+typedef enum {
+    CEV_TARGET_OS_NONE = 0,
+    CEV_TARGET_OS_WIN32,
+    CEV_TARGET_OS_LINUX,
+    CEV_TARGET_OS_MACOS
+} CevTargetOs;
+
 typedef struct {
     char *filename;
     char *src;
@@ -22,12 +29,18 @@ typedef struct {
 typedef struct {
     const char *argv0;
     const char *std_dir_override;
+    CevTargetOs target_os;
     /* Scratch storage for last callback invocation (freed on next call or destroy) */
     CevOwnedPkg scratch;
     CevPkgSourceFile *scratch_views;
 } CevPkgLoaderCtx;
 
-void cev_pkg_loader_init(CevPkgLoaderCtx *ctx, const char *argv0, const char *std_dir_override);
+CevTargetOs cev_pkg_resolve_target_os(const char *target_triple, CevRuntimeMode runtime_mode);
+
+void cev_pkg_loader_init(CevPkgLoaderCtx *ctx,
+                         const char *argv0,
+                         const char *std_dir_override,
+                         CevTargetOs target_os);
 void cev_pkg_loader_destroy(CevPkgLoaderCtx *ctx);
 void cev_owned_pkg_free(CevOwnedPkg *pkg);
 
@@ -36,8 +49,9 @@ bool cev_pkg_file_exists(const char *path);
 bool cev_pkg_dirname(const char *path, char *out, size_t out_cap);
 bool cev_pkg_canonical_dir(const char *path, char *out, size_t out_cap);
 
-/* Load all platform-matching .cev files + cev.pkg metadata from `dir_path`. */
+/* Load all target-matching .cev files + cev.pkg metadata from `dir_path`. */
 bool cev_pkg_load_dir(const char *dir_path,
+                      CevTargetOs target_os,
                       CevOwnedPkg *out_pkg,
                       char *err_buf,
                       size_t err_cap);

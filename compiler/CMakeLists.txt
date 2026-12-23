@@ -29,6 +29,7 @@ target_include_directories(cev_core
 
 add_executable(cevc
     cli/driver.c
+    cli/pkg_loader.c
     cli/main.c
 )
 

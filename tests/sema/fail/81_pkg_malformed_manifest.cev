@@ -1,0 +1,6 @@
+// EXPECT-ERROR: missing required 'name
+const b = import "./pkg_fixtures/bad_manifest";
+
+fn main() i32 {
+    return b.f();
+}

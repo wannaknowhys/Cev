@@ -33,8 +33,66 @@ static char *dup_cstr(const char *s) {
     return p;
 }
 
+static char *join_path2(const char *a, const char *b) {
+    size_t la = strlen(a);
+    size_t lb = strlen(b);
+    char *out = malloc(la + 1u + lb + 1u);
+    if (out == NULL) return NULL;
+    memcpy(out, a, la);
+    out[la] = '/';
+    memcpy(out + la + 1u, b, lb + 1u);
+    return out;
+}
+
+static char *join_path3(const char *a, const char *b, const char *c) {
+    size_t la = strlen(a);
+    size_t lb = strlen(b);
+    size_t lc = strlen(c);
+    char *out = malloc(la + lb + lc + 1u);
+    if (out == NULL) return NULL;
+    memcpy(out, a, la);
+    memcpy(out + la, b, lb);
+    memcpy(out + la + lb, c, lc + 1u);
+    return out;
+}
+
+#if defined(_WIN32)
+static wchar_t *utf8_to_wide_alloc(const char *s) {
+    if (s == NULL) return NULL;
+    int needed = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+    if (needed <= 0) return NULL;
+    wchar_t *w = malloc((size_t)needed * sizeof(wchar_t));
+    if (w == NULL) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, 0, s, -1, w, needed) <= 0) {
+        free(w);
+        return NULL;
+    }
+    return w;
+}
+
+static char *wide_to_utf8_alloc(const wchar_t *w) {
+    if (w == NULL) return NULL;
+    int needed = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
+    if (needed <= 0) return NULL;
+    char *s = malloc((size_t)needed);
+    if (s == NULL) return NULL;
+    if (WideCharToMultiByte(CP_UTF8, 0, w, -1, s, needed, NULL, NULL) <= 0) {
+        free(s);
+        return NULL;
+    }
+    return s;
+}
+#endif
+
 static char *read_file_bytes(const char *path, size_t *out_len) {
+#if defined(_WIN32)
+    wchar_t *wpath = utf8_to_wide_alloc(path);
+    if (wpath == NULL) return NULL;
+    FILE *f = _wfopen(wpath, L"rb");
+    free(wpath);
+#else
     FILE *f = fopen(path, "rb");
+#endif
     if (f == NULL) return NULL;
     if (fseek(f, 0, SEEK_END) != 0) {
         fclose(f);
@@ -68,7 +126,10 @@ static char *read_file_bytes(const char *path, size_t *out_len) {
 bool cev_pkg_is_dir(const char *path) {
     if (path == NULL || path[0] == '\0') return false;
 #if defined(_WIN32)
-    DWORD attr = GetFileAttributesA(path);
+    wchar_t *wpath = utf8_to_wide_alloc(path);
+    if (wpath == NULL) return false;
+    DWORD attr = GetFileAttributesW(wpath);
+    free(wpath);
     return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0u;
 #else
     struct stat st;
@@ -79,7 +140,10 @@ bool cev_pkg_is_dir(const char *path) {
 bool cev_pkg_file_exists(const char *path) {
     if (path == NULL || path[0] == '\0') return false;
 #if defined(_WIN32)
-    DWORD attr = GetFileAttributesA(path);
+    wchar_t *wpath = utf8_to_wide_alloc(path);
+    if (wpath == NULL) return false;
+    DWORD attr = GetFileAttributesW(wpath);
+    free(wpath);
     return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0u;
 #else
     struct stat st;
@@ -87,59 +151,155 @@ bool cev_pkg_file_exists(const char *path) {
 #endif
 }
 
-bool cev_pkg_canonical_dir(const char *path, char *out, size_t out_cap) {
-    if (path == NULL || out == NULL || out_cap == 0u) return false;
+static char *canonical_dir_alloc(const char *path) {
+    if (path == NULL || path[0] == '\0') return NULL;
 #if defined(_WIN32)
-    char tmp[4096];
-    DWORD n = GetFullPathNameA(path, (DWORD)sizeof(tmp), tmp, NULL);
-    if (n == 0u || n >= sizeof(tmp)) return false;
-    for (DWORD i = 0u; i < n; i++) {
-        if (tmp[i] == '\\') tmp[i] = '/';
+    wchar_t *wpath = utf8_to_wide_alloc(path);
+    if (wpath == NULL) return NULL;
+    DWORD needed = GetFullPathNameW(wpath, 0u, NULL, NULL);
+    if (needed == 0u) {
+        free(wpath);
+        return NULL;
     }
-    if (n >= 2u && tmp[1] == ':') {
-        tmp[0] = (char)tolower((unsigned char)tmp[0]);
+    wchar_t *wfull = malloc((size_t)needed * sizeof(wchar_t));
+    if (wfull == NULL) {
+        free(wpath);
+        return NULL;
     }
-    while (n > 1u && tmp[n - 1u] == '/' && !(n == 3u && tmp[1] == ':')) {
-        tmp[--n] = '\0';
+    DWORD got = GetFullPathNameW(wpath, needed, wfull, NULL);
+    free(wpath);
+    if (got == 0u || got >= needed) {
+        free(wfull);
+        return NULL;
     }
-    if ((size_t)n + 1u > out_cap) return false;
-    memcpy(out, tmp, (size_t)n + 1u);
-    return true;
+    char *u8 = wide_to_utf8_alloc(wfull);
+    free(wfull);
+    if (u8 == NULL) return NULL;
+    size_t n = strlen(u8);
+    for (size_t i = 0u; i < n; i++) {
+        if (u8[i] == '\\') u8[i] = '/';
+    }
+    if (n >= 2u && u8[1] == ':') {
+        u8[0] = (char)tolower((unsigned char)u8[0]);
+    }
+    while (n > 1u && u8[n - 1u] == '/' && !(n == 3u && u8[1] == ':')) {
+        u8[--n] = '\0';
+    }
+    return u8;
 #else
-    char resolved[PATH_MAX];
-    if (realpath(path, resolved) == NULL) return false;
-    size_t n = strlen(resolved);
-    if (n + 1u > out_cap) return false;
-    memcpy(out, resolved, n + 1u);
-    return true;
+    char *resolved = realpath(path, NULL);
+    return resolved;
 #endif
 }
 
-bool cev_pkg_dirname(const char *path, char *out, size_t out_cap) {
+bool cev_pkg_canonical_dir(const char *path, char *out, size_t out_cap) {
     if (path == NULL || out == NULL || out_cap == 0u) return false;
+    char *canon = canonical_dir_alloc(path);
+    if (canon == NULL) return false;
+    size_t n = strlen(canon);
+    if (n + 1u > out_cap) {
+        free(canon);
+        return false;
+    }
+    memcpy(out, canon, n + 1u);
+    free(canon);
+    return true;
+}
+
+static char *dirname_alloc(const char *path) {
+    if (path == NULL) return NULL;
     const char *last_sep = NULL;
     for (const char *p = path; *p != '\0'; p++) {
         if (*p == '/' || *p == '\\') last_sep = p;
     }
-    char dir_buf[4096];
+    char *raw = NULL;
     if (last_sep == NULL) {
-        snprintf(dir_buf, sizeof(dir_buf), ".");
+        raw = dup_cstr(".");
     } else if (last_sep == path) {
-        snprintf(dir_buf, sizeof(dir_buf), "/");
+        raw = dup_cstr("/");
     } else {
         size_t len = (size_t)(last_sep - path);
-        if (len >= sizeof(dir_buf)) return false;
-        memcpy(dir_buf, path, len);
-        dir_buf[len] = '\0';
+        raw = malloc(len + 1u);
+        if (raw != NULL) {
+            memcpy(raw, path, len);
+            raw[len] = '\0';
+        }
     }
-    if (cev_pkg_canonical_dir(dir_buf, out, out_cap)) {
-        return true;
+    if (raw == NULL) return NULL;
+    char *canon = canonical_dir_alloc(raw);
+    if (canon != NULL) {
+        free(raw);
+        return canon;
     }
-    size_t len = strlen(dir_buf);
-    if (len + 1u > out_cap) return false;
-    memcpy(out, dir_buf, len + 1u);
+    return raw;
+}
+
+bool cev_pkg_dirname(const char *path, char *out, size_t out_cap) {
+    if (path == NULL || out == NULL || out_cap == 0u) return false;
+    char *d = dirname_alloc(path);
+    if (d == NULL) return false;
+    size_t n = strlen(d);
+    if (n + 1u > out_cap) {
+        free(d);
+        return false;
+    }
+    memcpy(out, d, n + 1u);
+    free(d);
     return true;
 }
+
+static bool contains_ci(const char *hay, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0u) return true;
+    for (const char *p = hay; *p != '\0'; p++) {
+        size_t i = 0u;
+        while (i < nlen && p[i] != '\0' &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nlen) return true;
+    }
+    return false;
+}
+
+CevTargetOs cev_pkg_resolve_target_os(const char *target_triple, CevRuntimeMode runtime_mode) {
+    if (target_triple != NULL && target_triple[0] != '\0') {
+        if (contains_ci(target_triple, "windows") ||
+            contains_ci(target_triple, "win32") ||
+            contains_ci(target_triple, "mingw") ||
+            contains_ci(target_triple, "msvc")) {
+            return CEV_TARGET_OS_WIN32;
+        }
+        if (contains_ci(target_triple, "linux")) {
+            return CEV_TARGET_OS_LINUX;
+        }
+        if (contains_ci(target_triple, "darwin") ||
+            contains_ci(target_triple, "macos")) {
+            return CEV_TARGET_OS_MACOS;
+        }
+        return CEV_TARGET_OS_NONE;
+    }
+    if (runtime_mode == CEV_RT_NONE) {
+        return CEV_TARGET_OS_NONE;
+    }
+#if defined(_WIN32)
+    return CEV_TARGET_OS_WIN32;
+#elif defined(__linux__)
+    return CEV_TARGET_OS_LINUX;
+#elif defined(__APPLE__)
+    return CEV_TARGET_OS_MACOS;
+#else
+    return CEV_TARGET_OS_NONE;
+#endif
+}
+
+typedef enum {
+    SUF_NONE = 0,
+    SUF_WIN32,
+    SUF_LINUX,
+    SUF_MACOS,
+    SUF_POSIX
+} PlatSuffix;
 
 static bool has_suffix(const char *str, size_t len, const char *suf) {
     size_t slen = strlen(suf);
@@ -147,42 +307,90 @@ static bool has_suffix(const char *str, size_t len, const char *suf) {
     return memcmp(str + len - slen, suf, slen) == 0;
 }
 
-static bool file_matches_host_platform(const char *filename) {
+static bool classify_cev_file(const char *filename, size_t *out_base_len, PlatSuffix *out_suf) {
     size_t len = strlen(filename);
     if (len <= 4u || !has_suffix(filename, len, ".cev")) {
         return false;
     }
     size_t stem_len = len - 4u;
-
     if (has_suffix(filename, stem_len, "_linux")) {
-#if defined(__linux__)
+        *out_base_len = stem_len - 6u;
+        *out_suf = SUF_LINUX;
         return true;
-#else
-        return false;
-#endif
     }
     if (has_suffix(filename, stem_len, "_win32")) {
-#if defined(_WIN32)
+        *out_base_len = stem_len - 6u;
+        *out_suf = SUF_WIN32;
         return true;
-#else
-        return false;
-#endif
     }
     if (has_suffix(filename, stem_len, "_posix")) {
-#if !defined(_WIN32)
+        *out_base_len = stem_len - 6u;
+        *out_suf = SUF_POSIX;
         return true;
-#else
-        return false;
-#endif
     }
-    if (has_suffix(filename, stem_len, "_macos") || has_suffix(filename, stem_len, "_darwin")) {
-#if defined(__APPLE__)
+    if (has_suffix(filename, stem_len, "_macos")) {
+        *out_base_len = stem_len - 6u;
+        *out_suf = SUF_MACOS;
         return true;
-#else
-        return false;
-#endif
     }
+    if (has_suffix(filename, stem_len, "_darwin")) {
+        *out_base_len = stem_len - 7u;
+        *out_suf = SUF_MACOS;
+        return true;
+    }
+    *out_base_len = stem_len;
+    *out_suf = SUF_NONE;
     return true;
+}
+
+static bool has_specific_override(char *const *all_names,
+                                  size_t all_count,
+                                  const char *posix_name,
+                                  size_t base_len,
+                                  PlatSuffix want_suf) {
+    for (size_t i = 0u; i < all_count; i++) {
+        size_t blen = 0u;
+        PlatSuffix suf = SUF_NONE;
+        if (!classify_cev_file(all_names[i], &blen, &suf)) continue;
+        if (suf == want_suf && blen == base_len &&
+            memcmp(all_names[i], posix_name, base_len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool file_selected_for_target(const char *filename,
+                                     CevTargetOs target_os,
+                                     char *const *all_names,
+                                     size_t all_count) {
+    size_t base_len = 0u;
+    PlatSuffix suf = SUF_NONE;
+    if (!classify_cev_file(filename, &base_len, &suf)) {
+        return false;
+    }
+    if (suf == SUF_NONE) {
+        return true;
+    }
+    switch (target_os) {
+    case CEV_TARGET_OS_NONE:
+        return false;
+    case CEV_TARGET_OS_WIN32:
+        return suf == SUF_WIN32;
+    case CEV_TARGET_OS_LINUX:
+        if (suf == SUF_LINUX) return true;
+        if (suf == SUF_POSIX) {
+            return !has_specific_override(all_names, all_count, filename, base_len, SUF_LINUX);
+        }
+        return false;
+    case CEV_TARGET_OS_MACOS:
+        if (suf == SUF_MACOS) return true;
+        if (suf == SUF_POSIX) {
+            return !has_specific_override(all_names, all_count, filename, base_len, SUF_MACOS);
+        }
+        return false;
+    }
+    return false;
 }
 
 static int cmp_cstr_ptr(const void *a, const void *b) {
@@ -298,6 +506,7 @@ void cev_owned_pkg_free(CevOwnedPkg *pkg) {
 }
 
 bool cev_pkg_load_dir(const char *dir_path,
+                      CevTargetOs target_os,
                       CevOwnedPkg *out_pkg,
                       char *err_buf,
                       size_t err_cap) {
@@ -307,90 +516,124 @@ bool cev_pkg_load_dir(const char *dir_path,
         return false;
     }
 
-    char canon[4096];
-    if (!cev_pkg_canonical_dir(dir_path, canon, sizeof(canon))) {
+    char *canon = canonical_dir_alloc(dir_path);
+    if (canon == NULL) {
         snprintf(err_buf, err_cap, "failed to canonicalize directory '%s'", dir_path);
         return false;
     }
 
-    char manifest_path[4096];
-    snprintf(manifest_path, sizeof(manifest_path), "%s/cev.pkg", canon);
+    char *manifest_path = join_path2(canon, "cev.pkg");
+    if (manifest_path == NULL) {
+        free(canon);
+        snprintf(err_buf, err_cap, "out of memory");
+        return false;
+    }
     char pkg_name[256];
-    if (!parse_cev_pkg_manifest(manifest_path, pkg_name, sizeof(pkg_name), err_buf, err_cap)) {
+    bool m_ok = parse_cev_pkg_manifest(manifest_path, pkg_name, sizeof(pkg_name), err_buf, err_cap);
+    free(manifest_path);
+    if (!m_ok) {
+        free(canon);
         return false;
     }
 
+    char **all_names = NULL;
+    size_t all_count = 0u;
+    size_t all_cap = 0u;
+
     char **names = NULL;
     size_t name_count = 0u;
-    size_t name_cap = 0u;
 
 #if defined(_WIN32)
-    char pattern[4096];
-    snprintf(pattern, sizeof(pattern), "%s/*.cev", canon);
-    WIN32_FIND_DATAA fdata;
-    HANDLE h = FindFirstFileA(pattern, &fdata);
+    char *pattern = join_path2(canon, "*.cev");
+    if (pattern == NULL) goto oom;
+    wchar_t *wpat = utf8_to_wide_alloc(pattern);
+    free(pattern);
+    if (wpat == NULL) goto oom;
+
+    WIN32_FIND_DATAW fdata;
+    HANDLE h = FindFirstFileW(wpat, &fdata);
+    free(wpat);
     if (h != INVALID_HANDLE_VALUE) {
         do {
             if ((fdata.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u) continue;
-            if (!file_matches_host_platform(fdata.cFileName)) continue;
-            if (name_count == name_cap) {
-                size_t nc = name_cap == 0u ? 8u : name_cap * 2u;
-                char **nn = realloc(names, nc * sizeof(char *));
-                if (nn == NULL) {
-                    FindClose(h);
-                    goto oom;
-                }
-                names = nn;
-                name_cap = nc;
-            }
-            names[name_count] = dup_cstr(fdata.cFileName);
-            if (names[name_count] == NULL) {
+            char *u8name = wide_to_utf8_alloc(fdata.cFileName);
+            if (u8name == NULL) {
                 FindClose(h);
                 goto oom;
             }
-            name_count++;
-        } while (FindNextFileA(h, &fdata));
+            if (all_count == all_cap) {
+                size_t nc = all_cap == 0u ? 8u : all_cap * 2u;
+                char **nn = realloc(all_names, nc * sizeof(char *));
+                if (nn == NULL) {
+                    free(u8name);
+                    FindClose(h);
+                    goto oom;
+                }
+                all_names = nn;
+                all_cap = nc;
+            }
+            all_names[all_count++] = u8name;
+        } while (FindNextFileW(h, &fdata));
         FindClose(h);
     }
 #else
     DIR *dp = opendir(canon);
     if (dp == NULL) {
         snprintf(err_buf, err_cap, "failed to open package directory '%s'", canon);
+        free(canon);
         return false;
     }
     struct dirent *de;
     while ((de = readdir(dp)) != NULL) {
-        if (!file_matches_host_platform(de->d_name)) continue;
-        char full[4096];
-        snprintf(full, sizeof(full), "%s/%s", canon, de->d_name);
-        if (!cev_pkg_file_exists(full)) continue;
-        if (name_count == name_cap) {
-            size_t nc = name_cap == 0u ? 8u : name_cap * 2u;
-            char **nn = realloc(names, nc * sizeof(char *));
+        size_t dummy_len = 0u;
+        PlatSuffix dummy_suf = SUF_NONE;
+        if (!classify_cev_file(de->d_name, &dummy_len, &dummy_suf)) continue;
+        char *full = join_path2(canon, de->d_name);
+        if (full == NULL) {
+            closedir(dp);
+            goto oom;
+        }
+        bool is_reg = cev_pkg_file_exists(full);
+        free(full);
+        if (!is_reg) continue;
+        if (all_count == all_cap) {
+            size_t nc = all_cap == 0u ? 8u : all_cap * 2u;
+            char **nn = realloc(all_names, nc * sizeof(char *));
             if (nn == NULL) {
                 closedir(dp);
                 goto oom;
             }
-            names = nn;
-            name_cap = nc;
+            all_names = nn;
+            all_cap = nc;
         }
-        names[name_count] = dup_cstr(de->d_name);
-        if (names[name_count] == NULL) {
+        all_names[all_count] = dup_cstr(de->d_name);
+        if (all_names[all_count] == NULL) {
             closedir(dp);
             goto oom;
         }
-        name_count++;
+        all_count++;
     }
     closedir(dp);
 #endif
+
+    if (all_count > 0u) {
+        names = malloc(all_count * sizeof(char *));
+        if (names == NULL) goto oom;
+        for (size_t i = 0u; i < all_count; i++) {
+            if (file_selected_for_target(all_names[i], target_os, all_names, all_count)) {
+                names[name_count++] = all_names[i];
+            }
+        }
+    }
 
     if (name_count > 1u) {
         qsort(names, name_count, sizeof(char *), cmp_cstr_ptr);
     }
 
     out_pkg->pkg_name = dup_cstr(pkg_name);
-    out_pkg->canonical_dir = dup_cstr(canon);
-    if (out_pkg->pkg_name == NULL || out_pkg->canonical_dir == NULL) {
+    out_pkg->canonical_dir = canon;
+    canon = NULL;
+    if (out_pkg->pkg_name == NULL) {
         goto oom;
     }
 
@@ -398,41 +641,49 @@ bool cev_pkg_load_dir(const char *dir_path,
         out_pkg->files = calloc(name_count, sizeof(CevOwnedSourceFile));
         if (out_pkg->files == NULL) goto oom;
         for (size_t i = 0u; i < name_count; i++) {
-            char full[4096];
-            snprintf(full, sizeof(full), "%s/%s", canon, names[i]);
+            char *full = join_path2(out_pkg->canonical_dir, names[i]);
+            if (full == NULL) goto oom;
             size_t flen = 0u;
             char *fsrc = read_file_bytes(full, &flen);
             if (fsrc == NULL) {
                 snprintf(err_buf, err_cap, "failed to read source file '%s'", full);
-                for (size_t j = 0u; j < name_count; j++) free(names[j]);
+                free(full);
                 free(names);
+                for (size_t j = 0u; j < all_count; j++) free(all_names[j]);
+                free(all_names);
                 cev_owned_pkg_free(out_pkg);
                 return false;
             }
-            out_pkg->files[i].filename = dup_cstr(full);
+            out_pkg->files[i].filename = full;
             out_pkg->files[i].src = fsrc;
             out_pkg->files[i].src_len = flen;
             out_pkg->file_count++;
-            if (out_pkg->files[i].filename == NULL) goto oom;
         }
     }
 
-    for (size_t j = 0u; j < name_count; j++) free(names[j]);
     free(names);
+    for (size_t j = 0u; j < all_count; j++) free(all_names[j]);
+    free(all_names);
     return true;
 
 oom:
-    for (size_t j = 0u; j < name_count; j++) free(names[j]);
+    free(canon);
     free(names);
+    for (size_t j = 0u; j < all_count; j++) free(all_names[j]);
+    free(all_names);
     cev_owned_pkg_free(out_pkg);
     snprintf(err_buf, err_cap, "out of memory while loading package");
     return false;
 }
 
-void cev_pkg_loader_init(CevPkgLoaderCtx *ctx, const char *argv0, const char *std_dir_override) {
+void cev_pkg_loader_init(CevPkgLoaderCtx *ctx,
+                         const char *argv0,
+                         const char *std_dir_override,
+                         CevTargetOs target_os) {
     memset(ctx, 0, sizeof(*ctx));
     ctx->argv0 = argv0;
     ctx->std_dir_override = std_dir_override;
+    ctx->target_os = target_os;
 }
 
 void cev_pkg_loader_destroy(CevPkgLoaderCtx *ctx) {
@@ -453,70 +704,85 @@ bool cev_pkg_loader_cb(void *vctx,
     free(ctx->scratch_views);
     ctx->scratch_views = NULL;
 
-    char spec_cstr[1024];
-    if (spec.len == 0u || spec.len >= sizeof(spec_cstr)) {
-        snprintf(err_buf, err_cap, "invalid import specifier length");
+    if (spec.len == 0u) {
+        snprintf(err_buf, err_cap, "invalid empty import specifier");
+        return false;
+    }
+    char *spec_cstr = malloc(spec.len + 1u);
+    if (spec_cstr == NULL) {
+        snprintf(err_buf, err_cap, "out of memory");
         return false;
     }
     memcpy(spec_cstr, spec.ptr, spec.len);
     spec_cstr[spec.len] = '\0';
 
-    char target_dir[4096];
-    target_dir[0] = '\0';
+    char *target_dir = NULL;
 
     if (strncmp(spec_cstr, "./", 2u) == 0 || strncmp(spec_cstr, "../", 3u) == 0) {
         if (from_dir == NULL || from_dir[0] == '\0') {
             snprintf(err_buf, err_cap, "cannot resolve relative import '%s' without base directory", spec_cstr);
+            free(spec_cstr);
             return false;
         }
-        snprintf(target_dir, sizeof(target_dir), "%s/%s", from_dir, spec_cstr);
+        target_dir = join_path2(from_dir, spec_cstr);
     } else if (strncmp(spec_cstr, "std/", 4u) == 0) {
         const char *sub = spec_cstr + 4;
-        char cand[4096];
-        bool found = false;
         if (ctx->std_dir_override != NULL && ctx->std_dir_override[0] != '\0') {
-            snprintf(cand, sizeof(cand), "%s/%s", ctx->std_dir_override, sub);
-            if (cev_pkg_is_dir(cand)) {
-                snprintf(target_dir, sizeof(target_dir), "%s", cand);
-                found = true;
+            char *cand = join_path2(ctx->std_dir_override, sub);
+            if (cand != NULL && cev_pkg_is_dir(cand)) {
+                target_dir = cand;
+            } else {
+                free(cand);
             }
         }
-        if (!found) {
-            snprintf(cand, sizeof(cand), "std/%s", sub);
-            if (cev_pkg_is_dir(cand)) {
-                snprintf(target_dir, sizeof(target_dir), "%s", cand);
-                found = true;
+        if (target_dir == NULL) {
+            char *cand = join_path2("std", sub);
+            if (cand != NULL && cev_pkg_is_dir(cand)) {
+                target_dir = cand;
+            } else {
+                free(cand);
             }
         }
-        if (!found && ctx->argv0 != NULL && ctx->argv0[0] != '\0') {
-            char exe_dir[4096];
-            if (cev_pkg_dirname(ctx->argv0, exe_dir, sizeof(exe_dir))) {
-                snprintf(cand, sizeof(cand), "%s/../std/%s", exe_dir, sub);
-                if (cev_pkg_is_dir(cand)) {
-                    snprintf(target_dir, sizeof(target_dir), "%s", cand);
-                    found = true;
-                }
-                if (!found) {
-                    snprintf(cand, sizeof(cand), "%s/std/%s", exe_dir, sub);
-                    if (cev_pkg_is_dir(cand)) {
-                        snprintf(target_dir, sizeof(target_dir), "%s", cand);
-                        found = true;
+        if (target_dir == NULL && ctx->argv0 != NULL && ctx->argv0[0] != '\0') {
+            char *exe_dir = dirname_alloc(ctx->argv0);
+            if (exe_dir != NULL) {
+                char *cand1 = join_path3(exe_dir, "/../std/", sub);
+                if (cand1 != NULL && cev_pkg_is_dir(cand1)) {
+                    target_dir = cand1;
+                } else {
+                    free(cand1);
+                    char *cand2 = join_path3(exe_dir, "/std/", sub);
+                    if (cand2 != NULL && cev_pkg_is_dir(cand2)) {
+                        target_dir = cand2;
+                    } else {
+                        free(cand2);
                     }
                 }
+                free(exe_dir);
             }
         }
-        if (!found) {
+        if (target_dir == NULL) {
             snprintf(err_buf, err_cap, "standard library package '%s' not found", spec_cstr);
+            free(spec_cstr);
             return false;
         }
     } else {
         snprintf(err_buf, err_cap,
                  "unsupported import specifier '%s' (expected './...', '../...', or 'std/...')",
                  spec_cstr);
+        free(spec_cstr);
         return false;
     }
 
-    if (!cev_pkg_load_dir(target_dir, &ctx->scratch, err_buf, err_cap)) {
+    free(spec_cstr);
+    if (target_dir == NULL) {
+        snprintf(err_buf, err_cap, "out of memory");
+        return false;
+    }
+
+    bool ok = cev_pkg_load_dir(target_dir, ctx->target_os, &ctx->scratch, err_buf, err_cap);
+    free(target_dir);
+    if (!ok) {
         return false;
     }
 

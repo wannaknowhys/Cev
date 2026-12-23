@@ -432,6 +432,8 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    CevTargetOs target_os = cev_pkg_resolve_target_os(target_triple, runtime_mode);
+
     CevOwnedPkg root_pkg;
     memset(&root_pkg, 0, sizeof(root_pkg));
     bool has_root_pkg = false;
@@ -450,7 +452,7 @@ int main(int argc, char **argv) {
     char pkg_err[512];
 
     if (input_is_dir) {
-        if (!cev_pkg_load_dir(input_path, &root_pkg, pkg_err, sizeof(pkg_err))) {
+        if (!cev_pkg_load_dir(input_path, target_os, &root_pkg, pkg_err, sizeof(pkg_err))) {
             fprintf(stderr, "cevc: %s\n", pkg_err);
             return 1;
         }
@@ -475,7 +477,7 @@ int main(int argc, char **argv) {
             int mn = snprintf(manifest_path, sizeof(manifest_path), "%s/cev.pkg", root_dir_buf);
             if (mn > 0 && (size_t)mn < sizeof(manifest_path) &&
                 cev_pkg_file_exists(manifest_path)) {
-                if (!cev_pkg_load_dir(root_dir_buf, &root_pkg, pkg_err, sizeof(pkg_err))) {
+                if (!cev_pkg_load_dir(root_dir_buf, target_os, &root_pkg, pkg_err, sizeof(pkg_err))) {
                     fprintf(stderr, "cevc: %s\n", pkg_err);
                     free(single_src);
                     return 1;
@@ -524,7 +526,7 @@ int main(int argc, char **argv) {
     }
 
     CevPkgLoaderCtx pkg_loader_ctx;
-    cev_pkg_loader_init(&pkg_loader_ctx, argv[0], std_dir_override);
+    cev_pkg_loader_init(&pkg_loader_ctx, argv[0], std_dir_override, target_os);
     cev_unit_set_pkg_loader(unit, root_dir, root_pkg_name,
                             cev_pkg_loader_cb, &pkg_loader_ctx);
 

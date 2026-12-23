@@ -1,0 +1,8 @@
+const demo = import "std/demo";
+
+fn main() i32 {
+    if (demo.answer() != 42) {
+        return 1;
+    }
+    return 0;
+}
