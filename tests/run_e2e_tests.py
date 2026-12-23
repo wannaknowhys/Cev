@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -46,10 +48,45 @@ def detect_cc_path(explicit_cc: str | None) -> str | None:
 
 
 def find_llvm_nm(cc_path: str | None) -> str:
+    env_nm = os.environ.get("LLVM_NM")
+    if env_nm:
+        resolved = shutil.which(env_nm)
+        if resolved:
+            return resolved
+        if Path(env_nm).is_file():
+            return env_nm
+
+    ext = ".exe" if os.name == "nt" else ""
     if cc_path:
-        cand = Path(cc_path).resolve().parent / ("llvm-nm.exe" if os.name == "nt" else "llvm-nm")
+        cc_file = Path(cc_path).resolve()
+        cc_dir = cc_file.parent
+        # Match versioned clang-N -> llvm-nm-N first if present.
+        m = re.search(r"-(\d+)$", cc_file.stem)
+        if m:
+            ver_name = f"llvm-nm-{m.group(1)}{ext}"
+            cand_ver = cc_dir / ver_name
+            if cand_ver.is_file():
+                return str(cand_ver)
+            found_ver = shutil.which(ver_name)
+            if found_ver:
+                return found_ver
+        cand = cc_dir / f"llvm-nm{ext}"
         if cand.is_file():
             return str(cand)
+
+    found = shutil.which("llvm-nm")
+    if found:
+        return found
+
+    # Common Debian/Ubuntu versioned LLVM package names.
+    for ver in range(25, 13, -1):
+        found_ver = shutil.which(f"llvm-nm-{ver}")
+        if found_ver:
+            return found_ver
+
+    fallback_nm = shutil.which("nm")
+    if fallback_nm:
+        return fallback_nm
     return "llvm-nm"
 
 
@@ -393,7 +430,23 @@ def run_emergency_signal_check(
         proc = subprocess.Popen([str(out_exe)], **popen_kwargs)
         try:
             assert proc.stdout is not None
-            ready = proc.stdout.readline().strip()
+            ready_box: list[str] = []
+
+            def _read_ready() -> None:
+                assert proc.stdout is not None
+                ready_box.append(proc.stdout.readline())
+
+            reader = threading.Thread(target=_read_ready, daemon=True)
+            reader.start()
+            ready_timeout = float(cfg.get("ready_timeout_sec", 3.0))
+            reader.join(timeout=ready_timeout)
+            if reader.is_alive():
+                proc.kill()
+                proc.communicate(timeout=2.0)
+                print(f"[FAIL] {case_name} (did not emit ready line within {ready_timeout}s)")
+                failures += 1
+                continue
+            ready = ready_box[0].strip() if ready_box else ""
             if ready != cfg["ready_line"]:
                 proc.kill()
                 proc.communicate(timeout=2.0)

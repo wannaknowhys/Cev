@@ -69,6 +69,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#include <errno.h>
 #include <unistd.h>
 #endif
 
@@ -1675,39 +1676,80 @@ void cev_rt_trap(const char *msg) {
 
 #else
 
+static void cev_posix_write_fd(int fd, const char *buf, size_t len) {
+    size_t off = 0u;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n > 0) {
+            off += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+}
+
 void cev_rt_print_str(const char *ptr, uint64_t len) {
     if (ptr != NULL && len > 0u) {
-        fwrite(ptr, 1u, (size_t)len, stdout);
+        cev_posix_write_fd(STDOUT_FILENO, ptr, (size_t)len);
     }
 }
 
 void cev_rt_print_i64(int64_t v) {
-    printf("%lld", (long long)v);
+    char buf[32];
+    int n = snprintf(buf, sizeof(buf), "%lld", (long long)v);
+    if (n > 0) {
+        size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1u;
+        cev_posix_write_fd(STDOUT_FILENO, buf, len);
+    }
 }
 
 void cev_rt_print_u64(uint64_t v) {
-    printf("%llu", (unsigned long long)v);
+    char buf[32];
+    int n = snprintf(buf, sizeof(buf), "%llu", (unsigned long long)v);
+    if (n > 0) {
+        size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1u;
+        cev_posix_write_fd(STDOUT_FILENO, buf, len);
+    }
 }
 
 void cev_rt_print_f64(double v) {
-    printf("%g", v);
+    char buf[64];
+    int n = snprintf(buf, sizeof(buf), "%g", v);
+    if (n > 0) {
+        size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1u;
+        cev_posix_write_fd(STDOUT_FILENO, buf, len);
+    }
 }
 
 void cev_rt_print_bool(int32_t v) {
-    fputs(v != 0 ? "true" : "false", stdout);
+    if (v != 0) {
+        cev_posix_write_fd(STDOUT_FILENO, "true", 4u);
+    } else {
+        cev_posix_write_fd(STDOUT_FILENO, "false", 5u);
+    }
 }
 
 void cev_rt_print_ptr(const void *p) {
-    printf("%p", p);
+    char buf[32];
+    int n = snprintf(buf, sizeof(buf), "%p", p);
+    if (n > 0) {
+        size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1u;
+        cev_posix_write_fd(STDOUT_FILENO, buf, len);
+    }
 }
 
 void cev_rt_print_byte(int32_t ch) {
-    putchar(ch);
+    char c = (char)ch;
+    cev_posix_write_fd(STDOUT_FILENO, &c, 1u);
 }
 
 void cev_rt_trap(const char *msg) {
-    fprintf(stderr, "cev runtime error: %s\n", msg != NULL ? msg : "trap");
-    fflush(stderr);
+    const char *text = msg != NULL ? msg : "trap";
+    cev_posix_write_fd(STDERR_FILENO, "cev runtime error: ", 19u);
+    cev_posix_write_fd(STDERR_FILENO, text, strlen(text));
+    cev_posix_write_fd(STDERR_FILENO, "\n", 1u);
     abort();
 }
 
