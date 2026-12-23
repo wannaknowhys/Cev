@@ -288,27 +288,27 @@ static void lower_stmt(MirBuilder *b, const CevStmt *st);
 static MirOperand lower_expr(MirBuilder *b, const CevExpr *e);
 static MirPlace lower_place(MirBuilder *b, const CevExpr *e, bool snapshot_indices);
 
-static void push_scope(MirBuilder *b,
-                       MirScope *sc,
-                       MirScopeKind kind,
-                       size_t target_id,
-                       MirBlockId break_bb,
-                       MirBlockId continue_bb,
-                       MirLocalId break_val_local) {
+static MirScope *push_scope(MirBuilder *b,
+                            MirScope *sc,
+                            MirScopeKind kind,
+                            size_t target_id,
+                            MirBlockId break_bb,
+                            MirBlockId continue_bb,
+                            MirLocalId break_val_local) {
+    MirScope *prev = b->scope_top;
     memset(sc, 0, sizeof(*sc));
     sc->kind = kind;
     sc->target_id = target_id;
     sc->break_bb = break_bb;
     sc->continue_bb = continue_bb;
     sc->break_val_local = break_val_local;
-    sc->parent = b->scope_top;
+    sc->parent = prev;
     b->scope_top = sc;
+    return prev;
 }
 
-static void pop_scope(MirBuilder *b) {
-    if (b->scope_top != NULL) {
-        b->scope_top = b->scope_top->parent;
-    }
+static void pop_scope(MirBuilder *b, MirScope *prev) {
+    b->scope_top = prev;
 }
 
 static void record_defer(MirBuilder *b, const CevStmt *st, bool is_errdefer) {
@@ -724,8 +724,8 @@ static MirOperand lower_block(MirBuilder *b, const CevExpr *blk, bool is_fn_body
     MirBlockId exit_bb = (!is_fn_body && blk->as.block.used_break) ? new_block(b) : MIR_BLOCK_NONE;
 
     MirScope sc;
-    push_scope(b, &sc, is_fn_body ? MIR_SCOPE_FN : MIR_SCOPE_BLOCK,
-               blk->as.block.codegen_id, exit_bb, MIR_BLOCK_NONE, res_local);
+    MirScope *prev_scope = push_scope(b, &sc, is_fn_body ? MIR_SCOPE_FN : MIR_SCOPE_BLOCK,
+                                      blk->as.block.codegen_id, exit_bb, MIR_BLOCK_NONE, res_local);
 
     for (size_t i = 0u; i < blk->as.block.stmt_count; i++) {
         if (b->oom || is_terminated(b)) {
@@ -737,7 +737,7 @@ static MirOperand lower_block(MirBuilder *b, const CevExpr *blk, bool is_fn_body
     if (!b->oom && !is_terminated(b)) {
         emit_scope_defers(b, &sc, false);
     }
-    pop_scope(b);
+    pop_scope(b, prev_scope);
 
     if (exit_bb != MIR_BLOCK_NONE) {
         if (!b->oom && !is_terminated(b)) {
@@ -1994,8 +1994,8 @@ static void lower_stmt(MirBuilder *b, const CevStmt *st) {
         }
 
         MirScope wsc;
-        push_scope(b, &wsc, MIR_SCOPE_WHILE, st->as.while_stmt.codegen_id,
-                   exit_bb, header_bb, MIR_LOCAL_NONE);
+        MirScope *prev_wsc = push_scope(b, &wsc, MIR_SCOPE_WHILE, st->as.while_stmt.codegen_id,
+                                        exit_bb, header_bb, MIR_LOCAL_NONE);
 
         b->cur_bb = body_bb;
         (void)lower_expr(b, st->as.while_stmt.body);
@@ -2003,7 +2003,7 @@ static void lower_stmt(MirBuilder *b, const CevStmt *st) {
             emit_br(b, header_bb, st->span);
         }
 
-        pop_scope(b);
+        pop_scope(b, prev_wsc);
         b->cur_bb = exit_bb;
         break;
     }
