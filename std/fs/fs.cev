@@ -1,18 +1,50 @@
 // std/fs: Explicit-offset asynchronous file I/O (DESIGN.md 11.4).
-// First cut: open, open_mode, read_at, write_at, read_exact_at, write_all_at, close.
+// First cut + Step 3a.1 contract tightening:
+//   open, open_mode, read_at, write_at, read_exact_at, write_all_at, close.
 //
 // Concurrency safety:
 //   File embeds an atomic `state` word (low 31 bits = inflight IO count,
 //   bit 31 = CLOSING). Concurrent close() during active read_at/write_at
 //   uniformly returns .Busy(0) across all platforms; double-close and
 //   post-close I/O return .Invalid(0).
+//
+// Direct I/O contract (`direct: true`):
+//   Unbuffered I/O (O_DIRECT on Linux, FILE_FLAG_NO_BUFFERING on Windows,
+//   F_NOCACHE on macOS) generally requires buffer address, file offset, and
+//   transfer length to be aligned to the underlying device sector size
+//   (4096B via std/mem alloc(..., 4096) is recommended). std/fs does NOT
+//   hardcode a pre-check; instead, if the OS rejects a direct read_at/write_at
+//   with EINVAL / ERROR_INVALID_PARAMETER and any of (buf_addr, offset, len)
+//   is not 512B-aligned, std/fs diagnoses the error as .Misaligned(os_err).
+//
+// Permissions (`perm: u32`):
+//   Used on POSIX when creating a new file (0 means default 0666 subject to
+//   process umask). Ignored on Windows.
 
 pub enum IoError {
     NotFound: i32,
     Permission: i32,
     Busy: i32,
     Invalid: i32,
+    AlreadyExists: i32,
+    Misaligned: i32,
+    UnexpectedEof,
+    WriteZero,
     Other: i32,
+}
+
+pub enum OpenAccess {
+    ReadOnly,
+    WriteOnly,
+    ReadWrite,
+}
+
+pub enum OpenDisposition {
+    OpenExisting,
+    CreateAlways,
+    OpenOrCreate,
+    CreateNew,
+    TruncateExisting,
 }
 
 pub enum OpenMode {
@@ -22,7 +54,9 @@ pub enum OpenMode {
 }
 
 pub struct OpenOptions {
-    mode: OpenMode,
+    access: OpenAccess,
+    disposition: OpenDisposition,
+    perm: u32,
     direct: bool,
     write_through: bool,
 }
@@ -30,11 +64,14 @@ pub struct OpenOptions {
 pub struct File {
     handle: i64,
     state: u32,
+    flags: u32,
 }
 
 extern await fn cev_os_fs_open(path_ptr: .* const u8,
                                path_len: u64,
-                               mode: u32,
+                               access: u32,
+                               disposition: u32,
+                               perm: u32,
                                flags: u32,
                                out_handle: .* i64) i32;
 extern await fn cev_os_fs_close(handle: i64) i32;
@@ -42,6 +79,8 @@ extern sync fn cev_os_io_err_kind(os_err: i32) i32;
 
 global const IO_OP_READ_AT: u32 = 1;
 global const IO_OP_WRITE_AT: u32 = 2;
+global const OPEN_FLAG_DIRECT: u32 = 1;
+global const OPEN_FLAG_WRITE_THROUGH: u32 = 2;
 global const STATE_CLOSING: u32 = 0x80000000;
 global const STATE_COUNT_MASK: u32 = 0x7FFFFFFF;
 global const MAX_SINGLE_IO_BYTES: usize = 0x7FFFF000;
@@ -55,6 +94,25 @@ sync fn map_os_err(code: i32) IoError {
     if (kind == 2) { return .Permission(code); }
     if (kind == 3) { return .Busy(code); }
     if (kind == 4) { return .Invalid(code); }
+    if (kind == 6) { return .AlreadyExists(code); }
+    return .Other(code);
+}
+
+sync fn map_rw_err(f: .* File, code: i32, buf_addr: usize, len: usize, offset: u64) IoError {
+    if (code < 0) {
+        return .Invalid(0);
+    }
+    const kind: i32 = cev_os_io_err_kind(code);
+    if ((kind == 4) && ((f.*.flags & OPEN_FLAG_DIRECT) != 0)) {
+        if (((buf_addr & 511) != 0) || ((offset & 511) != 0) || ((len & 511) != 0)) {
+            return .Misaligned(code);
+        }
+    }
+    if (kind == 1) { return .NotFound(code); }
+    if (kind == 2) { return .Permission(code); }
+    if (kind == 3) { return .Busy(code); }
+    if (kind == 4) { return .Invalid(code); }
+    if (kind == 6) { return .AlreadyExists(code); }
     return .Other(code);
 }
 
@@ -79,33 +137,60 @@ sync fn release_inflight(f: .* File) {
 }
 
 pub fn open(path: str, opts: OpenOptions) File ! IoError {
-    var mode_num: u32 = 0;
-    switch (opts.mode) {
-        case .ReadOnly: { mode_num = 0; }
-        case .WriteCreateTrunc: { mode_num = 1; }
-        case .ReadWriteCreate: { mode_num = 2; }
+    var access_num: u32 = 0;
+    switch (opts.access) {
+        case .ReadOnly: { access_num = 0; }
+        case .WriteOnly: { access_num = 1; }
+        case .ReadWrite: { access_num = 2; }
+    }
+    var disp_num: u32 = 0;
+    switch (opts.disposition) {
+        case .OpenExisting: { disp_num = 0; }
+        case .CreateAlways: { disp_num = 1; }
+        case .OpenOrCreate: { disp_num = 2; }
+        case .CreateNew: { disp_num = 3; }
+        case .TruncateExisting: { disp_num = 4; }
     }
     var flags: u32 = 0;
     if (opts.direct) {
-        flags = flags | 1;
+        flags = flags | OPEN_FLAG_DIRECT;
     }
     if (opts.write_through) {
-        flags = flags | 2;
+        flags = flags | OPEN_FLAG_WRITE_THROUGH;
     }
     var h: i64 = -1;
-    const rc: i32 = await cev_os_fs_open(path.ptr, path.len.@cast(u64), mode_num, flags, h.&);
+    const rc: i32 = await cev_os_fs_open(path.ptr, path.len.@cast(u64), access_num, disp_num, opts.perm, flags, h.&);
     if (rc != 0) {
         return map_os_err(rc);
     }
     return .Ok(File {
         handle: h,
         state: 0,
+        flags: flags,
     });
 }
 
 pub fn open_mode(path: str, mode: OpenMode) File ! IoError {
+    var access: OpenAccess = .ReadOnly;
+    var disp: OpenDisposition = .OpenExisting;
+    switch (mode) {
+        case .ReadOnly: {
+            access = .ReadOnly;
+            disp = .OpenExisting;
+        }
+        case .WriteCreateTrunc: {
+            access = .WriteOnly;
+            disp = .CreateAlways;
+        }
+        case .ReadWriteCreate: {
+            access = .ReadWrite;
+            disp = .OpenOrCreate;
+        }
+    }
     const opts: OpenOptions = OpenOptions {
-        mode: mode,
+        access: access,
+        disposition: disp,
+        perm: 0,
         direct: false,
         write_through: false,
     };
@@ -127,7 +212,7 @@ pub fn read_at(f: .* File, buf: [] u8, offset: u64) usize ! IoError {
     }
     const raw: i64 = @__io_submit(IO_OP_READ_AT, f.*.handle, buf.ptr, req_len, offset);
     if (raw < 0) {
-        return map_os_err((0 - raw).@cast(i32));
+        return map_rw_err(f, (0 - raw).@cast(i32), buf.ptr.@cast(usize), req_len, offset);
     }
     return .Ok(raw.@cast(usize));
 }
@@ -147,7 +232,7 @@ pub fn write_at(f: .* File, buf: [] const u8, offset: u64) usize ! IoError {
     }
     const raw: i64 = @__io_submit(IO_OP_WRITE_AT, f.*.handle, buf.ptr, req_len, offset);
     if (raw < 0) {
-        return map_os_err((0 - raw).@cast(i32));
+        return map_rw_err(f, (0 - raw).@cast(i32), buf.ptr.@cast(usize), req_len, offset);
     }
     return .Ok(raw.@cast(usize));
 }
@@ -157,7 +242,7 @@ pub fn read_exact_at(f: .* File, buf: [] u8, offset: u64) void ! IoError {
     while (done < buf.len) {
         const n: usize = await read_at(f, buf[done..buf.len], offset + done.@cast(u64))!;
         if (n == 0) {
-            return .Other(0);
+            return .UnexpectedEof;
         }
         done += n;
     }
@@ -169,7 +254,7 @@ pub fn write_all_at(f: .* File, buf: [] const u8, offset: u64) void ! IoError {
     while (done < buf.len) {
         const n: usize = await write_at(f, buf[done..buf.len], offset + done.@cast(u64))!;
         if (n == 0) {
-            return .Other(0);
+            return .WriteZero;
         }
         done += n;
     }

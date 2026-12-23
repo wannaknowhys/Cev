@@ -1131,14 +1131,24 @@ static void cev_os_io_exec_sync(const CevIoReq *req, CevCqe *out_cqe) {
 
 int32_t cev_os_fs_open(const uint8_t *path_ptr,
                        uint64_t path_len,
-                       uint32_t mode,
+                       uint32_t access,
+                       uint32_t disposition,
+                       uint32_t perm,
                        uint32_t flags,
                        int64_t *out_handle) {
     if (out_handle == NULL || !cev_validate_utf8_no_nul(path_ptr, path_len)) {
         return -1;
     }
+    if (access > 2u || disposition > 4u) {
+        return -1;
+    }
+    /* ReadOnly + TruncateExisting is unspecified on POSIX and invalid on Win32. */
+    if (access == 0u && disposition == 4u) {
+        return -1;
+    }
     *out_handle = -1;
 #if defined(_WIN32)
+    (void)perm;
     if (path_len > (uint64_t)INT_MAX) {
         return -1;
     }
@@ -1163,20 +1173,26 @@ int32_t cev_os_fs_open(const uint8_t *path_ptr,
     }
     wpath[wlen] = L'\0';
 
-    DWORD access = 0u;
-    DWORD disp = 0u;
-    if (mode == 0u) {
-        access = GENERIC_READ;
-        disp = OPEN_EXISTING;
-    } else if (mode == 1u) {
-        access = GENERIC_WRITE;
-        disp = CREATE_ALWAYS;
-    } else if (mode == 2u) {
-        access = GENERIC_READ | GENERIC_WRITE;
-        disp = OPEN_ALWAYS;
+    DWORD win_access = 0u;
+    if (access == 0u) {
+        win_access = GENERIC_READ;
+    } else if (access == 1u) {
+        win_access = GENERIC_WRITE;
     } else {
-        if (wpath != stack_buf) cev_heap_free(wpath);
-        return -1;
+        win_access = GENERIC_READ | GENERIC_WRITE;
+    }
+
+    DWORD disp = OPEN_EXISTING;
+    if (disposition == 0u) {
+        disp = OPEN_EXISTING;
+    } else if (disposition == 1u) {
+        disp = CREATE_ALWAYS;
+    } else if (disposition == 2u) {
+        disp = OPEN_ALWAYS;
+    } else if (disposition == 3u) {
+        disp = CREATE_NEW;
+    } else {
+        disp = TRUNCATE_EXISTING;
     }
 
     DWORD attr = FILE_ATTRIBUTE_NORMAL;
@@ -1188,7 +1204,7 @@ int32_t cev_os_fs_open(const uint8_t *path_ptr,
     }
 
     DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-    HANDLE h = CreateFileW(wpath, access, share, NULL, disp, attr, NULL);
+    HANDLE h = CreateFileW(wpath, win_access, share, NULL, disp, attr, NULL);
     if (wpath != stack_buf) {
         cev_heap_free(wpath);
     }
@@ -1211,16 +1227,24 @@ int32_t cev_os_fs_open(const uint8_t *path_ptr,
     cpath[path_len] = '\0';
 
     int oflags = O_CLOEXEC;
-    if (mode == 0u) {
+    if (access == 0u) {
         oflags |= O_RDONLY;
-    } else if (mode == 1u) {
-        oflags |= O_WRONLY | O_CREAT | O_TRUNC;
-    } else if (mode == 2u) {
-        oflags |= O_RDWR | O_CREAT;
+    } else if (access == 1u) {
+        oflags |= O_WRONLY;
     } else {
-        if (cpath != stack_buf) cev_heap_free(cpath);
-        return -1;
+        oflags |= O_RDWR;
     }
+
+    if (disposition == 1u) {
+        oflags |= O_CREAT | O_TRUNC;
+    } else if (disposition == 2u) {
+        oflags |= O_CREAT;
+    } else if (disposition == 3u) {
+        oflags |= O_CREAT | O_EXCL;
+    } else if (disposition == 4u) {
+        oflags |= O_TRUNC;
+    }
+
     if ((flags & 1u) != 0u) {
 #if defined(O_DIRECT)
         oflags |= O_DIRECT;
@@ -1234,9 +1258,10 @@ int32_t cev_os_fs_open(const uint8_t *path_ptr,
 #endif
     }
 
+    mode_t mode_bits = (perm == 0u) ? (mode_t)0666 : (mode_t)(perm & 07777u);
     int fd = -1;
     do {
-        fd = open(cpath, oflags, 0666);
+        fd = open(cpath, oflags, mode_bits);
     } while (fd < 0 && errno == EINTR);
     int saved_err = errno;
     if (cpath != stack_buf) {
@@ -1278,7 +1303,7 @@ int32_t cev_os_fs_close(int64_t handle) {
 #endif
 }
 
-/* Map platform OS error code to IoError variant kind: 1=NotFound, 2=Permission, 3=Busy, 4=Invalid, 5=Other. */
+/* Map platform OS error code to IoError variant kind: 1=NotFound, 2=Permission, 3=Busy, 4=Invalid, 5=Other, 6=AlreadyExists. */
 int32_t cev_os_io_err_kind(int32_t os_err) {
 #if defined(_WIN32)
     switch ((DWORD)os_err) {
@@ -1298,6 +1323,9 @@ int32_t cev_os_io_err_kind(int32_t os_err) {
     case ERROR_INVALID_NAME:
     case ERROR_NEGATIVE_SEEK:
         return 4;
+    case ERROR_FILE_EXISTS:
+    case ERROR_ALREADY_EXISTS:
+        return 6;
     default:
         return 5;
     }
@@ -1321,6 +1349,8 @@ int32_t cev_os_io_err_kind(int32_t os_err) {
     case ENAMETOOLONG:
     case EFAULT:
         return 4;
+    case EEXIST:
+        return 6;
     default:
         return 5;
     }

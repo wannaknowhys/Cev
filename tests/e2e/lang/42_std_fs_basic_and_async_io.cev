@@ -1,10 +1,20 @@
 const fs = import "std/fs";
 const mem = import "std/mem";
 
+global var g_spawn_io_done: u32 = 0;
+
 extern sync fn cev_os_io_stats_snapshot(out_engine: .* u32,
                                         out_offload_ops: .* u64,
                                         out_uring_ops: .* u64,
                                         out_iocp_ops: .* u64);
+
+sync fn on_exit(code: i32) i32 {
+    if ((code == 0) && (@atomic_load(g_spawn_io_done.&) != 1)) {
+        @print("FAIL_SPAWN_DRAIN\n");
+        return 99;
+    }
+    return code;
+}
 
 fn write_chunk(f: .* fs.File, offset: u64, fill: u8) bool {
     var buf: [64] u8;
@@ -13,17 +23,16 @@ fn write_chunk(f: .* fs.File, offset: u64, fill: u8) bool {
         buf[i] = fill +% i.@cast(u8);
         i += 1;
     }
-    const res: void ! fs.IoError = await fs.write_all_at(f, buf[0..64], offset);
+    const res: void ! fs.IoError = fs.write_all_at(f, buf[0..64], offset);
     switch (res) {
         case .Ok: { return true; }
         else: { return false; }
     }
-    return false;
 }
 
 fn read_verify_chunk(f: .* fs.File, offset: u64, fill: u8) bool {
     var buf: [64] u8;
-    const res: void ! fs.IoError = await fs.read_exact_at(f, buf[0..64], offset);
+    const res: void ! fs.IoError = fs.read_exact_at(f, buf[0..64], offset);
     switch (res) {
         case .Ok: {
             var i: usize = 0;
@@ -37,11 +46,10 @@ fn read_verify_chunk(f: .* fs.File, offset: u64, fill: u8) bool {
         }
         else: { return false; }
     }
-    return false;
 }
 
 fn test_basic_roundtrip(path: str) bool {
-    const f_res: fs.File ! fs.IoError = await fs.open_mode(path, .WriteCreateTrunc);
+    const f_res: fs.File ! fs.IoError = fs.open_mode(path, .WriteCreateTrunc);
     var f: fs.File;
     switch (f_res) {
         case .Ok(v): { f = v; }
@@ -54,18 +62,18 @@ fn test_basic_roundtrip(path: str) bool {
         wbuf[i] = (65 + i).@cast(u8);
         i += 1;
     }
-    const wr: void ! fs.IoError = await fs.write_all_at(f.&, wbuf[0..32], 0);
+    const wr: void ! fs.IoError = fs.write_all_at(f.&, wbuf[0..32], 0);
     switch (wr) {
         case .Ok: {}
         else: { return false; }
     }
-    const cr: void ! fs.IoError = await fs.close(f.&);
+    const cr: void ! fs.IoError = fs.close(f.&);
     switch (cr) {
         case .Ok: {}
         else: { return false; }
     }
 
-    const r_res: fs.File ! fs.IoError = await fs.open_mode(path, .ReadOnly);
+    const r_res: fs.File ! fs.IoError = fs.open_mode(path, .ReadOnly);
     var rf: fs.File;
     switch (r_res) {
         case .Ok(v): { rf = v; }
@@ -73,7 +81,7 @@ fn test_basic_roundtrip(path: str) bool {
     }
 
     var rbuf: [32] u8;
-    const rr: void ! fs.IoError = await fs.read_exact_at(rf.&, rbuf[0..32], 0);
+    const rr: void ! fs.IoError = fs.read_exact_at(rf.&, rbuf[0..32], 0);
     switch (rr) {
         case .Ok: {}
         else: { return false; }
@@ -85,16 +93,108 @@ fn test_basic_roundtrip(path: str) bool {
         }
         i += 1;
     }
-    const rcr: void ! fs.IoError = await fs.close(rf.&);
+
+    // read_exact_at past EOF must return .UnexpectedEof.
+    var eof_buf: [16] u8;
+    const eof_r: void ! fs.IoError = fs.read_exact_at(rf.&, eof_buf[0..16], 24);
+    var got_eof: bool = false;
+    switch (eof_r) {
+        case .UnexpectedEof: { got_eof = true; }
+        else: {}
+    }
+
+    const rcr: void ! fs.IoError = fs.close(rf.&);
     switch (rcr) {
+        case .Ok: { return got_eof; }
+        else: { return false; }
+    }
+}
+
+fn test_orthogonal_open_options(path: str, perm_path: str) bool {
+    // 1. CreateNew on existing file must return .AlreadyExists(_).
+    const cn_opts: fs.OpenOptions = fs.OpenOptions {
+        access: .ReadWrite,
+        disposition: .CreateNew,
+        perm: 0,
+        direct: false,
+        write_through: false,
+    };
+    const cn_res: fs.File ! fs.IoError = fs.open(path, cn_opts);
+    var got_exists: bool = false;
+    switch (cn_res) {
+        case .AlreadyExists(_): { got_exists = true; }
+        else: {}
+    }
+    if (@not(got_exists)) {
+        return false;
+    }
+
+    // 2. WriteOnly + OpenExisting must NOT truncate existing bytes outside written range.
+    const wo_opts: fs.OpenOptions = fs.OpenOptions {
+        access: .WriteOnly,
+        disposition: .OpenExisting,
+        perm: 0,
+        direct: false,
+        write_through: false,
+    };
+    const wo_res: fs.File ! fs.IoError = fs.open(path, wo_opts);
+    var wf: fs.File;
+    switch (wo_res) {
+        case .Ok(v): { wf = v; }
+        else: { return false; }
+    }
+    var patch: [4] u8;
+    patch[0] = 120;
+    patch[1] = 121;
+    patch[2] = 122;
+    patch[3] = 123;
+    const wr: void ! fs.IoError = fs.write_all_at(wf.&, patch[0..4], 4);
+    _ = fs.close(wf.&);
+    switch (wr) {
         case .Ok: {}
         else: { return false; }
     }
-    return true;
+
+    const rd_res: fs.File ! fs.IoError = fs.open_mode(path, .ReadOnly);
+    var rf: fs.File;
+    switch (rd_res) {
+        case .Ok(v): { rf = v; }
+        else: { return false; }
+    }
+    defer { _ = fs.close(rf.&); }
+    var check: [12] u8;
+    const rr: void ! fs.IoError = fs.read_exact_at(rf.&, check[0..12], 0);
+    switch (rr) {
+        case .Ok: {}
+        else: { return false; }
+    }
+    if ((check[0] != 65) || (check[3] != 68) || (check[4] != 120) || (check[7] != 123) || (check[8] != 73)) {
+        return false;
+    }
+
+    // 3. Custom perm (0o600 = 384) on CreateAlways (effective on POSIX, ignored on Win32).
+    const perm_opts: fs.OpenOptions = fs.OpenOptions {
+        access: .WriteOnly,
+        disposition: .CreateAlways,
+        perm: 384,
+        direct: false,
+        write_through: false,
+    };
+    const pf_res: fs.File ! fs.IoError = fs.open(perm_path, perm_opts);
+    var pf: fs.File;
+    switch (pf_res) {
+        case .Ok(v): { pf = v; }
+        else: { return false; }
+    }
+    const pc: void ! fs.IoError = fs.close(pf.&);
+    switch (pc) {
+        case .Ok: { return true; }
+        else: { return false; }
+    }
 }
 
 fn test_concurrent_out_of_order(path: str) bool {
-    const f_res: fs.File ! fs.IoError = await fs.open_mode(path, .ReadWriteCreate);
+    const f_res: fs.File ! fs.IoError = fs.open_mode(path, .ReadWriteCreate);
     var f: fs.File;
     switch (f_res) {
         case .Ok(v): { f = v; }
@@ -108,7 +208,7 @@ fn test_concurrent_out_of_order(path: str) bool {
         write_chunk(f.&, 64, 0x20)
     );
     if (@not(w_res[0] && w_res[1] && w_res[2] && w_res[3])) {
-        _ = await fs.close(f.&);
+        _ = fs.close(f.&);
         return false;
     }
 
@@ -118,7 +218,7 @@ fn test_concurrent_out_of_order(path: str) bool {
         read_verify_chunk(f.&, 0, 0x10),
         read_verify_chunk(f.&, 128, 0x30)
     );
-    const cr: void ! fs.IoError = await fs.close(f.&);
+    const cr: void ! fs.IoError = fs.close(f.&);
     switch (cr) {
         case .Ok: {}
         else: { return false; }
@@ -127,7 +227,7 @@ fn test_concurrent_out_of_order(path: str) bool {
 }
 
 fn test_zero_len_and_lifecycle(path: str) bool {
-    const f_res: fs.File ! fs.IoError = await fs.open_mode(path, .ReadWriteCreate);
+    const f_res: fs.File ! fs.IoError = fs.open_mode(path, .ReadWriteCreate);
     var f: fs.File;
     switch (f_res) {
         case .Ok(v): { f = v; }
@@ -135,18 +235,25 @@ fn test_zero_len_and_lifecycle(path: str) bool {
     }
 
     var dummy: [4] u8;
-    const z_r: usize ! fs.IoError = await fs.read_at(f.&, dummy[0..0], 0);
-    switch (z_r) {
-        case .Ok(n): {
-            if (n != 0) { return false; }
-        }
+    // Zero-len IO at offset 0 AND non-zero offsets.
+    const z_r0: usize ! fs.IoError = fs.read_at(f.&, dummy[0..0], 0);
+    switch (z_r0) {
+        case .Ok(n): { if (n != 0) { return false; } }
         else: { return false; }
     }
-    const z_w: usize ! fs.IoError = await fs.write_at(f.&, dummy[0..0], 0);
-    switch (z_w) {
-        case .Ok(n): {
-            if (n != 0) { return false; }
-        }
+    const z_w0: usize ! fs.IoError = fs.write_at(f.&, dummy[0..0], 0);
+    switch (z_w0) {
+        case .Ok(n): { if (n != 0) { return false; } }
+        else: { return false; }
+    }
+    const z_r_nz: usize ! fs.IoError = fs.read_at(f.&, dummy[0..0], 17);
+    switch (z_r_nz) {
+        case .Ok(n): { if (n != 0) { return false; } }
+        else: { return false; }
+    }
+    const z_w_nz: usize ! fs.IoError = fs.write_at(f.&, dummy[0..0], 1024);
+    switch (z_w_nz) {
+        case .Ok(n): { if (n != 0) { return false; } }
         else: { return false; }
     }
 
@@ -154,7 +261,7 @@ fn test_zero_len_and_lifecycle(path: str) bool {
     if (@not(@atomic_cas(f.state.&, 0, 1))) {
         return false;
     }
-    const busy_c: void ! fs.IoError = await fs.close(f.&);
+    const busy_c: void ! fs.IoError = fs.close(f.&);
     var got_busy: bool = false;
     switch (busy_c) {
         case .Busy(c): {
@@ -168,14 +275,14 @@ fn test_zero_len_and_lifecycle(path: str) bool {
     }
 
     // Normal close succeeds.
-    const c1: void ! fs.IoError = await fs.close(f.&);
+    const c1: void ! fs.IoError = fs.close(f.&);
     switch (c1) {
         case .Ok: {}
         else: { return false; }
     }
 
     // Double close returns .Invalid(0).
-    const c2: void ! fs.IoError = await fs.close(f.&);
+    const c2: void ! fs.IoError = fs.close(f.&);
     var got_inv_c2: bool = false;
     switch (c2) {
         case .Invalid(c): {
@@ -186,7 +293,7 @@ fn test_zero_len_and_lifecycle(path: str) bool {
     if (@not(got_inv_c2)) { return false; }
 
     // Post-close zero-len and non-zero IO return .Invalid(0).
-    const post_r: usize ! fs.IoError = await fs.read_at(f.&, dummy[0..0], 0);
+    const post_r: usize ! fs.IoError = fs.read_at(f.&, dummy[0..0], 0);
     var got_inv_r: bool = false;
     switch (post_r) {
         case .Invalid(c): {
@@ -194,7 +301,7 @@ fn test_zero_len_and_lifecycle(path: str) bool {
         }
         else: {}
     }
-    const post_w: usize ! fs.IoError = await fs.write_at(f.&, dummy[0..4], 0);
+    const post_w: usize ! fs.IoError = fs.write_at(f.&, dummy[0..4], 0);
     var got_inv_w: bool = false;
     switch (post_w) {
         case .Invalid(c): {
@@ -205,19 +312,24 @@ fn test_zero_len_and_lifecycle(path: str) bool {
     return got_inv_r && got_inv_w;
 }
 
-fn test_direct_aligned_io(path: str) bool {
+fn test_direct_aligned_and_misaligned(path: str) bool {
     const opts: fs.OpenOptions = fs.OpenOptions {
-        mode: .ReadWriteCreate,
+        access: .ReadWrite,
+        disposition: .OpenOrCreate,
+        perm: 0,
         direct: true,
         write_through: true,
     };
-    const f_res: fs.File ! fs.IoError = await fs.open(path, opts);
+    const f_res: fs.File ! fs.IoError = fs.open(path, opts);
     var f: fs.File;
     switch (f_res) {
         case .Ok(v): { f = v; }
-        case .Invalid(_): {
-            // Some container/tmpfs filesystems reject O_DIRECT with EINVAL.
-            return true;
+        case .Invalid(c): {
+            // Only tolerate OS EINVAL(22) / ENOTSUP(95,45) on filesystems lacking O_DIRECT.
+            if ((c == 22) || (c == 95) || (c == 45)) {
+                return true;
+            }
+            return false;
         }
         else: { return false; }
     }
@@ -228,7 +340,7 @@ fn test_direct_aligned_io(path: str) bool {
     switch (w_res) {
         case .Ok(s): { wbuf = s; }
         else: {
-            _ = await fs.close(f.&);
+            _ = fs.close(f.&);
             return false;
         }
     }
@@ -239,7 +351,7 @@ fn test_direct_aligned_io(path: str) bool {
     switch (r_res) {
         case .Ok(s): { rbuf = s; }
         else: {
-            _ = await fs.close(f.&);
+            _ = fs.close(f.&);
             return false;
         }
     }
@@ -252,20 +364,20 @@ fn test_direct_aligned_io(path: str) bool {
         i += 1;
     }
 
-    const wr: void ! fs.IoError = await fs.write_all_at(f.&, wbuf, 0);
+    const wr: void ! fs.IoError = fs.write_all_at(f.&, wbuf, 0);
     switch (wr) {
         case .Ok: {}
         else: {
-            _ = await fs.close(f.&);
+            _ = fs.close(f.&);
             return false;
         }
     }
 
-    const rr: void ! fs.IoError = await fs.read_exact_at(f.&, rbuf, 0);
+    const rr: void ! fs.IoError = fs.read_exact_at(f.&, rbuf, 0);
     switch (rr) {
         case .Ok: {}
         else: {
-            _ = await fs.close(f.&);
+            _ = fs.close(f.&);
             return false;
         }
     }
@@ -273,29 +385,50 @@ fn test_direct_aligned_io(path: str) bool {
     i = 0;
     while (i < 4096) {
         if (rbuf[i] != wbuf[i]) {
-            _ = await fs.close(f.&);
+            _ = fs.close(f.&);
             return false;
         }
         i += 1;
     }
 
-    const cr: void ! fs.IoError = await fs.close(f.&);
+    // Post-failure Misaligned diagnosis: unaligned buf addr, unaligned offset, unaligned len.
+    const bad_addr: usize ! fs.IoError = fs.read_at(f.&, rbuf[1..513], 0);
+    var ok_addr: bool = false;
+    switch (bad_addr) {
+        case .Misaligned(_): { ok_addr = true; }
+        else: {}
+    }
+
+    const bad_off: usize ! fs.IoError = fs.read_at(f.&, rbuf[0..512], 13);
+    var ok_off: bool = false;
+    switch (bad_off) {
+        case .Misaligned(_): { ok_off = true; }
+        else: {}
+    }
+
+    const bad_len: usize ! fs.IoError = fs.write_at(f.&, wbuf[0..100], 0);
+    var ok_len: bool = false;
+    switch (bad_len) {
+        case .Misaligned(_): { ok_len = true; }
+        else: {}
+    }
+
+    const cr: void ! fs.IoError = fs.close(f.&);
     switch (cr) {
-        case .Ok: { return true; }
+        case .Ok: { return ok_addr && ok_off && ok_len; }
         else: { return false; }
     }
-    return false;
 }
 
 fn test_error_mapping() bool {
-    const nf: fs.File ! fs.IoError = await fs.open_mode("temp/cev_nonexistent_42_xyz.tmp", .ReadOnly);
+    const nf: fs.File ! fs.IoError = fs.open_mode("temp/cev_nonexistent_42_xyz.tmp", .ReadOnly);
     var ok_nf: bool = false;
     switch (nf) {
         case .NotFound(_): { ok_nf = true; }
         else: {}
     }
 
-    const nul_p: fs.File ! fs.IoError = await fs.open_mode("temp/bad\x00name.tmp", .ReadOnly);
+    const nul_p: fs.File ! fs.IoError = fs.open_mode("temp/bad\x00name.tmp", .ReadOnly);
     var ok_nul: bool = false;
     switch (nul_p) {
         case .Invalid(c): {
@@ -304,7 +437,7 @@ fn test_error_mapping() bool {
         else: {}
     }
 
-    const bad_utf8: fs.File ! fs.IoError = await fs.open_mode("temp/bad\xffname.tmp", .ReadOnly);
+    const bad_utf8: fs.File ! fs.IoError = fs.open_mode("temp/bad\xffname.tmp", .ReadOnly);
     var ok_utf8: bool = false;
     switch (bad_utf8) {
         case .Invalid(c): {
@@ -317,7 +450,7 @@ fn test_error_mapping() bool {
 }
 
 fn detached_spawn_io(path: str) {
-    const f_res: fs.File ! fs.IoError = await fs.open_mode(path, .WriteCreateTrunc);
+    const f_res: fs.File ! fs.IoError = fs.open_mode(path, .WriteCreateTrunc);
     var f: fs.File;
     switch (f_res) {
         case .Ok(v): { f = v; }
@@ -329,34 +462,52 @@ fn detached_spawn_io(path: str) {
         buf[i] = 90;
         i += 1;
     }
-    _ = await fs.write_all_at(f.&, buf[0..16], 0);
-    _ = await fs.close(f.&);
+    const wr: void ! fs.IoError = fs.write_all_at(f.&, buf[0..16], 0);
+    const cr: void ! fs.IoError = fs.close(f.&);
+    var ok_w: bool = false;
+    var ok_c: bool = false;
+    switch (wr) {
+        case .Ok: { ok_w = true; }
+        else: {}
+    }
+    switch (cr) {
+        case .Ok: { ok_c = true; }
+        else: {}
+    }
+    if (ok_w && ok_c) {
+        @atomic_store(g_spawn_io_done.&, 1);
+    }
 }
 
 fn main() i32 {
     const p1: str = "temp/cev_e2e_42_basic.tmp";
     const p2: str = "temp/cev_e2e_42_direct.tmp";
     const p3: str = "temp/cev_e2e_42_spawn.tmp";
+    const p4: str = "temp/cev_e2e_42_perm.tmp";
 
-    if (@not(await test_basic_roundtrip(p1))) {
+    if (@not(test_basic_roundtrip(p1))) {
         @print("FAIL_BASIC\n");
         return 1;
     }
-    if (@not(await test_concurrent_out_of_order(p1))) {
-        @print("FAIL_CONCURRENT\n");
+    if (@not(test_orthogonal_open_options(p1, p4))) {
+        @print("FAIL_ORTHO\n");
         return 2;
     }
-    if (@not(await test_zero_len_and_lifecycle(p1))) {
-        @print("FAIL_LIFECYCLE\n");
+    if (@not(test_concurrent_out_of_order(p1))) {
+        @print("FAIL_CONCURRENT\n");
         return 3;
     }
-    if (@not(await test_direct_aligned_io(p2))) {
-        @print("FAIL_DIRECT\n");
+    if (@not(test_zero_len_and_lifecycle(p1))) {
+        @print("FAIL_LIFECYCLE\n");
         return 4;
     }
-    if (@not(await test_error_mapping())) {
-        @print("FAIL_ERRMAP\n");
+    if (@not(test_direct_aligned_and_misaligned(p2))) {
+        @print("FAIL_DIRECT\n");
         return 5;
+    }
+    if (@not(test_error_mapping())) {
+        @print("FAIL_ERRMAP\n");
+        return 6;
     }
 
     var engine: u32 = 0;
@@ -368,10 +519,10 @@ fn main() i32 {
     // CEV_RT_STATS=0 (ReleaseFast): snapshot is zero-filled.
     if ((engine != 0) && ((engine != 1) || (offload_ops == 0))) {
         @print("FAIL_STATS\n");
-        return 6;
+        return 7;
     }
 
-    // Detached spawn performing async IO; runtime must drain active_tasks cleanly on exit.
+    // Detached spawn performing async IO; on_exit verifies g_spawn_io_done == 1 after drain.
     spawn detached_spawn_io(p3);
 
     @print("std_fs_ok\n");

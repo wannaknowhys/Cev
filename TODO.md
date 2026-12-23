@@ -11,7 +11,7 @@
   - 三层架构：平台相关对齐页底座（Win32 `VirtualAlloc` / POSIX `mmap` 裁边对齐）+ 平台无关切分层（纯 Cev `FixedBufferAllocator` / `ArenaAllocator` + 纯 C11 自写零 CRT 精简 mimalloc 三骨干 `runtime/cev_alloc.c`）+ `Allocator` 胖句柄接口（`ctx` + `vtable{alloc, resize, free}`），为 Direct I/O 4096B 对齐缓冲及后续标准容器提供底座。
 
 - [ ] **Phase B（Step 3）：`CevIoReq` 通道（`offload` / `io_uring` / `IOCP`）+ `std/fs` 第一刀（紧随 Phase A，`DESIGN.md` §11.4）**
-  - Step 3a（已完成，Win + Alpine 双平台验证通过）：`@__io_submit` + `CevIoReq` + `offload` + `std/fs`（`open`/`open_mode`/`read_at`/`write_at`/`read_exact_at`/`write_all_at`/`close`、全平台 `File` 原子 `state` 防 `close` 竞态）。
+  - Step 3a / 3a.1（已完成，Win + Alpine 双平台验证通过）：`@__io_submit` + `CevIoReq` + `offload` + `std/fs`（正交 `OpenAccess`/`OpenDisposition`/`perm` + `open_mode` 便捷封装、`IoError` 含 `AlreadyExists`/`UnexpectedEof`/`WriteZero`/`Misaligned` 失败后诊断、全平台 `File` 原子 `state` 防 `close` 竞态）。
   - 待办：Step 3b（Linux raw-syscall `io_uring` + `eventfd` 消 20ms park 轮询）→ Step 3c（Windows IOCP）。
 
 - [ ] **POSIX worker park 20ms 轮询替换与 Linux 零 libc `_start` 垫片**（`runtime/cev_os.c`、`compiler/cli/driver.c`）
@@ -41,6 +41,10 @@
 - [ ] **临时定时器内建 `@sleep_ms(ms: u64)` 迁入 `std`**（`DESIGN.md` §5）
   - 现状：`@sleep_ms` 暂挂在编译器内建，由 `CevRt` 实例级懒启动最小堆定时线程驱动。
   - 待办：待模块系统与标准库落地后，迁移至 `std`（如 `std.time.sleep_ms`）并从编译器内建移除。
+
+- [ ] **编译器全分支 `return` 后死代码 / unreachable 诊断警告（P2，不阻断主线）**
+  - 现状：sema 已支持穷尽 `switch` 各分支均 `return` 时无需尾随 `return`，但若手写多余尾随 `return` 目前静默忽略。
+  - 待办：后续在 MIR/sema 补齐 unreachable statement 警告。
 
 - [ ] **测试文档卫生（P2，不阻断主线）**
   - 将 `Language guarantee` / `Compiler implementation note` 双段头注释推广至剩余 e2e 文件（`14`/`15`/`19`/`23`/`27`）；按需为 `run_e2e_tests.py` 增加 `--only=lang|compiler` 过滤参数。

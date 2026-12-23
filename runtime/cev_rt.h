@@ -314,7 +314,9 @@ void cev_os_io_submit(CevWorker *w,
                       uint64_t offset);
 int32_t cev_os_fs_open(const uint8_t *path_ptr,
                        uint64_t path_len,
-                       uint32_t mode,
+                       uint32_t access,
+                       uint32_t disposition,
+                       uint32_t perm,
                        uint32_t flags,
                        int64_t *out_handle);
 int32_t cev_os_fs_close(int64_t handle);

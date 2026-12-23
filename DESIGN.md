@@ -170,7 +170,7 @@ spawn bg_task();                          // fire-and-forget 独立任务
 
 **2026-12-22 拍板修订（砍掉 `start`、点号语法 `await.all`/`await.any`、路线 A 解构与退出语义）**：
 - **砍掉 `start` 关键字**：既然 `start` 禁止独立使用，在 `await.all(...)` / `await.any(...)` 参数位重复写 `start` 属于纯语法噪音。并发控制流收敛为 4 个原语、2 个关键字（`await` / `spawn`）：
-  - `await f(x)`（或默认串行调用 `f(x)`）：单调用挂起等待；
+  - `await f(x)`（或默认串行调用 `f(x)`）：单调用挂起等待；**单次异步调用裸写默认挂起，`await` 为可选的显式挂起点标注，二者生成代码完全一致**；
   - `await.all(f(x), g(y))`：并发启动并等待全部完成；
   - `await.any(f(x), g(y))`：并发启动并等待首个完成（输家由自持有可重入 `any-frame` 静默吸收）；
   - `spawn f(x);`：fire-and-forget 独立任务（无返回值、不阻塞调用方；目标须为异步 `fn` 或 `extern await fn`，且**禁止返回 `T ! E`**；在普通 `fn` 与普通 `sync fn` 中均可调用——`sync fn` 通过 worker TLS `cev_os_current_worker()` 投递 SQE，若脱离 Cev 运行时线程调用则 trap；`on_exit` 与 `--freestanding` 中编译期禁止）。
