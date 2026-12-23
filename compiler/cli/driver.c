@@ -537,13 +537,6 @@ bool cev_driver_compile_ll(const char *ll_path,
         fprintf(stderr, "cevc: '--io=io_uring' is only supported on Linux targets\n");
         return false;
     }
-#else
-    if (io_engine == CEV_IO_ENGINE_IO_URING) {
-        fprintf(stderr,
-                "cevc: '--io=io_uring' engine is not implemented yet "
-                "(use '--io=auto' or '--io=offload')\n");
-        return false;
-    }
 #endif
 #endif
 

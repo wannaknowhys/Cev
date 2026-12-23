@@ -363,6 +363,33 @@
       ],
       "expect_rc": 0,
       "expect_stdout": "std_fs_ok\n"
+    },
+    {
+      "name": "42_std_fs_io_uring_linux",
+      "file": "tests/e2e/lang/42_std_fs_basic_and_async_io.cev",
+      "platform": "linux",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "extra_args": [
+        "--io=io_uring"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "std_fs_ok\n"
+    },
+    {
+      "name": "42_std_fs_offload_linux",
+      "file": "tests/e2e/lang/42_std_fs_basic_and_async_io.cev",
+      "platform": "linux",
+      "opt_modes": [
+        "Debug"
+      ],
+      "extra_args": [
+        "--io=offload"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "std_fs_ok\n"
     }
   ],
   "ir_checks": [
@@ -701,17 +728,6 @@
         "@out/cli_bad_1"
       ],
       "expect_stderr_sub": "only supported on Windows",
-      "platform": "posix"
-    },
-    {
-      "name": "CLI guardrail: Linux rejects unimplemented --io=io_uring",
-      "args": [
-        "--io=io_uring",
-        "@repo/examples/hello.cev",
-        "-o",
-        "@out/cli_bad_2"
-      ],
-      "expect_stderr_sub": "not implemented yet",
       "platform": "posix"
     },
     {

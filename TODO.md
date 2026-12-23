@@ -12,11 +12,12 @@
 
 - [ ] **Phase B（Step 3）：`CevIoReq` 通道（`offload` / `io_uring` / `IOCP`）+ `std/fs` 第一刀（紧随 Phase A，`DESIGN.md` §11.4）**
   - Step 3a / 3a.1（已完成，Win + Alpine 双平台验证通过）：`@__io_submit` + `CevIoReq` + `offload` + `std/fs`（正交 `OpenAccess`/`OpenDisposition`/`perm` + `open_mode` 便捷封装、`IoError` 含 `AlreadyExists`/`UnexpectedEof`/`WriteZero`/`Misaligned` 失败后诊断、全平台 `File` 原子 `state` 防 `close` 竞态）。
-  - 待办：Step 3b（Linux raw-syscall `io_uring` + `eventfd` 消 20ms park 轮询）→ Step 3c（Windows IOCP）。
+  - Step 3b（已完成，Win + Alpine 双平台验证通过）：Linux raw-syscall `io_uring`（零 `liburing` / 零 `linux-headers`，`--io=auto` 优先探测并支持回退，`--io=io_uring` 严格模式）+ `eventfd`/self-pipe 替换 POSIX 20ms park 轮询。
+  - 待办：Step 3c（Windows IOCP + `--io=iocp`）。
 
-- [ ] **POSIX worker park 20ms 轮询替换与 Linux 零 libc `_start` 垫片**（`runtime/cev_os.c`、`compiler/cli/driver.c`）
-  - 现状：POSIX worker park 因信号处理器不可调用 `pthread_cond_signal`，暂用 20ms `CLOCK_MONOTONIC` timedwait 轮询紧急退出（Windows 侧为真等待）；Linux hosted 目标当前默认链接宿主 libc，`--link-libc` 仅在 Windows 侧生效。
-  - 待办：POSIX 侧改用 self-pipe / `eventfd`（或 `io_uring`）实现零空转真阻塞唤醒；后续按需补齐 Linux 零 libc `_start` 垫片与 `--link-libc` 对齐。
+- [ ] **Linux 零 libc `_start` 垫片与 `--link-libc` 对齐**（`runtime/cev_os.c`、`compiler/cli/driver.c`）
+  - 现状：POSIX worker park 已通过 `eventfd`/self-pipe 实现零轮询真阻塞唤醒，且 `runtime/cev_os.c` 已全面切至 `cev_mi_alloc` 去除 `malloc`/`HeapAlloc` 依赖；Linux hosted 目标当前仍依赖宿主 libc 提供 `pthread`/syscall 封装，`--link-libc` 仅在 Windows 侧生效。
+  - 待办：后续按需评估 Linux 零 libc `_start` 垫片与 raw `clone`/`futex` 线程层。
 
 - [ ] **`@mode_require(offload)` 静态调用图 C 回调边界扩展**（`compiler/core/sema.c` Pass 3）
   - 现状：已覆盖 `main`、全部 `spawn`/`await.all`/`await.any` 目标及无 `main` 库函数入口；间接函数指针由 `Debug`/`ReleaseSafe` 运行时入口检查兜底。

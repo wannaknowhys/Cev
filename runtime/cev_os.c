@@ -52,9 +52,6 @@
 #if CEV_IO_ENGINE == CEV_IO_ENGINE_IO_URING && !defined(__linux__)
 #error "CEV_IO_ENGINE_IO_URING is only supported on Linux"
 #endif
-#if CEV_IO_ENGINE == CEV_IO_ENGINE_IO_URING
-#error "CEV_IO_ENGINE_IO_URING is not implemented yet; use CEV_IO_ENGINE_AUTO or CEV_IO_ENGINE_OFFLOAD"
-#endif
 #endif
 
 #if defined(_WIN32)
@@ -82,7 +79,97 @@
 #if !defined(MAP_ANONYMOUS) && defined(MAP_ANON)
 #define MAP_ANONYMOUS MAP_ANON
 #endif
+#include <poll.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sched.h>
+#include <sys/eventfd.h>
+#include <sys/syscall.h>
+#endif
+#endif
+
+/*
+ * Linux raw-syscall io_uring UAPI definitions (zero liburing, zero linux-headers).
+ * Unified syscall numbers (425/426) and ABI layout are stable since Linux 5.6+.
+ */
+#if defined(__linux__)
+#ifndef __NR_io_uring_setup
+#define __NR_io_uring_setup 425
+#endif
+#ifndef __NR_io_uring_enter
+#define __NR_io_uring_enter 426
+#endif
+#define CEV_IORING_OFF_SQ_RING      0ULL
+#define CEV_IORING_OFF_CQ_RING      0x8000000ULL
+#define CEV_IORING_OFF_SQES         0x10000000ULL
+#define CEV_IORING_FEAT_SINGLE_MMAP (1u << 0)
+#define CEV_IORING_ENTER_GETEVENTS  (1u << 0)
+#define CEV_IORING_OP_POLL_ADD      6u
+#define CEV_IORING_OP_READ          22u
+#define CEV_IORING_OP_WRITE         23u
+
+typedef struct CevIoSqringOffsets {
+    uint32_t head;
+    uint32_t tail;
+    uint32_t ring_mask;
+    uint32_t ring_entries;
+    uint32_t flags;
+    uint32_t dropped;
+    uint32_t array;
+    uint32_t resv1;
+    uint64_t user_addr;
+} CevIoSqringOffsets;
+
+typedef struct CevIoCqringOffsets {
+    uint32_t head;
+    uint32_t tail;
+    uint32_t ring_mask;
+    uint32_t ring_entries;
+    uint32_t overflow;
+    uint32_t cqes;
+    uint32_t flags;
+    uint32_t resv1;
+    uint64_t user_addr;
+} CevIoCqringOffsets;
+
+typedef struct CevIoUringParams {
+    uint32_t sq_entries;
+    uint32_t cq_entries;
+    uint32_t flags;
+    uint32_t sq_thread_cpu;
+    uint32_t sq_thread_idle;
+    uint32_t features;
+    uint32_t wq_fd;
+    uint32_t resv[3];
+    CevIoSqringOffsets sq_off;
+    CevIoCqringOffsets cq_off;
+} CevIoUringParams;
+
+typedef struct CevIoUringSqe {
+    uint8_t opcode;
+    uint8_t flags;
+    uint16_t ioprio;
+    int32_t fd;
+    uint64_t off;
+    uint64_t addr;
+    uint32_t len;
+    uint32_t op_flags;
+    uint64_t user_data;
+    uint16_t buf_index;
+    uint16_t personality;
+    int32_t splice_fd_in;
+    uint64_t pad[2];
+} CevIoUringSqe;
+
+typedef struct CevIoUringCqe {
+    uint64_t user_data;
+    int32_t res;
+    uint32_t flags;
+} CevIoUringCqe;
+
+_Static_assert(sizeof(CevIoUringParams) == 120, "CevIoUringParams must be 120 bytes");
+_Static_assert(sizeof(CevIoUringSqe) == 64, "CevIoUringSqe must be 64 bytes");
+_Static_assert(sizeof(CevIoUringCqe) == 16, "CevIoUringCqe must be 16 bytes");
 #endif
 
 #include "cev_rt.h"
@@ -346,6 +433,42 @@ typedef struct CevOsState {
     uint64_t io_uring_ops;
     uint64_t io_iocp_ops;
     uint64_t io_offload_ops;
+
+#if !defined(_WIN32)
+    /* Zero-poll POSIX worker park wake fd (Linux eventfd / POSIX self-pipe). */
+#if defined(__linux__)
+    int park_efd;
+#else
+    int park_pipe[2];
+#endif
+#endif
+
+#if defined(__linux__)
+    /* Linux raw-syscall io_uring state (lazily spawns poller thread on first IO). */
+    int uring_fd;
+    int uring_wake_efd;
+    void *uring_sq_ring;
+    size_t uring_sq_ring_sz;
+    void *uring_cq_ring;
+    size_t uring_cq_ring_sz;
+    int uring_single_mmap;
+    CevIoUringSqe *uring_sqes;
+    size_t uring_sqes_sz;
+    uint32_t *uring_sq_head;
+    uint32_t *uring_sq_tail;
+    uint32_t *uring_sq_mask;
+    uint32_t *uring_sq_entries;
+    uint32_t *uring_sq_array;
+    uint32_t *uring_cq_head;
+    uint32_t *uring_cq_tail;
+    uint32_t *uring_cq_mask;
+    CevIoUringCqe *uring_cqes;
+    CevMutex uring_sq_lock;
+    CevThread uring_poller_thread;
+    CevWorker *uring_poller_worker;
+    int uring_poller_started;
+    int32_t uring_shutdown;
+#endif
 } CevOsState;
 
 /*
@@ -809,19 +932,61 @@ void cev_os_oversize_free(CevWorker *w, void *frame) {
     cev_aligned_free(frame);
 }
 
+#if !defined(_WIN32)
+/* Async-signal-safe wakeup for POSIX worker park (eventfd on Linux, self-pipe elsewhere). */
+static void cev_posix_park_signal(CevOsState *os) {
+#if defined(__linux__)
+    if (os->park_efd >= 0) {
+        uint64_t one = 1u;
+        ssize_t r = write(os->park_efd, &one, sizeof(one));
+        (void)r;
+    }
+#else
+    if (os->park_pipe[1] >= 0) {
+        uint8_t b = 1u;
+        ssize_t r = write(os->park_pipe[1], &b, 1u);
+        (void)r;
+    }
+#endif
+}
+
+static void cev_posix_park_drain(CevOsState *os) {
+#if defined(__linux__)
+    if (os->park_efd >= 0) {
+        uint64_t val = 0u;
+        ssize_t r = read(os->park_efd, &val, sizeof(val));
+        (void)r;
+    }
+#else
+    if (os->park_pipe[0] >= 0) {
+        uint8_t buf[32];
+        while (read(os->park_pipe[0], buf, sizeof(buf)) > 0) {}
+    }
+#endif
+}
+#endif
+
 void cev_os_wake_one(CevRt *rt) {
     CevOsState *os = (CevOsState *)rt->os_state;
+#if defined(_WIN32)
     /* Lock/unlock fence ensures a parking worker cannot miss this wakeup. */
     cev_mutex_lock(&os->park_lock);
     cev_mutex_unlock(&os->park_lock);
     cev_cond_signal(&os->park_cv);
+#else
+    cev_posix_park_signal(os);
+#endif
 }
 
 void cev_os_wake_all(CevRt *rt) {
     CevOsState *os = (CevOsState *)rt->os_state;
+#if defined(_WIN32)
     cev_mutex_lock(&os->park_lock);
     cev_mutex_unlock(&os->park_lock);
     cev_cond_broadcast(&os->park_cv);
+#else
+    cev_posix_park_signal(os);
+#endif
 }
 
 void cev_os_overflow_push(CevRt *rt, void *frame) {
@@ -872,6 +1037,7 @@ void cev_os_worker_park(CevWorker *w) {
     CevRt *rt = w->rt;
     CevOsState *os = (CevOsState *)rt->os_state;
 
+#if defined(_WIN32)
     cev_mutex_lock(&os->park_lock);
     atomic_fetch_add_explicit((_Atomic int32_t *)&rt->parked_workers, 1, memory_order_seq_cst);
 
@@ -880,16 +1046,38 @@ void cev_os_worker_park(CevWorker *w) {
         atomic_load_explicit((_Atomic int32_t *)&rt->overflow_count, memory_order_acquire) == 0 &&
         !cev_ring_has_readable(&rt->cq) &&
         !cev_ring_has_readable(&rt->sq)) {
-#if defined(_WIN32)
         cev_cond_wait(&os->park_cv, &os->park_lock);
-#else
-        /* Bounded wait so async-signal-safe rt->shutdown=1 wakes parked workers. */
-        cev_cond_timedwait_ms(&os->park_cv, &os->park_lock, 20u);
-#endif
     }
 
     atomic_fetch_sub_explicit((_Atomic int32_t *)&rt->parked_workers, 1, memory_order_seq_cst);
     cev_mutex_unlock(&os->park_lock);
+#else
+    atomic_fetch_add_explicit((_Atomic int32_t *)&rt->parked_workers, 1, memory_order_seq_cst);
+
+    if (atomic_load_explicit((_Atomic int32_t *)&rt->shutdown, memory_order_seq_cst) == 0 &&
+        atomic_load_explicit((_Atomic int64_t *)&rt->active_tasks, memory_order_seq_cst) > 0 &&
+        atomic_load_explicit((_Atomic int32_t *)&rt->overflow_count, memory_order_acquire) == 0 &&
+        !cev_ring_has_readable(&rt->cq) &&
+        !cev_ring_has_readable(&rt->sq)) {
+        struct pollfd pfd;
+#if defined(__linux__)
+        pfd.fd = os->park_efd;
+#else
+        pfd.fd = os->park_pipe[0];
+#endif
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        if (pfd.fd >= 0) {
+            (void)poll(&pfd, 1, -1);
+            if (atomic_load_explicit((_Atomic int32_t *)&rt->shutdown, memory_order_seq_cst) == 0 &&
+                atomic_load_explicit((_Atomic int64_t *)&rt->active_tasks, memory_order_seq_cst) > 0) {
+                cev_posix_park_drain(os);
+            }
+        }
+    }
+
+    atomic_fetch_sub_explicit((_Atomic int32_t *)&rt->parked_workers, 1, memory_order_seq_cst);
+#endif
 
     w->slice_budget = CEV_SLICE_BUDGET_DEFAULT;
     w->deadline_ticks = cev_os_now_ticks() + rt->slice_ticks;
@@ -1643,6 +1831,257 @@ void cev_os_offload_sqe(CevWorker *w) {
     cev_blk_enqueue_job(w->rt, job);
 }
 
+#if defined(__linux__)
+static int cev_io_uring_enter_raw(int ring_fd,
+                                  uint32_t to_submit,
+                                  uint32_t min_complete,
+                                  uint32_t flags) {
+    long r;
+    do {
+        r = syscall(__NR_io_uring_enter, ring_fd, to_submit, min_complete, flags, NULL, (size_t)0);
+    } while (r < 0 && errno == EINTR);
+    return (r < 0) ? -errno : (int)r;
+}
+
+static void cev_io_uring_destroy(CevOsState *os) {
+    if (os->uring_poller_started != 0) {
+        atomic_store_explicit((_Atomic int32_t *)&os->uring_shutdown, 1, memory_order_seq_cst);
+        if (os->uring_wake_efd >= 0) {
+            uint64_t one = 1u;
+            ssize_t r = write(os->uring_wake_efd, &one, sizeof(one));
+            (void)r;
+        }
+        cev_thread_join(os->uring_poller_thread);
+        os->uring_poller_started = 0;
+    }
+    cev_aligned_free(os->uring_poller_worker);
+    os->uring_poller_worker = NULL;
+    if (os->uring_sqes != NULL) {
+        munmap(os->uring_sqes, os->uring_sqes_sz);
+        os->uring_sqes = NULL;
+    }
+    if (!os->uring_single_mmap && os->uring_cq_ring != NULL) {
+        munmap(os->uring_cq_ring, os->uring_cq_ring_sz);
+        os->uring_cq_ring = NULL;
+    }
+    if (os->uring_sq_ring != NULL) {
+        munmap(os->uring_sq_ring, os->uring_sq_ring_sz);
+        os->uring_sq_ring = NULL;
+    }
+    if (os->uring_wake_efd >= 0) {
+        close(os->uring_wake_efd);
+        os->uring_wake_efd = -1;
+    }
+    if (os->uring_fd >= 0) {
+        close(os->uring_fd);
+        os->uring_fd = -1;
+    }
+    cev_mutex_destroy(&os->uring_sq_lock);
+}
+
+static int cev_io_uring_init(CevOsState *os) {
+    os->uring_fd = -1;
+    os->uring_wake_efd = -1;
+    cev_mutex_init(&os->uring_sq_lock);
+
+    CevIoUringParams params;
+    memset(&params, 0, sizeof(params));
+    long fd = syscall(__NR_io_uring_setup, 256u, &params);
+    if (fd < 0) {
+        cev_mutex_destroy(&os->uring_sq_lock);
+        return 0;
+    }
+    os->uring_fd = (int)fd;
+
+    os->uring_wake_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (os->uring_wake_efd < 0) {
+        cev_io_uring_destroy(os);
+        return 0;
+    }
+
+    size_t sq_sz = (size_t)params.sq_off.array + (size_t)params.sq_entries * sizeof(uint32_t);
+    size_t cq_sz = (size_t)params.cq_off.cqes + (size_t)params.cq_entries * sizeof(CevIoUringCqe);
+    os->uring_single_mmap = ((params.features & CEV_IORING_FEAT_SINGLE_MMAP) != 0u) ? 1 : 0;
+    if (os->uring_single_mmap && cq_sz > sq_sz) {
+        sq_sz = cq_sz;
+    }
+
+    void *sq_ptr = mmap(NULL, sq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE,
+                        os->uring_fd, (off_t)CEV_IORING_OFF_SQ_RING);
+    if (sq_ptr == MAP_FAILED) {
+        cev_io_uring_destroy(os);
+        return 0;
+    }
+    os->uring_sq_ring = sq_ptr;
+    os->uring_sq_ring_sz = sq_sz;
+
+    void *cq_ptr = sq_ptr;
+    if (!os->uring_single_mmap) {
+        cq_ptr = mmap(NULL, cq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE,
+                      os->uring_fd, (off_t)CEV_IORING_OFF_CQ_RING);
+        if (cq_ptr == MAP_FAILED) {
+            cev_io_uring_destroy(os);
+            return 0;
+        }
+        os->uring_cq_ring = cq_ptr;
+        os->uring_cq_ring_sz = cq_sz;
+    } else {
+        os->uring_cq_ring = sq_ptr;
+        os->uring_cq_ring_sz = sq_sz;
+    }
+
+    size_t sqes_sz = (size_t)params.sq_entries * sizeof(CevIoUringSqe);
+    void *sqes_ptr = mmap(NULL, sqes_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE,
+                          os->uring_fd, (off_t)CEV_IORING_OFF_SQES);
+    if (sqes_ptr == MAP_FAILED) {
+        cev_io_uring_destroy(os);
+        return 0;
+    }
+    os->uring_sqes = (CevIoUringSqe *)sqes_ptr;
+    os->uring_sqes_sz = sqes_sz;
+
+    uint8_t *sq_b = (uint8_t *)sq_ptr;
+    uint8_t *cq_b = (uint8_t *)cq_ptr;
+    os->uring_sq_head = (uint32_t *)(sq_b + params.sq_off.head);
+    os->uring_sq_tail = (uint32_t *)(sq_b + params.sq_off.tail);
+    os->uring_sq_mask = (uint32_t *)(sq_b + params.sq_off.ring_mask);
+    os->uring_sq_entries = (uint32_t *)(sq_b + params.sq_off.ring_entries);
+    os->uring_sq_array = (uint32_t *)(sq_b + params.sq_off.array);
+
+    os->uring_cq_head = (uint32_t *)(cq_b + params.cq_off.head);
+    os->uring_cq_tail = (uint32_t *)(cq_b + params.cq_off.tail);
+    os->uring_cq_mask = (uint32_t *)(cq_b + params.cq_off.ring_mask);
+    os->uring_cqes = (CevIoUringCqe *)(cq_b + params.cq_off.cqes);
+    return 1;
+}
+
+/* Caller MUST hold os->uring_sq_lock. */
+static void cev_io_uring_push_sqe_locked(CevOsState *os, const CevIoUringSqe *sqe) {
+    uint32_t entries = *os->uring_sq_entries;
+    uint32_t mask = *os->uring_sq_mask;
+    uint32_t tail = atomic_load_explicit((_Atomic uint32_t *)os->uring_sq_tail, memory_order_relaxed);
+    while ((tail - atomic_load_explicit((_Atomic uint32_t *)os->uring_sq_head, memory_order_acquire)) >= entries) {
+        (void)cev_io_uring_enter_raw(os->uring_fd, 0u, 0u, 0u);
+        sched_yield();
+    }
+    uint32_t idx = tail & mask;
+    os->uring_sqes[idx] = *sqe;
+    os->uring_sq_array[idx] = idx;
+    atomic_store_explicit((_Atomic uint32_t *)os->uring_sq_tail, tail + 1u, memory_order_release);
+    (void)cev_io_uring_enter_raw(os->uring_fd, 1u, 0u, 0u);
+}
+
+static void *cev_io_uring_poller_proc(void *arg) {
+    CevWorker *w_poller = (CevWorker *)arg;
+    CevRt *rt = w_poller->rt;
+    CevOsState *os = (CevOsState *)rt->os_state;
+    cev_tls_set_worker(w_poller);
+
+    uint32_t cq_mask = *os->uring_cq_mask;
+    for (;;) {
+        uint32_t head = atomic_load_explicit((_Atomic uint32_t *)os->uring_cq_head, memory_order_relaxed);
+        uint32_t tail = atomic_load_explicit((_Atomic uint32_t *)os->uring_cq_tail, memory_order_acquire);
+        int stop = 0;
+
+        while (head != tail) {
+            CevIoUringCqe cqe = os->uring_cqes[head & cq_mask];
+            head += 1u;
+            if (cqe.user_data == 0u) {
+                uint64_t val = 0u;
+                ssize_t r = read(os->uring_wake_efd, &val, sizeof(val));
+                (void)r;
+                if (atomic_load_explicit((_Atomic int32_t *)&os->uring_shutdown, memory_order_acquire) != 0) {
+                    stop = 1;
+                }
+            } else {
+                void *frame = (void *)(uintptr_t)cqe.user_data;
+                int32_t res = cqe.res;
+                int32_t tag = (res >= 0) ? 0 : -res;
+                uint64_t p0 = (uint64_t)(int64_t)res;
+#if CEV_RT_STATS
+                cev_mutex_lock(&os->aux_lock);
+                os->io_uring_ops += 1u;
+                cev_mutex_unlock(&os->aux_lock);
+#endif
+                cev_rt_dedicated_complete_thunk(w_poller, frame, tag, p0, 0u);
+            }
+        }
+        atomic_store_explicit((_Atomic uint32_t *)os->uring_cq_head, head, memory_order_release);
+
+        if (stop || atomic_load_explicit((_Atomic int32_t *)&os->uring_shutdown, memory_order_acquire) != 0) {
+            break;
+        }
+        (void)cev_io_uring_enter_raw(os->uring_fd, 0u, 1u, CEV_IORING_ENTER_GETEVENTS);
+    }
+
+    cev_mi_thread_abandon_current();
+    cev_tls_set_worker(NULL);
+    return NULL;
+}
+
+static void cev_io_uring_submit(CevRt *rt,
+                                void *frame,
+                                uint32_t op,
+                                int64_t handle,
+                                void *buf,
+                                uint64_t len,
+                                uint64_t offset) {
+    CevOsState *os = (CevOsState *)rt->os_state;
+    atomic_fetch_add_explicit((_Atomic int64_t *)&rt->active_tasks, 1, memory_order_seq_cst);
+
+    cev_mutex_lock(&os->uring_sq_lock);
+    if (os->uring_poller_started == 0) {
+        CevWorker *wp = (CevWorker *)cev_aligned_alloc(64u, sizeof(CevWorker));
+        if (wp == NULL) {
+            cev_mutex_unlock(&os->uring_sq_lock);
+            cev_rt_trap("out of memory allocating io_uring poller worker");
+        }
+        memset(wp, 0, sizeof(CevWorker));
+        wp->rt = rt;
+        wp->worker_id = rt->num_workers + os->max_blocking + 2u;
+        wp->cq_budget_rem = CEV_CQ_BUDGET_DEFAULT;
+        wp->slice_budget = 0x7fffffff;
+        wp->is_dedicated = 1u;
+
+        /* Arm shutdown wake eventfd before spawning poller. */
+        CevIoUringSqe wake_sqe;
+        memset(&wake_sqe, 0, sizeof(wake_sqe));
+        wake_sqe.opcode = CEV_IORING_OP_POLL_ADD;
+        wake_sqe.fd = os->uring_wake_efd;
+        wake_sqe.op_flags = (uint32_t)POLLIN;
+        wake_sqe.user_data = 0u;
+        cev_io_uring_push_sqe_locked(os, &wake_sqe);
+
+        if (!cev_thread_spawn(&os->uring_poller_thread, cev_io_uring_poller_proc, wp, os->worker_stack_size)) {
+            cev_aligned_free(wp);
+            cev_mutex_unlock(&os->uring_sq_lock);
+            cev_rt_trap("failed to spawn io_uring poller thread");
+        }
+        os->uring_poller_worker = wp;
+        os->uring_poller_started = 1;
+    }
+
+    CevIoUringSqe sqe;
+    memset(&sqe, 0, sizeof(sqe));
+    if (op == (uint32_t)CEV_IO_OP_READ_AT) {
+        sqe.opcode = CEV_IORING_OP_READ;
+    } else if (op == (uint32_t)CEV_IO_OP_WRITE_AT) {
+        sqe.opcode = CEV_IORING_OP_WRITE;
+    } else {
+        cev_mutex_unlock(&os->uring_sq_lock);
+        cev_rt_dedicated_complete_thunk(os->uring_poller_worker, frame, EINVAL, (uint64_t)(-(int64_t)EINVAL), 0u);
+        return;
+    }
+    sqe.fd = (int32_t)handle;
+    sqe.off = offset;
+    sqe.addr = (uint64_t)(uintptr_t)buf;
+    sqe.len = (uint32_t)((len > 0x7ffff000ULL) ? 0x7ffff000ULL : len);
+    sqe.user_data = (uint64_t)(uintptr_t)frame;
+    cev_io_uring_push_sqe_locked(os, &sqe);
+    cev_mutex_unlock(&os->uring_sq_lock);
+}
+#endif
+
 void cev_os_io_submit(CevWorker *w,
                       void *frame,
                       uint32_t op,
@@ -1653,6 +2092,13 @@ void cev_os_io_submit(CevWorker *w,
     if (w == NULL || w->rt == NULL || w->rt->os_state == NULL || frame == NULL) {
         cev_rt_trap("invalid io_submit context");
     }
+#if defined(__linux__)
+    CevOsState *os = (CevOsState *)w->rt->os_state;
+    if (os->io_engine_active == (uint32_t)CEV_IO_ACTIVE_IO_URING) {
+        cev_io_uring_submit(w->rt, frame, op, handle, buf, len, offset);
+        return;
+    }
+#endif
     CevBlkJob *job = (CevBlkJob *)cev_heap_alloc(sizeof(CevBlkJob));
     if (job == NULL) {
         cev_rt_trap("out of memory allocating io_submit job");
@@ -1780,6 +2226,35 @@ int cev_rt_init(CevRt *rt, const CevRtConfig *cfg) {
     cev_cond_init(&os->blk_cv);
     os->max_blocking = max_blk;
     os->io_engine_active = (uint32_t)CEV_IO_ACTIVE_OFFLOAD;
+#if !defined(_WIN32)
+#if defined(__linux__)
+    os->park_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+#else
+    os->park_pipe[0] = -1;
+    os->park_pipe[1] = -1;
+    if (pipe(os->park_pipe) == 0) {
+        (void)fcntl(os->park_pipe[0], F_SETFL, O_NONBLOCK);
+        (void)fcntl(os->park_pipe[1], F_SETFL, O_NONBLOCK);
+        (void)fcntl(os->park_pipe[0], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(os->park_pipe[1], F_SETFD, FD_CLOEXEC);
+    }
+#endif
+#endif
+#if defined(__linux__)
+    os->uring_fd = -1;
+    os->uring_wake_efd = -1;
+#if CEV_IO_ENGINE == CEV_IO_ENGINE_IO_URING
+    if (cev_io_uring_init(os)) {
+        os->io_engine_active = (uint32_t)CEV_IO_ACTIVE_IO_URING;
+    } else {
+        cev_rt_trap("io_uring_setup failed under explicit --io=io_uring");
+    }
+#elif CEV_IO_ENGINE == CEV_IO_ENGINE_AUTO
+    if (cev_io_uring_init(os)) {
+        os->io_engine_active = (uint32_t)CEV_IO_ACTIVE_IO_URING;
+    }
+#endif
+#endif
     cev_mutex_init(&os->timer_lock);
     cev_cond_init(&os->timer_cv);
 
@@ -1964,6 +2439,9 @@ static void cev_posix_signal_handler(int sig) {
     CevRt *rt = atomic_load_explicit(&g_active_rt, memory_order_acquire);
     if (rt != NULL) {
         cev_rt_request_emergency_shutdown(rt, code);
+        if (rt->os_state != NULL) {
+            cev_posix_park_signal((CevOsState *)rt->os_state);
+        }
     }
 }
 
@@ -2111,6 +2589,23 @@ void cev_rt_destroy(CevRt *rt) {
         return;
     }
     CevOsState *os = (CevOsState *)rt->os_state;
+
+#if defined(__linux__)
+    if (os->uring_fd >= 0 || os->uring_poller_started != 0) {
+        cev_io_uring_destroy(os);
+    }
+#endif
+#if !defined(_WIN32)
+#if defined(__linux__)
+    if (os->park_efd >= 0) {
+        close(os->park_efd);
+        os->park_efd = -1;
+    }
+#else
+    if (os->park_pipe[0] >= 0) { close(os->park_pipe[0]); os->park_pipe[0] = -1; }
+    if (os->park_pipe[1] >= 0) { close(os->park_pipe[1]); os->park_pipe[1] = -1; }
+#endif
+#endif
 
     /* Shut down and join the lazily spawned async timer thread first. */
     cev_mutex_lock(&os->timer_lock);

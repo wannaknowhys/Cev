@@ -526,10 +526,6 @@ int main(int argc, char **argv) {
                     fprintf(stderr, "cevc: '--io=io_uring' is only supported on Linux targets (target OS is '%s')\n", os_name);
                     return 2;
                 }
-                fprintf(stderr,
-                        "cevc: '--io=io_uring' engine is not implemented yet "
-                        "(use '--io=auto' or '--io=offload')\n");
-                return 2;
             }
             if (io_engine == CEV_IO_ENGINE_IOCP) {
                 if (target_os != CEV_TARGET_OS_WIN32) {

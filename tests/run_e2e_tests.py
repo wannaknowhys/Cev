@@ -147,7 +147,16 @@ def run_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
 
 def expand_run_cases(raw_cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
     expanded: list[dict[str, Any]] = []
+    is_win = (os.name == "nt")
+    is_linux = sys.platform.startswith("linux")
     for entry in raw_cases:
+        plat = entry.get("platform", "any")
+        if plat == "win32" and not is_win:
+            continue
+        if plat == "posix" and is_win:
+            continue
+        if plat == "linux" and not is_linux:
+            continue
         opt_modes = entry.get("opt_modes")
         if not opt_modes:
             expanded.append(dict(entry))
