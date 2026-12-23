@@ -73,6 +73,37 @@ CevOptMode cev_unit_get_opt_mode(const CevUnit *unit);
 void cev_unit_set_runtime_mode(CevUnit *unit, CevRuntimeMode mode);
 CevRuntimeMode cev_unit_get_runtime_mode(const CevUnit *unit);
 
+typedef struct {
+    const char *filename;
+    const char *src;
+    size_t src_len;
+} CevPkgSourceFile;
+
+typedef struct {
+    const char *pkg_name;
+    const char *canonical_dir;
+    const CevPkgSourceFile *files;
+    size_t file_count;
+} CevLoadedPkg;
+
+typedef bool (*CevPkgLoadFn)(void *ctx,
+                             const char *from_dir,
+                             CevStr spec,
+                             CevLoadedPkg *out_pkg,
+                             char *err_buf,
+                             size_t err_cap);
+
+void cev_unit_set_pkg_loader(CevUnit *unit,
+                             const char *root_dir,
+                             const char *root_pkg_name,
+                             CevPkgLoadFn loader_fn,
+                             void *loader_ctx);
+
+bool cev_unit_add_root_source(CevUnit *unit,
+                              const char *filename,
+                              const char *src,
+                              size_t src_len);
+
 bool cev_unit_lex(CevUnit *unit);
 bool cev_unit_parse(CevUnit *unit);
 bool cev_unit_check(CevUnit *unit);

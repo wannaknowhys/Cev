@@ -11,6 +11,7 @@ typedef struct CevExpr CevExpr;
 typedef struct CevStmt CevStmt;
 typedef struct CevEnumDecl CevEnumDecl;
 typedef struct CevGlobalDecl CevGlobalDecl;
+typedef struct CevFnDecl CevFnDecl;
 typedef struct SemaType SemaType;
 
 typedef enum {
@@ -27,6 +28,7 @@ struct CevType {
     CevSpan span;
     union {
         struct {
+            CevStr pkg_alias; /* empty if unqualified */
             CevStr name;
         } named;
         struct {
@@ -105,6 +107,7 @@ typedef struct {
     CevSwitchPatKind kind;
     CevSpan span;
     bool has_type_name;
+    CevStr pkg_alias; /* empty if unqualified */
     CevStr type_name;
     CevStr variant_name;
     CevSwitchBindKind bind_kind;
@@ -158,6 +161,7 @@ struct CevExpr {
             CevGlobalDecl *global_decl;
         } ident;
         struct {
+            CevStr pkg_alias; /* empty if unqualified */
             CevStr type_name;
             CevStructInitField *fields;
             size_t field_count;
@@ -186,6 +190,10 @@ struct CevExpr {
             bool is_enum_val;
             CevEnumDecl *enum_decl;
             size_t variant_idx;
+            bool is_pkg_fn;
+            CevFnDecl *fn_decl;
+            bool is_pkg_global;
+            CevGlobalDecl *global_decl;
         } field;
         struct {
             CevExpr *target;
@@ -339,8 +347,12 @@ enum {
     CEV_LOCAL_ADDR_TAKEN = 1u << 0
 };
 
-typedef struct {
+struct CevFnDecl {
     CevStr name;
+    CevStr link_name; /* mangled LLVM symbol name; empty falls back to name */
+    uint32_t pkg_id;
+    uint32_t file_id;
+    bool is_pub;
     bool is_sync;
     bool is_extern;
     bool requires_offload;
@@ -354,7 +366,7 @@ typedef struct {
     uint8_t *local_flags;         /* [local_count] CEV_LOCAL_* bitmask populated by sema */
     CevExpr *body;                /* EXPR_BLOCK, or NULL for bodyless extern declarations */
     CevSpan span;
-} CevFnDecl;
+};
 
 typedef struct {
     CevStr name;
@@ -365,6 +377,10 @@ typedef struct {
 
 typedef struct {
     CevStr name;
+    CevStr link_name;
+    uint32_t pkg_id;
+    uint32_t file_id;
+    bool is_pub;
     CevStructField *fields;
     size_t field_count;
     SemaType *resolved_type;
@@ -373,6 +389,9 @@ typedef struct {
 
 typedef struct {
     CevStr name;
+    uint32_t pkg_id;
+    uint32_t file_id;
+    bool is_pub;
     CevType *type;
     SemaType *resolved_type;
     CevSpan span;
@@ -390,6 +409,10 @@ typedef struct {
 
 struct CevEnumDecl {
     CevStr name;
+    CevStr link_name;
+    uint32_t pkg_id;
+    uint32_t file_id;
+    bool is_pub;
     CevType *tag_type;           /* optional ': IntType', NULL -> u32 */
     SemaType *resolved_tag_type; /* populated by sema */
     CevEnumVariant *variants;
@@ -404,6 +427,10 @@ struct CevEnumDecl {
 
 struct CevGlobalDecl {
     CevStr name;
+    CevStr link_name;
+    uint32_t pkg_id;
+    uint32_t file_id;
+    bool is_pub;
     bool is_const;
     CevType *type;
     CevExpr *init;
@@ -413,6 +440,34 @@ struct CevGlobalDecl {
 };
 
 typedef struct {
+    CevStr alias;
+    CevStr spec; /* unquoted import path */
+    uint32_t target_pkg_id;
+    bool resolved;
+    CevSpan span;
+} CevImportDecl;
+
+typedef struct {
+    uint32_t file_id;
+    uint32_t pkg_id;
+    CevStr filename;
+    CevImportDecl *imports;
+    size_t import_count;
+} CevFileInfo;
+
+typedef struct {
+    uint32_t pkg_id;
+    CevStr name;
+    CevStr mangle_prefix;
+} CevPkgInfo;
+
+typedef struct {
+    CevImportDecl *imports; /* single-file parse output */
+    size_t import_count;
+    CevFileInfo *files;
+    size_t file_count;
+    CevPkgInfo *pkgs;
+    size_t pkg_count;
     CevStructDecl **structs;
     size_t struct_count;
     CevEnumDecl **enums;

@@ -10,7 +10,15 @@
 #include "parser.h"
 #include "sema.h"
 
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    const char *filename;
+    const char *src;
+    size_t src_len;
+} ExtraRootSrc;
 
 struct CevUnit {
     CevAllocator allocator;
@@ -26,7 +34,431 @@ struct CevUnit {
     bool checked;
     CevOptMode opt_mode;
     CevRuntimeMode runtime_mode;
+
+    /* Package loader state */
+    const char *root_dir;
+    const char *root_pkg_name;
+    CevPkgLoadFn pkg_loader;
+    void *pkg_loader_ctx;
+    ExtraRootSrc *extra_root_srcs;
+    size_t extra_root_count;
+    size_t extra_root_cap;
 };
+
+static char *arena_dup_cstr(CevArena *arena, CevDiagList *diags, const char *s) {
+    if (s == NULL) s = "";
+    size_t len = strlen(s);
+    char *copy = cev_arena_alloc(arena, len + 1u, 1u);
+    if (copy == NULL) {
+        diags->oom = true;
+        return NULL;
+    }
+    memcpy(copy, s, len + 1u);
+    return copy;
+}
+
+static char *arena_dup_bytes(CevArena *arena, CevDiagList *diags, const char *s, size_t len) {
+    char *copy = cev_arena_alloc(arena, len + 1u, 1u);
+    if (copy == NULL) {
+        diags->oom = true;
+        return NULL;
+    }
+    if (len > 0u && s != NULL) {
+        memcpy(copy, s, len);
+    }
+    copy[len] = '\0';
+    return copy;
+}
+
+static CevStr make_mangle_prefix(CevArena *arena, CevDiagList *diags, uint32_t pkg_id, const char *pkg_name) {
+    if (pkg_id == 0u) {
+        return cev_str_from("", 0u);
+    }
+    CevBuf b;
+    cev_buf_init(&b, arena);
+    cev_buf_printf(&b, "p%u_", pkg_id);
+    if (pkg_name != NULL && pkg_name[0] != '\0') {
+        for (const char *p = pkg_name; *p != '\0'; p++) {
+            unsigned char c = (unsigned char)*p;
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                (c >= '0' && c <= '9') || c == '_') {
+                cev_buf_putc(&b, (char)c);
+            } else {
+                cev_buf_putc(&b, '_');
+            }
+        }
+    } else {
+        cev_buf_puts(&b, "pkg");
+    }
+    cev_buf_puts(&b, "__");
+    if (b.oom) {
+        diags->oom = true;
+        return cev_str_from("", 0u);
+    }
+    return cev_buf_finish(&b);
+}
+
+static CevStr make_link_name(CevArena *arena, CevDiagList *diags, CevStr prefix, CevStr name) {
+    if (prefix.len == 0u) {
+        return name;
+    }
+    size_t total = prefix.len + name.len;
+    char *buf = cev_arena_alloc(arena, total + 1u, 1u);
+    if (buf == NULL) {
+        diags->oom = true;
+        return name;
+    }
+    memcpy(buf, prefix.ptr, prefix.len);
+    memcpy(buf + prefix.len, name.ptr, name.len);
+    buf[total] = '\0';
+    return cev_str_from(buf, total);
+}
+
+typedef struct {
+    uint32_t pkg_id;
+    const char *canonical_dir;
+    CevStr name;
+    CevStr mangle_prefix;
+    bool visiting;
+    bool done;
+} PkgBuildEntry;
+
+typedef struct {
+    CevUnit *unit;
+
+    PkgBuildEntry *pkgs;
+    size_t pkg_count;
+    size_t pkg_cap;
+
+    CevFileInfo *files;
+    size_t file_count;
+    size_t file_cap;
+
+    CevStructDecl **structs;
+    size_t struct_count;
+    size_t struct_cap;
+
+    CevEnumDecl **enums;
+    size_t enum_count;
+    size_t enum_cap;
+
+    CevTypedefDecl **typedefs;
+    size_t typedef_count;
+    size_t typedef_cap;
+
+    CevGlobalDecl **globals;
+    size_t global_count;
+    size_t global_cap;
+
+    CevFnDecl **fns;
+    size_t fn_count;
+    size_t fn_cap;
+} PkgMerger;
+
+#define MERGER_PUSH(m, arr, cnt, cap, elem_t, val) \
+    do { \
+        if ((m)->cnt == (m)->cap) { \
+            size_t _nc = (m)->cap == 0u ? 8u : (m)->cap * 2u; \
+            elem_t *_na = cev_arena_alloc(&(m)->unit->arena, _nc * sizeof(elem_t), sizeof(void *)); \
+            if (_na == NULL) { \
+                (m)->unit->diags.oom = true; \
+                return false; \
+            } \
+            if ((m)->cnt > 0u) { \
+                memcpy(_na, (m)->arr, (m)->cnt * sizeof(elem_t)); \
+            } \
+            (m)->arr = _na; \
+            (m)->cap = _nc; \
+        } \
+        (m)->arr[(m)->cnt++] = (val); \
+    } while (0)
+
+static bool check_file_duplicate_imports(CevDiagList *diags, const CevImportDecl *imps, size_t count) {
+    bool ok = true;
+    for (size_t i = 0u; i < count; i++) {
+        for (size_t j = 0u; j < i; j++) {
+            if (cev_str_eq(imps[i].alias, imps[j].alias)) {
+                cev_diag_errorf_note(diags, imps[i].span, imps[j].span,
+                                     "previous import alias here",
+                                     "duplicate import alias '%.*s'",
+                                     (int)imps[i].alias.len, imps[i].alias.ptr);
+                ok = false;
+            }
+        }
+    }
+    return ok;
+}
+
+static bool merge_parsed_file(PkgMerger *m,
+                              uint32_t pkg_id,
+                              const char *filename,
+                              CevProgram *file_prog,
+                              uint32_t *out_file_id) {
+    CevArena *arena = &m->unit->arena;
+    CevDiagList *diags = &m->unit->diags;
+    uint32_t file_id = (uint32_t)m->file_count;
+    CevStr prefix = m->pkgs[pkg_id].mangle_prefix;
+
+    (void)check_file_duplicate_imports(diags, file_prog->imports, file_prog->import_count);
+
+    CevFileInfo fi;
+    memset(&fi, 0, sizeof(fi));
+    fi.file_id = file_id;
+    fi.pkg_id = pkg_id;
+    fi.filename = cev_str_from(filename != NULL ? filename : "<input>",
+                               filename != NULL ? strlen(filename) : 7u);
+    fi.imports = file_prog->imports;
+    fi.import_count = file_prog->import_count;
+    MERGER_PUSH(m, files, file_count, file_cap, CevFileInfo, fi);
+
+    for (size_t i = 0u; i < file_prog->struct_count; i++) {
+        CevStructDecl *sd = file_prog->structs[i];
+        sd->pkg_id = pkg_id;
+        sd->file_id = file_id;
+        sd->link_name = make_link_name(arena, diags, prefix, sd->name);
+        MERGER_PUSH(m, structs, struct_count, struct_cap, CevStructDecl *, sd);
+    }
+    for (size_t i = 0u; i < file_prog->enum_count; i++) {
+        CevEnumDecl *ed = file_prog->enums[i];
+        ed->pkg_id = pkg_id;
+        ed->file_id = file_id;
+        ed->link_name = make_link_name(arena, diags, prefix, ed->name);
+        MERGER_PUSH(m, enums, enum_count, enum_cap, CevEnumDecl *, ed);
+    }
+    for (size_t i = 0u; i < file_prog->typedef_count; i++) {
+        CevTypedefDecl *td = file_prog->typedefs[i];
+        td->pkg_id = pkg_id;
+        td->file_id = file_id;
+        MERGER_PUSH(m, typedefs, typedef_count, typedef_cap, CevTypedefDecl *, td);
+    }
+    for (size_t i = 0u; i < file_prog->global_count; i++) {
+        CevGlobalDecl *gd = file_prog->globals[i];
+        gd->pkg_id = pkg_id;
+        gd->file_id = file_id;
+        gd->link_name = make_link_name(arena, diags, prefix, gd->name);
+        MERGER_PUSH(m, globals, global_count, global_cap, CevGlobalDecl *, gd);
+    }
+    for (size_t i = 0u; i < file_prog->fn_count; i++) {
+        CevFnDecl *fn = file_prog->fns[i];
+        fn->pkg_id = pkg_id;
+        fn->file_id = file_id;
+        fn->link_name = fn->is_extern ? fn->name : make_link_name(arena, diags, prefix, fn->name);
+        MERGER_PUSH(m, fns, fn_count, fn_cap, CevFnDecl *, fn);
+    }
+    if (out_file_id != NULL) {
+        *out_file_id = file_id;
+    }
+    return !diags->oom;
+}
+
+static bool parse_and_merge_source(PkgMerger *m,
+                                   uint32_t pkg_id,
+                                   const char *filename,
+                                   const char *src,
+                                   size_t src_len) {
+    CevArena *arena = &m->unit->arena;
+    CevDiagList *diags = &m->unit->diags;
+    char *fn_copy = arena_dup_cstr(arena, diags, filename);
+    char *src_copy = arena_dup_bytes(arena, diags, src, src_len);
+    if (fn_copy == NULL || src_copy == NULL) {
+        return false;
+    }
+    CevTokenList toks;
+    memset(&toks, 0, sizeof(toks));
+    if (!cev_lex(src_copy, src_len, arena, diags, &toks)) {
+        return false;
+    }
+    CevProgram sub_prog;
+    if (!cev_parse(&toks, arena, diags, &sub_prog)) {
+        return false;
+    }
+    return merge_parsed_file(m, pkg_id, fn_copy, &sub_prog, NULL);
+}
+
+static bool resolve_pkg_imports(PkgMerger *m, uint32_t pkg_id, size_t file_start, size_t file_end) {
+    CevUnit *unit = m->unit;
+    CevArena *arena = &unit->arena;
+    CevDiagList *diags = &unit->diags;
+
+    for (size_t fi = file_start; fi < file_end; fi++) {
+        size_t imp_count = m->files[fi].import_count;
+        for (size_t ii = 0u; ii < imp_count; ii++) {
+            CevImportDecl *imp = &m->files[fi].imports[ii];
+            if (unit->pkg_loader == NULL) {
+                cev_diag_errorf(diags, imp->span,
+                                "cannot import '%.*s': no package loader configured",
+                                (int)imp->spec.len, imp->spec.ptr);
+                return false;
+            }
+            const char *from_dir = m->pkgs[pkg_id].canonical_dir;
+            CevLoadedPkg loaded;
+            memset(&loaded, 0, sizeof(loaded));
+            char err_buf[512];
+            err_buf[0] = '\0';
+            if (!unit->pkg_loader(unit->pkg_loader_ctx, from_dir, imp->spec,
+                                  &loaded, err_buf, sizeof(err_buf))) {
+                cev_diag_errorf(diags, imp->span,
+                                "failed to import '%.*s': %s",
+                                (int)imp->spec.len, imp->spec.ptr,
+                                err_buf[0] != '\0' ? err_buf : "package not found");
+                return false;
+            }
+            if (loaded.canonical_dir == NULL || loaded.canonical_dir[0] == '\0') {
+                cev_diag_errorf(diags, imp->span,
+                                "package loader returned empty directory for '%.*s'",
+                                (int)imp->spec.len, imp->spec.ptr);
+                return false;
+            }
+
+            /* Check if already loaded or currently on DFS stack (cycle) */
+            bool found = false;
+            uint32_t existing_id = 0u;
+            for (size_t pi = 0u; pi < m->pkg_count; pi++) {
+                if (m->pkgs[pi].canonical_dir != NULL &&
+                    strcmp(m->pkgs[pi].canonical_dir, loaded.canonical_dir) == 0) {
+                    found = true;
+                    existing_id = (uint32_t)pi;
+                    break;
+                }
+            }
+            if (found) {
+                if (m->pkgs[existing_id].visiting) {
+                    cev_diag_errorf(diags, imp->span,
+                                    "cyclic package import involving '%.*s'",
+                                    (int)imp->spec.len, imp->spec.ptr);
+                    return false;
+                }
+                imp->target_pkg_id = existing_id;
+                imp->resolved = true;
+                continue;
+            }
+
+            if (loaded.file_count == 0u) {
+                cev_diag_errorf(diags, imp->span,
+                                "imported package '%.*s' contains no .cev source files for this platform",
+                                (int)imp->spec.len, imp->spec.ptr);
+                return false;
+            }
+
+            uint32_t new_pkg_id = (uint32_t)m->pkg_count;
+            char *dir_copy = arena_dup_cstr(arena, diags, loaded.canonical_dir);
+            char *name_copy = arena_dup_cstr(arena, diags,
+                                             loaded.pkg_name != NULL ? loaded.pkg_name : "pkg");
+            if (dir_copy == NULL || name_copy == NULL) {
+                return false;
+            }
+            PkgBuildEntry pe;
+            memset(&pe, 0, sizeof(pe));
+            pe.pkg_id = new_pkg_id;
+            pe.canonical_dir = dir_copy;
+            pe.name = cev_str_from(name_copy, strlen(name_copy));
+            pe.mangle_prefix = make_mangle_prefix(arena, diags, new_pkg_id, name_copy);
+            pe.visiting = true;
+            pe.done = false;
+            MERGER_PUSH(m, pkgs, pkg_count, pkg_cap, PkgBuildEntry, pe);
+
+            size_t sub_fstart = m->file_count;
+            for (size_t sf = 0u; sf < loaded.file_count; sf++) {
+                if (!parse_and_merge_source(m, new_pkg_id,
+                                            loaded.files[sf].filename,
+                                            loaded.files[sf].src,
+                                            loaded.files[sf].src_len)) {
+                    return false;
+                }
+            }
+            size_t sub_fend = m->file_count;
+
+            if (!resolve_pkg_imports(m, new_pkg_id, sub_fstart, sub_fend)) {
+                return false;
+            }
+
+            m->pkgs[new_pkg_id].visiting = false;
+            m->pkgs[new_pkg_id].done = true;
+
+            /* Re-fetch imp pointer because m->files may have reallocated during recursion */
+            m->files[fi].imports[ii].target_pkg_id = new_pkg_id;
+            m->files[fi].imports[ii].resolved = true;
+        }
+    }
+    return diags->count == 0u && !diags->oom;
+}
+
+static bool load_packages_and_merge(CevUnit *unit) {
+    CevArena *arena = &unit->arena;
+    CevDiagList *diags = &unit->diags;
+
+    PkgMerger m;
+    memset(&m, 0, sizeof(m));
+    m.unit = unit;
+
+    const char *root_dir = unit->root_dir != NULL ? unit->root_dir : "";
+    const char *root_name = unit->root_pkg_name != NULL ? unit->root_pkg_name : "main";
+    char *root_dir_copy = arena_dup_cstr(arena, diags, root_dir);
+    char *root_name_copy = arena_dup_cstr(arena, diags, root_name);
+    if (root_dir_copy == NULL || root_name_copy == NULL) {
+        return false;
+    }
+
+    PkgBuildEntry root_pe;
+    memset(&root_pe, 0, sizeof(root_pe));
+    root_pe.pkg_id = 0u;
+    root_pe.canonical_dir = root_dir_copy;
+    root_pe.name = cev_str_from(root_name_copy, strlen(root_name_copy));
+    root_pe.mangle_prefix = cev_str_from("", 0u);
+    root_pe.visiting = true;
+    root_pe.done = false;
+    MERGER_PUSH(&m, pkgs, pkg_count, pkg_cap, PkgBuildEntry, root_pe);
+
+    /* Merge primary file (file_id = 0) */
+    if (!merge_parsed_file(&m, 0u, unit->filename, &unit->prog, NULL)) {
+        return false;
+    }
+
+    /* Merge extra root package source files (if compiling a multi-file root package) */
+    for (size_t i = 0u; i < unit->extra_root_count; i++) {
+        if (!parse_and_merge_source(&m, 0u,
+                                    unit->extra_root_srcs[i].filename,
+                                    unit->extra_root_srcs[i].src,
+                                    unit->extra_root_srcs[i].src_len)) {
+            return false;
+        }
+    }
+    size_t root_fend = m.file_count;
+
+    if (!resolve_pkg_imports(&m, 0u, 0u, root_fend)) {
+        return false;
+    }
+    m.pkgs[0].visiting = false;
+    m.pkgs[0].done = true;
+
+    /* Copy PkgInfo array */
+    CevPkgInfo *pkg_infos = cev_arena_alloc(arena, m.pkg_count * sizeof(CevPkgInfo), sizeof(void *));
+    if (pkg_infos == NULL) {
+        diags->oom = true;
+        return false;
+    }
+    for (size_t i = 0u; i < m.pkg_count; i++) {
+        pkg_infos[i].pkg_id = m.pkgs[i].pkg_id;
+        pkg_infos[i].name = m.pkgs[i].name;
+        pkg_infos[i].mangle_prefix = m.pkgs[i].mangle_prefix;
+    }
+
+    unit->prog.files = m.files;
+    unit->prog.file_count = m.file_count;
+    unit->prog.pkgs = pkg_infos;
+    unit->prog.pkg_count = m.pkg_count;
+    unit->prog.structs = m.structs;
+    unit->prog.struct_count = m.struct_count;
+    unit->prog.enums = m.enums;
+    unit->prog.enum_count = m.enum_count;
+    unit->prog.typedefs = m.typedefs;
+    unit->prog.typedef_count = m.typedef_count;
+    unit->prog.globals = m.globals;
+    unit->prog.global_count = m.global_count;
+    unit->prog.fns = m.fns;
+    unit->prog.fn_count = m.fn_count;
+    return diags->count == 0u && !diags->oom;
+}
 
 CevUnit *cev_unit_create(const char *filename,
                          const char *src,
@@ -51,15 +483,13 @@ CevUnit *cev_unit_create(const char *filename,
         return NULL;
     }
 
+    memset(unit, 0, sizeof(*unit));
     unit->allocator.ctx = ctx;
     unit->allocator.alloc = alloc_fn;
     unit->allocator.free = free_fn;
     unit->filename = filename != NULL ? filename : "<input>";
     unit->src = src != NULL ? src : "";
     unit->src_len = src_len;
-    unit->lexed = false;
-    unit->parsed = false;
-    unit->checked = false;
     unit->opt_mode = CEV_OPT_DEBUG;
     unit->runtime_mode = CEV_RT_HOSTED;
 
@@ -69,17 +499,6 @@ CevUnit *cev_unit_create(const char *filename,
         return NULL;
     }
     cev_diag_init(&unit->diags, &unit->arena);
-    unit->tokens.items = NULL;
-    unit->tokens.count = 0u;
-    unit->tokens.cap = 0u;
-    unit->prog.structs = NULL;
-    unit->prog.struct_count = 0u;
-    unit->prog.enums = NULL;
-    unit->prog.enum_count = 0u;
-    unit->prog.typedefs = NULL;
-    unit->prog.typedef_count = 0u;
-    unit->prog.fns = NULL;
-    unit->prog.fn_count = 0u;
     return unit;
 }
 
@@ -124,6 +543,52 @@ CevRuntimeMode cev_unit_get_runtime_mode(const CevUnit *unit) {
     return unit->runtime_mode;
 }
 
+void cev_unit_set_pkg_loader(CevUnit *unit,
+                             const char *root_dir,
+                             const char *root_pkg_name,
+                             CevPkgLoadFn loader_fn,
+                             void *loader_ctx) {
+    if (unit == NULL) {
+        return;
+    }
+    unit->root_dir = root_dir;
+    unit->root_pkg_name = root_pkg_name;
+    unit->pkg_loader = loader_fn;
+    unit->pkg_loader_ctx = loader_ctx;
+}
+
+bool cev_unit_add_root_source(CevUnit *unit,
+                              const char *filename,
+                              const char *src,
+                              size_t src_len) {
+    if (unit == NULL || (src == NULL && src_len > 0u)) {
+        return false;
+    }
+    if (unit->extra_root_count == unit->extra_root_cap) {
+        size_t nc = unit->extra_root_cap == 0u ? 4u : unit->extra_root_cap * 2u;
+        ExtraRootSrc *na = cev_arena_alloc(&unit->arena, nc * sizeof(ExtraRootSrc), sizeof(void *));
+        if (na == NULL) {
+            unit->diags.oom = true;
+            return false;
+        }
+        if (unit->extra_root_count > 0u) {
+            memcpy(na, unit->extra_root_srcs, unit->extra_root_count * sizeof(ExtraRootSrc));
+        }
+        unit->extra_root_srcs = na;
+        unit->extra_root_cap = nc;
+    }
+    char *fn_copy = arena_dup_cstr(&unit->arena, &unit->diags, filename);
+    char *src_copy = arena_dup_bytes(&unit->arena, &unit->diags, src, src_len);
+    if (fn_copy == NULL || src_copy == NULL) {
+        return false;
+    }
+    unit->extra_root_srcs[unit->extra_root_count].filename = fn_copy;
+    unit->extra_root_srcs[unit->extra_root_count].src = src_copy;
+    unit->extra_root_srcs[unit->extra_root_count].src_len = src_len;
+    unit->extra_root_count++;
+    return true;
+}
+
 bool cev_unit_lex(CevUnit *unit) {
     if (unit == NULL) {
         return false;
@@ -161,6 +626,9 @@ bool cev_unit_check(CevUnit *unit) {
         return unit->diags.count == 0u && !unit->diags.oom;
     }
     unit->checked = true;
+    if (!load_packages_and_merge(unit)) {
+        return false;
+    }
     return cev_sema_check(&unit->prog, &unit->arena, &unit->diags, unit->runtime_mode);
 }
 

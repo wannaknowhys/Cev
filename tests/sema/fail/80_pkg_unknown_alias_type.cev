@@ -1,0 +1,5 @@
+// EXPECT-ERROR: unknown package alias
+fn main() i32 {
+    const x: nope.Foo = 0;
+    return x;
+}

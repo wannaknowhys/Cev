@@ -1,0 +1,7 @@
+// EXPECT-ERROR: duplicate import alias
+const p = import "./pkg_fixtures/priv_pkg";
+const p = import "./pkg_fixtures/priv_pkg";
+
+fn main() i32 {
+    return p.public_fn();
+}

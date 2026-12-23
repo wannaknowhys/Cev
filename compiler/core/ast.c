@@ -16,6 +16,10 @@ static void dump_type(const CevType *t, CevBuf *out) {
     }
     switch (t->kind) {
     case TY_NAMED:
+        if (t->as.named.pkg_alias.len > 0u) {
+            cev_buf_put_str(out, t->as.named.pkg_alias);
+            cev_buf_putc(out, '.');
+        }
         cev_buf_put_str(out, t->as.named.name);
         break;
     case TY_PTR:

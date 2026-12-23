@@ -251,11 +251,22 @@ static CevType *parse_type_atom(Parser *p) {
 
     if (t->kind == TOK_IDENT) {
         advance(p);
+        CevStr pkg_alias = {NULL, 0u};
+        CevStr name = t->text;
+        CevSpan sp = t->span;
+        if (cur(p)->kind == TOK_DOT && peek(p, 1u)->kind == TOK_IDENT) {
+            advance(p); /* '.' */
+            const CevToken *nt = advance(p);
+            pkg_alias = t->text;
+            name = nt->text;
+            sp = span_cover(t->span, nt->span);
+        }
         CevType *node = alloc_node(p, sizeof(CevType));
         if (node == NULL) return NULL;
         node->kind = TY_NAMED;
-        node->span = t->span;
-        node->as.named.name = t->text;
+        node->span = sp;
+        node->as.named.pkg_alias = pkg_alias;
+        node->as.named.name = name;
         return node;
     }
 
@@ -441,9 +452,18 @@ static bool parse_switch_pat(Parser *p, CevSwitchPat *out) {
             advance(p);
             out->kind = SPAT_ENUM_VARIANT;
             out->has_type_name = true;
-            out->type_name = t->text;
-            out->variant_name = vtok->text;
-            end_span = vtok->span;
+            if (cur(p)->kind == TOK_DOT && peek(p, 1u)->kind == TOK_IDENT) {
+                advance(p); /* '.' */
+                const CevToken *vtok2 = advance(p);
+                out->pkg_alias = t->text;
+                out->type_name = vtok->text;
+                out->variant_name = vtok2->text;
+                end_span = vtok2->span;
+            } else {
+                out->type_name = t->text;
+                out->variant_name = vtok->text;
+                end_span = vtok->span;
+            }
         }
 
         if (match(p, TOK_LPAREN)) {
@@ -916,8 +936,21 @@ static CevExpr *parse_primary(Parser *p) {
             blk->as.block.label_span = t->span;
             return blk;
         }
-        if (peek(p, 1u)->kind == TOK_LBRACE) {
-            advance(p); /* struct name */
+        bool is_qual_struct_lit = (peek(p, 1u)->kind == TOK_DOT &&
+                                   peek(p, 2u)->kind == TOK_IDENT &&
+                                   peek(p, 3u)->kind == TOK_LBRACE);
+        if (peek(p, 1u)->kind == TOK_LBRACE || is_qual_struct_lit) {
+            CevStr pkg_alias = {NULL, 0u};
+            CevStr type_name = t->text;
+            if (is_qual_struct_lit) {
+                advance(p); /* pkg alias */
+                advance(p); /* '.' */
+                const CevToken *nt = advance(p); /* struct name */
+                pkg_alias = t->text;
+                type_name = nt->text;
+            } else {
+                advance(p); /* struct name */
+            }
             advance(p); /* '{' */
             size_t cap = 4u;
             size_t count = 0u;
@@ -959,7 +992,8 @@ static CevExpr *parse_primary(Parser *p) {
             if (node == NULL) return NULL;
             node->kind = EXPR_STRUCT_LIT;
             node->span = span_cover(t->span, prev_tok(p)->span);
-            node->as.struct_lit.type_name = t->text;
+            node->as.struct_lit.pkg_alias = pkg_alias;
+            node->as.struct_lit.type_name = type_name;
             node->as.struct_lit.fields = fields;
             node->as.struct_lit.field_count = count;
             return node;
@@ -2171,6 +2205,59 @@ static CevGlobalDecl *parse_global_decl(Parser *p) {
     return gd;
 }
 
+static bool is_toplevel_sync_tok(CevTokenKind k) {
+    return k == TOK_EOF || k == TOK_KW_PUB || k == TOK_KW_CONST ||
+           k == TOK_KW_FN || k == TOK_KW_SYNC || k == TOK_KW_EXTERN ||
+           k == TOK_KW_STRUCT || k == TOK_KW_ENUM ||
+           k == TOK_KW_TYPEDEF || k == TOK_KW_GLOBAL;
+}
+
+static void skip_to_toplevel_sync(Parser *p) {
+    while (!is_toplevel_sync_tok(cur(p)->kind)) {
+        advance(p);
+    }
+}
+
+static bool parse_import_decl(Parser *p, CevImportDecl *out) {
+    const CevToken *kw_const = advance(p); /* 'const' */
+    const CevToken *alias = cur(p);
+    if (alias->kind != TOK_IDENT) {
+        cev_diag_errorf(p->diags, alias->span,
+                        "expected import alias identifier after top-level 'const'");
+        return false;
+    }
+    advance(p);
+    if (!expect(p, TOK_ASSIGN, "'=' after import alias")) return false;
+    if (!expect(p, TOK_KW_IMPORT, "'import' in top-level const import declaration")) return false;
+    const CevToken *spec_tok = cur(p);
+    if (spec_tok->kind != TOK_STR_LIT) {
+        cev_diag_errorf(p->diags, spec_tok->span,
+                        "expected string literal path after 'import'");
+        return false;
+    }
+    advance(p);
+    const CevToken *semi = cur(p);
+    if (!expect(p, TOK_SEMI, "';' after import declaration")) return false;
+
+    /* Strip surrounding quotes from string literal */
+    CevStr raw = spec_tok->text;
+    if (raw.len < 2u || raw.ptr[0] != '"' || raw.ptr[raw.len - 1u] != '"') {
+        cev_diag_errorf(p->diags, spec_tok->span, "invalid import path string literal");
+        return false;
+    }
+    CevStr inner = cev_str_from(raw.ptr + 1u, raw.len - 2u);
+    if (inner.len == 0u) {
+        cev_diag_errorf(p->diags, spec_tok->span, "import path cannot be empty");
+        return false;
+    }
+
+    memset(out, 0, sizeof(*out));
+    out->alias = alias->text;
+    out->spec = inner;
+    out->span = span_cover(kw_const->span, semi->span);
+    return true;
+}
+
 bool cev_parse(const CevTokenList *tokens,
                CevArena *arena,
                CevDiagList *diags,
@@ -2180,16 +2267,7 @@ bool cev_parse(const CevTokenList *tokens,
         return false;
     }
 
-    out_prog->structs = NULL;
-    out_prog->struct_count = 0u;
-    out_prog->enums = NULL;
-    out_prog->enum_count = 0u;
-    out_prog->typedefs = NULL;
-    out_prog->typedef_count = 0u;
-    out_prog->globals = NULL;
-    out_prog->global_count = 0u;
-    out_prog->fns = NULL;
-    out_prog->fn_count = 0u;
+    memset(out_prog, 0, sizeof(*out_prog));
 
     Parser p;
     p.tokens = tokens->items;
@@ -2199,6 +2277,8 @@ bool cev_parse(const CevTokenList *tokens,
     p.diags = diags;
     p.fatal = false;
 
+    size_t imp_cap = 4u, imp_count = 0u;
+    CevImportDecl *imports = alloc_node(&p, imp_cap * sizeof(CevImportDecl));
     size_t st_cap = 4u, st_count = 0u;
     CevStructDecl **structs = alloc_node(&p, st_cap * sizeof(CevStructDecl *));
     size_t en_cap = 4u, en_count = 0u;
@@ -2209,21 +2289,45 @@ bool cev_parse(const CevTokenList *tokens,
     CevGlobalDecl **globals = alloc_node(&p, gl_cap * sizeof(CevGlobalDecl *));
     size_t fn_cap = 8u, fn_count = 0u;
     CevFnDecl **fns = alloc_node(&p, fn_cap * sizeof(CevFnDecl *));
-    if (structs == NULL || enums == NULL || typedefs == NULL || globals == NULL || fns == NULL) return false;
+    if (imports == NULL || structs == NULL || enums == NULL ||
+        typedefs == NULL || globals == NULL || fns == NULL) return false;
 
     while (cur(&p)->kind != TOK_EOF) {
-        if (cur(&p)->kind == TOK_KW_STRUCT) {
+        bool is_pub = false;
+        const CevToken *pub_tok = NULL;
+        if (cur(&p)->kind == TOK_KW_PUB) {
+            pub_tok = advance(&p);
+            is_pub = true;
+        }
+
+        if (cur(&p)->kind == TOK_KW_CONST) {
+            if (is_pub) {
+                cev_diag_errorf(p.diags, pub_tok->span,
+                                "import declarations cannot be marked 'pub'");
+            }
+            CevImportDecl imp;
+            if (!parse_import_decl(&p, &imp)) {
+                if (p.fatal) return false;
+                skip_to_toplevel_sync(&p);
+                continue;
+            }
+            if (imp_count == imp_cap) {
+                size_t new_cap = imp_cap * 2u;
+                CevImportDecl *next_i = alloc_node(&p, new_cap * sizeof(CevImportDecl));
+                if (next_i == NULL) return false;
+                memcpy(next_i, imports, imp_count * sizeof(CevImportDecl));
+                imports = next_i;
+                imp_cap = new_cap;
+            }
+            imports[imp_count++] = imp;
+        } else if (cur(&p)->kind == TOK_KW_STRUCT) {
             CevStructDecl *st = parse_struct_decl(&p);
             if (st == NULL) {
                 if (p.fatal) return false;
-                while (cur(&p)->kind != TOK_EOF && cur(&p)->kind != TOK_KW_FN &&
-                       cur(&p)->kind != TOK_KW_SYNC && cur(&p)->kind != TOK_KW_EXTERN &&
-                       cur(&p)->kind != TOK_KW_STRUCT && cur(&p)->kind != TOK_KW_ENUM &&
-                       cur(&p)->kind != TOK_KW_TYPEDEF && cur(&p)->kind != TOK_KW_GLOBAL) {
-                    advance(&p);
-                }
+                skip_to_toplevel_sync(&p);
                 continue;
             }
+            st->is_pub = is_pub;
             if (st_count == st_cap) {
                 size_t new_cap = st_cap * 2u;
                 CevStructDecl **next_s = alloc_node(&p, new_cap * sizeof(CevStructDecl *));
@@ -2237,14 +2341,10 @@ bool cev_parse(const CevTokenList *tokens,
             CevEnumDecl *ed = parse_enum_decl(&p);
             if (ed == NULL) {
                 if (p.fatal) return false;
-                while (cur(&p)->kind != TOK_EOF && cur(&p)->kind != TOK_KW_FN &&
-                       cur(&p)->kind != TOK_KW_SYNC && cur(&p)->kind != TOK_KW_EXTERN &&
-                       cur(&p)->kind != TOK_KW_STRUCT && cur(&p)->kind != TOK_KW_ENUM &&
-                       cur(&p)->kind != TOK_KW_TYPEDEF && cur(&p)->kind != TOK_KW_GLOBAL) {
-                    advance(&p);
-                }
+                skip_to_toplevel_sync(&p);
                 continue;
             }
+            ed->is_pub = is_pub;
             if (en_count == en_cap) {
                 size_t new_cap = en_cap * 2u;
                 CevEnumDecl **next_e = alloc_node(&p, new_cap * sizeof(CevEnumDecl *));
@@ -2258,14 +2358,10 @@ bool cev_parse(const CevTokenList *tokens,
             CevTypedefDecl *td = parse_typedef_decl(&p);
             if (td == NULL) {
                 if (p.fatal) return false;
-                while (cur(&p)->kind != TOK_EOF && cur(&p)->kind != TOK_KW_FN &&
-                       cur(&p)->kind != TOK_KW_SYNC && cur(&p)->kind != TOK_KW_EXTERN &&
-                       cur(&p)->kind != TOK_KW_STRUCT && cur(&p)->kind != TOK_KW_ENUM &&
-                       cur(&p)->kind != TOK_KW_TYPEDEF && cur(&p)->kind != TOK_KW_GLOBAL) {
-                    advance(&p);
-                }
+                skip_to_toplevel_sync(&p);
                 continue;
             }
+            td->is_pub = is_pub;
             if (td_count == td_cap) {
                 size_t new_cap = td_cap * 2u;
                 CevTypedefDecl **next_t = alloc_node(&p, new_cap * sizeof(CevTypedefDecl *));
@@ -2279,14 +2375,10 @@ bool cev_parse(const CevTokenList *tokens,
             CevGlobalDecl *gd = parse_global_decl(&p);
             if (gd == NULL) {
                 if (p.fatal) return false;
-                while (cur(&p)->kind != TOK_EOF && cur(&p)->kind != TOK_KW_FN &&
-                       cur(&p)->kind != TOK_KW_SYNC && cur(&p)->kind != TOK_KW_EXTERN &&
-                       cur(&p)->kind != TOK_KW_STRUCT && cur(&p)->kind != TOK_KW_ENUM &&
-                       cur(&p)->kind != TOK_KW_TYPEDEF && cur(&p)->kind != TOK_KW_GLOBAL) {
-                    advance(&p);
-                }
+                skip_to_toplevel_sync(&p);
                 continue;
             }
+            gd->is_pub = is_pub;
             if (!gd->is_const && fn_count > 0u) {
                 cev_diag_errorf(p.diags, gd->span,
                                 "'global var' must appear before all function declarations");
@@ -2305,14 +2397,10 @@ bool cev_parse(const CevTokenList *tokens,
             CevFnDecl *fn = parse_fn_decl(&p);
             if (fn == NULL) {
                 if (p.fatal) return false;
-                while (cur(&p)->kind != TOK_EOF && cur(&p)->kind != TOK_KW_FN &&
-                       cur(&p)->kind != TOK_KW_SYNC && cur(&p)->kind != TOK_KW_EXTERN &&
-                       cur(&p)->kind != TOK_KW_STRUCT && cur(&p)->kind != TOK_KW_ENUM &&
-                       cur(&p)->kind != TOK_KW_TYPEDEF && cur(&p)->kind != TOK_KW_GLOBAL) {
-                    advance(&p);
-                }
+                skip_to_toplevel_sync(&p);
                 continue;
             }
+            fn->is_pub = is_pub;
             if (fn_count == fn_cap) {
                 size_t new_cap = fn_cap * 2u;
                 CevFnDecl **new_fns = alloc_node(&p, new_cap * sizeof(CevFnDecl *));
@@ -2325,6 +2413,8 @@ bool cev_parse(const CevTokenList *tokens,
         }
     }
 
+    out_prog->imports = imports;
+    out_prog->import_count = imp_count;
     out_prog->structs = structs;
     out_prog->struct_count = st_count;
     out_prog->enums = enums;

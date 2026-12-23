@@ -1,0 +1,7 @@
+// EXPECT-ERROR: private
+const p = import "./pkg_fixtures/priv_pkg";
+
+fn main() i32 {
+    const s: p.Secret = p.Secret{ v: 1 };
+    return s.v;
+}

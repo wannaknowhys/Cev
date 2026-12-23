@@ -17,6 +17,8 @@ typedef enum {
     TOK_BUILTIN, /* @ident */
 
     /* Keywords */
+    TOK_KW_PUB,
+    TOK_KW_IMPORT,
     TOK_KW_FN,
     TOK_KW_SYNC,
     TOK_KW_EXTERN,

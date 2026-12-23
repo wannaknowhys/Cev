@@ -1,0 +1,6 @@
+// EXPECT-ERROR: cyclic
+const a = import "./pkg_fixtures/cyc_a";
+
+fn main() i32 {
+    return a.fa();
+}

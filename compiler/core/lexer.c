@@ -129,6 +129,8 @@ static void skip_ws_and_comments(Lexer *lx) {
 }
 
 static CevTokenKind keyword_or_ident(CevStr text) {
+    if (cev_str_eq_cstr(text, "pub")) return TOK_KW_PUB;
+    if (cev_str_eq_cstr(text, "import")) return TOK_KW_IMPORT;
     if (cev_str_eq_cstr(text, "fn")) return TOK_KW_FN;
     if (cev_str_eq_cstr(text, "sync")) return TOK_KW_SYNC;
     if (cev_str_eq_cstr(text, "extern")) return TOK_KW_EXTERN;
@@ -500,6 +502,8 @@ const char *cev_token_kind_name(CevTokenKind kind) {
     case TOK_STR_LIT: return "STR";
     case TOK_CHAR_LIT: return "CHAR";
     case TOK_BUILTIN: return "BUILTIN";
+    case TOK_KW_PUB: return "pub";
+    case TOK_KW_IMPORT: return "import";
     case TOK_KW_FN: return "fn";
     case TOK_KW_SYNC: return "sync";
     case TOK_KW_EXTERN: return "extern";

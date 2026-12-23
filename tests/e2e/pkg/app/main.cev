@@ -1,0 +1,83 @@
+const m = import "../math";
+const p = import "../plat";
+
+struct Node {
+    tag: i32
+}
+
+global var COUNTER: i32 = 1;
+
+sync fn helper(x: i32) i32 {
+    return x + 1000;
+}
+
+fn compute() i32 ! m.MathErr {
+    const q: m.Num = m.safe_div(20, 4)!;
+    const a: i32 = await m.async_add(m.Node{ a: 4, b: 5 })!;
+    const local_node: Node = Node{ tag: helper(2) };
+    COUNTER += 1;
+    return .Ok(q + a + local_node.tag + internal_bonus());
+}
+
+fn main() i32 {
+    const r: i32 ! m.MathErr = await compute();
+    switch (r) {
+        case .Ok(v): {
+            // q=5, a=(4+5)*3=27, local_node.tag=1002, bonus=7 => 1041
+            if (v != 1041) {
+                return 1;
+            }
+        }
+        case .Err(_): {
+            return 2;
+        }
+    }
+
+    // Verify mangling isolation: app.COUNTER == 2, math.COUNTER == 11
+    if (COUNTER != 2 || m.COUNTER != 11) {
+        return 3;
+    }
+
+    // Verify cross-package enum pattern matching
+    const d0: m.Num ! m.MathErr = m.safe_div(10, 0);
+    switch (d0) {
+        case .Ok(_): {
+            return 4;
+        }
+        case .Err(e): {
+            switch (e) {
+                case m.MathErr.DivZero: {}
+                case m.MathErr.Overflow(_): {
+                    return 5;
+                }
+            }
+        }
+    }
+
+    const d1: m.Num ! m.MathErr = m.safe_div(123, 1);
+    switch (d1) {
+        case .Ok(_): {
+            return 6;
+        }
+        case .Err(e): {
+            switch (e) {
+                case m.MathErr.DivZero: {
+                    return 7;
+                }
+                case m.MathErr.Overflow(code): {
+                    if (code != 123) {
+                        return 8;
+                    }
+                }
+            }
+        }
+    }
+
+    // Verify platform-suffix file selection (101 win32, 102 linux, 103 macos)
+    const pt: i32 = p.plat_tag();
+    if (pt < 101 || pt > 103) {
+        return 9;
+    }
+
+    return 0;
+}

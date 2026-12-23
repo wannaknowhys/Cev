@@ -46,6 +46,8 @@ typedef struct {
     SemaScope *scope;
     TargetFrame *targets;
     size_t next_target_id;
+    uint32_t cur_pkg_id;
+    uint32_t cur_file_id;
     CevFnDecl *cur_fn;
     SemaType *cur_ret_type;
     const CevExpr *allow_mode_require_expr;
@@ -542,41 +544,106 @@ static SemaVar *lookup_var(Sema *s, CevStr name) {
     return NULL;
 }
 
-static CevFnDecl *lookup_fn(Sema *s, CevStr name) {
+static CevStr pkg_display_name(const Sema *s, uint32_t pkg_id) {
+    if (s->prog->pkgs != NULL && pkg_id < s->prog->pkg_count) {
+        return s->prog->pkgs[pkg_id].name;
+    }
+    return cev_str_from("main", 4u);
+}
+
+static bool resolve_import_alias(const Sema *s, CevStr alias, uint32_t *out_pkg_id) {
+    if (s->prog->files == NULL || s->cur_file_id >= s->prog->file_count) {
+        return false;
+    }
+    const CevFileInfo *fi = &s->prog->files[s->cur_file_id];
+    for (size_t i = 0u; i < fi->import_count; i++) {
+        if (fi->imports[i].resolved && cev_str_eq(fi->imports[i].alias, alias)) {
+            *out_pkg_id = fi->imports[i].target_pkg_id;
+            return true;
+        }
+    }
+    return false;
+}
+
+static CevFnDecl *lookup_fn_in_pkg(const Sema *s, uint32_t pkg_id, CevStr name) {
     for (size_t i = 0u; i < s->prog->fn_count; i++) {
-        if (cev_str_eq(s->prog->fns[i]->name, name)) {
+        if (s->prog->fns[i]->pkg_id == pkg_id && cev_str_eq(s->prog->fns[i]->name, name)) {
             return s->prog->fns[i];
         }
     }
     return NULL;
 }
 
-static CevStructDecl *lookup_struct(Sema *s, CevStr name) {
+static CevFnDecl *lookup_fn(Sema *s, CevStr name) {
+    return lookup_fn_in_pkg(s, s->cur_pkg_id, name);
+}
+
+static CevStructDecl *lookup_struct_in_pkg(const Sema *s, uint32_t pkg_id, CevStr name) {
     for (size_t i = 0u; i < s->prog->struct_count; i++) {
-        if (cev_str_eq(s->prog->structs[i]->name, name)) {
+        if (s->prog->structs[i]->pkg_id == pkg_id && cev_str_eq(s->prog->structs[i]->name, name)) {
             return s->prog->structs[i];
         }
     }
     return NULL;
 }
 
-static CevEnumDecl *lookup_enum(Sema *s, CevStr name) {
+static CevStructDecl *lookup_struct(Sema *s, CevStr name) {
+    return lookup_struct_in_pkg(s, s->cur_pkg_id, name);
+}
+
+static CevEnumDecl *lookup_enum_in_pkg(const Sema *s, uint32_t pkg_id, CevStr name) {
     for (size_t i = 0u; i < s->prog->enum_count; i++) {
-        if (cev_str_eq(s->prog->enums[i]->name, name)) {
+        if (s->prog->enums[i]->pkg_id == pkg_id && cev_str_eq(s->prog->enums[i]->name, name)) {
             return s->prog->enums[i];
         }
     }
     return NULL;
 }
 
-static CevEnumDecl *resolve_enum_name(Sema *s, CevStr name) {
-    CevEnumDecl *ed = lookup_enum(s, name);
+static CevEnumDecl *lookup_enum(Sema *s, CevStr name) {
+    return lookup_enum_in_pkg(s, s->cur_pkg_id, name);
+}
+
+static CevGlobalDecl *lookup_global_in_pkg(const Sema *s, uint32_t pkg_id, CevStr name) {
+    for (size_t i = 0u; i < s->prog->global_count; i++) {
+        if (s->prog->globals[i]->pkg_id == pkg_id && cev_str_eq(s->prog->globals[i]->name, name)) {
+            return s->prog->globals[i];
+        }
+    }
+    return NULL;
+}
+
+static CevEnumDecl *resolve_enum_name_in_pkg(Sema *s,
+                                             uint32_t pkg_id,
+                                             CevStr name,
+                                             bool check_pub,
+                                             CevSpan span,
+                                             bool *out_priv_err) {
+    if (out_priv_err != NULL) *out_priv_err = false;
+    CevEnumDecl *ed = lookup_enum_in_pkg(s, pkg_id, name);
     if (ed != NULL) {
+        if (check_pub && pkg_id != s->cur_pkg_id && !ed->is_pub) {
+            CevStr pn = pkg_display_name(s, pkg_id);
+            cev_diag_errorf(s->diags, span,
+                            "cannot access private enum '%.*s' from package '%.*s'",
+                            (int)name.len, name.ptr, (int)pn.len, pn.ptr);
+            if (out_priv_err != NULL) *out_priv_err = true;
+            return NULL;
+        }
         return ed;
     }
     for (size_t i = 0u; i < s->prog->typedef_count; i++) {
-        if (cev_str_eq(s->prog->typedefs[i]->name, name)) {
-            SemaType *rt = s->prog->typedefs[i]->resolved_type;
+        CevTypedefDecl *td = s->prog->typedefs[i];
+        if (td->pkg_id == pkg_id && cev_str_eq(td->name, name)) {
+            if (check_pub && pkg_id != s->cur_pkg_id && !td->is_pub) {
+                CevStr pn = pkg_display_name(s, pkg_id);
+                cev_diag_errorf(s->diags, span,
+                                "cannot access private typedef '%.*s' from package '%.*s'",
+                                (int)name.len, name.ptr, (int)pn.len, pn.ptr);
+                if (out_priv_err != NULL) *out_priv_err = true;
+                return NULL;
+            }
+            SemaType *rt = td->resolved_type;
             if (rt != NULL && rt->kind == STY_ENUM && !rt->is_const) {
                 return rt->as.enm.decl;
             }
@@ -584,6 +651,10 @@ static CevEnumDecl *resolve_enum_name(Sema *s, CevStr name) {
         }
     }
     return NULL;
+}
+
+static CevEnumDecl *resolve_enum_name(Sema *s, CevStr name) {
+    return resolve_enum_name_in_pkg(s, s->cur_pkg_id, name, false, (CevSpan){0, 0, 0, 0}, NULL);
 }
 
 static bool find_enum_variant(const CevEnumDecl *ed, CevStr vname, size_t *out_idx) {
@@ -620,10 +691,16 @@ static SemaType *resolve_typedef_idx(Sema *s, size_t idx) {
                         (int)td->name.len, td->name.ptr);
         return NULL;
     }
+    uint32_t saved_pkg = s->cur_pkg_id;
+    uint32_t saved_file = s->cur_file_id;
+    s->cur_pkg_id = td->pkg_id;
+    s->cur_file_id = td->file_id;
     s->typedef_state[idx] = 1u;
     SemaType *res = resolve_type(s, td->type);
     s->typedef_state[idx] = 2u;
     td->resolved_type = res;
+    s->cur_pkg_id = saved_pkg;
+    s->cur_file_id = saved_file;
     return res;
 }
 
@@ -634,6 +711,51 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
     switch (t->kind) {
     case TY_NAMED: {
         CevStr n = t->as.named.name;
+        if (t->as.named.pkg_alias.len > 0u) {
+            uint32_t target_pkg = 0u;
+            if (!resolve_import_alias(s, t->as.named.pkg_alias, &target_pkg)) {
+                cev_diag_errorf(s->diags, t->span, "unknown package alias '%.*s'",
+                                (int)t->as.named.pkg_alias.len, t->as.named.pkg_alias.ptr);
+                return NULL;
+            }
+            CevStr pn = pkg_display_name(s, target_pkg);
+            CevStructDecl *st = lookup_struct_in_pkg(s, target_pkg, n);
+            if (st != NULL) {
+                if (target_pkg != s->cur_pkg_id && !st->is_pub) {
+                    cev_diag_errorf(s->diags, t->span,
+                                    "cannot access private struct '%.*s' from package '%.*s'",
+                                    (int)n.len, n.ptr, (int)pn.len, pn.ptr);
+                    return NULL;
+                }
+                return st->resolved_type;
+            }
+            CevEnumDecl *ed = lookup_enum_in_pkg(s, target_pkg, n);
+            if (ed != NULL) {
+                if (target_pkg != s->cur_pkg_id && !ed->is_pub) {
+                    cev_diag_errorf(s->diags, t->span,
+                                    "cannot access private enum '%.*s' from package '%.*s'",
+                                    (int)n.len, n.ptr, (int)pn.len, pn.ptr);
+                    return NULL;
+                }
+                return ed->resolved_type;
+            }
+            for (size_t i = 0u; i < s->prog->typedef_count; i++) {
+                CevTypedefDecl *td = s->prog->typedefs[i];
+                if (td->pkg_id == target_pkg && cev_str_eq(td->name, n)) {
+                    if (target_pkg != s->cur_pkg_id && !td->is_pub) {
+                        cev_diag_errorf(s->diags, t->span,
+                                        "cannot access private typedef '%.*s' from package '%.*s'",
+                                        (int)n.len, n.ptr, (int)pn.len, pn.ptr);
+                        return NULL;
+                    }
+                    return resolve_typedef_idx(s, i);
+                }
+            }
+            cev_diag_errorf(s->diags, t->span, "package '%.*s' has no type '%.*s'",
+                            (int)t->as.named.pkg_alias.len, t->as.named.pkg_alias.ptr,
+                            (int)n.len, n.ptr);
+            return NULL;
+        }
         if (cev_str_eq_cstr(n, "void")) return s->ty_void;
         if (cev_str_eq_cstr(n, "bool")) return s->ty_bool;
         if (cev_str_eq_cstr(n, "i8")) return s->ty_i8;
@@ -658,7 +780,8 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
             return ed->resolved_type;
         }
         for (size_t i = 0u; i < s->prog->typedef_count; i++) {
-            if (cev_str_eq(s->prog->typedefs[i]->name, n)) {
+            if (s->prog->typedefs[i]->pkg_id == s->cur_pkg_id &&
+                cev_str_eq(s->prog->typedefs[i]->name, n)) {
                 return resolve_typedef_idx(s, i);
             }
         }
@@ -1663,7 +1786,21 @@ static SemaType *check_switch_expr(Sema *s, CevExpr *e) {
                     return NULL;
                 }
                 if (pat->has_type_name) {
-                    CevEnumDecl *pd = resolve_enum_name(s, pat->type_name);
+                    CevEnumDecl *pd = NULL;
+                    if (pat->pkg_alias.len > 0u) {
+                        uint32_t target_pkg = 0u;
+                        if (!resolve_import_alias(s, pat->pkg_alias, &target_pkg)) {
+                            cev_diag_errorf(s->diags, pat->span, "unknown package alias '%.*s'",
+                                            (int)pat->pkg_alias.len, pat->pkg_alias.ptr);
+                            return NULL;
+                        }
+                        bool priv_err = false;
+                        pd = resolve_enum_name_in_pkg(s, target_pkg, pat->type_name, true,
+                                                      pat->span, &priv_err);
+                        if (priv_err) return NULL;
+                    } else {
+                        pd = resolve_enum_name(s, pat->type_name);
+                    }
                     if (pd != ed) {
                         cev_diag_errorf(s->diags, pat->span,
                                         "pattern type '%.*s' does not match switch target enum '%.*s'",
@@ -1891,12 +2028,7 @@ static SemaType *check_switch_expr(Sema *s, CevExpr *e) {
 
 
 static CevGlobalDecl *lookup_global(const Sema *s, CevStr name) {
-    for (size_t i = 0u; i < s->prog->global_count; i++) {
-        if (cev_str_eq(s->prog->globals[i]->name, name)) {
-            return s->prog->globals[i];
-        }
-    }
-    return NULL;
+    return lookup_global_in_pkg(s, s->cur_pkg_id, name);
 }
 
 static bool is_const_global_init(const CevExpr *e) {
@@ -1916,12 +2048,15 @@ static bool is_const_global_init(const CevExpr *e) {
                !e->as.dot_variant.enum_decl->has_payload;
     case EXPR_POSTFIX_ADDR: {
         const CevExpr *t = e->as.unary.target;
-        return t != NULL && t->kind == EXPR_IDENT && t->as.ident.is_global;
+        return t != NULL &&
+               ((t->kind == EXPR_IDENT && t->as.ident.is_global) ||
+                (t->kind == EXPR_POSTFIX_FIELD && t->as.field.is_pkg_global));
     }
     case EXPR_IDENT:
         return !e->as.ident.is_local && !e->as.ident.is_global &&
                e->sema_type != NULL && e->sema_type->kind == STY_FN;
     case EXPR_POSTFIX_FIELD:
+        if (e->as.field.is_pkg_fn) return true;
         return e->as.field.is_enum_val && e->as.field.enum_decl != NULL &&
                !e->as.field.enum_decl->has_payload;
     case EXPR_ARRAY_LIT:
@@ -1980,6 +2115,9 @@ static bool expr_is_local_place_or_derived(const Sema *s, const CevExpr *e) {
     case EXPR_POSTFIX_UNWRAP:
         return expr_is_local_place_or_derived(s, e->as.unary.target);
     case EXPR_POSTFIX_FIELD:
+        if (e->as.field.is_pkg_global || e->as.field.is_pkg_fn || e->as.field.is_enum_val) {
+            return false;
+        }
         return expr_is_local_place_or_derived(s, e->as.field.target);
     case EXPR_POSTFIX_INDEX:
         if (e->as.index.target != NULL && e->as.index.target->sema_type != NULL) {
@@ -2006,6 +2144,9 @@ static bool expr_may_contain_local_ptr(const Sema *s, const CevExpr *e) {
     case EXPR_POSTFIX_ADDR:
         return expr_is_local_place_or_derived(s, e->as.unary.target);
     case EXPR_POSTFIX_FIELD:
+        if (e->as.field.is_pkg_global || e->as.field.is_pkg_fn || e->as.field.is_enum_val) {
+            return false;
+        }
         if (e->as.field.target != NULL && e->as.field.target->sema_type != NULL &&
             e->as.field.target->sema_type->kind == STY_ARRAY &&
             cev_str_eq_cstr(e->as.field.field, "ptr")) {
@@ -2141,7 +2282,7 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         }
         CevFnDecl *fn = lookup_fn(s, e->as.ident.name);
         if (fn != NULL) {
-            if (s->runtime_mode != CEV_RT_NONE &&
+            if (s->runtime_mode != CEV_RT_NONE && fn->pkg_id == 0u &&
                 (cev_str_eq_cstr(fn->name, "main") || cev_str_eq_cstr(fn->name, "on_exit"))) {
                 cev_diag_errorf(s->diags, e->span,
                                 "cannot reference %s '%.*s' as a value",
@@ -2167,6 +2308,7 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         CevType tmp_named;
         tmp_named.kind = TY_NAMED;
         tmp_named.span = e->span;
+        tmp_named.as.named.pkg_alias = e->as.struct_lit.pkg_alias;
         tmp_named.as.named.name = e->as.struct_lit.type_name;
         SemaType *ty = resolve_type(s, &tmp_named);
         if (ty == NULL) return NULL;
@@ -2358,9 +2500,90 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
     }
     case EXPR_POSTFIX_FIELD: {
         CevExpr *target = e->as.field.target;
+        /* Qualified enum value: pkg.Enum.Variant */
+        if (target->kind == EXPR_POSTFIX_FIELD &&
+            target->as.field.target->kind == EXPR_IDENT &&
+            lookup_var(s, target->as.field.target->as.ident.name) == NULL &&
+            lookup_global(s, target->as.field.target->as.ident.name) == NULL &&
+            lookup_fn(s, target->as.field.target->as.ident.name) == NULL) {
+            uint32_t target_pkg = 0u;
+            if (resolve_import_alias(s, target->as.field.target->as.ident.name, &target_pkg)) {
+                bool priv_err = false;
+                CevEnumDecl *ed = resolve_enum_name_in_pkg(s, target_pkg, target->as.field.field,
+                                                           true, target->span, &priv_err);
+                if (priv_err) return NULL;
+                if (ed != NULL) {
+                    size_t vidx = 0u;
+                    if (!find_enum_variant(ed, e->as.field.field, &vidx)) {
+                        cev_diag_errorf(s->diags, e->span,
+                                        "enum '%.*s' has no variant '%.*s'",
+                                        (int)ed->name.len, ed->name.ptr,
+                                        (int)e->as.field.field.len, e->as.field.field.ptr);
+                        return NULL;
+                    }
+                    if (ed->variants[vidx].resolved_payload != NULL) {
+                        cev_diag_errorf(
+                            s->diags, e->span,
+                            "enum variant '%.*s.%.*s' requires a payload argument of type '%s'",
+                            (int)ed->name.len, ed->name.ptr,
+                            (int)e->as.field.field.len, e->as.field.field.ptr,
+                            type_str(s, ed->variants[vidx].resolved_payload));
+                        return NULL;
+                    }
+                    e->as.field.is_enum_val = true;
+                    e->as.field.enum_decl = ed;
+                    e->as.field.variant_idx = vidx;
+                    e->sema_type = ed->resolved_type;
+                    return e->sema_type;
+                }
+            }
+        }
+        /* Qualified package symbol: pkg.GLOBAL or pkg.fn (as value) */
         if (target->kind == EXPR_IDENT &&
             lookup_var(s, target->as.ident.name) == NULL &&
+            lookup_global(s, target->as.ident.name) == NULL &&
             lookup_fn(s, target->as.ident.name) == NULL) {
+            uint32_t target_pkg = 0u;
+            if (resolve_import_alias(s, target->as.ident.name, &target_pkg)) {
+                CevStr pn = pkg_display_name(s, target_pkg);
+                CevGlobalDecl *gd = lookup_global_in_pkg(s, target_pkg, e->as.field.field);
+                if (gd != NULL && gd->resolved_type != NULL) {
+                    if (target_pkg != s->cur_pkg_id && !gd->is_pub) {
+                        cev_diag_errorf(s->diags, e->span,
+                                        "cannot access private global '%.*s' from package '%.*s'",
+                                        (int)gd->name.len, gd->name.ptr, (int)pn.len, pn.ptr);
+                        return NULL;
+                    }
+                    e->as.field.is_pkg_global = true;
+                    e->as.field.global_decl = gd;
+                    e->sema_type = gd->resolved_type;
+                    e->is_lvalue = true;
+                    e->is_mutable = !gd->is_const && !gd->resolved_type->is_const;
+                    return e->sema_type;
+                }
+                CevFnDecl *fn = lookup_fn_in_pkg(s, target_pkg, e->as.field.field);
+                if (fn != NULL) {
+                    if (target_pkg != s->cur_pkg_id && !fn->is_pub) {
+                        cev_diag_errorf(s->diags, e->span,
+                                        "cannot access private function '%.*s' from package '%.*s'",
+                                        (int)fn->name.len, fn->name.ptr, (int)pn.len, pn.ptr);
+                        return NULL;
+                    }
+                    if (!fn->is_sync && !fn->is_extern) {
+                        fn->lower_as_frame = true;
+                    }
+                    e->as.field.is_pkg_fn = true;
+                    e->as.field.fn_decl = fn;
+                    SemaType *ft = make_fn_decl_type(s, fn);
+                    if (ft == NULL) return NULL;
+                    e->sema_type = ft;
+                    return e->sema_type;
+                }
+                cev_diag_errorf(s->diags, e->span, "package '%.*s' has no symbol '%.*s'",
+                                (int)target->as.ident.name.len, target->as.ident.name.ptr,
+                                (int)e->as.field.field.len, e->as.field.field.ptr);
+                return NULL;
+            }
             CevEnumDecl *ed = resolve_enum_name(s, target->as.ident.name);
             if (ed != NULL) {
                 size_t vidx = 0u;
@@ -2532,9 +2755,68 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
     }
     case EXPR_CALL: {
         CevExpr *callee = e->as.call.callee;
+        /* Qualified enum payload constructor: pkg.Enum.Variant(arg) */
+        if (callee->kind == EXPR_POSTFIX_FIELD &&
+            callee->as.field.target->kind == EXPR_POSTFIX_FIELD &&
+            callee->as.field.target->as.field.target->kind == EXPR_IDENT &&
+            lookup_var(s, callee->as.field.target->as.field.target->as.ident.name) == NULL &&
+            lookup_global(s, callee->as.field.target->as.field.target->as.ident.name) == NULL &&
+            lookup_fn(s, callee->as.field.target->as.field.target->as.ident.name) == NULL) {
+            uint32_t target_pkg = 0u;
+            CevExpr *pkg_ident = callee->as.field.target->as.field.target;
+            if (resolve_import_alias(s, pkg_ident->as.ident.name, &target_pkg)) {
+                bool priv_err = false;
+                CevEnumDecl *ed = resolve_enum_name_in_pkg(s, target_pkg,
+                                                           callee->as.field.target->as.field.field,
+                                                           true, callee->as.field.target->span,
+                                                           &priv_err);
+                if (priv_err) return NULL;
+                if (ed != NULL) {
+                    size_t vidx = 0u;
+                    if (!find_enum_variant(ed, callee->as.field.field, &vidx)) {
+                        cev_diag_errorf(s->diags, callee->span,
+                                        "enum '%.*s' has no variant '%.*s'",
+                                        (int)ed->name.len, ed->name.ptr,
+                                        (int)callee->as.field.field.len,
+                                        callee->as.field.field.ptr);
+                        return NULL;
+                    }
+                    SemaType *pay = ed->variants[vidx].resolved_payload;
+                    if (pay == NULL) {
+                        cev_diag_errorf(
+                            s->diags, e->span,
+                            "enum variant '%.*s.%.*s' takes no payload; omit '(...)'",
+                            (int)ed->name.len, ed->name.ptr,
+                            (int)callee->as.field.field.len, callee->as.field.field.ptr);
+                        return NULL;
+                    }
+                    if (e->as.call.arg_count != 1u) {
+                        cev_diag_errorf(
+                            s->diags, e->span,
+                            "enum variant '%.*s.%.*s' expects 1 payload argument, got %zu",
+                            (int)ed->name.len, ed->name.ptr,
+                            (int)callee->as.field.field.len, callee->as.field.field.ptr,
+                            e->as.call.arg_count);
+                        return NULL;
+                    }
+                    CevExpr *arg = e->as.call.args[0];
+                    if (check_expr(s, arg) == NULL) return NULL;
+                    if (!coerce_expr(s, arg, pay)) return NULL;
+                    e->as.call.is_enum_init = true;
+                    e->as.call.enum_decl = ed;
+                    e->as.call.variant_idx = vidx;
+                    if (pay->kind == STY_ARRAY && arg->kind != EXPR_ARRAY_LIT) {
+                        e->as.call.codegen_id = s->next_target_id++;
+                    }
+                    e->sema_type = ed->resolved_type;
+                    return e->sema_type;
+                }
+            }
+        }
         if (callee->kind == EXPR_POSTFIX_FIELD &&
             callee->as.field.target->kind == EXPR_IDENT &&
             lookup_var(s, callee->as.field.target->as.ident.name) == NULL &&
+            lookup_global(s, callee->as.field.target->as.ident.name) == NULL &&
             lookup_fn(s, callee->as.field.target->as.ident.name) == NULL) {
             CevEnumDecl *ed = resolve_enum_name(s, callee->as.field.target->as.ident.name);
             if (ed != NULL) {
@@ -2579,10 +2861,35 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             }
         }
         SemaType *ct = NULL;
-        if (callee->kind == EXPR_IDENT && lookup_var(s, callee->as.ident.name) == NULL) {
+        if (callee->kind == EXPR_POSTFIX_FIELD &&
+            callee->as.field.target->kind == EXPR_IDENT &&
+            lookup_var(s, callee->as.field.target->as.ident.name) == NULL &&
+            lookup_global(s, callee->as.field.target->as.ident.name) == NULL &&
+            lookup_fn(s, callee->as.field.target->as.ident.name) == NULL) {
+            uint32_t target_pkg = 0u;
+            if (resolve_import_alias(s, callee->as.field.target->as.ident.name, &target_pkg)) {
+                CevFnDecl *direct = lookup_fn_in_pkg(s, target_pkg, callee->as.field.field);
+                if (direct != NULL) {
+                    if (target_pkg != s->cur_pkg_id && !direct->is_pub) {
+                        CevStr pn = pkg_display_name(s, target_pkg);
+                        cev_diag_errorf(s->diags, callee->span,
+                                        "cannot access private function '%.*s' from package '%.*s'",
+                                        (int)direct->name.len, direct->name.ptr,
+                                        (int)pn.len, pn.ptr);
+                        return NULL;
+                    }
+                    callee->as.field.is_pkg_fn = true;
+                    callee->as.field.fn_decl = direct;
+                    ct = make_fn_decl_type(s, direct);
+                    if (ct == NULL) return NULL;
+                    callee->sema_type = ct;
+                }
+            }
+        }
+        if (ct == NULL && callee->kind == EXPR_IDENT && lookup_var(s, callee->as.ident.name) == NULL) {
             CevFnDecl *direct = lookup_fn(s, callee->as.ident.name);
             if (direct != NULL) {
-                if (s->runtime_mode != CEV_RT_NONE &&
+                if (s->runtime_mode != CEV_RT_NONE && direct->pkg_id == 0u &&
                     (cev_str_eq_cstr(direct->name, "main") ||
                      cev_str_eq_cstr(direct->name, "on_exit"))) {
                     cev_diag_errorf(s->diags, e->span,
@@ -3667,7 +3974,9 @@ static void color_walk_expr(const CevProgram *prog,
         break;
     case EXPR_POSTFIX_FIELD:
         info->own_ops++;
-        color_walk_expr(prog, info, e->as.field.target, arena, diags);
+        if (!e->as.field.is_pkg_fn && !e->as.field.is_pkg_global && !e->as.field.is_enum_val) {
+            color_walk_expr(prog, info, e->as.field.target, arena, diags);
+        }
         break;
     case EXPR_POSTFIX_CAST:
         info->own_ops++;
@@ -4092,7 +4401,8 @@ bool cev_sema_check(CevProgram *prog,
                             (int)sd->name.len, sd->name.ptr);
         }
         for (size_t j = 0u; j < i; j++) {
-            if (cev_str_eq(prog->structs[j]->name, sd->name)) {
+            if (prog->structs[j]->pkg_id == sd->pkg_id &&
+                cev_str_eq(prog->structs[j]->name, sd->name)) {
                 cev_diag_errorf_note(diags, sd->span, prog->structs[j]->span,
                                      "previous struct declaration here",
                                      "duplicate struct '%.*s'",
@@ -4106,6 +4416,8 @@ bool cev_sema_check(CevProgram *prog,
     }
     for (size_t i = 0u; i < prog->enum_count; i++) {
         CevEnumDecl *ed = prog->enums[i];
+        s.cur_pkg_id = ed->pkg_id;
+        s.cur_file_id = ed->file_id;
         if (is_builtin_type_name(ed->name)) {
             cev_diag_errorf(diags, ed->span, "enum cannot shadow builtin type '%.*s'",
                             (int)ed->name.len, ed->name.ptr);
@@ -4118,7 +4430,8 @@ bool cev_sema_check(CevProgram *prog,
                                  (int)ed->name.len, ed->name.ptr);
         }
         for (size_t j = 0u; j < i; j++) {
-            if (cev_str_eq(prog->enums[j]->name, ed->name)) {
+            if (prog->enums[j]->pkg_id == ed->pkg_id &&
+                cev_str_eq(prog->enums[j]->name, ed->name)) {
                 cev_diag_errorf_note(diags, ed->span, prog->enums[j]->span,
                                      "previous enum declaration here",
                                      "duplicate enum '%.*s'",
@@ -4134,6 +4447,8 @@ bool cev_sema_check(CevProgram *prog,
     /* Pass 0b: check duplicate typedef names & resolve typedefs */
     for (size_t i = 0u; i < prog->typedef_count; i++) {
         CevTypedefDecl *td = prog->typedefs[i];
+        s.cur_pkg_id = td->pkg_id;
+        s.cur_file_id = td->file_id;
         if (is_builtin_type_name(td->name)) {
             cev_diag_errorf(diags, td->span, "typedef cannot shadow builtin type '%.*s'",
                             (int)td->name.len, td->name.ptr);
@@ -4153,7 +4468,8 @@ bool cev_sema_check(CevProgram *prog,
                                  (int)td->name.len, td->name.ptr);
         }
         for (size_t j = 0u; j < i; j++) {
-            if (cev_str_eq(prog->typedefs[j]->name, td->name)) {
+            if (prog->typedefs[j]->pkg_id == td->pkg_id &&
+                cev_str_eq(prog->typedefs[j]->name, td->name)) {
                 cev_diag_errorf_note(diags, td->span, prog->typedefs[j]->span,
                                      "previous typedef here",
                                      "duplicate typedef '%.*s'",
@@ -4166,6 +4482,8 @@ bool cev_sema_check(CevProgram *prog,
     /* Pass 0c: resolve struct fields & enum variants */
     for (size_t i = 0u; i < prog->struct_count; i++) {
         CevStructDecl *sd = prog->structs[i];
+        s.cur_pkg_id = sd->pkg_id;
+        s.cur_file_id = sd->file_id;
         for (size_t j = 0u; j < sd->field_count; j++) {
             for (size_t k = 0u; k < j; k++) {
                 if (cev_str_eq(sd->fields[k].name, sd->fields[j].name)) {
@@ -4185,6 +4503,8 @@ bool cev_sema_check(CevProgram *prog,
     }
     for (size_t i = 0u; i < prog->enum_count; i++) {
         CevEnumDecl *ed = prog->enums[i];
+        s.cur_pkg_id = ed->pkg_id;
+        s.cur_file_id = ed->file_id;
         if (ed->tag_type == NULL) {
             ed->resolved_tag_type = s.ty_u32;
         } else {
@@ -4317,8 +4637,11 @@ bool cev_sema_check(CevProgram *prog,
     const CevFnDecl *on_exit_fn = NULL;
     for (size_t i = 0u; i < prog->fn_count; i++) {
         CevFnDecl *fn = prog->fns[i];
+        s.cur_pkg_id = fn->pkg_id;
+        s.cur_file_id = fn->file_id;
         for (size_t j = 0u; j < i; j++) {
-            if (cev_str_eq(prog->fns[j]->name, fn->name)) {
+            if (prog->fns[j]->pkg_id == fn->pkg_id &&
+                cev_str_eq(prog->fns[j]->name, fn->name)) {
                 cev_diag_errorf_note(diags, fn->span, prog->fns[j]->span,
                                      "previous function declaration here",
                                      "duplicate function '%.*s'",
@@ -4346,12 +4669,12 @@ bool cev_sema_check(CevProgram *prog,
                     "async function '%.*s' is not allowed with '--runtime=none' / '--freestanding' (declare as 'sync fn')",
                     (int)fn->name.len, fn->name.ptr);
             }
-            if (cev_str_eq_cstr(fn->name, "on_exit")) {
+            if (fn->pkg_id == 0u && cev_str_eq_cstr(fn->name, "on_exit")) {
                 cev_diag_errorf(
                     diags, fn->span,
                     "lifecycle hook 'on_exit' is not allowed with '--runtime=none' / '--freestanding'");
             }
-        } else if (cev_str_eq_cstr(fn->name, "main")) {
+        } else if (fn->pkg_id == 0u && cev_str_eq_cstr(fn->name, "main")) {
             main_fn = fn;
             if (fn->is_extern) {
                 cev_diag_errorf(diags, fn->span,
@@ -4371,7 +4694,7 @@ bool cev_sema_check(CevProgram *prog,
                 cev_diag_errorf(diags, fn->span,
                                 "'main' must return void or i32 in v0");
             }
-        } else if (cev_str_eq_cstr(fn->name, "on_exit")) {
+        } else if (fn->pkg_id == 0u && cev_str_eq_cstr(fn->name, "on_exit")) {
             on_exit_fn = fn;
             if (fn->is_extern) {
                 cev_diag_errorf(diags, fn->span,
@@ -4402,12 +4725,15 @@ bool cev_sema_check(CevProgram *prog,
     /* Pass 1b: register and validate top-level global declarations */
     for (size_t i = 0u; i < prog->global_count; i++) {
         CevGlobalDecl *gd = prog->globals[i];
+        s.cur_pkg_id = gd->pkg_id;
+        s.cur_file_id = gd->file_id;
         if (is_builtin_type_name(gd->name)) {
             cev_diag_errorf(diags, gd->span, "global cannot shadow builtin type '%.*s'",
                             (int)gd->name.len, gd->name.ptr);
         }
         for (size_t j = 0u; j < i; j++) {
-            if (cev_str_eq(prog->globals[j]->name, gd->name)) {
+            if (prog->globals[j]->pkg_id == gd->pkg_id &&
+                cev_str_eq(prog->globals[j]->name, gd->name)) {
                 cev_diag_errorf_note(diags, gd->span, prog->globals[j]->span,
                                      "previous global declaration here",
                                      "duplicate global '%.*s'",
@@ -4460,6 +4786,8 @@ bool cev_sema_check(CevProgram *prog,
     for (size_t i = 0u; i < prog->fn_count; i++) {
         CevFnDecl *fn = prog->fns[i];
         if (fn->resolved_ret_type == NULL || (fn->is_extern && fn->body == NULL)) continue;
+        s.cur_pkg_id = fn->pkg_id;
+        s.cur_file_id = fn->file_id;
         s.cur_fn = fn;
         s.cur_ret_type = fn->resolved_ret_type;
         s.local_has_local_ptr = NULL;

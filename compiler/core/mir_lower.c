@@ -406,6 +406,20 @@ static MirPlace lower_place(MirBuilder *b, const CevExpr *e, bool snapshot_indic
         return place_append_proj(b, base, pr);
     }
     case EXPR_POSTFIX_FIELD: {
+        if (e->as.field.is_pkg_global && e->as.field.global_decl != NULL) {
+            MirOperand addr_op;
+            memset(&addr_op, 0, sizeof(addr_op));
+            addr_op.kind = MIR_OP_GLOBAL_ADDR;
+            addr_op.type = e->as.field.global_decl->ptr_type;
+            addr_op.as.global_decl = e->as.field.global_decl;
+            MirLocalId ptr_loc = operand_to_local(b, addr_op, e->span, snapshot_indices);
+            MirPlace base = make_local_place(b, ptr_loc);
+            MirProj pr;
+            memset(&pr, 0, sizeof(pr));
+            pr.kind = MIR_PROJ_DEREF;
+            pr.result_type = e->sema_type;
+            return place_append_proj(b, base, pr);
+        }
         const CevExpr *tgt = e->as.field.target;
         const SemaType *tt = tgt->sema_type;
         MirPlace base;
@@ -492,7 +506,9 @@ static MirOperand lower_call(MirBuilder *b, const CevExpr *e, bool forced_offloa
     const CevFnDecl *decl = ft->as.fn.decl;
     bool is_extern = ft->as.fn.is_extern;
     bool is_offloaded = forced_offload || e->as.call.is_offloaded;
-    bool is_direct = (callee_expr->kind == EXPR_IDENT && !callee_expr->as.ident.is_local && decl != NULL);
+    bool is_direct = (((callee_expr->kind == EXPR_IDENT && !callee_expr->as.ident.is_local) ||
+                       (callee_expr->kind == EXPR_POSTFIX_FIELD && callee_expr->as.field.is_pkg_fn)) &&
+                      decl != NULL);
     bool target_is_frame = is_extern ? false : ((decl != NULL) ? decl->lower_as_frame : !ft->as.fn.is_sync);
     bool needs_offload = is_offloaded || (is_extern && !ft->as.fn.is_sync);
     bool suspends = needs_offload || target_is_frame;
@@ -591,8 +607,10 @@ static MirOperand lower_await_group(MirBuilder *b,
         const CevExpr *call = group_expr->as.await_group.calls[bi];
         const SemaType *ft = call->as.call.callee->sema_type;
         const CevFnDecl *fdecl = ft->as.fn.decl;
-        bool is_direct = (call->as.call.callee->kind == EXPR_IDENT &&
-                          !call->as.call.callee->as.ident.is_local &&
+        bool is_direct = (((call->as.call.callee->kind == EXPR_IDENT &&
+                            !call->as.call.callee->as.ident.is_local) ||
+                           (call->as.call.callee->kind == EXPR_POSTFIX_FIELD &&
+                            call->as.call.callee->as.field.is_pkg_fn)) &&
                           fdecl != NULL);
         MirOperand callee_op;
         memset(&callee_op, 0, sizeof(callee_op));
@@ -1204,6 +1222,27 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
         return make_local_op(b, ok_val_loc);
     }
     case EXPR_POSTFIX_FIELD: {
+        if (e->as.field.is_pkg_fn && e->as.field.fn_decl != NULL) {
+            MirOperand op;
+            memset(&op, 0, sizeof(op));
+            op.kind = MIR_OP_CONST_FN;
+            op.type = e->sema_type;
+            op.as.fn_decl = e->as.field.fn_decl;
+            return op;
+        }
+        if (e->as.field.is_pkg_global && e->as.field.global_decl != NULL) {
+            MirPlace gp = lower_place(b, e, false);
+            if (b->oom || is_terminated(b)) return empty;
+            MirLocalId dst = new_temp(b, e->sema_type);
+            MirInst ld;
+            memset(&ld, 0, sizeof(ld));
+            ld.kind = MIR_INST_LOAD;
+            ld.span = e->span;
+            ld.as.load.dst = dst;
+            ld.as.load.src = gp;
+            emit_inst(b, ld);
+            return make_local_op(b, dst);
+        }
         if (e->as.field.is_enum_val) {
             MirLocalId dst = new_temp(b, e->sema_type);
             MirInst in;
@@ -1660,8 +1699,10 @@ static void lower_stmt(MirBuilder *b, const CevStmt *st) {
         const CevExpr *call = st->as.spawn_stmt.call;
         const SemaType *ft = call->as.call.callee->sema_type;
         const CevFnDecl *fdecl = ft->as.fn.decl;
-        bool is_direct = (call->as.call.callee->kind == EXPR_IDENT &&
-                          !call->as.call.callee->as.ident.is_local &&
+        bool is_direct = (((call->as.call.callee->kind == EXPR_IDENT &&
+                            !call->as.call.callee->as.ident.is_local) ||
+                           (call->as.call.callee->kind == EXPR_POSTFIX_FIELD &&
+                            call->as.call.callee->as.field.is_pkg_fn)) &&
                           fdecl != NULL);
         MirOperand callee_op;
         memset(&callee_op, 0, sizeof(callee_op));

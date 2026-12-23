@@ -1,0 +1,5 @@
+const a = import "../cyc_a";
+
+pub sync fn fb() i32 {
+    return a.fa();
+}

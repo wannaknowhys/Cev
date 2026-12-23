@@ -1,0 +1,6 @@
+// EXPECT-ERROR: private
+const p = import "./pkg_fixtures/priv_pkg";
+
+fn main() i32 {
+    return p.secret_fn();
+}

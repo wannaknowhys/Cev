@@ -4,7 +4,9 @@
 
 #include "cev_core.h"
 #include "driver.h"
+#include "pkg_loader.h"
 
+#include <ctype.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -200,18 +202,47 @@ static bool parse_io_arg(const char *s, CevIoEngine *out_engine) {
     return false;
 }
 
+static const char *path_basename(const char *path) {
+    const char *p = path;
+    const char *last = path;
+    while (*p != '\0') {
+        if (*p == '/' || *p == '\\') {
+            last = p + 1;
+        }
+        p++;
+    }
+    return last;
+}
+
+static bool same_filename_in_dir(const char *a, const char *b) {
+    const char *ba = path_basename(a);
+    const char *bb = path_basename(b);
+#ifdef _WIN32
+    while (*ba != '\0' && *bb != '\0') {
+        if (tolower((unsigned char)*ba) != tolower((unsigned char)*bb)) {
+            return false;
+        }
+        ba++;
+        bb++;
+    }
+    return *ba == '\0' && *bb == '\0';
+#else
+    return strcmp(ba, bb) == 0;
+#endif
+}
+
 static void print_usage(FILE *out) {
     fprintf(out,
             "Usage:\n"
-            "  cevc <file.cev> [-o <output>] [-O Debug|ReleaseSafe|ReleaseFast|ReleaseSmall]\n"
+            "  cevc <file.cev|pkg_dir> [-o <output>] [-O Debug|ReleaseSafe|ReleaseFast|ReleaseSmall]\n"
             "       [--runtime=auto|posix|win32|none] [--io=auto|io_uring|iocp|offload]\n"
-            "       [--runtime-dir <dir>] [--cc <compiler>] [--c-src <file.c>]\n"
+            "       [--runtime-dir <dir>] [--std-dir <dir>] [--cc <compiler>] [--c-src <file.c>]\n"
             "       [--rt-stats | --no-rt-stats] [--link-libc | -lc] [--keep-ll]\n"
-            "  cevc -c | --emit-obj <file.cev> [-o <out.o>] [-O <mode>] [--target <triple>] [--freestanding | --runtime=...]\n"
-            "  cevc --emit-ll <file.cev> [-O <mode>] [--freestanding | --runtime=...] [-o <out.ll>]\n"
-            "  cevc --dump-ast <file.cev>\n"
-            "  cevc --dump-mir <file.cev>\n"
-            "  cevc --dump-tokens <file.cev>\n");
+            "  cevc -c | --emit-obj <file.cev|pkg_dir> [-o <out.o>] [-O <mode>] [--target <triple>] [--freestanding | --runtime=...]\n"
+            "  cevc --emit-ll <file.cev|pkg_dir> [-O <mode>] [--freestanding | --runtime=...] [-o <out.ll>]\n"
+            "  cevc --dump-ast <file.cev|pkg_dir>\n"
+            "  cevc --dump-mir <file.cev|pkg_dir>\n"
+            "  cevc --dump-tokens <file.cev|pkg_dir>\n");
 }
 
 int main(int argc, char **argv) {
@@ -226,6 +257,7 @@ int main(int argc, char **argv) {
     const char *cc_override = NULL;
     const char *target_triple = NULL;
     const char *runtime_dir_override = NULL;
+    const char *std_dir_override = NULL;
     const char *extra_c_srcs[16];
     size_t extra_c_count = 0u;
     bool keep_ll = false;
@@ -346,6 +378,14 @@ int main(int argc, char **argv) {
                 return 2;
             }
             runtime_dir_override = argv[++i];
+        } else if (strncmp(argv[i], "--std-dir=", 10) == 0) {
+            std_dir_override = argv[i] + 10;
+        } else if (strcmp(argv[i], "--std-dir") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "cevc: missing argument after '--std-dir'\n");
+                return 2;
+            }
+            std_dir_override = argv[++i];
         } else if (strcmp(argv[i], "-o") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "cevc: missing argument after '-o'\n");
@@ -392,21 +432,101 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    CevOwnedPkg root_pkg;
+    memset(&root_pkg, 0, sizeof(root_pkg));
+    bool has_root_pkg = false;
+    bool input_is_dir = cev_pkg_is_dir(input_path);
+
+    char *single_src = NULL;
+    size_t single_src_len = 0u;
+    const char *primary_filename = input_path;
+    const char *src = NULL;
     size_t src_len = 0u;
-    char *src = read_entire_file(input_path, &src_len);
-    if (src == NULL) {
-        fprintf(stderr, "cevc: failed to read '%s'\n", input_path);
-        return 1;
+
+    char root_dir_buf[4096];
+    char canon_dir_buf[4096];
+    const char *root_dir = ".";
+    const char *root_pkg_name = "main";
+    char pkg_err[512];
+
+    if (input_is_dir) {
+        if (!cev_pkg_load_dir(input_path, &root_pkg, pkg_err, sizeof(pkg_err))) {
+            fprintf(stderr, "cevc: %s\n", pkg_err);
+            return 1;
+        }
+        has_root_pkg = true;
+        primary_filename = root_pkg.files[0].filename;
+        src = root_pkg.files[0].src;
+        src_len = root_pkg.files[0].src_len;
+        root_dir = root_pkg.canonical_dir;
+        root_pkg_name = root_pkg.pkg_name;
+    } else {
+        single_src = read_entire_file(input_path, &single_src_len);
+        if (single_src == NULL) {
+            fprintf(stderr, "cevc: failed to read '%s'\n", input_path);
+            return 1;
+        }
+        primary_filename = input_path;
+        src = single_src;
+        src_len = single_src_len;
+
+        if (cev_pkg_dirname(input_path, root_dir_buf, sizeof(root_dir_buf))) {
+            char manifest_path[4096];
+            int mn = snprintf(manifest_path, sizeof(manifest_path), "%s/cev.pkg", root_dir_buf);
+            if (mn > 0 && (size_t)mn < sizeof(manifest_path) &&
+                cev_pkg_file_exists(manifest_path)) {
+                if (!cev_pkg_load_dir(root_dir_buf, &root_pkg, pkg_err, sizeof(pkg_err))) {
+                    fprintf(stderr, "cevc: %s\n", pkg_err);
+                    free(single_src);
+                    return 1;
+                }
+                has_root_pkg = true;
+                root_dir = root_pkg.canonical_dir;
+                root_pkg_name = root_pkg.pkg_name;
+            } else if (cev_pkg_canonical_dir(root_dir_buf, canon_dir_buf, sizeof(canon_dir_buf))) {
+                root_dir = canon_dir_buf;
+            } else {
+                root_dir = root_dir_buf;
+            }
+        }
     }
 
-    CevUnit *unit = cev_unit_create(input_path, src, src_len, NULL);
+    CevUnit *unit = cev_unit_create(primary_filename, src, src_len, NULL);
     if (unit == NULL) {
-        free(src);
+        if (has_root_pkg) {
+            cev_owned_pkg_free(&root_pkg);
+        }
+        free(single_src);
         fprintf(stderr, "cevc: failed to initialize compilation unit\n");
         return 1;
     }
     cev_unit_set_opt_mode(unit, opt_mode);
     cev_unit_set_runtime_mode(unit, runtime_mode);
+
+    if (has_root_pkg) {
+        size_t start_i = input_is_dir ? 1u : 0u;
+        for (size_t fi = start_i; fi < root_pkg.file_count; fi++) {
+            if (!input_is_dir &&
+                same_filename_in_dir(input_path, root_pkg.files[fi].filename)) {
+                continue;
+            }
+            if (!cev_unit_add_root_source(unit,
+                                          root_pkg.files[fi].filename,
+                                          root_pkg.files[fi].src,
+                                          root_pkg.files[fi].src_len)) {
+                cev_unit_destroy(unit);
+                cev_owned_pkg_free(&root_pkg);
+                free(single_src);
+                fprintf(stderr, "cevc: out of memory adding package source file\n");
+                return 1;
+            }
+        }
+    }
+
+    CevPkgLoaderCtx pkg_loader_ctx;
+    cev_pkg_loader_init(&pkg_loader_ctx, argv[0], std_dir_override);
+    cev_unit_set_pkg_loader(unit, root_dir, root_pkg_name,
+                            cev_pkg_loader_cb, &pkg_loader_ctx);
 
     int exit_code = 0;
 
@@ -526,6 +646,10 @@ int main(int argc, char **argv) {
     }
 
     cev_unit_destroy(unit);
-    free(src);
+    cev_pkg_loader_destroy(&pkg_loader_ctx);
+    if (has_root_pkg) {
+        cev_owned_pkg_free(&root_pkg);
+    }
+    free(single_src);
     return exit_code;
 }

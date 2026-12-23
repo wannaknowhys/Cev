@@ -1,0 +1,14 @@
+struct Secret {
+    v: i32
+}
+
+global var SECRET_G: i32 = 42;
+
+sync fn secret_fn() i32 {
+    return 1;
+}
+
+pub sync fn public_fn() i32 {
+    const s: Secret = Secret{ v: SECRET_G };
+    return s.v + secret_fn();
+}

@@ -164,22 +164,43 @@ static void emit_ll_type_to(CevBuf *out, const SemaType *t) {
         emit_ll_type_to(out, t->as.array.elem);
         cev_buf_putc(out, ']');
         break;
-    case STY_STRUCT:
+    case STY_STRUCT: {
+        CevStr sn = t->as.strct.decl->link_name.len > 0u
+            ? t->as.strct.decl->link_name : t->as.strct.decl->name;
         cev_buf_puts(out, "%cev_s_");
-        cev_buf_put_str(out, t->as.strct.decl->name);
+        cev_buf_put_str(out, sn);
         break;
+    }
     case STY_ENUM:
         if (!t->as.enm.decl->has_payload) {
             emit_ll_type_to(out, t->as.enm.decl->resolved_tag_type);
         } else {
+            CevStr en = t->as.enm.decl->link_name.len > 0u
+                ? t->as.enm.decl->link_name : t->as.enm.decl->name;
             cev_buf_puts(out, "%cev_e_");
-            cev_buf_put_str(out, t->as.enm.decl->name);
+            cev_buf_put_str(out, en);
         }
         break;
     default:
         cev_buf_puts(out, "i64");
         break;
     }
+}
+
+static CevStr struct_sym(const CevStructDecl *d) {
+    return d->link_name.len > 0u ? d->link_name : d->name;
+}
+
+static CevStr enum_sym(const CevEnumDecl *d) {
+    return d->link_name.len > 0u ? d->link_name : d->name;
+}
+
+static CevStr global_sym(const CevGlobalDecl *d) {
+    return d->link_name.len > 0u ? d->link_name : d->name;
+}
+
+static CevStr fn_sym(const CevFnDecl *d) {
+    return d->link_name.len > 0u ? d->link_name : d->name;
 }
 
 static const char *ll_type(LlCg *cg, const SemaType *t) {
@@ -355,9 +376,10 @@ static const char *slot_ptr(LlCg *cg, size_t slot) {
     const LlSlotInfo *info = &cg->slots[slot];
     if (info->kind == LL_SLOT_FRAME_FIXED) {
         const char *p = fresh_tmp(cg);
+        CevStr fs = fn_sym(cg->cur_fn);
         cev_buf_printf(&cg->body_buf,
                        "  %s = getelementptr inbounds %%Frame_%.*s, ptr %%frame, i32 0, i32 %zu\n",
-                       p, (int)cg->cur_fn->name.len, cg->cur_fn->name.ptr, info->frame_field_idx);
+                       p, (int)fs.len, fs.ptr, info->frame_field_idx);
         return p;
     }
     char buf[32];
@@ -367,9 +389,10 @@ static const char *slot_ptr(LlCg *cg, size_t slot) {
 
 static const char *shadow_frame_ptr(LlCg *cg, size_t local_id) {
     const char *pool_p = fresh_tmp(cg);
+    CevStr fs = fn_sym(cg->cur_fn);
     cev_buf_printf(&cg->body_buf,
                    "  %s = getelementptr inbounds %%Frame_%.*s, ptr %%frame, i32 0, i32 2\n",
-                   pool_p, (int)cg->cur_fn->name.len, cg->cur_fn->name.ptr);
+                   pool_p, (int)fs.len, fs.ptr);
     uint64_t off = cg->slots[local_id].pool_offset;
     if (off == 0u) {
         return pool_p;
@@ -889,7 +912,7 @@ static const char *emit_mir_operand(LlCg *cg, const MirOperand *op) {
             cev_buf_put_str(&b, d->name);
         } else {
             cev_buf_puts(&b, "@cev_fn_");
-            cev_buf_put_str(&b, d->name);
+            cev_buf_put_str(&b, fn_sym(d));
             if (d->lower_as_frame) cev_buf_puts(&b, "_step");
         }
         return arena_dup_buf(cg, &b);
@@ -900,7 +923,7 @@ static const char *emit_mir_operand(LlCg *cg, const MirOperand *op) {
         CevBuf b;
         cev_buf_init(&b, cg->arena);
         cev_buf_puts(&b, "@cev_g_");
-        cev_buf_put_str(&b, gd->name);
+        cev_buf_put_str(&b, global_sym(gd));
         return arena_dup_buf(cg, &b);
     }
     }
@@ -922,9 +945,10 @@ static const char *emit_mir_place_ptr(LlCg *cg, const MirPlace *p) {
             const char *fp = fresh_tmp(cg);
             if (cur_ty->kind == STY_STRUCT) {
                 const CevStructDecl *sd = cur_ty->as.strct.decl;
+                CevStr sn = struct_sym(sd);
                 cev_buf_printf(&cg->body_buf,
                                "  %s = getelementptr inbounds %%cev_s_%.*s, ptr %s, i32 0, i32 %u\n",
-                               fp, (int)sd->name.len, sd->name.ptr, ptr, (unsigned)pr->as.field_idx);
+                               fp, (int)sn.len, sn.ptr, ptr, (unsigned)pr->as.field_idx);
             } else {
                 /* STY_STR: field 0 = ptr, field 1 = len */
                 cev_buf_printf(&cg->body_buf,
@@ -966,10 +990,11 @@ static const char *emit_mir_place_ptr(LlCg *cg, const MirPlace *p) {
         }
         case MIR_PROJ_ENUM_PAYLOAD: {
             const CevEnumDecl *ed = cur_ty->as.enm.decl;
+            CevStr en = enum_sym(ed);
             const char *pp = fresh_tmp(cg);
             cev_buf_printf(&cg->body_buf,
                            "  %s = getelementptr inbounds %%cev_e_%.*s, ptr %s, i32 0, i32 1\n",
-                           pp, (int)ed->name.len, ed->name.ptr, ptr);
+                           pp, (int)en.len, en.ptr, ptr);
             ptr = pp;
             cur_ty = pr->result_type;
             break;
@@ -1210,9 +1235,10 @@ static void emit_mir_inst(LlCg *cg, const MirInst *in) {
         for (uint32_t i = 0u; i < in->as.struct_init.field_count; i++) {
             const char *fv = emit_mir_operand(cg, &in->as.struct_init.fields[i]);
             const char *fp = fresh_tmp(cg);
+            CevStr sn = struct_sym(sd);
             cev_buf_printf(&cg->body_buf,
                            "  %s = getelementptr inbounds %%cev_s_%.*s, ptr %s, i32 0, i32 %u\n",
-                           fp, (int)sd->name.len, sd->name.ptr, sp, (unsigned)i);
+                           fp, (int)sn.len, sn.ptr, sp, (unsigned)i);
             emit_store_val(cg, fp, sd->fields[i].resolved_type, fv);
         }
         break;
@@ -1241,10 +1267,11 @@ static void emit_mir_inst(LlCg *cg, const MirInst *in) {
             break;
         }
         emit_memset_zero(cg, ep, cev_ll_type_layout(dst_ty).size);
+        CevStr en = enum_sym(ed);
         const char *tp = fresh_tmp(cg);
         cev_buf_printf(&cg->body_buf,
                        "  %s = getelementptr inbounds %%cev_e_%.*s, ptr %s, i32 0, i32 0\n",
-                       tp, (int)ed->name.len, ed->name.ptr, ep);
+                       tp, (int)en.len, en.ptr, ep);
         cev_buf_printf(&cg->body_buf, "  store %s %s, ptr %s, align 1\n",
                        ll_type(cg, ed->resolved_tag_type),
                        format_enum_tag_imm(cg, ed, in->as.enum_init.variant_idx), tp);
@@ -1254,7 +1281,7 @@ static void emit_mir_inst(LlCg *cg, const MirInst *in) {
             const char *pp = fresh_tmp(cg);
             cev_buf_printf(&cg->body_buf,
                            "  %s = getelementptr inbounds %%cev_e_%.*s, ptr %s, i32 0, i32 1\n",
-                           pp, (int)ed->name.len, ed->name.ptr, ep);
+                           pp, (int)en.len, en.ptr, ep);
             emit_store_val(cg, pp, v->resolved_payload, pv);
         }
         break;
@@ -1268,16 +1295,18 @@ static void emit_mir_inst(LlCg *cg, const MirInst *in) {
         } else if (in->as.enum_tag.src.kind == MIR_OP_LOCAL) {
             const char *ep = slot_ptr(cg, in->as.enum_tag.src.as.local);
             const char *tp = fresh_tmp(cg);
+            CevStr en = enum_sym(ed);
             cev_buf_printf(&cg->body_buf,
                            "  %s = getelementptr inbounds %%cev_e_%.*s, ptr %s, i32 0, i32 0\n",
-                           tp, (int)ed->name.len, ed->name.ptr, ep);
+                           tp, (int)en.len, en.ptr, ep);
             const char *tv = emit_load_val(cg, tp, ed->resolved_tag_type);
             emit_store_val(cg, slot_ptr(cg, in->as.enum_tag.dst), dst_ty, tv);
         } else {
+            CevStr en = enum_sym(ed);
             const char *ev = emit_mir_operand(cg, &in->as.enum_tag.src);
             const char *tv = fresh_tmp(cg);
             cev_buf_printf(&cg->body_buf, "  %s = extractvalue %%cev_e_%.*s %s, 0\n",
-                           tv, (int)ed->name.len, ed->name.ptr, ev);
+                           tv, (int)en.len, en.ptr, ev);
             emit_store_val(cg, slot_ptr(cg, in->as.enum_tag.dst), dst_ty, tv);
         }
         break;
@@ -1291,9 +1320,13 @@ static void emit_mir_inst(LlCg *cg, const MirInst *in) {
             const CevFnDecl *decl = in->as.call_sync.callee.as.fn_decl;
             CevBuf fb;
             cev_buf_init(&fb, cg->arena);
-            if (is_extern) cev_buf_putc(&fb, '@');
-            else cev_buf_puts(&fb, "@cev_fn_");
-            cev_buf_put_str(&fb, decl->name);
+            if (is_extern) {
+                cev_buf_putc(&fb, '@');
+                cev_buf_put_str(&fb, decl->name);
+            } else {
+                cev_buf_puts(&fb, "@cev_fn_");
+                cev_buf_put_str(&fb, fn_sym(decl));
+            }
             fn_ref = arena_dup_buf(cg, &fb);
         } else {
             fn_ref = emit_mir_operand(cg, &in->as.call_sync.callee);
@@ -1357,8 +1390,9 @@ static void emit_mir_inst(LlCg *cg, const MirInst *in) {
         const char *tg_val = fresh_tmp(cg);
         if (is_direct) {
             const CevFnDecl *decl = in->as.spawn.callee.as.fn_decl;
+            CevStr fs = fn_sym(decl);
             cev_buf_printf(&cg->body_buf, "  %s = ptrtoint ptr @cev_fn_%.*s_step to i64\n",
-                           tg_val, (int)decl->name.len, decl->name.ptr);
+                           tg_val, (int)fs.len, fs.ptr);
         } else {
             const char *cv = emit_mir_operand(cg, &in->as.spawn.callee);
             cev_buf_printf(&cg->body_buf, "  %s = ptrtoint ptr %s to i64\n", tg_val, cv);
@@ -1367,10 +1401,11 @@ static void emit_mir_inst(LlCg *cg, const MirInst *in) {
         const char *fsz = NULL;
         if (is_direct) {
             const CevFnDecl *decl = in->as.spawn.callee.as.fn_decl;
+            CevStr fs = fn_sym(decl);
             fsz = fresh_tmp(cg);
             cev_buf_printf(&cg->body_buf,
                            "  %s = ptrtoint ptr getelementptr (%%Frame_%.*s, ptr null, i32 1) to i64\n",
-                           fsz, (int)decl->name.len, decl->name.ptr);
+                           fsz, (int)fs.len, fs.ptr);
         }
 
         if (abytes <= 32u) {
@@ -1655,9 +1690,13 @@ static void emit_call_suspend(LlCg *cg, MirBlockId from_bb, const MirTerm *term)
             const CevFnDecl *decl = term->as.call_suspend.callee.as.fn_decl;
             CevBuf fb;
             cev_buf_init(&fb, cg->arena);
-            if (is_extern) cev_buf_putc(&fb, '@');
-            else cev_buf_puts(&fb, "@cev_fn_");
-            cev_buf_put_str(&fb, decl->name);
+            if (is_extern) {
+                cev_buf_putc(&fb, '@');
+                cev_buf_put_str(&fb, decl->name);
+            } else {
+                cev_buf_puts(&fb, "@cev_fn_");
+                cev_buf_put_str(&fb, fn_sym(decl));
+            }
             fn_ref = arena_dup_buf(cg, &fb);
         }
 
@@ -1929,8 +1968,9 @@ static void emit_call_suspend(LlCg *cg, MirBlockId from_bb, const MirTerm *term)
     const char *tg_val = fresh_tmp(cg);
     if (is_direct) {
         const CevFnDecl *decl = term->as.call_suspend.callee.as.fn_decl;
+        CevStr fs = fn_sym(decl);
         cev_buf_printf(&cg->body_buf, "  %s = ptrtoint ptr @cev_fn_%.*s_step to i64\n",
-                       tg_val, (int)decl->name.len, decl->name.ptr);
+                       tg_val, (int)fs.len, fs.ptr);
     } else {
         const char *cv = emit_mir_operand(cg, &term->as.call_suspend.callee);
         cev_buf_printf(&cg->body_buf, "  %s = ptrtoint ptr %s to i64\n", tg_val, cv);
@@ -1946,10 +1986,11 @@ static void emit_call_suspend(LlCg *cg, MirBlockId from_bb, const MirTerm *term)
     cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 6\n", ax_p, sqe_p);
     if (is_direct) {
         const CevFnDecl *decl = term->as.call_suspend.callee.as.fn_decl;
+        CevStr fs = fn_sym(decl);
         const char *fsz = fresh_tmp(cg);
         cev_buf_printf(&cg->body_buf,
                        "  %s = ptrtoint ptr getelementptr (%%Frame_%.*s, ptr null, i32 1) to i64\n",
-                       fsz, (int)decl->name.len, decl->name.ptr);
+                       fsz, (int)fs.len, fs.ptr);
         cev_buf_printf(&cg->body_buf, "  store i64 %s, ptr %s, align 8\n", fsz, ax_p);
     } else {
         /* Indirect async fn pointer calls allocate a 2048B size-class 5 frame from the worker pool. */
@@ -2077,8 +2118,9 @@ static void emit_await_group(LlCg *cg, MirBlockId bb_id, const MirTerm *term) {
         const char *tg_val = fresh_tmp(cg);
         if (is_direct) {
             const CevFnDecl *decl = br->callee.as.fn_decl;
+            CevStr fs = fn_sym(decl);
             cev_buf_printf(&cg->body_buf, "  %s = ptrtoint ptr @cev_fn_%.*s_step to i64\n",
-                           tg_val, (int)decl->name.len, decl->name.ptr);
+                           tg_val, (int)fs.len, fs.ptr);
         } else {
             const char *cv = emit_mir_operand(cg, &br->callee);
             cev_buf_printf(&cg->body_buf, "  %s = ptrtoint ptr %s to i64\n", tg_val, cv);
@@ -2087,10 +2129,11 @@ static void emit_await_group(LlCg *cg, MirBlockId bb_id, const MirTerm *term) {
         const char *fsz = NULL;
         if (is_direct) {
             const CevFnDecl *decl = br->callee.as.fn_decl;
+            CevStr fs = fn_sym(decl);
             fsz = fresh_tmp(cg);
             cev_buf_printf(&cg->body_buf,
                            "  %s = ptrtoint ptr getelementptr (%%Frame_%.*s, ptr null, i32 1) to i64\n",
-                           fsz, (int)decl->name.len, decl->name.ptr);
+                           fsz, (int)fs.len, fs.ptr);
         }
 
         if (abytes <= 32u) {
@@ -2481,8 +2524,9 @@ static void emit_runtime_preamble(LlCg *cg) {
 static void emit_user_types(LlCg *cg, const CevProgram *prog) {
     for (size_t i = 0u; i < prog->struct_count; i++) {
         const CevStructDecl *sd = prog->structs[i];
+        CevStr sn = struct_sym(sd);
         cev_buf_printf(&cg->types_buf, "%%cev_s_%.*s = type { ",
-                       (int)sd->name.len, sd->name.ptr);
+                       (int)sn.len, sn.ptr);
         if (sd->field_count == 0u) {
             cev_buf_puts(&cg->types_buf, "i8");
         } else {
@@ -2506,8 +2550,9 @@ static void emit_user_types(LlCg *cg, const CevProgram *prog) {
         }
         uint64_t count = (max_sz + unit - 1u) / unit;
         if (count == 0u) count = 1u;
+        CevStr en = enum_sym(ed);
         cev_buf_printf(&cg->types_buf, "%%cev_e_%.*s = type { ",
-                       (int)ed->name.len, ed->name.ptr);
+                       (int)en.len, en.ptr);
         emit_ll_type_to(&cg->types_buf, ed->resolved_tag_type);
         cev_buf_printf(&cg->types_buf, ", [%llu x i%llu] }\n",
                        (unsigned long long)count, (unsigned long long)(unit * 8u));
@@ -2519,6 +2564,15 @@ static void emit_extern_decls(LlCg *cg, const CevProgram *prog) {
     for (size_t i = 0u; i < prog->fn_count; i++) {
         const CevFnDecl *fn = prog->fns[i];
         if (!fn->is_extern || fn->body != NULL) continue;
+        bool already_emitted = false;
+        for (size_t k = 0u; k < i; k++) {
+            const CevFnDecl *prev = prog->fns[k];
+            if (prev->is_extern && prev->body == NULL && cev_str_eq(prev->name, fn->name)) {
+                already_emitted = true;
+                break;
+            }
+        }
+        if (already_emitted) continue;
         cev_buf_printf(&cg->globals_buf, "declare %s @%.*s(",
                        ll_type(cg, fn->resolved_ret_type),
                        (int)fn->name.len, fn->name.ptr);
@@ -2612,9 +2666,10 @@ static void emit_function(LlCg *cg, const CevFnDecl *fn) {
 
     if (!cg->is_frame_fn) {
         /* Track 1: direct register / scratch-stack preserve_nonecc function. */
+        CevStr fs = fn_sym(fn);
         cev_buf_printf(&cg->fns_buf, "define preserve_nonecc %s @cev_fn_%.*s(ptr %%w",
                        ll_type(cg, fn->resolved_ret_type),
-                       (int)fn->name.len, fn->name.ptr);
+                       (int)fs.len, fs.ptr);
         for (size_t i = 0u; i < fn->param_count; i++) {
             cev_buf_printf(&cg->fns_buf, ", %s %%arg_%zu",
                            ll_type(cg, fn->params[i].resolved_type), i);
@@ -2669,9 +2724,10 @@ static void emit_function(LlCg *cg, const CevFnDecl *fn) {
     emit_label(cg, "state_0");
     if (uses_sret || fn->param_count > 0u) {
         const char *args_p = fresh_tmp(cg);
+        CevStr fs = fn_sym(fn);
         cev_buf_printf(&cg->body_buf,
                        "  %s = getelementptr inbounds %%Frame_%.*s, ptr %%frame, i32 0, i32 1\n",
-                       args_p, (int)fn->name.len, fn->name.ptr);
+                       args_p, (int)fs.len, fs.ptr);
         const char *unpack_src = args_p;
         if (abytes > 32u) {
             const char *pi = fresh_tmp(cg);
@@ -2712,8 +2768,9 @@ static void emit_function(LlCg *cg, const CevFnDecl *fn) {
     }
 
     /* Emit %Frame_<name> definition: hdr, [4 x i64] args, optional [W x i64] shadow pool, fixed fields. */
+    CevStr fs_def = fn_sym(fn);
     cev_buf_printf(&cg->types_buf, "%%Frame_%.*s = type { %%CevFrameHdr, [4 x i64]",
-                   (int)fn->name.len, fn->name.ptr);
+                   (int)fs_def.len, fs_def.ptr);
     if (cg->has_shadow_pool) {
         cev_buf_printf(&cg->types_buf, ", [%llu x i64]",
                        (unsigned long long)cg->frame_plan.pool_i64_count);
@@ -2726,7 +2783,7 @@ static void emit_function(LlCg *cg, const CevFnDecl *fn) {
     cev_buf_printf(&cg->fns_buf,
                    "define preserve_nonecc void @cev_fn_%.*s_step(ptr %%w, ptr %%frame) {\n"
                    "entry:\n",
-                   (int)fn->name.len, fn->name.ptr);
+                   (int)fs_def.len, fs_def.ptr);
     CevStr p = cev_buf_finish(&cg->prolog_buf);
     cev_buf_put_str(&cg->fns_buf, p);
     cev_buf_puts(&cg->fns_buf,
@@ -2901,12 +2958,17 @@ static const char *emit_ll_const_init(LlCg *cg, const CevExpr *e, const SemaType
     }
     case EXPR_POSTFIX_ADDR: {
         const CevExpr *t = e->as.unary.target;
-        if (t != NULL && t->kind == EXPR_IDENT && t->as.ident.is_global &&
-            t->as.ident.global_decl != NULL) {
+        const CevGlobalDecl *gd = NULL;
+        if (t != NULL && t->kind == EXPR_IDENT && t->as.ident.is_global) {
+            gd = t->as.ident.global_decl;
+        } else if (t != NULL && t->kind == EXPR_POSTFIX_FIELD && t->as.field.is_pkg_global) {
+            gd = t->as.field.global_decl;
+        }
+        if (gd != NULL) {
             CevBuf b;
             cev_buf_init(&b, cg->arena);
             cev_buf_puts(&b, "@cev_g_");
-            cev_buf_put_str(&b, t->as.ident.global_decl->name);
+            cev_buf_put_str(&b, global_sym(gd));
             return arena_dup_buf(cg, &b);
         }
         return "null";
@@ -2922,7 +2984,7 @@ static const char *emit_ll_const_init(LlCg *cg, const CevExpr *e, const SemaType
                 cev_buf_put_str(&b, d->name);
             } else {
                 cev_buf_puts(&b, "@cev_fn_");
-                cev_buf_put_str(&b, d->name);
+                cev_buf_put_str(&b, fn_sym(d));
                 if (d->lower_as_frame) cev_buf_puts(&b, "_step");
             }
             return arena_dup_buf(cg, &b);
@@ -2930,6 +2992,20 @@ static const char *emit_ll_const_init(LlCg *cg, const CevExpr *e, const SemaType
         return "zeroinitializer";
     }
     case EXPR_POSTFIX_FIELD: {
+        if (e->as.field.is_pkg_fn && e->as.field.fn_decl != NULL) {
+            const CevFnDecl *d = e->as.field.fn_decl;
+            CevBuf b;
+            cev_buf_init(&b, cg->arena);
+            if (d->is_extern) {
+                cev_buf_putc(&b, '@');
+                cev_buf_put_str(&b, d->name);
+            } else {
+                cev_buf_puts(&b, "@cev_fn_");
+                cev_buf_put_str(&b, fn_sym(d));
+                if (d->lower_as_frame) cev_buf_puts(&b, "_step");
+            }
+            return arena_dup_buf(cg, &b);
+        }
         if (e->as.field.is_enum_val && e->as.field.enum_decl != NULL) {
             const CevEnumDecl *ed = e->as.field.enum_decl;
             const CevEnumVariant *v = &ed->variants[e->as.field.variant_idx];
@@ -2988,9 +3064,10 @@ static void emit_user_globals(LlCg *cg, const CevProgram *prog) {
         const char *init_str = (gd->init != NULL)
                                    ? emit_ll_const_init(cg, gd->init, gd->resolved_type)
                                    : "zeroinitializer";
+        CevStr gn = global_sym(gd);
         cev_buf_printf(&cg->globals_buf,
                        "@cev_g_%.*s = internal %s %s %s, align %" PRIu64 "\n",
-                       (int)gd->name.len, gd->name.ptr,
+                       (int)gn.len, gn.ptr,
                        gd->is_const ? "constant" : "global",
                        lty, init_str, al);
     }
@@ -3028,9 +3105,9 @@ bool cev_codegen_ll(const CevProgram *prog,
     for (size_t i = 0u; i < prog->fn_count; i++) {
         emit_function(&cg, prog->fns[i]);
         if (diags->oom) return false;
-        if (cev_str_eq_cstr(prog->fns[i]->name, "main")) {
+        if (prog->fns[i]->pkg_id == 0u && cev_str_eq_cstr(prog->fns[i]->name, "main")) {
             main_fn = prog->fns[i];
-        } else if (cev_str_eq_cstr(prog->fns[i]->name, "on_exit")) {
+        } else if (prog->fns[i]->pkg_id == 0u && cev_str_eq_cstr(prog->fns[i]->name, "on_exit")) {
             on_exit_fn = prog->fns[i];
         }
     }

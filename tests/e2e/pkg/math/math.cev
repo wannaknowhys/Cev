@@ -1,0 +1,35 @@
+pub struct Node {
+    a: i32,
+    b: i32
+}
+
+pub enum MathErr {
+    DivZero,
+    Overflow: i32
+}
+
+pub typedef Num = i32;
+
+pub global var COUNTER: i32 = 10;
+pub global const SCALE: i32 = 3;
+
+sync fn helper(x: i32) i32 {
+    return x * SCALE;
+}
+
+pub sync fn safe_div(a: Num, b: Num) Num ! MathErr {
+    if (b == 0) {
+        return .Err(MathErr.DivZero);
+    }
+    if (a >= 100) {
+        return .Err(MathErr.Overflow(a));
+    }
+    return .Ok(a / b);
+}
+
+pub fn async_add(n: Node) i32 ! MathErr {
+    @yield();
+    COUNTER += 1;
+    const sum: i32 = n.a + n.b;
+    return .Ok(helper(sum));
+}

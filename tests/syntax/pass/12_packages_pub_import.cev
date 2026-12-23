@@ -1,0 +1,43 @@
+const m = import "./m";
+
+pub struct Point {
+    x: i32,
+    y: i32
+}
+
+pub enum Err {
+    None,
+    Bad: i32
+}
+
+pub typedef Alias = m.Point;
+
+pub global var g: i32 = 1;
+pub global const k: i32 = 2;
+
+pub sync fn helper(p: m.Point) i32 ! m.Err {
+    const q: m.Point = m.Point{ x: p.x, y: p.y };
+    if (q.x == 0) {
+        return .Err(m.Err.Bad(1));
+    }
+    return .Ok(q.x + q.y);
+}
+
+pub fn run() i32 {
+    const r: i32 ! m.Err = helper(m.Point{ x: 1, y: 2 });
+    switch (r) {
+        case .Ok(v): {
+            return v;
+        }
+        case .Err(e): {
+            switch (e) {
+                case m.Err.None: {
+                    return 0;
+                }
+                case m.Err.Bad(c): {
+                    return c;
+                }
+            }
+        }
+    }
+}

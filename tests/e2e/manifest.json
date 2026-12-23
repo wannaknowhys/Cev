@@ -222,6 +222,25 @@
       ],
       "expect_rc": 0,
       "expect_stdout": ""
+    },
+    {
+      "name": "29_packages_dir",
+      "file": "tests/e2e/pkg/app",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": ""
+    },
+    {
+      "name": "29_packages_file",
+      "file": "tests/e2e/pkg/app/main.cev",
+      "opt_modes": [
+        "Debug"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": ""
     }
   ],
   "ir_checks": [

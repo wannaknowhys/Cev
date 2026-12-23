@@ -1,0 +1,3 @@
+sync fn internal_bonus() i32 {
+    return 7;
+}

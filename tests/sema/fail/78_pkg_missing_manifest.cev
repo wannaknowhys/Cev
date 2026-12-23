@@ -1,0 +1,6 @@
+// EXPECT-ERROR: cev.pkg
+const nm = import "./pkg_fixtures/no_manifest";
+
+fn main() i32 {
+    return nm.f();
+}
