@@ -45,3 +45,14 @@
   - 禁止 hosted 模式下显式调用或取用 `main` / `on_exit` 函数值（`61`–`63` 负向 sema 测试）；补齐 `--freestanding` 拒绝 `on_exit` 护栏检查。
 - [x] **面向二进制分发的 `--runtime=auto|posix|io_uring|win32|none` 选择器与 POSIX/musl 实跑验证**
   - CLI 支持 `--runtime=<backend>`（兼容旧别名 `hosted`、`--freestanding` 等价 `none`）；POSIX 条件变量升级为 `CLOCK_MONOTONIC`；明确 `sa_flags=0`（无 `SA_RESTART`）意图；E2E runner 支持常见 `clang` 路径自动探测与 POSIX `SIGTERM`/`SIGINT` 双信号验证；Alpine Linux (x86_64 musl, Clang 23) 与 Windows (x86_64 MSVC/Clang) 双平台全量零警告通过。
+
+## 2026-12-22 — Step 1（双轴护栏 / §11.4 / Niche 原则）与 Step 2A/2B（`T ! E` 与 Package v1）
+
+- [x] **正交双轴规范、CLI 护栏与 `?T` Niche 原则归档**
+  - `DESIGN.md §11.4` 钉死 `--runtime=` / `--io=` 正交双轴、`CevIoReq` 四不变量、Buffer 冻结与不可取消契约、`std/fs` 第一刀规格（`ptr + len`、UTF-8 `str` 路径、`.* File` 置 `-1` 无效哨兵与单所有权契约），并收窄 `TODO.md` 第一刀范围；
+  - `DESIGN.md §13` 钉死 `?T` 必然零开销 Niche、canonical 全 1 null、global 零初始化与 enum ABI 原则（暂只记原则、不改现有 `null` 实现）；
+  - `CevRtStats` 预留 I/O 引擎统计字段（`io_engine_active` / `io_ops_*`，待 Step 3 通道落地时接线）；CLI 护栏拦截所有不链接 hosted runtime 的模式（`--runtime=none` / `--freestanding` / `-c` / `--emit-ll` / `--dump-*`）显式传入 `--io=`，并补齐负向测试。
+- [x] **Step 2A：`T ! E` 错误联合 v1 与后缀 `!` 传播**
+  - 支持 `T ! E` 类型、`.Ok(v)` / `.Ok` / `.Err(e)`、穷尽 `switch`、后缀 `expr!` 传播（含 `defer` LIFO 展开与 `await f()!` 结合）、禁止嵌套与 Option A 载荷分级（`<= 16B` CQE 快路径 / `> 16B` `sret` 回退）；新增语法、10 个负向 sema 测试（`64`–`73`）与端到端测试 `28_error_union_result`。
+- [x] **Step 2B：Package v1 五件套**
+  - 落地 `cev.pkg` 最小清单解析、文件级 `const alias = import "spec";` 与跨包限定引用、`pub` 跨包可见性控制（同包多文件私有共享）、`p<id>_<pkg>__<name>` 跨包符号修饰（`pkg_id == 0` 与 `extern fn` 不修饰且 IR 去重）、单平台后缀文件筛选（`*_win32.cev`/`*_linux.cev`/`*_posix.cev`/`*_macos.cev`/`*_darwin.cev`）与 CLI 目录/单文件加载；Windows（`33/33` syntax、`80/80` sema、`11/11` runtime、`63/63` e2e）与 Alpine Linux（`33/33` syntax、`80/80` sema、`11/11` runtime、`64/64` e2e）双平台零警告通过。

@@ -426,9 +426,9 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    if (io_explicit && (runtime_mode == CEV_RT_NONE || mode == MODE_EMIT_OBJ)) {
+    if (io_explicit && (runtime_mode == CEV_RT_NONE || mode != MODE_BUILD)) {
         fprintf(stderr,
-                "cevc: '--io' cannot be used with '--runtime=none' / '--freestanding' or '-c' (no hosted runtime linked)\n");
+                "cevc: '--io' cannot be used with '--runtime=none' / '--freestanding' or non-linking modes (no hosted runtime linked)\n");
         return 2;
     }
 

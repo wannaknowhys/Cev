@@ -444,6 +444,26 @@
       ],
       "expect_stderr_sub": "not implemented yet",
       "platform": "posix"
+    },
+    {
+      "name": "CLI guardrail: --emit-ll rejects explicit --io",
+      "args": [
+        "--emit-ll",
+        "--io=offload",
+        "@repo/examples/hello.cev"
+      ],
+      "expect_stderr_sub": "'--io' cannot be used",
+      "platform": "any"
+    },
+    {
+      "name": "CLI guardrail: --dump-ast rejects explicit --io",
+      "args": [
+        "--dump-ast",
+        "--io=offload",
+        "@repo/examples/hello.cev"
+      ],
+      "expect_stderr_sub": "'--io' cannot be used",
+      "platform": "any"
     }
   ]
 }

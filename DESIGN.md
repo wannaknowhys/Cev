@@ -884,8 +884,8 @@ CQE { result, userdata/frame }
 
 - **正交双轴与单二进制分发契约**：将“OS 平台底座”与“异步 IO 完成引擎”彻底解耦为两条正交轴：
   - **轴一 `--runtime=auto|win32|posix|none`**（`-DCEV_RT_BACKEND=...`，`--freestanding` 等价 `none`，兼容旧别名 `hosted`→`auto`）：仅负责平台底座（线程、park/wake、页分配、OS 信号、定时器底座）。
-  - **轴二 `--io=auto|io_uring|iocp|offload`**（`-DCEV_IO_ENGINE=...`，未来可扩展 `epoll`/`kqueue`）：负责异步 IO 完成引擎。`--io=auto`（默认）面向单二进制分发——Linux 同时编入零 `liburing.so` 依赖的 raw-syscall `io_uring` 与 `offload` 兜底，在 `cev_rt_init()` 启动期一次性探测（`ENOSYS`/`EPERM`/`EACCES` 无缝降级且通过 `CevRtStats` 引擎计数可观测）；Windows 走 `iocp`；显式指定不可用引擎直接报错、绝不静默降级；`--runtime=none` / `--freestanding` 或 `-c` 模式下显式传入 `--io=...` 直接 CLI 报错。
-  - *[当前实现状态]* 通用 IO 提交通道尚未建立（`--io=auto`/`--io=offload` 当前仅通过 CLI 校验，尚无实际 IO 分发路径）；`--runtime=auto` 在 Linux 侧运行 POSIX 底座（`CLOCK_MONOTONIC` 条件变量、`sa_flags=0` 有意不设 `SA_RESTART`、worker park 暂为 20ms timedwait 轮询，待 `eventfd` 替换）。
+  - **轴二 `--io=auto|io_uring|iocp|offload`**（`-DCEV_IO_ENGINE=...`，未来可扩展 `epoll`/`kqueue`）：负责异步 IO 完成引擎。`--io=auto`（默认）面向单二进制分发——Linux 同时编入零 `liburing.so` 依赖的 raw-syscall `io_uring` 与 `offload` 兜底，在 `cev_rt_init()` 启动期一次性探测（`ENOSYS`/`EPERM`/`EACCES` 无缝降级且通过 `CevRtStats` 引擎计数可观测）；Windows 走 `iocp`；显式指定不可用引擎直接报错、绝不静默降级；`--runtime=none` / `--freestanding` 或任何不链接 hosted runtime 的模式（`-c`/`--emit-obj`、`--emit-ll`、`--dump-*`）下显式传入 `--io=...` 直接 CLI 报错。
+  - *[当前实现状态]* 通用 IO 提交通道尚未建立（`--io=auto`/`--io=offload` 当前仅通过 CLI 校验，尚无实际 IO 分发路径；`CevRtStats` 中 `io_engine_active` / `io_ops_*` 仅完成字段占位，保持 `NONE`/`0`，待 Step 3 通道落地时同步接线并纳入 E2E 断言）；`--runtime=auto` 在 Linux 侧运行 POSIX 底座（`CLOCK_MONOTONIC` 条件变量、`sa_flags=0` 有意不设 `SA_RESTART`、worker park 暂为 20ms timedwait 轮询，待 `eventfd` 替换）。
 - **通用 IO 提交通道（`CevIoReq` 内部 ABI）与四条不变量**：
   - 职责切分：环管理、CQE 收割、worker 唤醒、`active_tasks` drain 计数、紧急退出安全收尾与 `eventfd` 唤醒归 `rt`；具体 op 语义翻译（`read_at`/`write_at`、错误码映射、短读/EOF 呈现、`File` 句柄封装）归 `std`；裸 `io_uring_sqe`/NVMe/RDMA 直通保留在 `std/sys` 专用通道。
   - 通道最小字段：`op`（第一刀 `READ_AT`/`WRITE_AT`）、不透明 OS `handle`、`buf ptr + len`、显式 `offset`、`user_data`（frame 指针）、结果（`bytes` 或 OS 错误码）。
@@ -894,7 +894,7 @@ CQE { result, userdata/frame }
   - 调用方分配的 buffer 自提交起到 CQE 到达前处于**冻结态**（不得读写、释放或重复提交）；已提交 op **不可取消**。调用方若用 `await.any` + `@sleep_ms` 做有界等待，输掉的 IO op 仍会自然完成、其 buffer 仍冻结至对应 CQE，竞速不释放 buffer。第一刀 IO 提交点暂以契约明文约定，不新增额外 sema escape 检查（`await` 形由 frame 寿命保护，`spawn` 入口已有 Route A 拦截）。
 - **`std/fs` 第一刀表面与 Package v1 范围**：
   - 第一刀先落单个标准包 `std/fs`（`IoError` 放包内，不提前猜 `std/core`；包级 `init`/`fini` 延后至首个需要包级状态的包如 `std/net`），Package v1 实现五件套：`cev.pkg` 解析、顶层 `const name = import "...";`、`pub` 可见性、跨包 mangling、单平台后缀文件筛选（`*_linux.cev`/`*_win32.cev`/`*_posix.cev`）。
-  - `std/fs` 核心 async 原语：`open(path, mode) File ! IoError`、`read_at(file, buf, offset) usize ! IoError`、`write_at(file, buf, offset) usize ! IoError`、`close(file) void ! IoError`（显式 offset，无共享文件游标；短读/短写/EOF=`.Ok(0)` 均为正常 completion）。
+  - `std/fs` 核心 async 原语（第一刀无内置切片，缓冲区采用显式 `ptr + len`；路径统一为 UTF-8 `str`，含内嵌 `\0` 或非法 UTF-8 返回 `.Invalid`，Win32 侧转 UTF-16 调 `CreateFileW`，POSIX 侧补 NUL 调 `open`/`openat`）：`open(path: str, ...) File ! IoError`（模式与缓冲标志细节在 Step 3 开工前拍板）、`read_at(f: .* File, buf: .* u8, len: usize, offset: u64) usize ! IoError`、`write_at(f: .* File, buf: .* u8 const, len: usize, offset: u64) usize ! IoError`、`close(f: .* File) void ! IoError`（显式 offset，无共享文件游标；短读/短写/EOF=`.Ok(0)` 均为正常 completion）。`File` 为不透明值包装（内部持有 OS 句柄，`close` 时将句柄置为无效哨兵 `-1`，单份句柄下 double-close 与 close 后读写在全档位确定性拦截；move 语义落地前按单所有权契约约定禁止按值复制活动句柄，不引入全局带锁句柄表，待后续自定义哨兵 niche 与线性/move 语义落地后自然承接）。
   - `IoError` 结构：`kind` 枚举（`NotFound | Permission | Busy | Invalid | Other`）+ 原始 OS 错误码 `raw: i32`；**有在飞 op 时 `close` 返回 `.Err(IoError{ kind: .Busy, ... })`**，不隐式等待也不隐式取消。
 
 ---
