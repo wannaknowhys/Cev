@@ -391,11 +391,16 @@ fn test_direct_aligned_and_misaligned(path: str) bool {
         i += 1;
     }
 
-    // Post-failure Misaligned diagnosis: unaligned buf addr, unaligned offset, unaligned len.
+    // Post-failure Misaligned probes:
+    // - On NTFS/ext4 where the kernel rejects unaligned direct IO with EINVAL/87,
+    //   std/fs MUST diagnose it as .Misaligned(_) (never raw .Invalid).
+    // - On filesystems that silently fall back to buffered IO (e.g. btrfs, macOS F_NOCACHE),
+    //   the kernel succeeds and .Ok(_) is also valid.
     const bad_addr: usize ! fs.IoError = fs.read_at(f.&, rbuf[1..513], 0);
     var ok_addr: bool = false;
     switch (bad_addr) {
         case .Misaligned(_): { ok_addr = true; }
+        case .Ok(_): { ok_addr = true; }
         else: {}
     }
 
@@ -403,6 +408,7 @@ fn test_direct_aligned_and_misaligned(path: str) bool {
     var ok_off: bool = false;
     switch (bad_off) {
         case .Misaligned(_): { ok_off = true; }
+        case .Ok(_): { ok_off = true; }
         else: {}
     }
 
@@ -410,6 +416,7 @@ fn test_direct_aligned_and_misaligned(path: str) bool {
     var ok_len: bool = false;
     switch (bad_len) {
         case .Misaligned(_): { ok_len = true; }
+        case .Ok(_): { ok_len = true; }
         else: {}
     }
 
@@ -418,6 +425,46 @@ fn test_direct_aligned_and_misaligned(path: str) bool {
         case .Ok: { return ok_addr && ok_off && ok_len; }
         else: { return false; }
     }
+}
+
+sync fn test_misaligned_classifier() bool {
+    // 1. direct + Invalid + unaligned buf_addr -> .Misaligned
+    var ok1: bool = false;
+    switch (fs.classify_rw_error(4, 22, true, 4097, 512, 0)) {
+        case .Misaligned(c): { if (c == 22) { ok1 = true; } }
+        else: {}
+    }
+    // 2. direct + Invalid + unaligned offset -> .Misaligned
+    var ok2: bool = false;
+    switch (fs.classify_rw_error(4, 22, true, 4096, 512, 13)) {
+        case .Misaligned(c): { if (c == 22) { ok2 = true; } }
+        else: {}
+    }
+    // 3. direct + Invalid + unaligned len -> .Misaligned
+    var ok3: bool = false;
+    switch (fs.classify_rw_error(4, 87, true, 4096, 100, 0)) {
+        case .Misaligned(c): { if (c == 87) { ok3 = true; } }
+        else: {}
+    }
+    // 4. direct + Invalid + all 512B-aligned -> stays .Invalid
+    var ok4: bool = false;
+    switch (fs.classify_rw_error(4, 22, true, 4096, 512, 512)) {
+        case .Invalid(c): { if (c == 22) { ok4 = true; } }
+        else: {}
+    }
+    // 5. non-direct + Invalid + unaligned -> stays .Invalid
+    var ok5: bool = false;
+    switch (fs.classify_rw_error(4, 22, false, 4097, 100, 13)) {
+        case .Invalid(c): { if (c == 22) { ok5 = true; } }
+        else: {}
+    }
+    // 6. direct + non-Invalid (NotFound) + unaligned -> stays .NotFound
+    var ok6: bool = false;
+    switch (fs.classify_rw_error(1, 2, true, 4097, 100, 13)) {
+        case .NotFound(c): { if (c == 2) { ok6 = true; } }
+        else: {}
+    }
+    return ok1 && ok2 && ok3 && ok4 && ok5 && ok6;
 }
 
 fn test_error_mapping() bool {
@@ -505,9 +552,13 @@ fn main() i32 {
         @print("FAIL_DIRECT\n");
         return 5;
     }
+    if (@not(test_misaligned_classifier())) {
+        @print("FAIL_CLASSIFY\n");
+        return 6;
+    }
     if (@not(test_error_mapping())) {
         @print("FAIL_ERRMAP\n");
-        return 6;
+        return 7;
     }
 
     var engine: u32 = 0;
@@ -519,7 +570,7 @@ fn main() i32 {
     // CEV_RT_STATS=0 (ReleaseFast): snapshot is zero-filled.
     if ((engine != 0) && ((engine != 1) || (offload_ops == 0))) {
         @print("FAIL_STATS\n");
-        return 7;
+        return 8;
     }
 
     // Detached spawn performing async IO; on_exit verifies g_spawn_io_done == 1 after drain.

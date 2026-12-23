@@ -98,12 +98,16 @@ sync fn map_os_err(code: i32) IoError {
     return .Other(code);
 }
 
-sync fn map_rw_err(f: .* File, code: i32, buf_addr: usize, len: usize, offset: u64) IoError {
+pub sync fn classify_rw_error(kind: i32,
+                              code: i32,
+                              direct: bool,
+                              buf_addr: usize,
+                              len: usize,
+                              offset: u64) IoError {
     if (code < 0) {
         return .Invalid(0);
     }
-    const kind: i32 = cev_os_io_err_kind(code);
-    if ((kind == 4) && ((f.*.flags & OPEN_FLAG_DIRECT) != 0)) {
+    if ((kind == 4) && direct) {
         if (((buf_addr & 511) != 0) || ((offset & 511) != 0) || ((len & 511) != 0)) {
             return .Misaligned(code);
         }
@@ -114,6 +118,14 @@ sync fn map_rw_err(f: .* File, code: i32, buf_addr: usize, len: usize, offset: u
     if (kind == 4) { return .Invalid(code); }
     if (kind == 6) { return .AlreadyExists(code); }
     return .Other(code);
+}
+
+sync fn map_rw_err(f: .* File, code: i32, buf_addr: usize, len: usize, offset: u64) IoError {
+    if (code < 0) {
+        return .Invalid(0);
+    }
+    const kind: i32 = cev_os_io_err_kind(code);
+    return classify_rw_error(kind, code, (f.*.flags & OPEN_FLAG_DIRECT) != 0, buf_addr, len, offset);
 }
 
 sync fn acquire_inflight(f: .* File) bool {
