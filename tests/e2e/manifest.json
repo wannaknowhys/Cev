@@ -418,6 +418,17 @@
       ],
       "expect_rc": 0,
       "expect_stdout": "std_fs_ok\n"
+    },
+    {
+      "name": "43_indirect_async_large_frame",
+      "file": "tests/e2e/lang/43_indirect_async_large_frame.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "indirect_large_frame_ok\n"
     }
   ],
   "ir_checks": [
