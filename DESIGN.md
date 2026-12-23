@@ -897,6 +897,21 @@ CQE { result, userdata/frame }
   - `std/fs` 核心 async 原语（第一刀无内置切片，缓冲区采用显式 `ptr + len`；路径统一为 UTF-8 `str`，含内嵌 `\0` 或非法 UTF-8 返回 `.Invalid`，Win32 侧转 UTF-16 调 `CreateFileW`，POSIX 侧补 NUL 调 `open`/`openat`）：`open(path: str, opts: OpenOptions) File ! IoError`（其中 `pub enum OpenMode { ReadOnly, WriteCreateTrunc, ReadWriteCreate }`（不放 `AppendCreate`，避免与显式 `offset` 语义打架；未来原子追加单独提供无 offset 的 `append` 原语），`pub struct OpenOptions { mode: OpenMode, direct: bool, write_through: bool }`；`direct: true` 对应 Linux `O_DIRECT` / Windows `FILE_FLAG_NO_BUFFERING` / macOS `F_NOCACHE`，`write_through: true` 对应 Linux `O_DSYNC` / Windows `FILE_FLAG_WRITE_THROUGH`；`direct: true` 下 buffer 地址、`len` 与 `offset` 须按底层扇区对齐，不做隐式 bounce/staging 拷贝，也不对 `EINVAL`（如 `tmpfs`/虚拟盘不支持）做静默降级回 buffered——不对齐或不支持直接由内核错误映射为 `.Err(IoError{ kind: .Invalid, ... })`，由调用方显式决定是否回退；跨平台对齐内存分配与纯对齐算术归 `std/mem`、`std/fs` 可提供对齐粒度查询，应用层 staging 池与搬运策略留给业务层；可辅以 `open_mode(path: str, mode: OpenMode)` 快捷函数）、`read_at(f: .* File, buf: .* u8, len: usize, offset: u64) usize ! IoError`、`write_at(f: .* File, buf: .* u8 const, len: usize, offset: u64) usize ! IoError`、`close(f: .* File) void ! IoError`（显式 offset，无共享文件游标；短读/短写/EOF=`.Ok(0)` 均为正常 completion）。`File` 为不透明值包装（内部持有 OS 句柄，`close` 时将句柄置为无效哨兵 `-1`，单份句柄下 double-close 与 close 后读写在全档位确定性拦截；move 语义落地前按单所有权契约约定禁止按值复制活动句柄，不引入全局带锁句柄表，待后续自定义哨兵 niche 与线性/move 语义落地后自然承接）。
   - `IoError` 结构：`kind` 枚举（`NotFound | Permission | Busy | Invalid | Other`）+ 原始 OS 错误码 `raw: i32`；**有在飞 op 时 `close` 返回 `.Err(IoError{ kind: .Busy, ... })`**，不隐式等待也不隐式取消。
 
+### 11.5 显式内存分配器（`std/mem` Allocator 草案：Zig 接口层 + 精简 mimalloc 骨干）（2026-12-22 草案）
+
+- **总体立场（无 GC、显式传递、双层正交）**：Cev 不引入垃圾回收（与 slab frame、completion buffer 所有权、确定性 drain、freestanding 零 CRT 冲突），而采用**显式分配器模型**。设计上将「接口与组合层」和「默认通用后端」解耦，分别借鉴 Zig 与 mimalloc（两者均为 MIT License，衍生或参考实现须完整保留相应许可证与归属声明）：
+  - **接口与组合层（借鉴 Zig `Allocator`）**：
+    - 统一使用显式传递的 `Allocator` 胖句柄（`ctx: .* void` + `vtable: .* const AllocatorVTable`），零隐藏全局分配，天然兼容 `--runtime=none` / `--freestanding`。
+    - VTable 核心原语显式携带长度与对齐：`alloc(ctx, len, align) ([] u8) ! AllocError`（或底层 `.* u8` 切片包装）、`resize(ctx, buf, align, new_len) bool`（原地扩缩，不隐式搬迁）、`free(ctx, buf, align) void`。因 `free` 显式传入 `len` 与 `align`，底层可省去传统 `malloc` 为反推块大小付出的额外查表与 padding 开销，并原生支持 `std/fs` Direct I/O 所需的扇区/页对齐缓冲分配。
+    - 首批零外部依赖基础分配器：`FixedBufferAllocator`（纯栈/静态字节缓冲，freestanding 可用）、`ArenaAllocator`（线性 bump + 整体 reset/释放，适合请求级/批处理/临时文本处理）、`PageAllocator`（直调 OS 页原语 `VirtualAlloc` / `mmap`）。
+  - **默认通用分配器骨干（借鉴 mimalloc 核心架构，剥离外部包袱）**：
+    - 仅提取 mimalloc 的三条核心骨干，剥离其 C/C++ `malloc`/`realloc`/`posix_memalign` 兼容层、全局符号劫持、secure guard pages、huge OS pages、NUMA 及重型统计等外部包袱，目标以精简内核（约 500–800 行）支撑常规托管应用：
+      1. **线程/Worker 局部页（Page）+ Size Class 分片**：本线程分配与本线程释放全走本地空闲链表，热路径零锁；
+      2. **三链表模型（`free` / `local_free` / 原子无锁 `thread_free` LIFO）**：跨线程释放不加互斥锁，仅以原子 CAS 挂回所属页的 `thread_free`，由所属线程在缺槽时批量回收；
+      3. **段对齐页头（Segment Alignment）**：向 OS 申请固定边界对齐的大段（如 64 KiB / 2 MiB），`free(ptr)` 通过位掩码 O(1) 定位段/页头，无需全局哈希表。
+    - 与 `runtime/` 现有 worker-local slab 保持同一心智模型，后续可进一步探索按 Cev worker 槽位分片。
+- **排期定位**：作为 `std` 容器与算法库的前置底座，排在「Slice `[]T` v1」之后、紧接进入「`std/fs` 与异步 I/O 引擎」，并与后续泛型共同解锁 `Vec` / `Map` 等标准容器；引用计数 + 弱引用（服务于 mailbox / 自持有异步结构）留待 Allocator 与泛型就位后在 `std` 层补齐。
+
 ---
 
 ## 12. Static world 与 Dynamic world 共存
@@ -1660,3 +1675,4 @@ Language
 - 2026-12-22（续2）：补齐并发与表面规范明文——§14.1 明确定义内存模型与 `spawn`/completion/`@offload`/单帧迁移 happens-before 保证，§9 明文标注 Route A 不透明形参透传的已知边界与 `move` 延后节点，§13.1 补齐多空格推荐排版风格及 `@size`/`@tag`/一元内建说明，强制 `global var` 必须位于所有 `fn` 声明之前而 `global const` 允许顶层任意位置（`parser.c` + 负向/正向测试），并同步在 e2e `13`/`16`/`17` 文件头区分语言保证与编译器实现阈值。
 - 2026-12-22（续3）：正式退役早期 C 转译后端（删除 `compiler/core/codegen_c.{h,c}`、移除 `cev_unit_emit_c`、`cev_driver_compile_c` 与 CLI `--backend`/`--emit-c`/`--keep-c`，切换 `run_sema_tests.py` 至 `--emit-ll`），在 §11 明文确立文本 LLVM IR 为唯一编译器后端。
 - 2026-12-22（续4）：扩展 `@mode_require(offload)` 静态 BFS 根集合覆盖全部 `spawn`/`await.all`/`await.any` 目标与无 `main` 库入口（147/147 测试全绿）；在 §5 统筹定稿包级 `init`/`fini`、进程级唯一签名 `sync fn on_exit(code: i32) i32`、排空汇合条件（`fini` 完成 ∧ `active_tasks == 0`）、`on_exit` 资源边界与强制信号紧急退出（含二次信号立即 `_exit` 强退）。
+- 2026-12-22（续5）：新增 §11.5 显式内存分配器草案（无 GC 立场；Zig 风格显式 `Allocator` 接口/组合层 + 剥离外部包袱后的精简 mimalloc 三骨干默认通用分配器，并明文遵守 MIT 许可归属）。
