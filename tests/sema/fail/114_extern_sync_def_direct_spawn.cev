@@ -1,0 +1,11 @@
+// EXPECT-ERROR: exported 'extern sync fn' 'cb' cannot use 'spawn'
+fn bg() {
+}
+
+extern sync fn cb() {
+    spawn bg();
+}
+
+fn main() i32 {
+    return 0;
+}

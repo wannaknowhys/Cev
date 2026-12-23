@@ -1,0 +1,19 @@
+// EXPECT-ERROR: exported 'extern sync fn' 'cb' cannot transitively call 'spawn'
+fn bg() {
+}
+
+sync fn leaf() {
+    spawn bg();
+}
+
+sync fn mid() {
+    leaf();
+}
+
+extern sync fn cb() {
+    mid();
+}
+
+fn main() i32 {
+    return 0;
+}

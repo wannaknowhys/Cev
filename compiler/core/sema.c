@@ -5027,6 +5027,307 @@ static void run_coloring_pass(CevProgram *prog, CevArena *arena, CevDiagList *di
     }
 }
 
+/* --------------------------------------------------------------------------
+ * Pass 3b: Static sync-spawn purity propagation (Scheme A)
+ *
+ * Exported 'extern sync fn' definitions (C-ABI callbacks) and 'on_exit' must
+ * remain pure C-safe: they cannot reach 'spawn' directly or transitively
+ * through internal 'sync fn' call chains.
+ * -------------------------------------------------------------------------- */
+
+typedef struct {
+    bool has_direct_spawn;
+    CevSpan direct_spawn_span;
+    size_t *callees;
+    CevSpan *call_spans;
+    size_t callee_count;
+    size_t callee_cap;
+} SyncSpawnInfo;
+
+static void sync_spawn_add_callee(SyncSpawnInfo *info,
+                                  size_t idx,
+                                  CevSpan call_span,
+                                  CevArena *arena,
+                                  CevDiagList *diags) {
+    if (info->callee_count == info->callee_cap) {
+        size_t new_cap = info->callee_cap == 0u ? 8u : info->callee_cap * 2u;
+        size_t *next_idx = cev_arena_alloc(arena, new_cap * sizeof(size_t), sizeof(void *));
+        CevSpan *next_sp = cev_arena_alloc(arena, new_cap * sizeof(CevSpan), sizeof(void *));
+        if (next_idx == NULL || next_sp == NULL) {
+            diags->oom = true;
+            return;
+        }
+        if (info->callee_count > 0u) {
+            memcpy(next_idx, info->callees, info->callee_count * sizeof(size_t));
+            memcpy(next_sp, info->call_spans, info->callee_count * sizeof(CevSpan));
+        }
+        info->callees = next_idx;
+        info->call_spans = next_sp;
+        info->callee_cap = new_cap;
+    }
+    info->callees[info->callee_count] = idx;
+    info->call_spans[info->callee_count] = call_span;
+    info->callee_count++;
+}
+
+static void sync_spawn_walk_stmt(const CevProgram *prog,
+                                 SyncSpawnInfo *info,
+                                 const CevStmt *st,
+                                 CevArena *arena,
+                                 CevDiagList *diags);
+
+static void sync_spawn_walk_expr(const CevProgram *prog,
+                                 SyncSpawnInfo *info,
+                                 const CevExpr *e,
+                                 CevArena *arena,
+                                 CevDiagList *diags) {
+    if (e == NULL || diags->oom) return;
+    switch (e->kind) {
+    case EXPR_INT:
+    case EXPR_FLOAT:
+    case EXPR_STR:
+    case EXPR_CHAR:
+    case EXPR_BOOL:
+    case EXPR_NULL:
+    case EXPR_IDENT:
+        break;
+    case EXPR_DOT_VARIANT:
+        if (e->as.dot_variant.has_arg) {
+            sync_spawn_walk_expr(prog, info, e->as.dot_variant.arg, arena, diags);
+        }
+        break;
+    case EXPR_STRUCT_LIT:
+        for (size_t i = 0u; i < e->as.struct_lit.field_count; i++) {
+            sync_spawn_walk_expr(prog, info, e->as.struct_lit.fields[i].value, arena, diags);
+        }
+        break;
+    case EXPR_ARRAY_LIT:
+        for (size_t i = 0u; i < e->as.array_lit.elem_count; i++) {
+            sync_spawn_walk_expr(prog, info, e->as.array_lit.elems[i], arena, diags);
+        }
+        break;
+    case EXPR_POSTFIX_DEREF:
+    case EXPR_POSTFIX_ADDR:
+    case EXPR_POSTFIX_UNWRAP:
+    case EXPR_RESULT_LIFT:
+    case EXPR_POSTFIX_SIZE:
+    case EXPR_POSTFIX_TAG:
+        sync_spawn_walk_expr(prog, info, e->as.unary.target, arena, diags);
+        break;
+    case EXPR_POSTFIX_INDEX:
+        sync_spawn_walk_expr(prog, info, e->as.index.target, arena, diags);
+        sync_spawn_walk_expr(prog, info, e->as.index.index, arena, diags);
+        break;
+    case EXPR_POSTFIX_SLICE:
+        sync_spawn_walk_expr(prog, info, e->as.slice.target, arena, diags);
+        if (e->as.slice.lo != NULL) sync_spawn_walk_expr(prog, info, e->as.slice.lo, arena, diags);
+        if (e->as.slice.hi != NULL) sync_spawn_walk_expr(prog, info, e->as.slice.hi, arena, diags);
+        break;
+    case EXPR_POSTFIX_FIELD:
+        if (!e->as.field.is_pkg_fn && !e->as.field.is_pkg_global && !e->as.field.is_enum_val) {
+            sync_spawn_walk_expr(prog, info, e->as.field.target, arena, diags);
+        }
+        break;
+    case EXPR_POSTFIX_CAST:
+        sync_spawn_walk_expr(prog, info, e->as.cast.target, arena, diags);
+        break;
+    case EXPR_CALL:
+        if (e->as.call.is_enum_init) {
+            for (size_t i = 0u; i < e->as.call.arg_count; i++) {
+                sync_spawn_walk_expr(prog, info, e->as.call.args[i], arena, diags);
+            }
+            break;
+        }
+        for (size_t i = 0u; i < e->as.call.arg_count; i++) {
+            sync_spawn_walk_expr(prog, info, e->as.call.args[i], arena, diags);
+        }
+        sync_spawn_walk_expr(prog, info, e->as.call.callee, arena, diags);
+        if (e->as.call.callee->sema_type != NULL &&
+            e->as.call.callee->sema_type->kind == STY_FN) {
+            const CevFnDecl *callee = e->as.call.callee->sema_type->as.fn.decl;
+            if (callee != NULL && callee->is_sync && callee->body != NULL) {
+                size_t cidx = find_fn_index(prog, callee);
+                if (cidx < prog->fn_count) {
+                    sync_spawn_add_callee(info, cidx, e->span, arena, diags);
+                }
+            }
+        }
+        break;
+    case EXPR_BUILTIN_CALL:
+        for (size_t i = 0u; i < e->as.builtin.arg_count; i++) {
+            sync_spawn_walk_expr(prog, info, e->as.builtin.args[i], arena, diags);
+        }
+        break;
+    case EXPR_BINARY:
+        sync_spawn_walk_expr(prog, info, e->as.binary.lhs, arena, diags);
+        sync_spawn_walk_expr(prog, info, e->as.binary.rhs, arena, diags);
+        break;
+    case EXPR_IF:
+        sync_spawn_walk_expr(prog, info, e->as.if_expr.cond, arena, diags);
+        sync_spawn_walk_expr(prog, info, e->as.if_expr.then_branch, arena, diags);
+        sync_spawn_walk_expr(prog, info, e->as.if_expr.else_branch, arena, diags);
+        break;
+    case EXPR_SWITCH:
+        sync_spawn_walk_expr(prog, info, e->as.switch_expr.cond, arena, diags);
+        for (size_t i = 0u; i < e->as.switch_expr.arm_count; i++) {
+            sync_spawn_walk_expr(prog, info, e->as.switch_expr.arms[i].body, arena, diags);
+        }
+        break;
+    case EXPR_BLOCK:
+        for (size_t i = 0u; i < e->as.block.stmt_count; i++) {
+            sync_spawn_walk_stmt(prog, info, e->as.block.stmts[i], arena, diags);
+        }
+        break;
+    case EXPR_AWAIT_SINGLE:
+        sync_spawn_walk_expr(prog, info, e->as.await_single.expr, arena, diags);
+        break;
+    case EXPR_AWAIT_ALL:
+    case EXPR_AWAIT_ANY:
+        for (size_t i = 0u; i < e->as.await_group.call_count; i++) {
+            sync_spawn_walk_expr(prog, info, e->as.await_group.calls[i], arena, diags);
+        }
+        break;
+    }
+}
+
+static void sync_spawn_walk_stmt(const CevProgram *prog,
+                                 SyncSpawnInfo *info,
+                                 const CevStmt *st,
+                                 CevArena *arena,
+                                 CevDiagList *diags) {
+    if (st == NULL || diags->oom) return;
+    switch (st->kind) {
+    case STMT_VAR:
+        sync_spawn_walk_expr(prog, info, st->as.var_decl.init, arena, diags);
+        break;
+    case STMT_DESTRUCT_VAR:
+        sync_spawn_walk_expr(prog, info, st->as.destruct_var.init, arena, diags);
+        break;
+    case STMT_ASSIGN:
+        sync_spawn_walk_expr(prog, info, st->as.assign.lhs, arena, diags);
+        sync_spawn_walk_expr(prog, info, st->as.assign.rhs, arena, diags);
+        break;
+    case STMT_RETURN:
+        sync_spawn_walk_expr(prog, info, st->as.ret.value, arena, diags);
+        break;
+    case STMT_DEFER:
+        sync_spawn_walk_stmt(prog, info, st->as.defer_stmt.stmt, arena, diags);
+        break;
+    case STMT_SPAWN:
+        if (!info->has_direct_spawn) {
+            info->has_direct_spawn = true;
+            info->direct_spawn_span = st->span;
+        }
+        sync_spawn_walk_expr(prog, info, st->as.spawn_stmt.call, arena, diags);
+        break;
+    case STMT_WHILE:
+        sync_spawn_walk_expr(prog, info, st->as.while_stmt.cond, arena, diags);
+        sync_spawn_walk_expr(prog, info, st->as.while_stmt.body, arena, diags);
+        break;
+    case STMT_BREAK:
+        sync_spawn_walk_expr(prog, info, st->as.brk.value, arena, diags);
+        break;
+    case STMT_CONTINUE:
+        break;
+    case STMT_EXPR:
+        sync_spawn_walk_expr(prog, info, st->as.expr_stmt.expr, arena, diags);
+        break;
+    }
+}
+
+static void run_sync_spawn_purity_pass(const CevProgram *prog,
+                                       CevArena *arena,
+                                       CevDiagList *diags) {
+    if (prog->fn_count == 0u) return;
+
+    SyncSpawnInfo *infos = cev_arena_alloc(arena, prog->fn_count * sizeof(SyncSpawnInfo), sizeof(void *));
+    bool *uses_spawn = cev_arena_alloc(arena, prog->fn_count * sizeof(bool), 1u);
+    bool *is_direct = cev_arena_alloc(arena, prog->fn_count * sizeof(bool), 1u);
+    CevSpan *origin_span = cev_arena_alloc(arena, prog->fn_count * sizeof(CevSpan), sizeof(void *));
+    CevSpan *entry_call_span = cev_arena_alloc(arena, prog->fn_count * sizeof(CevSpan), sizeof(void *));
+    if (infos == NULL || uses_spawn == NULL || is_direct == NULL ||
+        origin_span == NULL || entry_call_span == NULL) {
+        diags->oom = true;
+        return;
+    }
+    memset(infos, 0, prog->fn_count * sizeof(SyncSpawnInfo));
+    memset(uses_spawn, 0, prog->fn_count * sizeof(bool));
+    memset(is_direct, 0, prog->fn_count * sizeof(bool));
+
+    bool any_spawn = false;
+    for (size_t i = 0u; i < prog->fn_count; i++) {
+        const CevFnDecl *fn = prog->fns[i];
+        if (!fn->is_sync || fn->body == NULL) {
+            continue;
+        }
+        sync_spawn_walk_expr(prog, &infos[i], fn->body, arena, diags);
+        if (diags->oom) return;
+        if (infos[i].has_direct_spawn) {
+            uses_spawn[i] = true;
+            is_direct[i] = true;
+            origin_span[i] = infos[i].direct_spawn_span;
+            any_spawn = true;
+        }
+    }
+
+    if (!any_spawn) return;
+
+    /* Fixed-point transitive propagation across direct sync-to-sync call edges */
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (size_t i = 0u; i < prog->fn_count; i++) {
+            if (uses_spawn[i]) continue;
+            const SyncSpawnInfo *fi = &infos[i];
+            for (size_t e_i = 0u; e_i < fi->callee_count; e_i++) {
+                size_t cidx = fi->callees[e_i];
+                if (uses_spawn[cidx]) {
+                    uses_spawn[i] = true;
+                    is_direct[i] = false;
+                    origin_span[i] = origin_span[cidx];
+                    entry_call_span[i] = fi->call_spans[e_i];
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    for (size_t i = 0u; i < prog->fn_count; i++) {
+        if (!uses_spawn[i]) continue;
+        const CevFnDecl *fn = prog->fns[i];
+        if (fn->is_extern && fn->body != NULL) {
+            if (is_direct[i]) {
+                cev_diag_errorf_note(
+                    diags,
+                    origin_span[i],
+                    fn->span,
+                    "exported 'extern sync fn' declared here",
+                    "exported 'extern sync fn' '%.*s' cannot use 'spawn' (C callbacks may run outside Cev runtime worker threads)",
+                    (int)fn->name.len, fn->name.ptr);
+            } else {
+                cev_diag_errorf_note(
+                    diags,
+                    entry_call_span[i],
+                    origin_span[i],
+                    "'spawn' occurs here",
+                    "exported 'extern sync fn' '%.*s' cannot transitively call 'spawn' (C callbacks may run outside Cev runtime worker threads)",
+                    (int)fn->name.len, fn->name.ptr);
+            }
+        } else if (fn->pkg_id == 0u && cev_str_eq_cstr(fn->name, "on_exit")) {
+            /* Direct spawn in on_exit is already rejected during Pass 2 */
+            if (!is_direct[i]) {
+                cev_diag_errorf_note(
+                    diags,
+                    entry_call_span[i],
+                    origin_span[i],
+                    "'spawn' occurs here",
+                    "lifecycle hook 'on_exit' cannot transitively call 'spawn'");
+            }
+        }
+    }
+}
+
 bool cev_sema_check(CevProgram *prog,
                     CevArena *arena,
                     CevDiagList *diags,
@@ -5530,5 +5831,7 @@ bool cev_sema_check(CevProgram *prog,
 
     /* Pass 3: bottom-up call-graph coloring & static transitive cost analysis (K = 256) */
     run_coloring_pass(prog, arena, diags);
+    /* Pass 3b: static sync-spawn purity propagation for exported C callbacks & on_exit */
+    run_sync_spawn_purity_pass(prog, arena, diags);
     return diags->count == 0u && !diags->oom;
 }
