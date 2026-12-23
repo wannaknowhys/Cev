@@ -1,0 +1,9 @@
+// EXPECT-ERROR: cannot implicitly drop 'const'
+fn f(x: [] u8) usize {
+    return x.len;
+}
+fn main() i32 {
+    const arr: [2] u8 = [1, 2];
+    const s: [] const u8 = arr[..];
+    return f(s).@cast(i32);
+}

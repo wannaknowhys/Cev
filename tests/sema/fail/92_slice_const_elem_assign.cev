@@ -1,0 +1,7 @@
+// EXPECT-ERROR: cannot assign to immutable
+fn main() i32 {
+    const arr: [2] i32 = [1, 2];
+    const s: [] const i32 = arr[..];
+    s[0] = 9;
+    return 0;
+}

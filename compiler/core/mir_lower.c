@@ -457,7 +457,7 @@ static MirPlace lower_place(MirBuilder *b, const CevExpr *e, bool snapshot_indic
         pr.result_type = e->sema_type;
         if (tt->kind == STY_STRUCT) {
             pr.as.field_idx = find_struct_field_idx(tt->as.strct.decl, e->as.field.field);
-        } else if (tt->kind == STY_STR) {
+        } else if (tt->kind == STY_STR || tt->kind == STY_SLICE) {
             pr.as.field_idx = cev_str_eq_cstr(e->as.field.field, "ptr") ? 0u : 1u;
         }
         return place_append_proj(b, base, pr);
@@ -1135,6 +1135,73 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
         in.span = e->span;
         in.as.load.dst = dst;
         in.as.load.src = p;
+        emit_inst(b, in);
+        return make_local_op(b, dst);
+    }
+    case EXPR_POSTFIX_SLICE: {
+        const CevExpr *tgt = e->as.slice.target;
+        const SemaType *tt = tgt->sema_type;
+        MirOperand base_op;
+        uint8_t base_kind = 0u;
+        uint64_t arr_len = 0u;
+        if (tt->kind == STY_ARRAY) {
+            MirPlace bp = lower_place(b, tgt, false);
+            if (b->oom || is_terminated(b)) return empty;
+            SemaType *pty = mir_alloc(b, sizeof(SemaType), sizeof(void *));
+            if (pty == NULL) return empty;
+            memset(pty, 0, sizeof(*pty));
+            pty->kind = STY_PTR;
+            pty->as.ptr.inner = tt->as.array.elem;
+            MirLocalId ptr_loc = new_temp(b, pty);
+            MirInst ao;
+            memset(&ao, 0, sizeof(ao));
+            ao.kind = MIR_INST_ADDR_OF;
+            ao.span = tgt->span;
+            ao.as.addr_of.dst = ptr_loc;
+            ao.as.addr_of.src = bp;
+            emit_inst(b, ao);
+            base_op = make_local_op(b, ptr_loc);
+            base_kind = 0u;
+            arr_len = tt->as.array.len;
+        } else if (tt->kind == STY_SLICE || tt->kind == STY_STR) {
+            base_op = lower_expr(b, tgt);
+            if (b->oom || is_terminated(b)) return empty;
+            base_kind = 1u;
+        } else {
+            base_op = lower_expr(b, tgt);
+            if (b->oom || is_terminated(b)) return empty;
+            base_kind = 2u;
+        }
+        MirOperand lo_op;
+        memset(&lo_op, 0, sizeof(lo_op));
+        bool has_lo = (e->as.slice.lo != NULL);
+        if (has_lo) {
+            lo_op = lower_expr(b, e->as.slice.lo);
+            if (b->oom || is_terminated(b)) return empty;
+        }
+        MirOperand hi_op;
+        memset(&hi_op, 0, sizeof(hi_op));
+        bool has_hi = (e->as.slice.hi != NULL);
+        if (has_hi) {
+            hi_op = lower_expr(b, e->as.slice.hi);
+            if (b->oom || is_terminated(b)) return empty;
+        }
+        MirLocalId dst = new_temp(b, e->sema_type);
+        MirInst in;
+        memset(&in, 0, sizeof(in));
+        in.kind = MIR_INST_SLICE;
+        in.span = e->span;
+        in.as.slice.dst = dst;
+        in.as.slice.base_kind = base_kind;
+        in.as.slice.base = base_op;
+        in.as.slice.arr_len = arr_len;
+        in.as.slice.has_lo = has_lo;
+        in.as.slice.has_hi = has_hi;
+        in.as.slice.lo = lo_op;
+        in.as.slice.hi = hi_op;
+        in.as.slice.lo_type = has_lo ? e->as.slice.lo->sema_type : NULL;
+        in.as.slice.hi_type = has_hi ? e->as.slice.hi->sema_type : NULL;
+        in.as.slice.elem_type = (e->sema_type->kind == STY_SLICE) ? e->sema_type->as.slice.elem : NULL;
         emit_inst(b, in);
         return make_local_op(b, dst);
     }

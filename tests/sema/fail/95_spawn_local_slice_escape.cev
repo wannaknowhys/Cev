@@ -1,0 +1,10 @@
+// EXPECT-ERROR: escape
+fn worker(s: [] i32) void {
+    _ = s.len;
+}
+fn main() i32 {
+    var a: [4] i32 = [1, 2, 3, 4];
+    const s = a[..];
+    spawn worker(s);
+    return 0;
+}

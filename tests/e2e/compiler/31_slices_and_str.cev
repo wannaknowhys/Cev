@@ -1,0 +1,53 @@
+global const G_EMPTY_U64: [] const u64 = [];
+
+struct Span {
+    data: [] const i32,
+}
+
+fn sum_const(xs: [] const i32) i32 {
+    var acc: i32 = 0;
+    var i: usize = 0;
+    while (i < xs.len) {
+        acc += xs[i];
+        i += 1;
+    }
+    return acc;
+}
+
+fn async_sub_sum(xs: [] const i32, lo: usize, hi: usize) i32 {
+    const sub = xs[lo..hi];
+    @yield();
+    return sum_const(sub);
+}
+
+fn main() i32 {
+    // 1. Array slicing, mutation, sub-slicing, pointer slicing, outermost covariance
+    var arr: [5] i32 = [10, 20, 30, 40, 50];
+    const mid: [] i32 = arr[1..4];
+    mid[0] = 25;
+    const tail = arr[2..];
+    const head = arr[..3];
+    const p: .* const i32 = arr.ptr;
+    const ps = p[1..3];
+    const sp = Span{ data: arr[..] };
+    const total = sum_const(arr[..]);
+    const ysum = async_sub_sum(sp.data, 1, 4);
+    @println("slices=", arr[1], mid.len, tail.len, head.len, ps[0], ps[1], total, ysum);
+
+    // 2. Empty slice sentinel + [0..0] sub-slicing
+    const e8: [] u8 = [];
+    const e64: [] u64 = [];
+    const e64_sub = e64[0..0];
+    @println("empty=", e8.len, e8.ptr.@cast(usize), e64.len, e64.ptr.@cast(usize),
+             G_EMPTY_U64.len, G_EMPTY_U64.ptr.@cast(usize), e64_sub.len);
+
+    // 3. str indexing, slicing, and zero-cost .@cast([] const u8) / .@cast(str)
+    const greeting: str = "hello_cev";
+    const sub_s: str = greeting[6..9];
+    const bytes: [] const u8 = greeting.@cast([] const u8);
+    const back: str = bytes[0..5].@cast(str);
+    var buf: [3] u8 = ['o', 'k', '!'];
+    const buf_str: str = buf[..].@cast(str);
+    @println("str=", greeting[0], sub_s, back, buf_str, bytes.len);
+    return 0;
+}

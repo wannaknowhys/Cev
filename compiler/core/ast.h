@@ -76,6 +76,7 @@ typedef enum {
     EXPR_POSTFIX_ADDR,   /* expr.& */
     EXPR_POSTFIX_UNWRAP, /* expr! */
     EXPR_POSTFIX_INDEX,  /* expr[index] */
+    EXPR_POSTFIX_SLICE,  /* expr[lo..hi] */
     EXPR_POSTFIX_FIELD,  /* expr.field */
     EXPR_POSTFIX_CAST,   /* expr.@cast(type) */
     EXPR_POSTFIX_SIZE,   /* expr.@size */
@@ -177,6 +178,11 @@ struct CevExpr {
             CevExpr *target;
             CevExpr *index;
         } index;
+        struct {
+            CevExpr *target;
+            CevExpr *lo;
+            CevExpr *hi;
+        } slice;
         struct {
             CevStr variant_name;
             CevExpr *arg;

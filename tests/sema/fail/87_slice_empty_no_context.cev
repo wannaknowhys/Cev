@@ -1,0 +1,5 @@
+// EXPECT-ERROR: cannot infer element type for empty slice
+fn main() i32 {
+    const s = [];
+    return s.len.@cast(i32);
+}

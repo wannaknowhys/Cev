@@ -102,6 +102,8 @@ CevLlLayout cev_ll_type_layout(const SemaType *t) {
         lo.align = 8u;
         return lo;
     case STY_STR:
+    case STY_SLICE:
+    case STY_UNTYPED_EMPTY_SLICE:
         lo.size = 16u;
         lo.align = 8u;
         return lo;
@@ -562,6 +564,12 @@ bool cev_frame_plan_build_mir(const MirFn *mir_fn,
                     scan_op_read(&in->as.array_init.elems[k], u, d, r, lc);
                 }
                 mark_full_write(d, m, in->as.array_init.dst, lc);
+                break;
+            case MIR_INST_SLICE:
+                scan_op_read(&in->as.slice.base, u, d, r, lc);
+                if (in->as.slice.has_lo) scan_op_read(&in->as.slice.lo, u, d, r, lc);
+                if (in->as.slice.has_hi) scan_op_read(&in->as.slice.hi, u, d, r, lc);
+                mark_full_write(d, m, in->as.slice.dst, lc);
                 break;
             case MIR_INST_ENUM_INIT:
                 if (in->as.enum_init.has_payload) {

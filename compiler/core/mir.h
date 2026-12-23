@@ -123,6 +123,7 @@ typedef enum {
     MIR_INST_CAST,            /* dst_local = cast(src -> to_type) */
     MIR_INST_STRUCT_INIT,     /* dst_local = Struct{ field_ops... } */
     MIR_INST_ARRAY_INIT,      /* dst_local = [elem_ops...] */
+    MIR_INST_SLICE,           /* dst_local = slice(base, lo, hi) */
     MIR_INST_ENUM_INIT,       /* dst_local = Enum::Variant([payload]) */
     MIR_INST_ENUM_TAG,        /* dst_local = tag(src_place_or_op) */
     MIR_INST_CALL_SYNC,       /* [dst_local =] call_sync callee(args...) */
@@ -174,6 +175,19 @@ typedef struct {
             MirOperand *elems;
             uint32_t elem_count;
         } array_init;
+        struct {
+            MirLocalId dst;
+            uint8_t base_kind; /* 0=array_ptr, 1=fat_slice_or_str, 2=raw_ptr */
+            MirOperand base;
+            uint64_t arr_len;
+            bool has_lo;
+            bool has_hi;
+            MirOperand lo;
+            MirOperand hi;
+            const SemaType *lo_type;
+            const SemaType *hi_type;
+            const SemaType *elem_type; /* NULL means u8 (for str) */
+        } slice;
         struct {
             MirLocalId dst;
             const CevEnumDecl *decl;

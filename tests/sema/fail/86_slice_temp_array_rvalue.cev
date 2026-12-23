@@ -1,0 +1,5 @@
+// EXPECT-ERROR: cannot slice temporary/non-addressable array
+fn main() i32 {
+    const s = [1, 2, 3][..];
+    return s.len.@cast(i32);
+}

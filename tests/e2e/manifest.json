@@ -264,6 +264,36 @@
       ],
       "expect_rc": 0,
       "expect_stdout": "neg_prec= 14  min8= -128\nok_trace= 3\nerr_trace= 43\ndyn_ok= 0\ndyn_err= 1000\nloop_by_ref= 33\n"
+    },
+    {
+      "name": "31_slices_and_str",
+      "file": "tests/e2e/compiler/31_slices_and_str.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "slices= 25 3 3 3 25 30 155 95\nempty= 0 1 0 8 0 8 0\nstr= 104 cev hello ok! 9\n"
+    },
+    {
+      "name": "32_bounds_trap_array",
+      "file": "tests/e2e/compiler/32_bounds_trap_array.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe"
+      ],
+      "expect_nonzero": true,
+      "expect_stderr_sub": "index out of bounds"
+    },
+    {
+      "name": "33_bounds_trap_slice",
+      "file": "tests/e2e/compiler/33_bounds_trap_slice.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe"
+      ],
+      "expect_nonzero": true,
+      "expect_stderr_sub": "index out of bounds"
     }
   ],
   "ir_checks": [

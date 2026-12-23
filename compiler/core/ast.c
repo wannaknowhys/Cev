@@ -315,6 +315,15 @@ static void dump_expr(const CevExpr *e, CevBuf *out, int depth) {
         indent(out, depth);
         cev_buf_putc(out, ')');
         break;
+    case EXPR_POSTFIX_SLICE:
+        cev_buf_puts(out, "(postfix [..]\n");
+        dump_expr(e->as.slice.target, out, depth + 1);
+        cev_buf_putc(out, '\n');
+        if (e->as.slice.lo != NULL) { dump_expr(e->as.slice.lo, out, depth + 1); cev_buf_putc(out, '\n'); }
+        if (e->as.slice.hi != NULL) { dump_expr(e->as.slice.hi, out, depth + 1); cev_buf_putc(out, '\n'); }
+        indent(out, depth);
+        cev_buf_putc(out, ')');
+        break;
     case EXPR_POSTFIX_FIELD:
         cev_buf_puts(out, "(postfix .");
         cev_buf_put_str(out, e->as.field.field);

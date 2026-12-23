@@ -1,0 +1,9 @@
+fn bad_slice(hi: usize) usize {
+    var a: [4] i32 = [1, 2, 3, 4];
+    const s = a[..];
+    const sub = s[2..hi];
+    return sub.len;
+}
+fn main() i32 {
+    return bad_slice(5).@cast(i32);
+}

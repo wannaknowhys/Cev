@@ -14,6 +14,11 @@ static void dump_type(CevBuf *out, const SemaType *t) {
     case STY_VOID: cev_buf_puts(out, "void"); break;
     case STY_BOOL: cev_buf_puts(out, "bool"); break;
     case STY_STR:  cev_buf_puts(out, "str"); break;
+    case STY_UNTYPED_EMPTY_SLICE: cev_buf_puts(out, "empty-slice"); break;
+    case STY_SLICE:
+        cev_buf_puts(out, "[] ");
+        dump_type(out, t->as.slice.elem);
+        break;
     case STY_INT:
         if (t->as.int_ty.is_size) {
             cev_buf_puts(out, t->as.int_ty.is_signed ? "isize" : "usize");
@@ -192,6 +197,15 @@ static void dump_inst(CevBuf *out, const MirInst *in) {
             dump_operand(out, &in->as.array_init.elems[i]);
         }
         cev_buf_putc(out, ']');
+        break;
+    case MIR_INST_SLICE:
+        cev_buf_printf(out, "_%u = slice(", in->as.slice.dst);
+        dump_operand(out, &in->as.slice.base);
+        cev_buf_puts(out, ", ");
+        if (in->as.slice.has_lo) dump_operand(out, &in->as.slice.lo); else cev_buf_puts(out, "0");
+        cev_buf_puts(out, "..");
+        if (in->as.slice.has_hi) dump_operand(out, &in->as.slice.hi); else cev_buf_puts(out, "len");
+        cev_buf_putc(out, ')');
         break;
     case MIR_INST_ENUM_INIT:
         cev_buf_printf(out, "_%u = ", in->as.enum_init.dst);

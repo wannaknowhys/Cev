@@ -1,0 +1,8 @@
+fn get_elem(idx: i32) i32 {
+    var a: [3] i32 = [1, 2, 3];
+    return a[idx];
+}
+fn main() i32 {
+    const v = get_elem(-1);
+    return v;
+}

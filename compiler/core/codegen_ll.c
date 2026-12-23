@@ -151,6 +151,7 @@ static void emit_ll_type_to(CevBuf *out, const SemaType *t) {
         cev_buf_puts(out, t->as.float_ty.bits == 32u ? "float" : "double");
         break;
     case STY_STR:
+    case STY_SLICE:
         cev_buf_puts(out, "%cev_str");
         break;
     case STY_PTR:
@@ -704,6 +705,8 @@ static const char *emit_cast_val(LlCg *cg,
 
     if (src_ty->kind == STY_PTR && dst_ty->kind == STY_PTR) return val;
     if (src_ty->kind == STY_FN && dst_ty->kind == STY_FN) return val;
+    if ((src_ty->kind == STY_STR && dst_ty->kind == STY_SLICE) ||
+        (src_ty->kind == STY_SLICE && dst_ty->kind == STY_STR)) return val;
     if (src_ty->kind == STY_NULL && dst_ty->kind == STY_PTR) return "null";
 
     if (src_ty->kind == STY_BOOL && dst_ty->kind == STY_INT) {
@@ -963,15 +966,78 @@ static const char *emit_mir_place_ptr(LlCg *cg, const MirPlace *p) {
             const SemaType *idx_ty = cg->mir_fn->locals[pr->as.index_local].type;
             const char *iv = emit_load_val(cg, slot_ptr(cg, pr->as.index_local), idx_ty);
             const char *i64_v = iv;
+            bool idx_signed = (idx_ty->kind == STY_INT && idx_ty->as.int_ty.is_signed);
             if (idx_ty->kind == STY_INT) {
                 uint8_t bits = idx_ty->as.int_ty.is_size ? 64u : idx_ty->as.int_ty.bits;
                 if (bits < 64u) {
                     const char *ext = fresh_tmp(cg);
                     cev_buf_printf(&cg->body_buf, "  %s = %s %s %s to i64\n",
-                                   ext, idx_ty->as.int_ty.is_signed ? "sext" : "zext",
+                                   ext, idx_signed ? "sext" : "zext",
                                    ll_type(cg, idx_ty), iv);
                     i64_v = ext;
                 }
+            }
+            if (cur_ty->kind == STY_SLICE || cur_ty->kind == STY_STR) {
+                const char *fp_ptr = fresh_tmp(cg);
+                const char *base_p = fresh_tmp(cg);
+                cev_buf_printf(&cg->body_buf,
+                               "  %s = getelementptr inbounds %%cev_str, ptr %s, i32 0, i32 0\n"
+                               "  %s = load ptr, ptr %s\n",
+                               fp_ptr, ptr, base_p, fp_ptr);
+                if (cg->safety_checks) {
+                    const char *fp_len = fresh_tmp(cg);
+                    const char *len_v = fresh_tmp(cg);
+                    const char *oob = fresh_tmp(cg);
+                    cev_buf_printf(&cg->body_buf,
+                                   "  %s = getelementptr inbounds %%cev_str, ptr %s, i32 0, i32 1\n"
+                                   "  %s = load i64, ptr %s\n"
+                                   "  %s = icmp uge i64 %s, %s\n",
+                                   fp_len, ptr, len_v, fp_len, oob, i64_v, len_v);
+                    const char *bad = oob;
+                    if (idx_signed) {
+                        const char *neg = fresh_tmp(cg);
+                        const char *comb = fresh_tmp(cg);
+                        cev_buf_printf(&cg->body_buf,
+                                       "  %s = icmp slt i64 %s, 0\n"
+                                       "  %s = or i1 %s, %s\n",
+                                       neg, i64_v, comb, neg, oob);
+                        bad = comb;
+                    }
+                    const char *trap_bb = fresh_lbl(cg, "oob_trap");
+                    const char *ok_bb = fresh_lbl(cg, "oob_ok");
+                    cev_buf_printf(&cg->body_buf, "  br i1 %s, label %%%s, label %%%s\n", bad, trap_bb, ok_bb);
+                    emit_label(cg, trap_bb);
+                    emit_trap_bb(cg, "@.trap.oob");
+                    emit_label(cg, ok_bb);
+                }
+                const char *ep = fresh_tmp(cg);
+                cev_buf_printf(&cg->body_buf,
+                               "  %s = getelementptr inbounds %s, ptr %s, i64 %s\n",
+                               ep, ll_type(cg, pr->result_type), base_p, i64_v);
+                ptr = ep;
+                cur_ty = pr->result_type;
+                break;
+            }
+            if (cur_ty->kind == STY_ARRAY && cg->safety_checks) {
+                const char *oob = fresh_tmp(cg);
+                cev_buf_printf(&cg->body_buf, "  %s = icmp uge i64 %s, %llu\n",
+                               oob, i64_v, (unsigned long long)cur_ty->as.array.len);
+                const char *bad = oob;
+                if (idx_signed) {
+                    const char *neg = fresh_tmp(cg);
+                    const char *comb = fresh_tmp(cg);
+                    cev_buf_printf(&cg->body_buf,
+                                   "  %s = icmp slt i64 %s, 0\n"
+                                   "  %s = or i1 %s, %s\n",
+                                   neg, i64_v, comb, neg, oob);
+                    bad = comb;
+                }
+                const char *trap_bb = fresh_lbl(cg, "oob_trap");
+                const char *ok_bb = fresh_lbl(cg, "oob_ok");
+                cev_buf_printf(&cg->body_buf, "  br i1 %s, label %%%s, label %%%s\n", bad, trap_bb, ok_bb);
+                emit_label(cg, trap_bb);
+                emit_trap_bb(cg, "@.trap.oob");
+                emit_label(cg, ok_bb);
             }
             const char *ep = fresh_tmp(cg);
             if (cur_ty->kind == STY_PTR) {
@@ -1246,6 +1312,19 @@ static void emit_mir_inst(LlCg *cg, const MirInst *in) {
     case MIR_INST_ARRAY_INIT: {
         const SemaType *dst_ty = cg->mir_fn->locals[in->as.array_init.dst].type;
         const char *ap = slot_ptr(cg, in->as.array_init.dst);
+        if (dst_ty->kind == STY_SLICE) {
+            uint64_t ealign = cev_ll_type_layout(dst_ty->as.slice.elem).align;
+            if (ealign == 0u) ealign = 1u;
+            const char *p0 = fresh_tmp(cg);
+            const char *p1 = fresh_tmp(cg);
+            cev_buf_printf(&cg->body_buf,
+                           "  %s = getelementptr inbounds %%cev_str, ptr %s, i32 0, i32 0\n"
+                           "  store ptr inttoptr (i64 %llu to ptr), ptr %s\n"
+                           "  %s = getelementptr inbounds %%cev_str, ptr %s, i32 0, i32 1\n"
+                           "  store i64 0, ptr %s\n",
+                           p0, ap, (unsigned long long)ealign, p0, p1, ap, p1);
+            break;
+        }
         const char *alty = ll_type(cg, dst_ty);
         for (uint32_t i = 0u; i < in->as.array_init.elem_count; i++) {
             const char *ev = emit_mir_operand(cg, &in->as.array_init.elems[i]);
@@ -1255,6 +1334,114 @@ static void emit_mir_inst(LlCg *cg, const MirInst *in) {
                            ep, alty, ap, (unsigned)i);
             emit_store_val(cg, ep, dst_ty->as.array.elem, ev);
         }
+        break;
+    }
+    case MIR_INST_SLICE: {
+        const char *bv = emit_mir_operand(cg, &in->as.slice.base);
+        const char *base_p = bv;
+        const char *base_len = NULL;
+        bool has_base_len = false;
+        if (in->as.slice.base_kind == 0u) {
+            char lbuf[32];
+            snprintf(lbuf, sizeof(lbuf), "%llu", (unsigned long long)in->as.slice.arr_len);
+            CevBuf b; cev_buf_init(&b, cg->arena); cev_buf_puts(&b, lbuf);
+            base_len = arena_dup_buf(cg, &b);
+            has_base_len = true;
+        } else if (in->as.slice.base_kind == 1u) {
+            const char *bp = fresh_tmp(cg);
+            const char *bl = fresh_tmp(cg);
+            cev_buf_printf(&cg->body_buf,
+                           "  %s = extractvalue %%cev_str %s, 0\n"
+                           "  %s = extractvalue %%cev_str %s, 1\n",
+                           bp, bv, bl, bv);
+            base_p = bp;
+            base_len = bl;
+            has_base_len = true;
+        }
+        const char *lo64 = "0";
+        bool lo_signed = false;
+        if (in->as.slice.has_lo) {
+            const char *lv = emit_mir_operand(cg, &in->as.slice.lo);
+            lo64 = lv;
+            const SemaType *lt = in->as.slice.lo_type;
+            if (lt != NULL && lt->kind == STY_INT) {
+                lo_signed = lt->as.int_ty.is_signed;
+                uint8_t bits = lt->as.int_ty.is_size ? 64u : lt->as.int_ty.bits;
+                if (bits < 64u) {
+                    const char *ext = fresh_tmp(cg);
+                    cev_buf_printf(&cg->body_buf, "  %s = %s %s %s to i64\n",
+                                   ext, lo_signed ? "sext" : "zext", ll_type(cg, lt), lv);
+                    lo64 = ext;
+                }
+            }
+        }
+        const char *hi64 = base_len;
+        bool hi_signed = false;
+        if (in->as.slice.has_hi) {
+            const char *hv = emit_mir_operand(cg, &in->as.slice.hi);
+            hi64 = hv;
+            const SemaType *ht = in->as.slice.hi_type;
+            if (ht != NULL && ht->kind == STY_INT) {
+                hi_signed = ht->as.int_ty.is_signed;
+                uint8_t bits = ht->as.int_ty.is_size ? 64u : ht->as.int_ty.bits;
+                if (bits < 64u) {
+                    const char *ext = fresh_tmp(cg);
+                    cev_buf_printf(&cg->body_buf, "  %s = %s %s %s to i64\n",
+                                   ext, hi_signed ? "sext" : "zext", ll_type(cg, ht), hv);
+                    hi64 = ext;
+                }
+            }
+        }
+        if (cg->safety_checks) {
+            const char *bad = fresh_tmp(cg);
+            cev_buf_printf(&cg->body_buf, "  %s = icmp ugt i64 %s, %s\n", bad, lo64, hi64);
+            if (lo_signed) {
+                const char *neg = fresh_tmp(cg);
+                const char *c = fresh_tmp(cg);
+                cev_buf_printf(&cg->body_buf, "  %s = icmp slt i64 %s, 0\n  %s = or i1 %s, %s\n",
+                               neg, lo64, c, bad, neg);
+                bad = c;
+            }
+            if (hi_signed) {
+                const char *neg = fresh_tmp(cg);
+                const char *c = fresh_tmp(cg);
+                cev_buf_printf(&cg->body_buf, "  %s = icmp slt i64 %s, 0\n  %s = or i1 %s, %s\n",
+                               neg, hi64, c, bad, neg);
+                bad = c;
+            }
+            if (has_base_len && in->as.slice.has_hi) {
+                const char *ov = fresh_tmp(cg);
+                const char *c = fresh_tmp(cg);
+                cev_buf_printf(&cg->body_buf, "  %s = icmp ugt i64 %s, %s\n  %s = or i1 %s, %s\n",
+                               ov, hi64, base_len, c, bad, ov);
+                bad = c;
+            }
+            const char *trap_bb = fresh_lbl(cg, "slice_trap");
+            const char *ok_bb = fresh_lbl(cg, "slice_ok");
+            cev_buf_printf(&cg->body_buf, "  br i1 %s, label %%%s, label %%%s\n", bad, trap_bb, ok_bb);
+            emit_label(cg, trap_bb);
+            emit_trap_bb(cg, "@.trap.oob");
+            emit_label(cg, ok_bb);
+        }
+        /* IMPORTANT: never emit 'inbounds' on sub-slice GEP so empty-slice sentinel
+         * pointers (inttoptr(align_of(T))) sliced with [0..0] cannot become poison. */
+        const char *elem_ll = (in->as.slice.elem_type != NULL) ? ll_type(cg, in->as.slice.elem_type) : "i8";
+        const char *new_p = fresh_tmp(cg);
+        const char *new_len = fresh_tmp(cg);
+        const char *dp = slot_ptr(cg, in->as.slice.dst);
+        const char *d0 = fresh_tmp(cg);
+        const char *d1 = fresh_tmp(cg);
+        cev_buf_printf(&cg->body_buf,
+                       "  %s = getelementptr %s, ptr %s, i64 %s\n"
+                       "  %s = sub i64 %s, %s\n"
+                       "  %s = getelementptr inbounds %%cev_str, ptr %s, i32 0, i32 0\n"
+                       "  store ptr %s, ptr %s\n"
+                       "  %s = getelementptr inbounds %%cev_str, ptr %s, i32 0, i32 1\n"
+                       "  store i64 %s, ptr %s\n",
+                       new_p, elem_ll, base_p, lo64,
+                       new_len, hi64, lo64,
+                       d0, dp, new_p, d0,
+                       d1, dp, new_len, d1);
         break;
     }
     case MIR_INST_ENUM_INIT: {
@@ -2463,7 +2650,8 @@ static void emit_runtime_preamble(LlCg *cg) {
             "@.trap.ovf = private unnamed_addr constant [17 x i8] c\"integer overflow\\00\", align 1\n"
             "@.trap.div = private unnamed_addr constant [24 x i8] c\"integer divide overflow\\00\", align 1\n"
             "@.trap.mod = private unnamed_addr constant [24 x i8] c\"integer modulo overflow\\00\", align 1\n"
-            "@.trap.mode_offload = private unnamed_addr constant [34 x i8] c\"function requires '@offload' mode\\00\", align 1\n\n"
+            "@.trap.mode_offload = private unnamed_addr constant [34 x i8] c\"function requires '@offload' mode\\00\", align 1\n"
+            "@.trap.oob = private unnamed_addr constant [20 x i8] c\"index out of bounds\\00\", align 1\n\n"
             "declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)\n"
             "declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)\n"
             "declare i32 @cev_rt_init(ptr, ptr)\n"
@@ -3014,6 +3202,14 @@ static const char *emit_ll_const_init(LlCg *cg, const CevExpr *e, const SemaType
         return "zeroinitializer";
     }
     case EXPR_ARRAY_LIT: {
+        if (ty != NULL && ty->kind == STY_SLICE) {
+            uint64_t ealign = cev_ll_type_layout(ty->as.slice.elem).align;
+            if (ealign == 0u) ealign = 1u;
+            CevBuf b;
+            cev_buf_init(&b, cg->arena);
+            cev_buf_printf(&b, "{ ptr inttoptr (i64 %llu to ptr), i64 0 }", (unsigned long long)ealign);
+            return arena_dup_buf(cg, &b);
+        }
         const SemaType *et = (ty != NULL && ty->kind == STY_ARRAY) ? ty->as.array.elem : NULL;
         const char *elty = ll_type(cg, et);
         CevBuf b;

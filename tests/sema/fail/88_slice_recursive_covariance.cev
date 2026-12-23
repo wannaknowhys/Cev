@@ -1,0 +1,10 @@
+// EXPECT-ERROR: type mismatch
+fn f(x: [] [] const u8) usize {
+    return x.len;
+}
+fn main() i32 {
+    var inner: [2] u8 = [1, 2];
+    var arr: [1] [] u8 = [inner[..]];
+    const s: [] [] u8 = arr[..];
+    return f(s).@cast(i32);
+}

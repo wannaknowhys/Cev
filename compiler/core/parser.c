@@ -1009,8 +1009,14 @@ static CevExpr *parse_primary(Parser *p) {
     if (t->kind == TOK_LBRACKET) {
         advance(p);
         if (cur(p)->kind == TOK_RBRACKET) {
-            cev_diag_errorf(p->diags, t->span, "empty array literal '[]' is not allowed");
-            return NULL;
+            advance(p);
+            CevExpr *node = alloc_node(p, sizeof(CevExpr));
+            if (node == NULL) return NULL;
+            node->kind = EXPR_ARRAY_LIT;
+            node->span = span_cover(t->span, prev_tok(p)->span);
+            node->as.array_lit.elems = NULL;
+            node->as.array_lit.elem_count = 0u;
+            return node;
         }
         size_t cap = 4u;
         size_t count = 0u;
@@ -1145,8 +1151,43 @@ static CevExpr *parse_postfix(Parser *p) {
 
         if (t->kind == TOK_LBRACKET) {
             advance(p);
+            if (cur(p)->kind == TOK_DOT_DOT) {
+                advance(p);
+                CevExpr *hi = NULL;
+                if (cur(p)->kind != TOK_RBRACKET) {
+                    hi = parse_expr(p);
+                    if (hi == NULL) return NULL;
+                }
+                if (!expect(p, TOK_RBRACKET, "']'")) return NULL;
+                CevExpr *node = alloc_node(p, sizeof(CevExpr));
+                if (node == NULL) return NULL;
+                node->kind = EXPR_POSTFIX_SLICE;
+                node->span = span_cover(expr->span, prev_tok(p)->span);
+                node->as.slice.target = expr;
+                node->as.slice.lo = NULL;
+                node->as.slice.hi = hi;
+                expr = node;
+                continue;
+            }
             CevExpr *index = parse_expr(p);
             if (index == NULL) return NULL;
+            if (match(p, TOK_DOT_DOT)) {
+                CevExpr *hi = NULL;
+                if (cur(p)->kind != TOK_RBRACKET) {
+                    hi = parse_expr(p);
+                    if (hi == NULL) return NULL;
+                }
+                if (!expect(p, TOK_RBRACKET, "']'")) return NULL;
+                CevExpr *node = alloc_node(p, sizeof(CevExpr));
+                if (node == NULL) return NULL;
+                node->kind = EXPR_POSTFIX_SLICE;
+                node->span = span_cover(expr->span, prev_tok(p)->span);
+                node->as.slice.target = expr;
+                node->as.slice.lo = index;
+                node->as.slice.hi = hi;
+                expr = node;
+                continue;
+            }
             if (!expect(p, TOK_RBRACKET, "']'")) return NULL;
             CevExpr *node = alloc_node(p, sizeof(CevExpr));
             if (node == NULL) return NULL;

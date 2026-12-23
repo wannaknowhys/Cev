@@ -60,6 +60,7 @@ typedef enum {
     TOK_DOT_STAR, /* .* */
     TOK_DOT_AMP,  /* .& */
     TOK_DOT_AT,   /* .@ */
+    TOK_DOT_DOT,  /* .. */
     TOK_DOT,      /* . */
     TOK_BANG,     /* ! */
 

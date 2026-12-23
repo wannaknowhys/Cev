@@ -1,0 +1,5 @@
+// EXPECT-ERROR: across C ABI 'extern' boundary
+extern sync fn c_foo(s: [] const u8) void;
+fn main() i32 {
+    return 0;
+}

@@ -1,0 +1,7 @@
+// EXPECT-ERROR: requires an explicit upper bound
+fn main() i32 {
+    var x: i32 = 10;
+    const p: .* i32 = x.&;
+    const s = p[0..];
+    return s.len.@cast(i32);
+}

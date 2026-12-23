@@ -14,8 +14,10 @@ typedef enum {
     STY_UNTYPED_FLOAT,
     STY_NULL,
     STY_UNTYPED_DOT_VARIANT,
+    STY_UNTYPED_EMPTY_SLICE,
     STY_PTR,
     STY_ARRAY,
+    STY_SLICE,
     STY_STRUCT,
     STY_ENUM,
     STY_FN
@@ -40,6 +42,9 @@ struct SemaType {
             uint64_t len;
             SemaType *elem;
         } array;
+        struct {
+            SemaType *elem;
+        } slice;
         struct {
             CevStructDecl *decl;
         } strct;

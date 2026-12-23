@@ -77,6 +77,7 @@ typedef struct {
     SemaType *ty_untyped_float;
     SemaType *ty_null;
     SemaType *ty_untyped_dot_variant;
+    SemaType *ty_untyped_empty_slice;
     size_t next_result_id;
 } Sema;
 
@@ -142,12 +143,18 @@ static void init_builtin_types(Sema *s) {
     s->ty_untyped_float = make_type(s, STY_UNTYPED_FLOAT);
     s->ty_null = make_type(s, STY_NULL);
     s->ty_untyped_dot_variant = make_type(s, STY_UNTYPED_DOT_VARIANT);
+    s->ty_untyped_empty_slice = make_type(s, STY_UNTYPED_EMPTY_SLICE);
 }
 
 static bool is_untyped_kind(SemaTypeKind k) {
     return k == STY_UNTYPED_INT || k == STY_UNTYPED_CHAR ||
            k == STY_UNTYPED_FLOAT || k == STY_NULL ||
-           k == STY_UNTYPED_DOT_VARIANT;
+           k == STY_UNTYPED_DOT_VARIANT || k == STY_UNTYPED_EMPTY_SLICE;
+}
+
+static bool is_u8_type(const SemaType *t) {
+    return t != NULL && t->kind == STY_INT && !t->as.int_ty.is_signed &&
+           !t->as.int_ty.is_size && t->as.int_ty.bits == 8u;
 }
 
 static bool is_numeric(const SemaType *t) {
@@ -178,6 +185,7 @@ static void format_type_name(const SemaType *t, char *buf, size_t cap, size_t *p
     case STY_UNTYPED_FLOAT: n = snprintf(buf + *pos, cap - *pos, "float-literal"); break;
     case STY_NULL: n = snprintf(buf + *pos, cap - *pos, "null"); break;
     case STY_UNTYPED_DOT_VARIANT: n = snprintf(buf + *pos, cap - *pos, "dot-variant"); break;
+    case STY_UNTYPED_EMPTY_SLICE: n = snprintf(buf + *pos, cap - *pos, "empty-slice"); break;
     case STY_INT:
         if (t->as.int_ty.is_size) {
             n = snprintf(buf + *pos, cap - *pos, "%s", t->as.int_ty.is_signed ? "isize" : "usize");
@@ -197,6 +205,11 @@ static void format_type_name(const SemaType *t, char *buf, size_t cap, size_t *p
         n = snprintf(buf + *pos, cap - *pos, "[%llu] ", (unsigned long long)t->as.array.len);
         if (n > 0) *pos += (size_t)n;
         format_type_name(t->as.array.elem, buf, cap, pos);
+        return;
+    case STY_SLICE:
+        n = snprintf(buf + *pos, cap - *pos, "[] ");
+        if (n > 0) *pos += (size_t)n;
+        format_type_name(t->as.slice.elem, buf, cap, pos);
         return;
     case STY_STRUCT:
         n = snprintf(buf + *pos, cap - *pos, "%.*s",
@@ -257,6 +270,7 @@ static bool same_base_type(const SemaType *a, const SemaType *b, bool check_cons
     case STY_UNTYPED_FLOAT:
     case STY_NULL:
     case STY_UNTYPED_DOT_VARIANT:
+    case STY_UNTYPED_EMPTY_SLICE:
         return true;
     case STY_INT:
         return a->as.int_ty.bits == b->as.int_ty.bits &&
@@ -269,6 +283,8 @@ static bool same_base_type(const SemaType *a, const SemaType *b, bool check_cons
     case STY_ARRAY:
         return a->as.array.len == b->as.array.len &&
                same_base_type(a->as.array.elem, b->as.array.elem, true);
+    case STY_SLICE:
+        return same_base_type(a->as.slice.elem, b->as.slice.elem, true);
     case STY_STRUCT:
         return a->as.strct.decl == b->as.strct.decl;
     case STY_ENUM:
@@ -822,9 +838,16 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
     }
     case TY_ARRAY: {
         if (t->as.array.len_expr == NULL) {
-            cev_diag_errorf(s->diags, t->span,
-                            "unsized slice/dynamic array '[]' is not yet supported in v0");
-            return NULL;
+            SemaType *elem = resolve_type(s, t->as.array.elem);
+            if (elem == NULL) return NULL;
+            if (elem->kind == STY_VOID) {
+                cev_diag_errorf(s->diags, t->span, "slice element cannot be 'void'");
+                return NULL;
+            }
+            SemaType *sl = make_type(s, STY_SLICE);
+            if (sl == NULL) return NULL;
+            sl->as.slice.elem = elem;
+            return sl;
         }
         if (t->as.array.len_expr->kind != EXPR_INT ||
             t->as.array.len_expr->as.num_lit.is_neg) {
@@ -1008,6 +1031,7 @@ static bool check_c_abi_type(Sema *s, const SemaType *t, bool allow_void, CevSpa
         return true;
     case STY_STR:
     case STY_ARRAY:
+    case STY_SLICE:
         cev_diag_errorf(
             s->diags, span,
             "cannot pass '%s' by value across C ABI 'extern' boundary; pass '.ptr' and '.len' explicitly",
@@ -1111,6 +1135,35 @@ static bool coerce_expr(Sema *s, CevExpr *e, SemaType *target) {
         }
         e->sema_type = target;
         return true;
+    }
+
+    if (e->sema_type->kind == STY_UNTYPED_EMPTY_SLICE) {
+        if (target->kind == STY_SLICE) {
+            if (e->kind == EXPR_IF) {
+                if (!coerce_expr(s, e->as.if_expr.then_branch, target) ||
+                    (e->as.if_expr.else_branch != NULL &&
+                     !coerce_expr(s, e->as.if_expr.else_branch, target))) {
+                    return false;
+                }
+            } else if (e->kind == EXPR_BLOCK) {
+                if (!coerce_block_breaks_in_expr(s, e, e->as.block.codegen_id, target)) {
+                    return false;
+                }
+            } else if (e->kind == EXPR_SWITCH) {
+                for (size_t i = 0u; i < e->as.switch_expr.arm_count; i++) {
+                    CevSwitchArm *arm = &e->as.switch_expr.arms[i];
+                    if (!arm->body_is_noreturn && !coerce_expr(s, arm->body, target)) {
+                        return false;
+                    }
+                }
+            }
+            e->sema_type = target;
+            return true;
+        }
+        cev_diag_errorf(s->diags, e->span,
+                        "cannot assign empty slice literal '[]' to non-slice type '%s'",
+                        type_str(s, target));
+        return false;
     }
 
     if (e->sema_type->kind == STY_NULL) {
@@ -1375,6 +1428,24 @@ static bool coerce_expr(Sema *s, CevExpr *e, SemaType *target) {
         return check_ptr_compat(s, target->as.ptr.inner, e->sema_type->as.ptr.inner, true, e->span);
     }
 
+    if (target->kind == STY_SLICE && e->sema_type->kind == STY_SLICE) {
+        const SemaType *te = target->as.slice.elem;
+        const SemaType *se = e->sema_type->as.slice.elem;
+        if (se->is_const && !te->is_const) {
+            cev_diag_errorf(s->diags, e->span,
+                            "cannot implicitly drop 'const' from slice '%s' to '%s'",
+                            type_str(s, e->sema_type), type_str(s, target));
+            return false;
+        }
+        if (!same_base_type(te, se, false)) {
+            cev_diag_errorf(s->diags, e->span,
+                            "type mismatch: expected '%s', got '%s' (no implicit conversion)",
+                            type_str(s, target), type_str(s, e->sema_type));
+            return false;
+        }
+        return true;
+    }
+
     if (!same_base_type(target, e->sema_type, false)) {
         cev_diag_errorf(s->diags, e->span,
                         "type mismatch: expected '%s', got '%s' (no implicit conversion)",
@@ -1425,6 +1496,11 @@ static bool finalize_default_type(Sema *s, CevExpr *e) {
     if (e->sema_type->kind == STY_UNTYPED_DOT_VARIANT) {
         cev_diag_errorf(s->diags, e->span,
                         "cannot infer enum/result type for dot-variant; add explicit type annotation");
+        return false;
+    }
+    if (e->sema_type->kind == STY_UNTYPED_EMPTY_SLICE) {
+        cev_diag_errorf(s->diags, e->span,
+                        "cannot infer element type for empty slice literal '[]'; add explicit slice type annotation");
         return false;
     }
     return true;
@@ -2139,7 +2215,8 @@ static bool expr_is_local_place_or_derived(const Sema *s, const CevExpr *e) {
             if (e->as.index.target->sema_type->kind == STY_ARRAY) {
                 return expr_is_local_place_or_derived(s, e->as.index.target);
             }
-            if (e->as.index.target->sema_type->kind == STY_PTR) {
+            if (e->as.index.target->sema_type->kind == STY_PTR ||
+                e->as.index.target->sema_type->kind == STY_SLICE) {
                 return expr_may_contain_local_ptr(s, e->as.index.target);
             }
         }
@@ -2170,8 +2247,17 @@ static bool expr_may_contain_local_ptr(const Sema *s, const CevExpr *e) {
         return expr_may_contain_local_ptr(s, e->as.field.target);
     case EXPR_POSTFIX_INDEX:
         if (e->as.index.target != NULL && e->as.index.target->sema_type != NULL &&
-            e->as.index.target->sema_type->kind == STY_ARRAY) {
+            (e->as.index.target->sema_type->kind == STY_ARRAY ||
+             e->as.index.target->sema_type->kind == STY_SLICE)) {
             return expr_may_contain_local_ptr(s, e->as.index.target);
+        }
+        return false;
+    case EXPR_POSTFIX_SLICE:
+        if (e->as.slice.target != NULL && e->as.slice.target->sema_type != NULL) {
+            if (e->as.slice.target->sema_type->kind == STY_ARRAY) {
+                return expr_is_local_place_or_derived(s, e->as.slice.target);
+            }
+            return expr_may_contain_local_ptr(s, e->as.slice.target);
         }
         return false;
     case EXPR_POSTFIX_UNWRAP:
@@ -2385,6 +2471,10 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         return e->sema_type;
     }
     case EXPR_ARRAY_LIT: {
+        if (e->as.array_lit.elem_count == 0u) {
+            e->sema_type = s->ty_untyped_empty_slice;
+            return e->sema_type;
+        }
         SemaType *elem_ty = NULL;
         for (size_t i = 0u; i < e->as.array_lit.elem_count; i++) {
             SemaType *et = check_expr(s, e->as.array_lit.elems[i]);
@@ -2483,8 +2573,8 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         SemaType *tt = check_expr(s, target);
         SemaType *it = check_expr(s, idx);
         if (tt == NULL || it == NULL) return NULL;
-        if (tt->kind != STY_ARRAY) {
-            cev_diag_errorf(s->diags, e->span, "cannot index non-array type '%s'",
+        if (tt->kind != STY_ARRAY && tt->kind != STY_SLICE && tt->kind != STY_STR) {
+            cev_diag_errorf(s->diags, e->span, "cannot index non-indexable type '%s'",
                             type_str(s, tt));
             return NULL;
         }
@@ -2494,24 +2584,146 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             if (!coerce_expr(s, idx, s->ty_usize)) return NULL;
             it = idx->sema_type;
         } else if (!is_integer(it)) {
-            cev_diag_errorf(s->diags, idx->span, "array index must be an integer type");
+            cev_diag_errorf(s->diags, idx->span, "index must be an integer type");
             return NULL;
         }
-        if (idx->kind == EXPR_INT && !idx->as.num_lit.is_neg) {
-            uint64_t val = 0u;
-            if (parse_u64_literal(idx->as.num_lit.text, &val) && val >= tt->as.array.len) {
-                cev_diag_errorf(s->diags, idx->span,
-                                "array index %llu out of bounds for length %llu",
-                                (unsigned long long)val, (unsigned long long)tt->as.array.len);
+        if (tt->kind == STY_ARRAY) {
+            if (idx->kind == EXPR_INT && !idx->as.num_lit.is_neg) {
+                uint64_t val = 0u;
+                if (parse_u64_literal(idx->as.num_lit.text, &val) && val >= tt->as.array.len) {
+                    cev_diag_errorf(s->diags, idx->span,
+                                    "array index %llu out of bounds for length %llu",
+                                    (unsigned long long)val, (unsigned long long)tt->as.array.len);
+                    return NULL;
+                }
+            }
+            SemaType *elem = tt->as.array.elem;
+            bool mut = target->is_lvalue && target->is_mutable && !elem->is_const;
+            e->sema_type = mut ? elem : with_const(s, elem);
+            e->is_lvalue = target->is_lvalue;
+            e->is_mutable = mut;
+            return e->sema_type;
+        }
+        if (tt->kind == STY_SLICE) {
+            SemaType *elem = tt->as.slice.elem;
+            bool mut = !elem->is_const;
+            e->sema_type = elem;
+            e->is_lvalue = true;
+            e->is_mutable = mut;
+            return e->sema_type;
+        }
+        /* STY_STR: read-only byte u8 */
+        e->sema_type = with_const(s, s->ty_u8);
+        e->is_lvalue = false;
+        e->is_mutable = false;
+        return e->sema_type;
+    }
+    case EXPR_POSTFIX_SLICE: {
+        CevExpr *target = e->as.slice.target;
+        CevExpr *lo = e->as.slice.lo;
+        CevExpr *hi = e->as.slice.hi;
+        SemaType *tt = check_expr(s, target);
+        if (tt == NULL) return NULL;
+        if (!finalize_default_type(s, target)) return NULL;
+        tt = target->sema_type;
+        uint64_t lo_val = 0u, hi_val = 0u;
+        bool has_lo_const = false, has_hi_const = false;
+        if (lo != NULL) {
+            SemaType *lt = check_expr(s, lo);
+            if (lt == NULL) return NULL;
+            if (lt->kind == STY_UNTYPED_INT || lt->kind == STY_UNTYPED_CHAR) {
+                if (!coerce_expr(s, lo, s->ty_usize)) return NULL;
+            } else if (!is_integer(lt)) {
+                cev_diag_errorf(s->diags, lo->span, "slice lower bound must be an integer type");
                 return NULL;
             }
+            if (lo->kind == EXPR_INT && !lo->as.num_lit.is_neg &&
+                parse_u64_literal(lo->as.num_lit.text, &lo_val)) {
+                has_lo_const = true;
+            }
+        } else {
+            lo_val = 0u;
+            has_lo_const = true;
         }
-        SemaType *elem = tt->as.array.elem;
-        bool mut = target->is_lvalue && target->is_mutable && !elem->is_const;
-        e->sema_type = mut ? elem : with_const(s, elem);
-        e->is_lvalue = target->is_lvalue;
-        e->is_mutable = mut;
-        return e->sema_type;
+        if (hi != NULL) {
+            SemaType *ht = check_expr(s, hi);
+            if (ht == NULL) return NULL;
+            if (ht->kind == STY_UNTYPED_INT || ht->kind == STY_UNTYPED_CHAR) {
+                if (!coerce_expr(s, hi, s->ty_usize)) return NULL;
+            } else if (!is_integer(ht)) {
+                cev_diag_errorf(s->diags, hi->span, "slice upper bound must be an integer type");
+                return NULL;
+            }
+            if (hi->kind == EXPR_INT && !hi->as.num_lit.is_neg &&
+                parse_u64_literal(hi->as.num_lit.text, &hi_val)) {
+                has_hi_const = true;
+            }
+        }
+        if (has_lo_const && has_hi_const && lo_val > hi_val) {
+            cev_diag_errorf(s->diags, e->span,
+                            "slice lower bound %llu exceeds upper bound %llu",
+                            (unsigned long long)lo_val, (unsigned long long)hi_val);
+            return NULL;
+        }
+        if (tt->kind == STY_ARRAY) {
+            if (!target->is_lvalue) {
+                cev_diag_errorf(s->diags, target->span,
+                                "cannot slice temporary/non-addressable array value; bind it to a variable first");
+                return NULL;
+            }
+            mark_lvalue_root_addr_taken(s, target);
+            uint64_t arr_len = tt->as.array.len;
+            if (has_lo_const && lo_val > arr_len) {
+                cev_diag_errorf(s->diags, lo ? lo->span : e->span,
+                                "slice lower bound %llu out of bounds for array length %llu",
+                                (unsigned long long)lo_val, (unsigned long long)arr_len);
+                return NULL;
+            }
+            if (has_hi_const && hi_val > arr_len) {
+                cev_diag_errorf(s->diags, hi->span,
+                                "slice upper bound %llu out of bounds for array length %llu",
+                                (unsigned long long)hi_val, (unsigned long long)arr_len);
+                return NULL;
+            }
+            SemaType *elem = tt->as.array.elem;
+            bool mut = target->is_mutable && !elem->is_const;
+            SemaType *sl = make_type(s, STY_SLICE);
+            if (sl == NULL) return NULL;
+            sl->as.slice.elem = mut ? elem : with_const(s, elem);
+            if (sl->as.slice.elem == NULL) return NULL;
+            e->sema_type = sl;
+            return e->sema_type;
+        }
+        if (tt->kind == STY_SLICE) {
+            SemaType *sl = make_type(s, STY_SLICE);
+            if (sl == NULL) return NULL;
+            sl->as.slice.elem = tt->as.slice.elem;
+            e->sema_type = sl;
+            return e->sema_type;
+        }
+        if (tt->kind == STY_STR) {
+            e->sema_type = s->ty_str;
+            return e->sema_type;
+        }
+        if (tt->kind == STY_PTR) {
+            if (hi == NULL) {
+                cev_diag_errorf(s->diags, e->span,
+                                "slicing pointer '%s' requires an explicit upper bound 'p[lo..hi]'",
+                                type_str(s, tt));
+                return NULL;
+            }
+            if (tt->as.ptr.inner->kind == STY_VOID) {
+                cev_diag_errorf(s->diags, e->span, "cannot slice pointer to 'void'");
+                return NULL;
+            }
+            SemaType *sl = make_type(s, STY_SLICE);
+            if (sl == NULL) return NULL;
+            sl->as.slice.elem = tt->as.ptr.inner;
+            e->sema_type = sl;
+            return e->sema_type;
+        }
+        cev_diag_errorf(s->diags, e->span, "cannot slice type '%s'", type_str(s, tt));
+        return NULL;
     }
     case EXPR_POSTFIX_FIELD: {
         CevExpr *target = e->as.field.target;
@@ -2659,6 +2871,22 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                             (int)e->as.field.field.len, e->as.field.field.ptr);
             return NULL;
         }
+        if (tt->kind == STY_SLICE) {
+            if (cev_str_eq_cstr(e->as.field.field, "len")) {
+                e->sema_type = s->ty_usize;
+                return e->sema_type;
+            }
+            if (cev_str_eq_cstr(e->as.field.field, "ptr")) {
+                SemaType *ptr = make_type(s, STY_PTR);
+                if (ptr == NULL) return NULL;
+                ptr->as.ptr.inner = tt->as.slice.elem;
+                e->sema_type = ptr;
+                return e->sema_type;
+            }
+            cev_diag_errorf(s->diags, e->span, "slice has no field '%.*s'",
+                            (int)e->as.field.field.len, e->as.field.field.ptr);
+            return NULL;
+        }
         if (tt->kind == STY_STR) {
             if (cev_str_eq_cstr(e->as.field.field, "len")) {
                 e->sema_type = s->ty_usize;
@@ -2709,6 +2937,12 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                 e->sema_type = dst_ty;
                 return e->sema_type;
             }
+            if (src_ty->kind == STY_UNTYPED_EMPTY_SLICE && dst_ty->kind == STY_SLICE) {
+                if (!coerce_expr(s, e->as.cast.target, dst_ty)) return NULL;
+                e->as.cast.resolved_type = dst_ty;
+                e->sema_type = dst_ty;
+                return e->sema_type;
+            }
             if ((src_ty->kind == STY_UNTYPED_INT &&
                  (dst_ty->kind == STY_INT || dst_ty->kind == STY_FLOAT)) ||
                 (src_ty->kind == STY_UNTYPED_CHAR && dst_ty->kind == STY_INT) ||
@@ -2736,6 +2970,10 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                  dst_ty->kind == STY_INT) ok = true;
         else if (src_ty->kind == STY_INT && dst_ty->kind == STY_ENUM &&
                  !dst_ty->as.enm.decl->has_payload) ok = true;
+        else if (src_ty->kind == STY_STR && dst_ty->kind == STY_SLICE &&
+                 dst_ty->as.slice.elem->is_const && is_u8_type(dst_ty->as.slice.elem)) ok = true;
+        else if (src_ty->kind == STY_SLICE && dst_ty->kind == STY_STR &&
+                 is_u8_type(src_ty->as.slice.elem)) ok = true;
 
         if (!ok) {
             cev_diag_errorf(s->diags, e->span, "invalid .@cast from '%s' to '%s'",
@@ -4020,6 +4258,12 @@ static void color_walk_expr(const CevProgram *prog,
         info->own_ops++;
         color_walk_expr(prog, info, e->as.index.target, arena, diags);
         color_walk_expr(prog, info, e->as.index.index, arena, diags);
+        break;
+    case EXPR_POSTFIX_SLICE:
+        info->own_ops++;
+        color_walk_expr(prog, info, e->as.slice.target, arena, diags);
+        if (e->as.slice.lo != NULL) color_walk_expr(prog, info, e->as.slice.lo, arena, diags);
+        if (e->as.slice.hi != NULL) color_walk_expr(prog, info, e->as.slice.hi, arena, diags);
         break;
     case EXPR_POSTFIX_FIELD:
         info->own_ops++;
