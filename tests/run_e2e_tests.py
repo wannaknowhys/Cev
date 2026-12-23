@@ -2,6 +2,8 @@
 """Table-driven Cev end-to-end test runner backed by tests/e2e/manifest.json."""
 from __future__ import annotations
 
+import ctypes
+import errno
 import json
 import os
 import re
@@ -145,6 +147,35 @@ def run_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
 
 
+_IO_URING_PROBE_CACHE: tuple[bool, str] | None = None
+
+
+def probe_io_uring_available() -> tuple[bool, str]:
+    global _IO_URING_PROBE_CACHE
+    if _IO_URING_PROBE_CACHE is not None:
+        return _IO_URING_PROBE_CACHE
+    if not sys.platform.startswith("linux"):
+        _IO_URING_PROBE_CACHE = (False, "non-linux platform")
+        return _IO_URING_PROBE_CACHE
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        syscall_fn = libc.syscall
+        syscall_fn.restype = ctypes.c_long
+        params = ctypes.create_string_buffer(120)
+        ctypes.set_errno(0)
+        # __NR_io_uring_setup = 425 (unified across Linux architectures since 5.1)
+        fd = syscall_fn(ctypes.c_long(425), ctypes.c_uint(1), ctypes.byref(params))
+        if fd >= 0:
+            os.close(int(fd))
+            _IO_URING_PROBE_CACHE = (True, "")
+        else:
+            e = ctypes.get_errno()
+            _IO_URING_PROBE_CACHE = (False, f"io_uring_setup errno={e} ({errno.errorcode.get(e, 'UNKNOWN')})")
+    except Exception as ex:
+        _IO_URING_PROBE_CACHE = (False, f"probe error: {ex}")
+    return _IO_URING_PROBE_CACHE
+
+
 def expand_run_cases(raw_cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
     expanded: list[dict[str, Any]] = []
     is_win = (os.name == "nt")
@@ -157,6 +188,11 @@ def expand_run_cases(raw_cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
             continue
         if plat == "linux" and not is_linux:
             continue
+        if entry.get("requires") == "io_uring":
+            ok, reason = probe_io_uring_available()
+            if not ok:
+                print(f"[SKIP] {entry.get('name', entry['file'])} ({reason})")
+                continue
         opt_modes = entry.get("opt_modes")
         if not opt_modes:
             expanded.append(dict(entry))

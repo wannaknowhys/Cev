@@ -376,7 +376,8 @@
         "--io=io_uring"
       ],
       "expect_rc": 0,
-      "expect_stdout": "std_fs_ok\n"
+      "expect_stdout": "std_fs_ok\n",
+      "requires": "io_uring"
     },
     {
       "name": "42_std_fs_offload_linux",
