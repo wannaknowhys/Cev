@@ -126,6 +126,7 @@ typedef enum {
     MIR_INST_SLICE,           /* dst_local = slice(base, lo, hi) */
     MIR_INST_ENUM_INIT,       /* dst_local = Enum::Variant([payload]) */
     MIR_INST_ENUM_TAG,        /* dst_local = tag(src_place_or_op) */
+    MIR_INST_RESULT_CONV,     /* dst_local = convert between E and T ! E, or T1 ! E -> T2 ! E */
     MIR_INST_CALL_SYNC,       /* [dst_local =] call_sync callee(args...) */
     MIR_INST_SPAWN,           /* spawn callee(args...) (fire-and-forget async task) */
     MIR_INST_BUILTIN          /* [dst_local =] builtin(kind, args...) */
@@ -200,6 +201,12 @@ typedef struct {
             const CevEnumDecl *decl;
             MirOperand src;
         } enum_tag;
+        struct {
+            MirLocalId dst;
+            MirOperand src;
+            const SemaType *src_type;
+            const SemaType *dst_type;
+        } result_conv;
         struct {
             MirLocalId dst; /* MIR_LOCAL_NONE if void */
             const SemaType *fn_type;

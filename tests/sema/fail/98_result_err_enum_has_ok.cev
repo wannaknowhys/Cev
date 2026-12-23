@@ -1,0 +1,5 @@
+// EXPECT-ERROR: cannot declare a variant named 'Ok'
+enum BadErr { Ok, Fail }
+fn bad() i32 ! BadErr {
+    return .Fail;
+}

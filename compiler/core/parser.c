@@ -553,8 +553,16 @@ static CevExpr *parse_switch_expr(Parser *p) {
         memset(&arm, 0, sizeof(arm));
 
         if (match(p, TOK_KW_ELSE)) {
-            if (!expect(p, TOK_COLON, "':' after 'else'")) return NULL;
             arm.is_else = true;
+            if (match(p, TOK_LPAREN)) {
+                const CevToken *bt = cur(p);
+                if (!expect(p, TOK_IDENT, "identifier in 'else (name):'")) return NULL;
+                if (!expect(p, TOK_RPAREN, "')' after 'else' binding")) return NULL;
+                arm.else_has_bind = true;
+                arm.else_bind_name = bt->text;
+                arm.else_bind_span = bt->span;
+            }
+            if (!expect(p, TOK_COLON, "':' after 'else'")) return NULL;
         } else if (match(p, TOK_KW_CASE)) {
             size_t pat_cap = 4u;
             size_t pat_count = 0u;

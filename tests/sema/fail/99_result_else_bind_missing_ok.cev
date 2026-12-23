@@ -1,0 +1,8 @@
+// EXPECT-ERROR: requires '.Ok' to be handled explicitly
+enum MyErr { A, B }
+sync fn bad(r: i32 ! MyErr) i32 {
+    return switch (r) {
+        case .A: 1,
+        else (e): 2,
+    };
+}

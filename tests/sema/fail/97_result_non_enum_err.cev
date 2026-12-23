@@ -1,0 +1,5 @@
+// EXPECT-ERROR: must be an enum
+struct RawErr { code: i32 }
+fn bad() i32 ! RawErr {
+    return .Ok(1);
+}

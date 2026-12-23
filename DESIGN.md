@@ -756,8 +756,7 @@ CQE
      显式处理（Q8 语法）；
    - `await all`：该子任务的数组槽位记为 `Err(E)`（整体不失败；err 元素携带
      处置元数据：被哪个 handler 认领过 / 完全无人认领）；
-   - `await.any`：首个完成的分支原样交付给 await 点（若为 `Err(E)` 直接作为 `T ! E`
-     的 `.Err(E)` 返回，其余输家分支的迟到 completion 静默丢弃）；
+   - `await.any`：首个完成的分支原样交付给 await 点（`CevCqe.tag` 与 `payload[2]` 原样透传，若为错误变体直接作为 `T ! E` 返回，其余输家分支的迟到 completion 静默丢弃）；
    - `spawn` 任务根：无 await 边界，错误值被丢弃（fire-and-forget 的定义）；
    - `main`：await 边界即程序边界 → 错误值递交给**平台终止处理器**
      （hosted 库：打印错误报告 + 进程退出码，类比 Rust `main -> Result`；
@@ -804,9 +803,11 @@ freestanding 下根本没有"退出"的概念（无进程可退、无 OS 可接�
   （与 Q3 的 may-suspend effect 分析是同一套分析，一鱼两吃）。
 （第二阶段结束于"值物化"），以及 main 的错误值会被递交给平台终止处理器。
 
-> **v1 表面语法拍板（2026-12-22）**：错误联合类型采用 Zig 风格 **`T ! E`**（如 `fn read_at(...) usize ! IoError`，不可嵌套：`(T ! E1) ! E2` 与 `expr!!` 为编译错误），底层为编译器内置两变体 tagged union，显式以 **`.Ok(v)` / `.Err(e)`** 构造（`T` 为 `void` 时 `.Ok` 无载荷），复用现有穷尽 `switch` 观察，配合后缀 **`expr!`** 解包传播；`.Err(...)` 与 `expr!` 即 §10 唯一显式事件点。v1 先落地 Phase 2 值形态、不可嵌套检查与静态空 handler 链零开销值化消除（§10 优化联动），Phase 1 动态 handler 搜索在 `std` 真实 IO 跑通后增量挂入已钉死的触发点。
->
-> **跨包错误边界与 `E` 载荷预算（2026-12-22 初步草案）**：不做 Zig 式全编译单元聚合总 `Err`（`anyerror` 会破坏 §18 Q24 动态加载包 ABI、独立编译，且装不下带载荷错误）；`T ! E` 中的 `E` 始终为显式具名值类型（`enum` 或 `struct`）。同域或薄封装包直接透传上游 `E`（`expr!` 零包装），跨域包对外声明自己的带载荷 `enum` 并在出错冷路径按值重打包（零堆分配、跨 DLL 布局确定）。`E` 的尺寸限制待最终定档（候选：严格 `sizeof(E) <= 16B` 对齐 32B `CevCqe.payload[2]` 直通 vs 放宽由 `sret` 兜底 + 大载荷告警，参见讨论记录）。
+> **v1 表面语法与底层 `CevCqe` 直通拍板（2026-12-22 扁平化重构）**：
+> - **去 `.Err` 概念、单层扁平 tagged union**：错误联合类型采用 **`T ! E`**（不可嵌套：`(T ! E1) ! E2` 与 `expr!!` 为编译错误），其中 **`E` 必须为具名 `enum` 且不能声明 `Ok` 变体**。编译器将 `T ! E` 展平为单层 `u32` tag 的 tagged union：**`tag == 0` 恒为 `.Ok(T)`**（`T == void` 时 `.Ok` 无载荷），**`tag == 1 + k` 直接对应 `E` 的第 `k` 个变体及其载荷**——无外层 `.Err(...)` 包装、无双重 tag、无套娃 `switch`。
+> - **构造与匹配**：成功写 `.Ok(v)` / `.Ok`；失败直接写错误变体（如 `.NotFound(-2)`、`.Busy`）或由类型为 `E` 的值隐式提升为 `T ! E`（如 `return err;`）；观察时在 `switch (r)` 中直接扁平匹配 `case .Ok(v):` / `case .NotFound(raw):`，亦支持 **`else (e):`**（仅当 `switch` 目标为 `T ! E` 且 `.Ok` 已被显式 `case` 覆盖时合法，将剩余错误变体重新打包为 `const E` 绑定给 `e`）；后缀 **`expr!`** 检查 `tag != 0` 并直接透传 `(tag, payload)`，与错误构造点共同构成 §10 唯一显式事件点。
+> - **与 32B `CevCqe` 1:1 直通 ABI**：`CevCqe`（`user_data: u64`, `tag: u32`, `flags: u16`, `slot: u16`, `payload[2]: 2×u64`）的 `tag` 槽位直接承载 `T ! E` 的 `u32` tag（`0 = Ok`，非零 = 错误变体），完整的 16 字节 `payload[2]` 归 `Ok(T)` 与各错误变体载荷共享：只要 `max(sizeof(T), max_err_variant_payload) <= 16B`（含 `([] u8) ! E`、`str ! E`、`File ! IoError`、`usize ! IoError`），async 返回与 `await` / `await.all` / `await.any` / `@offload` **全程走内联 CQE，零 `sret`**；仅当载荷本身 `> 16B` 时自动回退 `sret`（同时仍写入 `CevCqe.tag`）。
+> - **跨包错误边界**：不做 Zig 式全编译单元聚合总 `Err`（`anyerror` 会破坏 §18 Q24 动态加载包 ABI、独立编译，且装不下带载荷错误）；同域或薄封装包直接透传上游 `E`（`expr!` 零包装），跨域包对外声明自己的带载荷 `enum` 并在出错冷路径按值重打包（零堆分配、跨 DLL 布局确定）。v1 先落地 Phase 2 值形态、不可嵌套检查与静态空 handler 链零开销值化消除（§10 优化联动），Phase 1 动态 handler 搜索在 `std` 真实 IO 跑通后增量挂入已钉死的触发点。
 
 - **Result 不可嵌套**（2026-08-20 初定，2026-10-15 用户重申继续有效）：
   `Result<Result<T, E1>, E2>` 是编译错误，`foo()!!` 非法。
@@ -894,8 +895,8 @@ CQE { result, userdata/frame }
   - 调用方分配的 buffer 自提交起到 CQE 到达前处于**冻结态**（不得读写、释放或重复提交）；已提交 op **不可取消**。调用方若用 `await.any` + `@sleep_ms` 做有界等待，输掉的 IO op 仍会自然完成、其 buffer 仍冻结至对应 CQE，竞速不释放 buffer。第一刀 IO 提交点暂以契约明文约定，不新增额外 sema escape 检查（`await` 形由 frame 寿命保护，`spawn` 入口已有 Route A 拦截）。
 - **`std/fs` 第一刀表面与 Package v1 范围**：
   - 第一刀先落单个标准包 `std/fs`（`IoError` 放包内，不提前猜 `std/core`；包级 `init`/`fini` 延后至首个需要包级状态的包如 `std/net`），Package v1 实现五件套：`cev.pkg` 解析、顶层 `const name = import "...";`、`pub` 可见性、跨包 mangling、按 `--target`（未指定时回退宿主）驱动的单平台后缀文件筛选（`*_linux.cev`/`*_win32.cev`/`*_macos.cev`/`*_darwin.cev`/`*_posix.cev`；Linux/macOS 下具体平台文件按同前缀覆盖 `_posix` 兜底，无 OS 目标如 `--target *-none-*` 或 `--freestanding` 仅加载无后缀文件）。
-  - `std/fs` 核心 async 原语（随 Slice `[]T` v1 落地，缓冲区采用 `[] u8` / `[] const u8` 切片；路径统一为 UTF-8 `str`，含内嵌 `\0` 或非法 UTF-8 返回 `.Invalid`，Win32 侧转 UTF-16 调 `CreateFileW`，POSIX 侧补 NUL 调 `open`/`openat`）：`open(path: str, opts: OpenOptions) File ! IoError`（其中 `pub enum OpenMode { ReadOnly, WriteCreateTrunc, ReadWriteCreate }`（不放 `AppendCreate`，避免与显式 `offset` 语义打架；未来原子追加单独提供无 offset 的 `append` 原语），`pub struct OpenOptions { mode: OpenMode, direct: bool, write_through: bool }`；`direct: true` 对应 Linux `O_DIRECT` / Windows `FILE_FLAG_NO_BUFFERING` / macOS `F_NOCACHE`，`write_through: true` 对应 Linux `O_DSYNC` / Windows `FILE_FLAG_WRITE_THROUGH`；`direct: true` 下 buffer 地址、`len` 与 `offset` 须按底层扇区对齐，不做隐式 bounce/staging 拷贝，也不对 `EINVAL`（如 `tmpfs`/虚拟盘不支持）做静默降级回 buffered——不对齐或不支持直接由内核错误映射为 `.Err(IoError{ kind: .Invalid, ... })`，由调用方显式决定是否回退；跨平台对齐内存分配与纯对齐算术归 `std/mem`、`std/fs` 可提供对齐粒度查询，应用层 staging 池与搬运策略留给业务层；可辅以 `open_mode(path: str, mode: OpenMode)` 快捷函数）、`read_at(f: .* File, buf: [] u8, offset: u64) usize ! IoError`、`write_at(f: .* File, buf: [] const u8, offset: u64) usize ! IoError`、`close(f: .* File) void ! IoError`（显式 offset，无共享文件游标；短读/短写/EOF=`.Ok(0)` 均为正常 completion）。`File` 为不透明值包装（内部持有 OS 句柄，`close` 时将句柄置为无效哨兵 `-1`，单份句柄下 double-close 与 close 后读写在全档位确定性拦截；move 语义落地前按单所有权契约约定禁止按值复制活动句柄，不引入全局带锁句柄表，待后续自定义哨兵 niche 与线性/move 语义落地后自然承接）。
-  - `IoError` 结构：`kind` 枚举（`NotFound | Permission | Busy | Invalid | Other`）+ 原始 OS 错误码 `raw: i32`；**有在飞 op 时 `close` 返回 `.Err(IoError{ kind: .Busy, ... })`**，不隐式等待也不隐式取消。
+  - `std/fs` 核心 async 原语（随 Slice `[]T` v1 落地，缓冲区采用 `[] u8` / `[] const u8` 切片；路径统一为 UTF-8 `str`，含内嵌 `\0` 或非法 UTF-8 返回 `.Invalid(0)`，Win32 侧转 UTF-16 调 `CreateFileW`，POSIX 侧补 NUL 调 `open`/`openat`）：`open(path: str, opts: OpenOptions) File ! IoError`（其中 `pub enum OpenMode { ReadOnly, WriteCreateTrunc, ReadWriteCreate }`（不放 `AppendCreate`，避免与显式 `offset` 语义打架；未来原子追加单独提供无 offset 的 `append` 原语），`pub struct OpenOptions { mode: OpenMode, direct: bool, write_through: bool }`；`direct: true` 对应 Linux `O_DIRECT` / Windows `FILE_FLAG_NO_BUFFERING` / macOS `F_NOCACHE`，`write_through: true` 对应 Linux `O_DSYNC` / Windows `FILE_FLAG_WRITE_THROUGH`；`direct: true` 下 buffer 地址、`len` 与 `offset` 须按底层扇区对齐，不做隐式 bounce/staging 拷贝，也不对 `EINVAL`（如 `tmpfs`/虚拟盘不支持）做静默降级回 buffered——不对齐或不支持直接由内核错误映射为 `.Invalid(raw)`，由调用方显式决定是否回退；跨平台对齐内存分配与纯对齐算术归 `std/mem`、`std/fs` 可提供对齐粒度查询，应用层 staging 池与搬运策略留给业务层；可辅以 `open_mode(path: str, mode: OpenMode)` 快捷函数）、`read_at(f: .* File, buf: [] u8, offset: u64) usize ! IoError`、`write_at(f: .* File, buf: [] const u8, offset: u64) usize ! IoError`、`close(f: .* File) void ! IoError`（显式 offset，无共享文件游标；短读/短写/EOF=`.Ok(0)` 均为正常 completion）。`File` 为不透明值包装（内部持有 OS 句柄，`close` 时将句柄置为无效哨兵 `-1`，单份句柄下 double-close 与 close 后读写在全档位确定性拦截；move 语义落地前按单所有权契约约定禁止按值复制活动句柄，不引入全局带锁句柄表，待后续自定义哨兵 niche 与线性/move 语义落地后自然承接）。
+  - `IoError` 为带原始 OS 错误码（`i32`）载荷的枚举：`pub enum IoError { NotFound: i32, Permission: i32, Busy: i32, Invalid: i32, Other: i32 }`（与扁平 `T ! E` + `CevCqe.tag` 直通，零双层解包，载荷仅 4B）；**有在飞 op 时 `close` 返回 `.Busy(0)`**，不隐式等待也不隐式取消。
 
 ### 11.5 显式内存分配器（`std/mem` Allocator 草案：Zig 接口层 + 精简 mimalloc 骨干）（2026-12-22 草案）
 
@@ -1078,7 +1079,7 @@ native boundary → explicit conversion → dynamic value
 - **前缀一元 `-x`**：
   - 仅放行前缀 `-`（保留 `@not` 避开 `!foo()!` 与后缀 `!` 撞车，保留 `@bnot`）；后缀结合力高于前缀，`-foo()!` 解析为 `-(foo()!)`；允许 `-x` 与 `- x`，紧邻无类型整数字面量（如 `-128`）仍做常量折叠，其余脱糖为 `@neg(x)`。
 - **`errdefer`**：
-  - 纯编译期语法糖（无运行时栈展开），仅允许在返回 `T ! E` 的函数内使用；与 `defer` 共用**块级 LIFO 清理栈**——正常离开块时注销不跑，仅在函数以 `.Err` 返回（显式 `return .Err(...)`、后缀 `expr!` 传播失败、或动态 `return res;` 运行时 tag 为 `.Err`）时沿活跃块链逆序执行。
+  - 纯编译期语法糖（无运行时栈展开），仅允许在返回 `T ! E` 的函数内使用；与 `defer` 共用**块级 LIFO 清理栈**——正常离开块时注销不跑，仅在函数以错误变体返回（显式 `return .Busy;` / `return err;`、后缀 `expr!` 传播失败、或动态 `return res;` 运行时 `tag != 0`）时沿活跃块链逆序执行。
   - **按引用捕获**：`defer` 与 `errdefer` 均捕获变量本身而非注册时刻的快照，清理执行时看到最新值（循环内注册同理）。
   - **原生支持 `await`**：经 CFG-MIR `lower_stmt` 直接降级，清理体内可调用 `async fn`（如 `std/fs` 的 `close`）；禁止 `return` / `break` / `continue` / `!` 传播出清理体；v1 暂不引入 `|err|` 捕获语法。
 - **窄版未使用值检查**：

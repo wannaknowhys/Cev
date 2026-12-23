@@ -19,10 +19,10 @@ sync fn helper(x: i32) i32 {
 
 pub sync fn safe_div(a: Num, b: Num) Num ! MathErr {
     if (b == 0) {
-        return .Err(MathErr.DivZero);
+        return MathErr.DivZero;
     }
     if (a >= 100) {
-        return .Err(MathErr.Overflow(a));
+        return .Overflow(a);
     }
     return .Ok(a / b);
 }

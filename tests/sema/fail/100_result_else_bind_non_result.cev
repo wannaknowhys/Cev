@@ -1,0 +1,7 @@
+// EXPECT-ERROR: only allowed when switching on a result type
+sync fn bad(x: i32) i32 {
+    return switch (x) {
+        case 1: 1,
+        else (e): 2,
+    };
+}

@@ -298,6 +298,34 @@
   ],
   "ir_checks": [
     {
+      "name": "IR CQE result: str ! IoError (16B Ok payload) returns inline via CevCqe.tag + payload[2] with zero sret",
+      "file": "tests/e2e/lang/28_error_union_result.cev",
+      "within": {
+        "start": "define preserve_nonecc void @cev_fn_async_str_result_step(",
+        "end": "\n}\n"
+      },
+      "contains": [
+        "getelementptr inbounds %CevCqe, ptr ",
+        ", i32 0, i32 1",
+        ", i32 0, i32 4, i32 0"
+      ],
+      "not_contains": [
+        "sret_st"
+      ]
+    },
+    {
+      "name": "IR CQE result: BigErr (>16B payload) falls back to sret while populating CevCqe.tag",
+      "file": "tests/e2e/lang/28_error_union_result.cev",
+      "within": {
+        "start": "define preserve_nonecc void @cev_fn_async_big_step(",
+        "end": "\n}\n"
+      },
+      "contains": [
+        "sret_st",
+        ", i32 0, i32 1"
+      ]
+    },
+    {
       "name": "IR layout: phased_reuse compacted to [2 x i64] with entry alloca shadows",
       "file": "tests/e2e/compiler/16_track2_frame_shadow_and_compact.cev",
       "contains": [

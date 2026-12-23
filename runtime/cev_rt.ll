@@ -1223,14 +1223,18 @@ store_res:
   %sl_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 7, i32 3
   %slot16 = load i16, ptr %sl_p, align 2
   %slot = zext i16 %slot16 to i64
+  %tag_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 7, i32 1
+  %tag = load i32, ptr %tag_p, align 4
   %p0_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 7, i32 4, i32 0
   %p1_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 7, i32 4, i32 1
   %p0 = load i64, ptr %p0_p, align 8
   %p1 = load i64, ptr %p1_p, align 8
-  %off = shl i64 %slot, 4
-  %dst0 = getelementptr inbounds i8, ptr %res_ptr, i64 %off
+  %off = shl i64 %slot, 5
+  %dst_base = getelementptr inbounds i8, ptr %res_ptr, i64 %off
+  store i32 %tag, ptr %dst_base, align 4
+  %dst0 = getelementptr inbounds i8, ptr %dst_base, i64 8
   store i64 %p0, ptr %dst0, align 8
-  %dst1 = getelementptr inbounds i8, ptr %dst0, i64 8
+  %dst1 = getelementptr inbounds i8, ptr %dst_base, i64 16
   store i64 %p1, ptr %dst1, align 8
   br label %dec_rem
 
@@ -1323,6 +1327,8 @@ copy_sret:
   br label %deliver
 
 deliver:
+  %tag_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 7, i32 1
+  %tag = load i32, ptr %tag_p, align 4
   %p0_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 7, i32 4, i32 0
   %p1_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 7, i32 4, i32 1
   %p0 = load i64, ptr %p0_p, align 8
@@ -1332,7 +1338,7 @@ deliver:
   %ps_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 6
   %pslot = load i16, ptr %ps_p, align 2
   store ptr null, ptr %par_p, align 8
-  call preserve_nonecc void @cev_deliver_cqe(ptr %w, ptr %parent, i32 0, i16 %pslot, i64 %p0, i64 %p1)
+  call preserve_nonecc void @cev_deliver_cqe(ptr %w, ptr %parent, i32 %tag, i16 %pslot, i64 %p0, i64 %p1)
   br label %dec_rem
 
 dec_rem:

@@ -9,7 +9,7 @@ fn async_cleanup(delta: i32) void {
 
 fn get_val(fail: bool) i32 ! MyErr {
     if (fail) {
-        return .Err(.Boom);
+        return .Boom;
     }
     return .Ok(7);
 }
@@ -64,7 +64,7 @@ fn main() i32 {
     const n1 = test_neg_precedence(false);
     switch (n1) {
         case .Ok(v): { @println("neg_prec=", v, " min8=", min8); }
-        case .Err(_): { return 1; }
+        case .Boom: { return 1; }
     }
 
     g_trace = 0;
@@ -80,7 +80,7 @@ fn main() i32 {
     @println("dyn_ok=", g_trace);
 
     g_trace = 0;
-    _ = test_dynamic_return_res(.Err(.Boom));
+    _ = test_dynamic_return_res(.Boom);
     @println("dyn_err=", g_trace);
 
     test_loop_by_ref();

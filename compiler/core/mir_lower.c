@@ -412,6 +412,7 @@ static MirPlace lower_place(MirBuilder *b, const CevExpr *e, bool snapshot_indic
         }
         break;
     case EXPR_POSTFIX_UNWRAP:
+    case EXPR_RESULT_LIFT:
         return lower_place(b, e->as.unary.target, snapshot_indices);
     case EXPR_POSTFIX_DEREF: {
         MirOperand ptr_op = lower_expr(b, e->as.unary.target);
@@ -687,7 +688,7 @@ static MirOperand lower_await_group(MirBuilder *b,
             u64_ty->as.int_ty.is_signed = false;
             memset(arr_ty, 0, sizeof(SemaType));
             arr_ty->kind = STY_ARRAY;
-            arr_ty->as.array.len = (uint64_t)n * 2u;
+            arr_ty->as.array.len = (uint64_t)n * 4u;
             arr_ty->as.array.elem = u64_ty;
             rbuf = new_temp(b, arr_ty);
             b->fn->locals[rbuf].flags |= MIR_LOCAL_FLAG_ADDR_TAKEN;
@@ -895,7 +896,27 @@ static MirOperand lower_switch(MirBuilder *b, const CevExpr *sw) {
         const CevSwitchArm *arm = &sw->as.switch_expr.arms[i];
         b->cur_bb = arm_bbs[i];
 
-        if (!arm->is_else && arm->pat_count == 1u &&
+        if (arm->is_else && arm->else_has_bind && has_cond_place &&
+            !(arm->else_bind_name.len == 1u && arm->else_bind_name.ptr[0] == '_')) {
+            MirLocalId ctmp = new_temp(b, val_ty);
+            MirInst cld;
+            memset(&cld, 0, sizeof(cld));
+            cld.kind = MIR_INST_LOAD;
+            cld.span = arm->else_bind_span;
+            cld.as.load.dst = ctmp;
+            cld.as.load.src = cond_place;
+            emit_inst(b, cld);
+
+            MirInst rc;
+            memset(&rc, 0, sizeof(rc));
+            rc.kind = MIR_INST_RESULT_CONV;
+            rc.span = arm->else_bind_span;
+            rc.as.result_conv.dst = (MirLocalId)arm->else_local_id;
+            rc.as.result_conv.src = make_local_op(b, ctmp);
+            rc.as.result_conv.src_type = val_ty;
+            rc.as.result_conv.dst_type = arm->else_bind_type;
+            emit_inst(b, rc);
+        } else if (!arm->is_else && arm->pat_count == 1u &&
             arm->pats[0].kind == SPAT_ENUM_VARIANT && has_cond_place) {
             const CevSwitchPat *pat = &arm->pats[0];
             if (pat->bind_kind == SBIND_VAL || pat->bind_kind == SBIND_PTR) {
@@ -1205,6 +1226,23 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
         emit_inst(b, in);
         return make_local_op(b, dst);
     }
+    case EXPR_RESULT_LIFT: {
+        CevExpr *inner = e->as.unary.target;
+        MirOperand src_op = lower_expr(b, inner);
+        if (b->oom || is_terminated(b)) return empty;
+        MirLocalId src_loc = operand_to_local(b, src_op, e->span, false);
+        MirLocalId dst_loc = new_temp(b, e->sema_type);
+        MirInst rc;
+        memset(&rc, 0, sizeof(rc));
+        rc.kind = MIR_INST_RESULT_CONV;
+        rc.span = e->span;
+        rc.as.result_conv.dst = dst_loc;
+        rc.as.result_conv.src = make_local_op(b, src_loc);
+        rc.as.result_conv.src_type = inner->sema_type;
+        rc.as.result_conv.dst_type = e->sema_type;
+        emit_inst(b, rc);
+        return make_local_op(b, dst_loc);
+    }
     case EXPR_POSTFIX_UNWRAP: {
         CevExpr *target = e->as.unary.target;
         MirOperand res_op = lower_expr(b, target);
@@ -1243,36 +1281,19 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
         swt.as.switch_int.default_bb = err_bb;
         set_term(b, swt);
 
-        /* Error propagation path: extract Err payload, re-wrap in fn's return result, run defers, return. */
+        /* Error propagation path: propagate flat tag + error payload to fn's return result, run defers, return. */
         b->cur_bb = err_bb;
-        MirPlace res_place = make_local_place(b, res_loc);
-        MirProj err_proj;
-        memset(&err_proj, 0, sizeof(err_proj));
-        err_proj.kind = MIR_PROJ_ENUM_PAYLOAD;
-        err_proj.as.variant_idx = 1u;
-        err_proj.result_type = res_decl->result_err_type;
-        MirPlace err_pay_place = place_append_proj(b, res_place, err_proj);
-
-        MirLocalId err_val_loc = new_temp(b, res_decl->result_err_type);
-        MirInst eld;
-        memset(&eld, 0, sizeof(eld));
-        eld.kind = MIR_INST_LOAD;
-        eld.span = e->span;
-        eld.as.load.dst = err_val_loc;
-        eld.as.load.src = err_pay_place;
-        emit_inst(b, eld);
-
+        (void)ret_decl;
         MirLocalId ret_loc = new_temp(b, b->fn->decl->resolved_ret_type);
-        MirInst ein;
-        memset(&ein, 0, sizeof(ein));
-        ein.kind = MIR_INST_ENUM_INIT;
-        ein.span = e->span;
-        ein.as.enum_init.dst = ret_loc;
-        ein.as.enum_init.decl = ret_decl;
-        ein.as.enum_init.variant_idx = 1u;
-        ein.as.enum_init.has_payload = true;
-        ein.as.enum_init.payload = make_local_op(b, err_val_loc);
-        emit_inst(b, ein);
+        MirInst rci;
+        memset(&rci, 0, sizeof(rci));
+        rci.kind = MIR_INST_RESULT_CONV;
+        rci.span = e->span;
+        rci.as.result_conv.dst = ret_loc;
+        rci.as.result_conv.src = make_local_op(b, res_loc);
+        rci.as.result_conv.src_type = target->sema_type;
+        rci.as.result_conv.dst_type = b->fn->decl->resolved_ret_type;
+        emit_inst(b, rci);
 
         emit_defers_up_to(b, NULL, true, true);
         if (!b->oom && !is_terminated(b)) {
@@ -1295,6 +1316,7 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
         ok_proj.kind = MIR_PROJ_ENUM_PAYLOAD;
         ok_proj.as.variant_idx = 0u;
         ok_proj.result_type = e->sema_type;
+        MirPlace res_place = make_local_place(b, res_loc);
         MirPlace ok_pay_place = place_append_proj(b, res_place, ok_proj);
 
         MirLocalId ok_val_loc = new_temp(b, e->sema_type);

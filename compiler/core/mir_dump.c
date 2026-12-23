@@ -221,6 +221,10 @@ static void dump_inst(CevBuf *out, const MirInst *in) {
         cev_buf_printf(out, "_%u = @tag ", in->as.enum_tag.dst);
         dump_operand(out, &in->as.enum_tag.src);
         break;
+    case MIR_INST_RESULT_CONV:
+        cev_buf_printf(out, "_%u = result_conv ", in->as.result_conv.dst);
+        dump_operand(out, &in->as.result_conv.src);
+        break;
     case MIR_INST_CALL_SYNC:
         if (in->as.call_sync.dst != MIR_LOCAL_NONE) {
             cev_buf_printf(out, "_%u = ", in->as.call_sync.dst);

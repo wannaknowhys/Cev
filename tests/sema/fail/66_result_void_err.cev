@@ -1,4 +1,4 @@
-// EXPECT-ERROR: cannot be 'void'
+// EXPECT-ERROR: must be an enum
 fn bad() i32 ! void {
     return .Ok(1);
 }

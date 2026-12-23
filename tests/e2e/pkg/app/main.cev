@@ -28,7 +28,7 @@ fn main() i32 {
                 return 1;
             }
         }
-        case .Err(_): {
+        else: {
             return 2;
         }
     }
@@ -38,28 +38,25 @@ fn main() i32 {
         return 3;
     }
 
-    // Verify cross-package enum pattern matching
+    // Verify flat cross-package result matching
     const d0: m.Num ! m.MathErr = m.safe_div(10, 0);
     switch (d0) {
         case .Ok(_): {
             return 4;
         }
-        case .Err(e): {
-            switch (e) {
-                case m.MathErr.DivZero: {}
-                case m.MathErr.Overflow(_): {
-                    return 5;
-                }
-            }
+        case .DivZero: {}
+        case .Overflow(_): {
+            return 5;
         }
     }
 
+    // Verify else (e): binding recovers m.MathErr across packages
     const d1: m.Num ! m.MathErr = m.safe_div(123, 1);
     switch (d1) {
         case .Ok(_): {
             return 6;
         }
-        case .Err(e): {
+        else (e): {
             switch (e) {
                 case m.MathErr.DivZero: {
                     return 7;

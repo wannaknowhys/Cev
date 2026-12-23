@@ -165,7 +165,7 @@ bool cev_is_local_rooted_lvalue(const CevExpr *e,
             if (out_root_local_id != NULL) *out_root_local_id = e->as.ident.local_id;
             return true;
         }
-        if (e->kind == EXPR_POSTFIX_UNWRAP) {
+        if (e->kind == EXPR_POSTFIX_UNWRAP || e->kind == EXPR_RESULT_LIFT) {
             e = e->as.unary.target;
             continue;
         }
@@ -580,6 +580,10 @@ bool cev_frame_plan_build_mir(const MirFn *mir_fn,
             case MIR_INST_ENUM_TAG:
                 scan_op_read(&in->as.enum_tag.src, u, d, r, lc);
                 mark_full_write(d, m, in->as.enum_tag.dst, lc);
+                break;
+            case MIR_INST_RESULT_CONV:
+                scan_op_read(&in->as.result_conv.src, u, d, r, lc);
+                mark_full_write(d, m, in->as.result_conv.dst, lc);
                 break;
             case MIR_INST_CALL_SYNC:
                 scan_op_read(&in->as.call_sync.callee, u, d, r, lc);

@@ -211,9 +211,45 @@ static const char *ll_type(LlCg *cg, const SemaType *t) {
     return arena_dup_buf(cg, &b);
 }
 
+static uint64_t enum_payload_size_bytes(const CevEnumDecl *ed) {
+    if (ed == NULL || !ed->has_payload) return 0u;
+    uint64_t max_sz = 0u;
+    for (size_t j = 0u; j < ed->variant_count; j++) {
+        if (ed->variants[j].resolved_payload != NULL) {
+            CevLlLayout pl = cev_ll_type_layout(ed->variants[j].resolved_payload);
+            if (pl.size > max_sz) max_sz = pl.size;
+        }
+    }
+    return max_sz;
+}
+
+static bool is_result_type(const SemaType *ty) {
+    return ty != NULL && ty->kind == STY_ENUM && ty->as.enm.decl != NULL && ty->as.enm.decl->is_result;
+}
+
+static bool ret_type_uses_sret(const SemaType *rt) {
+    if (rt == NULL || rt->kind == STY_VOID) return false;
+    if (is_result_type(rt)) {
+        return enum_payload_size_bytes(rt->as.enm.decl) > 16u;
+    }
+    return cev_ll_type_layout(rt).size > 16u;
+}
+
+static bool enum_has_sequential_zero_tags(const CevEnumDecl *ed) {
+    if (ed == NULL || ed->resolved_tag_type == NULL) return false;
+    bool is_signed = ed->resolved_tag_type->as.int_ty.is_signed;
+    for (size_t k = 0u; k < ed->variant_count; k++) {
+        if (is_signed) {
+            if (ed->variants[k].tag_signed != (int64_t)k) return false;
+        } else {
+            if (ed->variants[k].tag_unsigned != (uint64_t)k) return false;
+        }
+    }
+    return true;
+}
+
 static uint64_t fn_args_layout_size(const SemaType *fn_ty, bool *out_uses_sret) {
-    CevLlLayout rl = cev_ll_type_layout(fn_ty->as.fn.ret_type);
-    bool sret = rl.size > 16u;
+    bool sret = ret_type_uses_sret(fn_ty->as.fn.ret_type);
     if (out_uses_sret != NULL) *out_uses_sret = sret;
 
     uint64_t off = 0u;
@@ -236,7 +272,7 @@ static uint64_t fn_args_layout_size(const SemaType *fn_ty, bool *out_uses_sret) 
 }
 
 static const char *build_args_ll_type(LlCg *cg, const SemaType *fn_ty) {
-    bool sret = cev_ll_type_layout(fn_ty->as.fn.ret_type).size > 16u;
+    bool sret = ret_type_uses_sret(fn_ty->as.fn.ret_type);
     if (!sret && fn_ty->as.fn.param_count == 0u) {
         return "{ i8 }";
     }
@@ -1099,8 +1135,44 @@ static void emit_fn_return_val(LlCg *cg, bool has_val, const char *rv) {
     cev_buf_printf(&cg->body_buf, "  store i64 0, ptr %s, align 8\n", p1_p);
 
     if (has_val && cg->cur_ret_type != NULL && cg->cur_ret_type->kind != STY_VOID && rv != NULL) {
-        CevLlLayout rl = cev_ll_type_layout(cg->cur_ret_type);
-        if (rl.size <= 16u) {
+        if (is_result_type(cg->cur_ret_type)) {
+            const CevEnumDecl *ed = cg->cur_ret_type->as.enm.decl;
+            if (!ed->has_payload) {
+                cev_buf_printf(&cg->body_buf, "  store i32 %s, ptr %s, align 4\n", rv, tag_p);
+            } else {
+                CevStr en = enum_sym(ed);
+                const char *tv = fresh_tmp(cg);
+                cev_buf_printf(&cg->body_buf, "  %s = extractvalue %%cev_e_%.*s %s, 0\n",
+                               tv, (int)en.len, en.ptr, rv);
+                cev_buf_printf(&cg->body_buf, "  store i32 %s, ptr %s, align 4\n", tv, tag_p);
+                if (!ret_type_uses_sret(cg->cur_ret_type)) {
+                    uint64_t unit = emit_enum_pay_unit_bytes(ed);
+                    uint64_t max_sz = enum_payload_size_bytes(ed);
+                    uint64_t count = (max_sz + unit - 1u) / unit;
+                    if (count == 0u) count = 1u;
+                    const char *pv = fresh_tmp(cg);
+                    cev_buf_printf(&cg->body_buf, "  %s = extractvalue %%cev_e_%.*s %s, 1\n",
+                                   pv, (int)en.len, en.ptr, rv);
+                    cev_buf_printf(&cg->body_buf, "  store [%llu x i%llu] %s, ptr %s, align 1\n",
+                                   (unsigned long long)count, (unsigned long long)(unit * 8u),
+                                   pv, p0_p);
+                } else {
+                    SemaType ptr_ty;
+                    memset(&ptr_ty, 0, sizeof(ptr_ty));
+                    ptr_ty.kind = STY_PTR;
+                    const char *sret_p = emit_load_val(cg, slot_ptr(cg, cg->sret_slot), &ptr_ty);
+                    const char *is_nn = fresh_tmp(cg);
+                    const char *st_lbl = fresh_lbl(cg, "sret_st");
+                    const char *sk_lbl = fresh_lbl(cg, "sret_sk");
+                    cev_buf_printf(&cg->body_buf, "  %s = icmp ne ptr %s, null\n", is_nn, sret_p);
+                    emit_cond_br(cg, is_nn, st_lbl, sk_lbl);
+                    emit_label(cg, st_lbl);
+                    emit_store_val(cg, sret_p, cg->cur_ret_type, rv);
+                    emit_br(cg, sk_lbl);
+                    emit_label(cg, sk_lbl);
+                }
+            }
+        } else if (!ret_type_uses_sret(cg->cur_ret_type)) {
             emit_store_val(cg, p0_p, cg->cur_ret_type, rv);
         } else {
             SemaType ptr_ty;
@@ -1123,6 +1195,42 @@ static void emit_fn_return_val(LlCg *cg, bool has_val, const char *rv) {
                  "  musttail call preserve_nonecc void @cev_fast_ret_cqe(ptr %w, ptr %frame)\n"
                  "  ret void\n");
     cg->terminated = true;
+}
+
+static void emit_unpack_cqe_to_ptr(LlCg *cg, const char *dst_ptr, const SemaType *rt,
+                                   const char *tag_p, const char *p0_p) {
+    if (is_result_type(rt)) {
+        const CevEnumDecl *ed = rt->as.enm.decl;
+        const char *tv = fresh_tmp(cg);
+        cev_buf_printf(&cg->body_buf, "  %s = load i32, ptr %s, align 4\n", tv, tag_p);
+        if (!ed->has_payload) {
+            cev_buf_printf(&cg->body_buf, "  store i32 %s, ptr %s, align 1\n", tv, dst_ptr);
+        } else {
+            emit_memset_zero(cg, dst_ptr, cev_ll_type_layout(rt).size);
+            CevStr en = enum_sym(ed);
+            const char *dtp = fresh_tmp(cg);
+            cev_buf_printf(&cg->body_buf,
+                           "  %s = getelementptr inbounds %%cev_e_%.*s, ptr %s, i32 0, i32 0\n",
+                           dtp, (int)en.len, en.ptr, dst_ptr);
+            cev_buf_printf(&cg->body_buf, "  store i32 %s, ptr %s, align 1\n", tv, dtp);
+            uint64_t unit = emit_enum_pay_unit_bytes(ed);
+            uint64_t max_sz = enum_payload_size_bytes(ed);
+            uint64_t count = (max_sz + unit - 1u) / unit;
+            if (count == 0u) count = 1u;
+            const char *pv = fresh_tmp(cg);
+            const char *dpp = fresh_tmp(cg);
+            cev_buf_printf(&cg->body_buf, "  %s = load [%llu x i%llu], ptr %s, align 1\n",
+                           pv, (unsigned long long)count, (unsigned long long)(unit * 8u), p0_p);
+            cev_buf_printf(&cg->body_buf,
+                           "  %s = getelementptr inbounds %%cev_e_%.*s, ptr %s, i32 0, i32 1\n",
+                           dpp, (int)en.len, en.ptr, dst_ptr);
+            cev_buf_printf(&cg->body_buf, "  store [%llu x i%llu] %s, ptr %s, align 1\n",
+                           (unsigned long long)count, (unsigned long long)(unit * 8u), pv, dpp);
+        }
+    } else {
+        const char *rv = emit_load_val(cg, p0_p, rt);
+        emit_store_val(cg, dst_ptr, rt, rv);
+    }
 }
 
 static void emit_mir_print(LlCg *cg, const MirOperand *args, uint32_t argc, bool newline) {
@@ -1498,6 +1606,124 @@ static void emit_mir_inst(LlCg *cg, const MirInst *in) {
         }
         break;
     }
+    case MIR_INST_RESULT_CONV: {
+        const SemaType *src_ty = in->as.result_conv.src_type;
+        const SemaType *dst_ty = in->as.result_conv.dst_type;
+        const CevEnumDecl *src_ed = src_ty->as.enm.decl;
+        const CevEnumDecl *dst_ed = dst_ty->as.enm.decl;
+        const char *src_ptr = slot_ptr(cg, in->as.result_conv.src.as.local);
+        const char *dst_ptr = slot_ptr(cg, in->as.result_conv.dst);
+
+        /* Step 1: Load src_tag */
+        const char *src_tag = NULL;
+        if (!src_ed->has_payload) {
+            src_tag = emit_load_val(cg, src_ptr, src_ed->resolved_tag_type);
+        } else {
+            CevStr sen = enum_sym(src_ed);
+            const char *stp = fresh_tmp(cg);
+            cev_buf_printf(&cg->body_buf,
+                           "  %s = getelementptr inbounds %%cev_e_%.*s, ptr %s, i32 0, i32 0\n",
+                           stp, (int)sen.len, sen.ptr, src_ptr);
+            src_tag = emit_load_val(cg, stp, src_ed->resolved_tag_type);
+        }
+
+        /* Step 2: Map src_tag -> dst_tag */
+        const char *dst_tag = NULL;
+        if (src_ed->is_result && dst_ed->is_result) {
+            dst_tag = src_tag;
+        } else if (!src_ed->is_result && dst_ed->is_result) {
+            /* Lift E -> T ! E */
+            if (enum_has_sequential_zero_tags(src_ed)) {
+                unsigned sbits = src_ed->resolved_tag_type->as.int_ty.bits;
+                const char *wtag = src_tag;
+                if (sbits < 32u) {
+                    wtag = fresh_tmp(cg);
+                    cev_buf_printf(&cg->body_buf, "  %s = zext %s %s to i32\n",
+                                   wtag, ll_type(cg, src_ed->resolved_tag_type), src_tag);
+                } else if (sbits > 32u) {
+                    wtag = fresh_tmp(cg);
+                    cev_buf_printf(&cg->body_buf, "  %s = trunc %s %s to i32\n",
+                                   wtag, ll_type(cg, src_ed->resolved_tag_type), src_tag);
+                }
+                dst_tag = fresh_tmp(cg);
+                cev_buf_printf(&cg->body_buf, "  %s = add i32 %s, 1\n", dst_tag, wtag);
+            } else {
+                const char *cur_v = "1";
+                const char *st_ll = ll_type(cg, src_ed->resolved_tag_type);
+                for (size_t k = 0u; k < src_ed->variant_count; k++) {
+                    const char *cmp = fresh_tmp(cg);
+                    const char *sel = fresh_tmp(cg);
+                    cev_buf_printf(&cg->body_buf, "  %s = icmp eq %s %s, %s\n",
+                                   cmp, st_ll, src_tag, format_enum_tag_imm(cg, src_ed, k));
+                    cev_buf_printf(&cg->body_buf, "  %s = select i1 %s, i32 %zu, i32 %s\n",
+                                   sel, cmp, k + 1u, cur_v);
+                    cur_v = sel;
+                }
+                dst_tag = cur_v;
+            }
+        } else {
+            /* Unlift T ! E -> E */
+            const char *dt_ll = ll_type(cg, dst_ed->resolved_tag_type);
+            if (enum_has_sequential_zero_tags(dst_ed)) {
+                const char *subv = fresh_tmp(cg);
+                cev_buf_printf(&cg->body_buf, "  %s = sub i32 %s, 1\n", subv, src_tag);
+                unsigned dbits = dst_ed->resolved_tag_type->as.int_ty.bits;
+                if (dbits < 32u) {
+                    dst_tag = fresh_tmp(cg);
+                    cev_buf_printf(&cg->body_buf, "  %s = trunc i32 %s to %s\n", dst_tag, subv, dt_ll);
+                } else if (dbits > 32u) {
+                    dst_tag = fresh_tmp(cg);
+                    cev_buf_printf(&cg->body_buf, "  %s = zext i32 %s to %s\n", dst_tag, subv, dt_ll);
+                } else {
+                    dst_tag = subv;
+                }
+            } else {
+                const char *cur_v = format_enum_tag_imm(cg, dst_ed, 0u);
+                for (size_t k = 0u; k < dst_ed->variant_count; k++) {
+                    const char *cmp = fresh_tmp(cg);
+                    const char *sel = fresh_tmp(cg);
+                    cev_buf_printf(&cg->body_buf, "  %s = icmp eq i32 %s, %zu\n", cmp, src_tag, k + 1u);
+                    cev_buf_printf(&cg->body_buf, "  %s = select i1 %s, %s %s, %s %s\n",
+                                   sel, cmp, dt_ll, format_enum_tag_imm(cg, dst_ed, k), dt_ll, cur_v);
+                    cur_v = sel;
+                }
+                dst_tag = cur_v;
+            }
+        }
+
+        /* Step 3: Write dst_tag + error payload bytes */
+        if (!dst_ed->has_payload) {
+            emit_store_val(cg, dst_ptr, dst_ed->resolved_tag_type, dst_tag);
+        } else {
+            emit_memset_zero(cg, dst_ptr, cev_ll_type_layout(dst_ty).size);
+            CevStr den = enum_sym(dst_ed);
+            const char *dtp = fresh_tmp(cg);
+            cev_buf_printf(&cg->body_buf,
+                           "  %s = getelementptr inbounds %%cev_e_%.*s, ptr %s, i32 0, i32 0\n",
+                           dtp, (int)den.len, den.ptr, dst_ptr);
+            cev_buf_printf(&cg->body_buf, "  store %s %s, ptr %s, align 1\n",
+                           ll_type(cg, dst_ed->resolved_tag_type), dst_tag, dtp);
+            const CevEnumDecl *err_ed = !src_ed->is_result
+                                            ? src_ed
+                                            : (!dst_ed->is_result ? dst_ed : src_ed->result_err_type->as.enm.decl);
+            uint64_t copy_sz = enum_payload_size_bytes(err_ed);
+            if (copy_sz > 0u && src_ed->has_payload) {
+                CevStr sen = enum_sym(src_ed);
+                const char *spp = fresh_tmp(cg);
+                const char *dpp = fresh_tmp(cg);
+                cev_buf_printf(&cg->body_buf,
+                               "  %s = getelementptr inbounds %%cev_e_%.*s, ptr %s, i32 0, i32 1\n",
+                               spp, (int)sen.len, sen.ptr, src_ptr);
+                cev_buf_printf(&cg->body_buf,
+                               "  %s = getelementptr inbounds %%cev_e_%.*s, ptr %s, i32 0, i32 1\n",
+                               dpp, (int)den.len, den.ptr, dst_ptr);
+                cev_buf_printf(&cg->body_buf,
+                               "  call void @llvm.memcpy.p0.p0.i64(ptr align 1 %s, ptr align 1 %s, i64 %llu, i1 false)\n",
+                               dpp, spp, (unsigned long long)copy_sz);
+            }
+        }
+        break;
+    }
     case MIR_INST_CALL_SYNC: {
         const SemaType *ft = in->as.call_sync.fn_type;
         bool is_extern = in->as.call_sync.is_extern;
@@ -1868,8 +2094,7 @@ static void emit_call_suspend(LlCg *cg, MirBlockId from_bb, const MirTerm *term)
 
     if (sk == MIR_SUSP_OFFLOAD_THUNK) {
         /* Path C2: offloaded extern or Track 1 call via dedicated blocking-pool thunk. */
-        CevLlLayout rl = cev_ll_type_layout(ret_ty);
-        bool uses_sret = has_ret && (rl.size > 16u);
+        bool uses_sret = has_ret && ret_type_uses_sret(ret_ty);
         size_t res_slot = uses_sret ? alloc_frame_fixed_slot(cg, ret_ty) : 0u;
 
         const char *fn_ref = NULL;
@@ -2053,7 +2278,33 @@ static void emit_call_suspend(LlCg *cg, MirBlockId from_bb, const MirTerm *term)
                 cev_buf_puts(&cg->thunks_buf, ")\n");
             }
             if (has_ret) {
-                if (uses_sret) {
+                if (is_result_type(ret_ty)) {
+                    const CevEnumDecl *ed = ret_ty->as.enm.decl;
+                    cev_buf_puts(&cg->thunks_buf,
+                                 "  %t_tagp = getelementptr inbounds %CevCqe, ptr %cqe_p, i32 0, i32 1\n");
+                    if (!ed->has_payload) {
+                        cev_buf_puts(&cg->thunks_buf, "  store i32 %t_rv, ptr %t_tagp, align 4\n");
+                    } else {
+                        CevStr en = enum_sym(ed);
+                        cev_buf_printf(&cg->thunks_buf, "  %%t_tag = extractvalue %%cev_e_%.*s %%t_rv, 0\n",
+                                       (int)en.len, en.ptr);
+                        cev_buf_puts(&cg->thunks_buf, "  store i32 %t_tag, ptr %t_tagp, align 4\n");
+                        if (uses_sret) {
+                            cev_buf_printf(&cg->thunks_buf, "  store %s %%t_rv, ptr %%t_sret, align 1\n", rty);
+                        } else {
+                            uint64_t unit = emit_enum_pay_unit_bytes(ed);
+                            uint64_t max_sz = enum_payload_size_bytes(ed);
+                            uint64_t count = (max_sz + unit - 1u) / unit;
+                            if (count == 0u) count = 1u;
+                            cev_buf_printf(&cg->thunks_buf, "  %%t_pay = extractvalue %%cev_e_%.*s %%t_rv, 1\n",
+                                           (int)en.len, en.ptr);
+                            cev_buf_puts(&cg->thunks_buf,
+                                         "  %t_p0 = getelementptr inbounds %CevCqe, ptr %cqe_p, i32 0, i32 4, i32 0\n");
+                            cev_buf_printf(&cg->thunks_buf, "  store [%llu x i%llu] %%t_pay, ptr %%t_p0, align 1\n",
+                                           (unsigned long long)count, (unsigned long long)(unit * 8u));
+                        }
+                    }
+                } else if (uses_sret) {
                     cev_buf_printf(&cg->thunks_buf, "  store %s %%t_rv, ptr %%t_sret, align 1\n", rty);
                 } else {
                     cev_buf_puts(&cg->thunks_buf,
@@ -2083,12 +2334,15 @@ static void emit_call_suspend(LlCg *cg, MirBlockId from_bb, const MirTerm *term)
                     const char *rv = emit_load_val(cg, slot_ptr(cg, res_slot), ret_ty);
                     emit_store_val(cg, slot_ptr(cg, dst), ret_ty, rv);
                 } else {
+                    const char *in_tag = fresh_tmp(cg);
                     const char *in_p = fresh_tmp(cg);
+                    cev_buf_printf(&cg->body_buf,
+                                   "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 7, i32 1\n",
+                                   in_tag);
                     cev_buf_printf(&cg->body_buf,
                                    "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 7, i32 4, i32 0\n",
                                    in_p);
-                    const char *rv = emit_load_val(cg, in_p, ret_ty);
-                    emit_store_val(cg, slot_ptr(cg, dst), ret_ty, rv);
+                    emit_unpack_cqe_to_ptr(cg, slot_ptr(cg, dst), ret_ty, in_tag, in_p);
                 }
             }
             emit_br(cg, next_lbl);
@@ -2224,12 +2478,15 @@ static void emit_call_suspend(LlCg *cg, MirBlockId from_bb, const MirTerm *term)
             const char *rv = emit_load_val(cg, slot_ptr(cg, ret_slot), ret_ty);
             emit_store_val(cg, slot_ptr(cg, dst), ret_ty, rv);
         } else {
+            const char *in_tag = fresh_tmp(cg);
             const char *in_p = fresh_tmp(cg);
+            cev_buf_printf(&cg->body_buf,
+                           "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 7, i32 1\n",
+                           in_tag);
             cev_buf_printf(&cg->body_buf,
                            "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 7, i32 4, i32 0\n",
                            in_p);
-            const char *rv = emit_load_val(cg, in_p, ret_ty);
-            emit_store_val(cg, slot_ptr(cg, dst), ret_ty, rv);
+            emit_unpack_cqe_to_ptr(cg, slot_ptr(cg, dst), ret_ty, in_tag, in_p);
         }
     }
     emit_br(cg, next_lbl);
@@ -2253,7 +2510,7 @@ static void emit_await_group(LlCg *cg, MirBlockId bb_id, const MirTerm *term) {
     uint64_t any_rsz = (is_any && any_ret_ty != NULL && any_ret_ty->kind != STY_VOID)
                            ? cev_ll_type_layout(any_ret_ty).size
                            : 0u;
-    bool any_sret = (any_rsz > 16u);
+    bool any_sret = ret_type_uses_sret(any_ret_ty);
     uint64_t any_sret_stride = any_sret ? ((any_rsz + 7u) & ~7ull) : 0u;
 
     /* Allocate the reentrant any-frame (starts owned with mbox_head = SENTINEL). */
@@ -2454,32 +2711,38 @@ static void emit_await_group(LlCg *cg, MirBlockId bb_id, const MirTerm *term) {
 
     if (is_any) {
         if (dst != MIR_LOCAL_NONE && !any_sret && any_ret_ty != NULL && any_ret_ty->kind != STY_VOID) {
+            const char *in_tag = fresh_tmp(cg);
             const char *in_p = fresh_tmp(cg);
+            cev_buf_printf(&cg->body_buf,
+                           "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 7, i32 1\n",
+                           in_tag);
             cev_buf_printf(&cg->body_buf,
                            "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 7, i32 4, i32 0\n",
                            in_p);
-            const char *rv = emit_load_val(cg, in_p, any_ret_ty);
-            emit_store_val(cg, slot_ptr(cg, dst), any_ret_ty, rv);
+            emit_unpack_cqe_to_ptr(cg, slot_ptr(cg, dst), any_ret_ty, in_tag, in_p);
         }
     } else {
         for (uint32_t bi = 0u; bi < n; bi++) {
             const SemaType *rt = branches[bi].fn_type->as.fn.ret_type;
             if (rt == NULL || rt->kind == STY_VOID) continue;
-            if (cev_ll_type_layout(rt).size > 16u) continue;
+            if (ret_type_uses_sret(rt)) continue;
+            const char *rtag = fresh_tmp(cg);
             const char *rp = fresh_tmp(cg);
             cev_buf_printf(&cg->body_buf,
                            "  %s = getelementptr inbounds i8, ptr %s, i64 %llu\n",
-                           rp, slot_ptr(cg, rbuf), (unsigned long long)bi * 16u);
-            const char *rv = emit_load_val(cg, rp, rt);
+                           rtag, slot_ptr(cg, rbuf), (unsigned long long)bi * 32u);
+            cev_buf_printf(&cg->body_buf,
+                           "  %s = getelementptr inbounds i8, ptr %s, i64 %llu\n",
+                           rp, slot_ptr(cg, rbuf), (unsigned long long)bi * 32u + 8u);
             if (is_destruct) {
-                emit_store_val(cg, slot_ptr(cg, destruct_dsts[bi]), rt, rv);
+                emit_unpack_cqe_to_ptr(cg, slot_ptr(cg, destruct_dsts[bi]), rt, rtag, rp);
             } else if (dst != MIR_LOCAL_NONE) {
                 const char *arr_ll = ll_type(cg, cg->mir_fn->locals[dst].type);
                 const char *ep = fresh_tmp(cg);
                 cev_buf_printf(&cg->body_buf,
                                "  %s = getelementptr inbounds %s, ptr %s, i64 0, i64 %u\n",
                                ep, arr_ll, slot_ptr(cg, dst), bi);
-                emit_store_val(cg, ep, rt, rv);
+                emit_unpack_cqe_to_ptr(cg, ep, rt, rtag, rp);
             }
         }
     }
@@ -3103,6 +3366,7 @@ static const char *emit_ll_const_init(LlCg *cg, const CevExpr *e, const SemaType
     if (e == NULL) return "zeroinitializer";
     switch (e->kind) {
     case EXPR_POSTFIX_UNWRAP:
+    case EXPR_RESULT_LIFT:
         return "zeroinitializer";
     case EXPR_DOT_VARIANT: {
         if (e->as.dot_variant.enum_decl != NULL && !e->as.dot_variant.enum_decl->has_payload) {

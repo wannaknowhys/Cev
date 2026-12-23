@@ -285,6 +285,7 @@ static void dump_expr(const CevExpr *e, CevBuf *out, int depth) {
         indent(out, depth);
         cev_buf_putc(out, ')');
         break;
+    case EXPR_RESULT_LIFT:
     case EXPR_POSTFIX_UNWRAP:
         cev_buf_puts(out, "(postfix !\n");
         dump_expr(e->as.unary.target, out, depth + 1);

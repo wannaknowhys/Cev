@@ -75,6 +75,7 @@ typedef enum {
     EXPR_POSTFIX_DEREF,  /* expr.* */
     EXPR_POSTFIX_ADDR,   /* expr.& */
     EXPR_POSTFIX_UNWRAP, /* expr! */
+    EXPR_RESULT_LIFT,    /* implicit E -> T ! E lifting inserted by sema */
     EXPR_POSTFIX_INDEX,  /* expr[index] */
     EXPR_POSTFIX_SLICE,  /* expr[lo..hi] */
     EXPR_POSTFIX_FIELD,  /* expr.field */
@@ -124,6 +125,11 @@ typedef struct {
 
 typedef struct {
     bool is_else;
+    bool else_has_bind;
+    CevStr else_bind_name;
+    CevSpan else_bind_span;
+    size_t else_local_id;
+    SemaType *else_bind_type;
     CevSwitchPat *pats;
     size_t pat_count;
     CevExpr *body;
