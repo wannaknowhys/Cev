@@ -1491,6 +1491,32 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
             b->cur_bb = resume_bb;
             return empty;
         }
+        if (cev_str_eq_cstr(n, "@__io_submit")) {
+            MirOperand op_v = lower_expr(b, e->as.builtin.args[0]);
+            MirOperand h_v = lower_expr(b, e->as.builtin.args[1]);
+            MirOperand buf_v = lower_expr(b, e->as.builtin.args[2]);
+            MirOperand len_v = lower_expr(b, e->as.builtin.args[3]);
+            MirOperand off_v = lower_expr(b, e->as.builtin.args[4]);
+            if (b->oom || is_terminated(b)) return empty;
+            MirLocalId dst = new_temp(b, e->sema_type);
+            uint32_t cut_id = b->fn->cut_count++;
+            MirBlockId resume_bb = new_block(b);
+            MirTerm t;
+            memset(&t, 0, sizeof(t));
+            t.kind = MIR_TERM_IO_SUBMIT;
+            t.span = e->span;
+            t.as.io_submit.op = op_v;
+            t.as.io_submit.handle = h_v;
+            t.as.io_submit.buf = buf_v;
+            t.as.io_submit.len = len_v;
+            t.as.io_submit.offset = off_v;
+            t.as.io_submit.dst = dst;
+            t.as.io_submit.cut_id = cut_id;
+            t.as.io_submit.resume_bb = resume_bb;
+            set_term(b, t);
+            b->cur_bb = resume_bb;
+            return make_local_op(b, dst);
+        }
         if (cev_str_eq_cstr(n, "@offload")) {
             return lower_call(b, e->as.builtin.args[0], true);
         }

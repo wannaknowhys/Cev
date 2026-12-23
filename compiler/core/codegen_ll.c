@@ -3024,6 +3024,41 @@ static void emit_mir_term(LlCg *cg, const MirBlock *bb) {
         emit_br(cg, emit_edge_target(cg, bb->id, term->as.sleep_ms.resume_bb));
         break;
     }
+    case MIR_TERM_IO_SUBMIT: {
+        uint32_t cut_id = term->as.io_submit.cut_id;
+        size_t nip = (size_t)cut_id + 1u;
+        record_resume_ip(cg, nip);
+        const char *op_v = emit_mir_operand(cg, &term->as.io_submit.op);
+        const char *h_v = emit_mir_operand(cg, &term->as.io_submit.handle);
+        const char *buf_v = emit_mir_operand(cg, &term->as.io_submit.buf);
+        const char *len_v = emit_mir_operand(cg, &term->as.io_submit.len);
+        const char *off_v = emit_mir_operand(cg, &term->as.io_submit.offset);
+        emit_cut_spills(cg, cut_id);
+        const char *ip_p = fresh_tmp(cg);
+        cev_buf_printf(&cg->body_buf,
+                       "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 3\n", ip_p);
+        cev_buf_printf(&cg->body_buf, "  store i32 %zu, ptr %s, align 8\n", nip, ip_p);
+        cev_buf_printf(&cg->body_buf,
+                       "  call void @cev_os_io_submit(ptr %%w, ptr %%frame, i32 %s, i64 %s, ptr %s, i64 %s, i64 %s)\n"
+                       "  musttail call preserve_nonecc void @cev_worker_next(ptr %%w, ptr null)\n"
+                       "  ret void\n",
+                       op_v, h_v, buf_v, len_v, off_v);
+        char rlbl[32];
+        snprintf(rlbl, sizeof(rlbl), "resume_%zu", nip);
+        emit_label(cg, rlbl);
+        emit_cut_reloads(cg, cut_id);
+        if (term->as.io_submit.dst != MIR_LOCAL_NONE) {
+            const char *in_p = fresh_tmp(cg);
+            const char *res_v = fresh_tmp(cg);
+            cev_buf_printf(&cg->body_buf,
+                           "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 7, i32 4, i32 0\n"
+                           "  %s = load i64, ptr %s, align 8\n"
+                           "  store i64 %s, ptr %s, align 8\n",
+                           in_p, res_v, in_p, res_v, slot_ptr(cg, term->as.io_submit.dst));
+        }
+        emit_br(cg, emit_edge_target(cg, bb->id, term->as.io_submit.resume_bb));
+        break;
+    }
     case MIR_TERM_CALL_SUSPEND:
         emit_call_suspend(cg, bb->id, term);
         break;
@@ -3097,6 +3132,7 @@ static void emit_runtime_preamble(LlCg *cg) {
             "declare void @cev_os_offload_thunk(ptr, ptr, ptr, ptr)\n"
             "declare ptr @cev_os_current_worker()\n"
             "declare void @cev_os_timer_arm(ptr, ptr, i64)\n"
+            "declare void @cev_os_io_submit(ptr, ptr, i32, i64, ptr, i64, i64)\n"
             "declare preserve_nonecc void @cev_fast_call_sqe(ptr, ptr)\n"
             "declare preserve_nonecc void @cev_fast_ret_cqe(ptr, ptr)\n"
             "declare preserve_nonecc void @cev_fast_yield(ptr, ptr)\n"

@@ -289,6 +289,40 @@ int32_t cev_os_check_timeslice(CevWorker *w);
 /* Optional rt-machine offload hooks (required only when @offload is used) (ccc). */
 void cev_os_offload_sqe(CevWorker *w);
 void cev_os_timer_arm(CevWorker *w, void *frame, uint64_t ms);
+
+/* Async IO opcodes and request descriptor (DESIGN.md section 11.4). */
+typedef enum CevIoOp {
+    CEV_IO_OP_READ_AT = 1,
+    CEV_IO_OP_WRITE_AT = 2
+} CevIoOp;
+
+typedef struct CevIoReq {
+    uint32_t op;
+    uint32_t flags;
+    int64_t handle;
+    void *buf;
+    uint64_t len;
+    uint64_t offset;
+} CevIoReq;
+
+void cev_os_io_submit(CevWorker *w,
+                      void *frame,
+                      uint32_t op,
+                      int64_t handle,
+                      void *buf,
+                      uint64_t len,
+                      uint64_t offset);
+int32_t cev_os_fs_open(const uint8_t *path_ptr,
+                       uint64_t path_len,
+                       uint32_t mode,
+                       uint32_t flags,
+                       int64_t *out_handle);
+int32_t cev_os_fs_close(int64_t handle);
+int32_t cev_os_io_err_kind(int32_t os_err);
+void cev_os_io_stats_snapshot(uint32_t *out_engine,
+                              uint64_t *out_offload_ops,
+                              uint64_t *out_uring_ops,
+                              uint64_t *out_iocp_ops);
 void cev_os_offload_thunk(CevWorker *w,
                           void *caller_frame,
                           CevOffloadThunkFn thunk,

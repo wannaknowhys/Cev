@@ -353,6 +353,16 @@
       ],
       "expect_rc": 0,
       "expect_stdout": "std_mem_os_mi_ok\n"
+    },
+    {
+      "name": "42_std_fs_basic_and_async_io",
+      "file": "tests/e2e/lang/42_std_fs_basic_and_async_io.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "std_fs_ok\n"
     }
   ],
   "ir_checks": [

@@ -312,6 +312,11 @@ static bool term_is_cut(const MirTerm *t, uint32_t *out_cut_id, MirBlockId *out_
         if (out_resume_bb != NULL) *out_resume_bb = t->as.sleep_ms.resume_bb;
         return true;
     }
+    if (t->kind == MIR_TERM_IO_SUBMIT) {
+        if (out_cut_id != NULL) *out_cut_id = t->as.io_submit.cut_id;
+        if (out_resume_bb != NULL) *out_resume_bb = t->as.io_submit.resume_bb;
+        return true;
+    }
     if (t->kind == MIR_TERM_CALL_SUSPEND) {
         if (out_cut_id != NULL) *out_cut_id = t->as.call_suspend.cut_id;
         if (out_resume_bb != NULL) *out_resume_bb = t->as.call_suspend.resume_bb;
@@ -351,6 +356,9 @@ static uint32_t block_succs(const MirBlock *bb, MirBlockId *out_buf, uint32_t ca
         return 1u;
     case MIR_TERM_SLEEP_MS:
         if (cap >= 1u) out_buf[0] = t->as.sleep_ms.resume_bb;
+        return 1u;
+    case MIR_TERM_IO_SUBMIT:
+        if (cap >= 1u) out_buf[0] = t->as.io_submit.resume_bb;
         return 1u;
     case MIR_TERM_CALL_SUSPEND:
         if (cap >= 1u) out_buf[0] = t->as.call_suspend.resume_bb;
@@ -491,6 +499,9 @@ bool cev_frame_plan_build_mir(const MirFn *mir_fn,
                 if (bb->term.kind == MIR_TERM_CALL_SUSPEND &&
                     bb->term.as.call_suspend.dst != MIR_LOCAL_NONE) {
                     resume_def[rbb] = bb->term.as.call_suspend.dst;
+                } else if (bb->term.kind == MIR_TERM_IO_SUBMIT &&
+                           bb->term.as.io_submit.dst != MIR_LOCAL_NONE) {
+                    resume_def[rbb] = bb->term.as.io_submit.dst;
                 }
             }
         }
@@ -625,6 +636,13 @@ bool cev_frame_plan_build_mir(const MirFn *mir_fn,
             break;
         case MIR_TERM_SLEEP_MS:
             scan_op_read(&bb->term.as.sleep_ms.ms, u, d, r, lc);
+            break;
+        case MIR_TERM_IO_SUBMIT:
+            scan_op_read(&bb->term.as.io_submit.op, u, d, r, lc);
+            scan_op_read(&bb->term.as.io_submit.handle, u, d, r, lc);
+            scan_op_read(&bb->term.as.io_submit.buf, u, d, r, lc);
+            scan_op_read(&bb->term.as.io_submit.len, u, d, r, lc);
+            scan_op_read(&bb->term.as.io_submit.offset, u, d, r, lc);
             break;
         case MIR_TERM_CALL_SUSPEND:
             scan_op_read(&bb->term.as.call_suspend.callee, u, d, r, lc);

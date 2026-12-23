@@ -11,7 +11,8 @@
   - 三层架构：平台相关对齐页底座（Win32 `VirtualAlloc` / POSIX `mmap` 裁边对齐）+ 平台无关切分层（纯 Cev `FixedBufferAllocator` / `ArenaAllocator` + 纯 C11 自写零 CRT 精简 mimalloc 三骨干 `runtime/cev_alloc.c`）+ `Allocator` 胖句柄接口（`ctx` + `vtable{alloc, resize, free}`），为 Direct I/O 4096B 对齐缓冲及后续标准容器提供底座。
 
 - [ ] **Phase B（Step 3）：`CevIoReq` 通道（`offload` / `io_uring` / `IOCP`）+ `std/fs` 第一刀（紧随 Phase A，`DESIGN.md` §11.4）**
-  - 分三小步验收：Step 3a（`@__io_submit` + `CevIoReq` + `offload` + `std/fs`：`open`/`open_mode`/`read_at`/`write_at`/`read_exact_at`/`write_all_at`/`close`、全平台 `File` 原子 `state` 防 `close` 竞态）→ Step 3b（Linux raw-syscall `io_uring` + `eventfd` 消 20ms park 轮询）→ Step 3c（Windows IOCP）。
+  - Step 3a（已完成，Win + Alpine 双平台验证通过）：`@__io_submit` + `CevIoReq` + `offload` + `std/fs`（`open`/`open_mode`/`read_at`/`write_at`/`read_exact_at`/`write_all_at`/`close`、全平台 `File` 原子 `state` 防 `close` 竞态）。
+  - 待办：Step 3b（Linux raw-syscall `io_uring` + `eventfd` 消 20ms park 轮询）→ Step 3c（Windows IOCP）。
 
 - [ ] **POSIX worker park 20ms 轮询替换与 Linux 零 libc `_start` 垫片**（`runtime/cev_os.c`、`compiler/cli/driver.c`）
   - 现状：POSIX worker park 因信号处理器不可调用 `pthread_cond_signal`，暂用 20ms `CLOCK_MONOTONIC` timedwait 轮询紧急退出（Windows 侧为真等待）；Linux hosted 目标当前默认链接宿主 libc，`--link-libc` 仅在 Windows 侧生效。

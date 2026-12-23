@@ -1,0 +1,204 @@
+// std/fs: Explicit-offset asynchronous file I/O (DESIGN.md 11.4).
+// First cut: open, open_mode, read_at, write_at, read_exact_at, write_all_at, close.
+//
+// Concurrency safety:
+//   File embeds an atomic `state` word (low 31 bits = inflight IO count,
+//   bit 31 = CLOSING). Concurrent close() during active read_at/write_at
+//   uniformly returns .Busy(0) across all platforms; double-close and
+//   post-close I/O return .Invalid(0).
+
+pub enum IoError {
+    NotFound: i32,
+    Permission: i32,
+    Busy: i32,
+    Invalid: i32,
+    Other: i32,
+}
+
+pub enum OpenMode {
+    ReadOnly,
+    WriteCreateTrunc,
+    ReadWriteCreate,
+}
+
+pub struct OpenOptions {
+    mode: OpenMode,
+    direct: bool,
+    write_through: bool,
+}
+
+pub struct File {
+    handle: i64,
+    state: u32,
+}
+
+extern await fn cev_os_fs_open(path_ptr: .* const u8,
+                               path_len: u64,
+                               mode: u32,
+                               flags: u32,
+                               out_handle: .* i64) i32;
+extern await fn cev_os_fs_close(handle: i64) i32;
+extern sync fn cev_os_io_err_kind(os_err: i32) i32;
+
+global const IO_OP_READ_AT: u32 = 1;
+global const IO_OP_WRITE_AT: u32 = 2;
+global const STATE_CLOSING: u32 = 0x80000000;
+global const STATE_COUNT_MASK: u32 = 0x7FFFFFFF;
+global const MAX_SINGLE_IO_BYTES: usize = 0x7FFFF000;
+
+sync fn map_os_err(code: i32) IoError {
+    if (code < 0) {
+        return .Invalid(0);
+    }
+    const kind: i32 = cev_os_io_err_kind(code);
+    if (kind == 1) { return .NotFound(code); }
+    if (kind == 2) { return .Permission(code); }
+    if (kind == 3) { return .Busy(code); }
+    if (kind == 4) { return .Invalid(code); }
+    return .Other(code);
+}
+
+sync fn acquire_inflight(f: .* File) bool {
+    while (true) {
+        const cur: u32 = @atomic_load(f.*.state.&);
+        if (((cur & STATE_CLOSING) != 0) || (f.*.handle < 0)) {
+            return false;
+        }
+        if ((cur & STATE_COUNT_MASK) == STATE_COUNT_MASK) {
+            return false;
+        }
+        if (@atomic_cas(f.*.state.&, cur, cur + 1)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+sync fn release_inflight(f: .* File) {
+    _ = @atomic_fetch_sub(f.*.state.&, 1);
+}
+
+pub fn open(path: str, opts: OpenOptions) File ! IoError {
+    var mode_num: u32 = 0;
+    switch (opts.mode) {
+        case .ReadOnly: { mode_num = 0; }
+        case .WriteCreateTrunc: { mode_num = 1; }
+        case .ReadWriteCreate: { mode_num = 2; }
+    }
+    var flags: u32 = 0;
+    if (opts.direct) {
+        flags = flags | 1;
+    }
+    if (opts.write_through) {
+        flags = flags | 2;
+    }
+    var h: i64 = -1;
+    const rc: i32 = await cev_os_fs_open(path.ptr, path.len.@cast(u64), mode_num, flags, h.&);
+    if (rc != 0) {
+        return map_os_err(rc);
+    }
+    return .Ok(File {
+        handle: h,
+        state: 0,
+    });
+}
+
+pub fn open_mode(path: str, mode: OpenMode) File ! IoError {
+    const opts: OpenOptions = OpenOptions {
+        mode: mode,
+        direct: false,
+        write_through: false,
+    };
+    return await open(path, opts);
+}
+
+pub fn read_at(f: .* File, buf: [] u8, offset: u64) usize ! IoError {
+    if (@not(acquire_inflight(f))) {
+        return .Invalid(0);
+    }
+    defer { release_inflight(f); }
+
+    if (buf.len == 0) {
+        return .Ok(0);
+    }
+    var req_len: usize = buf.len;
+    if (req_len > MAX_SINGLE_IO_BYTES) {
+        req_len = MAX_SINGLE_IO_BYTES;
+    }
+    const raw: i64 = @__io_submit(IO_OP_READ_AT, f.*.handle, buf.ptr, req_len, offset);
+    if (raw < 0) {
+        return map_os_err((0 - raw).@cast(i32));
+    }
+    return .Ok(raw.@cast(usize));
+}
+
+pub fn write_at(f: .* File, buf: [] const u8, offset: u64) usize ! IoError {
+    if (@not(acquire_inflight(f))) {
+        return .Invalid(0);
+    }
+    defer { release_inflight(f); }
+
+    if (buf.len == 0) {
+        return .Ok(0);
+    }
+    var req_len: usize = buf.len;
+    if (req_len > MAX_SINGLE_IO_BYTES) {
+        req_len = MAX_SINGLE_IO_BYTES;
+    }
+    const raw: i64 = @__io_submit(IO_OP_WRITE_AT, f.*.handle, buf.ptr, req_len, offset);
+    if (raw < 0) {
+        return map_os_err((0 - raw).@cast(i32));
+    }
+    return .Ok(raw.@cast(usize));
+}
+
+pub fn read_exact_at(f: .* File, buf: [] u8, offset: u64) void ! IoError {
+    var done: usize = 0;
+    while (done < buf.len) {
+        const n: usize = await read_at(f, buf[done..buf.len], offset + done.@cast(u64))!;
+        if (n == 0) {
+            return .Other(0);
+        }
+        done += n;
+    }
+    return .Ok;
+}
+
+pub fn write_all_at(f: .* File, buf: [] const u8, offset: u64) void ! IoError {
+    var done: usize = 0;
+    while (done < buf.len) {
+        const n: usize = await write_at(f, buf[done..buf.len], offset + done.@cast(u64))!;
+        if (n == 0) {
+            return .Other(0);
+        }
+        done += n;
+    }
+    return .Ok;
+}
+
+pub fn close(f: .* File) void ! IoError {
+    const cur: u32 = @atomic_load(f.*.state.&);
+    if ((cur & STATE_CLOSING) != 0) {
+        return .Invalid(0);
+    }
+    if (cur != 0) {
+        return .Busy(0);
+    }
+    if (@not(@atomic_cas(f.*.state.&, 0, STATE_CLOSING))) {
+        const cur2: u32 = @atomic_load(f.*.state.&);
+        if ((cur2 & STATE_CLOSING) != 0) {
+            return .Invalid(0);
+        }
+        return .Busy(0);
+    }
+    const h: i64 = f.*.handle;
+    f.*.handle = -1;
+    if (h < 0) {
+        return .Invalid(0);
+    }
+    const rc: i32 = await cev_os_fs_close(h);
+    if (rc != 0) {
+        return map_os_err(rc);
+    }
+    return .Ok;
+}

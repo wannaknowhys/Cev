@@ -318,6 +318,23 @@ static void dump_term(CevBuf *out, const MirTerm *t) {
         cev_buf_printf(out, " cut#%u -> bb%u",
                        t->as.sleep_ms.cut_id, t->as.sleep_ms.resume_bb);
         break;
+    case MIR_TERM_IO_SUBMIT:
+        if (t->as.io_submit.dst != MIR_LOCAL_NONE) {
+            cev_buf_printf(out, "_%u = ", t->as.io_submit.dst);
+        }
+        cev_buf_puts(out, "io_submit(");
+        dump_operand(out, &t->as.io_submit.op);
+        cev_buf_puts(out, ", ");
+        dump_operand(out, &t->as.io_submit.handle);
+        cev_buf_puts(out, ", ");
+        dump_operand(out, &t->as.io_submit.buf);
+        cev_buf_puts(out, ", ");
+        dump_operand(out, &t->as.io_submit.len);
+        cev_buf_puts(out, ", ");
+        dump_operand(out, &t->as.io_submit.offset);
+        cev_buf_printf(out, ") cut#%u -> bb%u",
+                       t->as.io_submit.cut_id, t->as.io_submit.resume_bb);
+        break;
     case MIR_TERM_CALL_SUSPEND:
         if (t->as.call_suspend.dst != MIR_LOCAL_NONE) {
             cev_buf_printf(out, "_%u = ", t->as.call_suspend.dst);

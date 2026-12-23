@@ -1,0 +1,379 @@
+const fs = import "std/fs";
+const mem = import "std/mem";
+
+extern sync fn cev_os_io_stats_snapshot(out_engine: .* u32,
+                                        out_offload_ops: .* u64,
+                                        out_uring_ops: .* u64,
+                                        out_iocp_ops: .* u64);
+
+fn write_chunk(f: .* fs.File, offset: u64, fill: u8) bool {
+    var buf: [64] u8;
+    var i: usize = 0;
+    while (i < 64) {
+        buf[i] = fill +% i.@cast(u8);
+        i += 1;
+    }
+    const res: void ! fs.IoError = await fs.write_all_at(f, buf[0..64], offset);
+    switch (res) {
+        case .Ok: { return true; }
+        else: { return false; }
+    }
+    return false;
+}
+
+fn read_verify_chunk(f: .* fs.File, offset: u64, fill: u8) bool {
+    var buf: [64] u8;
+    const res: void ! fs.IoError = await fs.read_exact_at(f, buf[0..64], offset);
+    switch (res) {
+        case .Ok: {
+            var i: usize = 0;
+            while (i < 64) {
+                if (buf[i] != (fill +% i.@cast(u8))) {
+                    return false;
+                }
+                i += 1;
+            }
+            return true;
+        }
+        else: { return false; }
+    }
+    return false;
+}
+
+fn test_basic_roundtrip(path: str) bool {
+    const f_res: fs.File ! fs.IoError = await fs.open_mode(path, .WriteCreateTrunc);
+    var f: fs.File;
+    switch (f_res) {
+        case .Ok(v): { f = v; }
+        else: { return false; }
+    }
+
+    var wbuf: [32] u8;
+    var i: usize = 0;
+    while (i < 32) {
+        wbuf[i] = (65 + i).@cast(u8);
+        i += 1;
+    }
+    const wr: void ! fs.IoError = await fs.write_all_at(f.&, wbuf[0..32], 0);
+    switch (wr) {
+        case .Ok: {}
+        else: { return false; }
+    }
+    const cr: void ! fs.IoError = await fs.close(f.&);
+    switch (cr) {
+        case .Ok: {}
+        else: { return false; }
+    }
+
+    const r_res: fs.File ! fs.IoError = await fs.open_mode(path, .ReadOnly);
+    var rf: fs.File;
+    switch (r_res) {
+        case .Ok(v): { rf = v; }
+        else: { return false; }
+    }
+
+    var rbuf: [32] u8;
+    const rr: void ! fs.IoError = await fs.read_exact_at(rf.&, rbuf[0..32], 0);
+    switch (rr) {
+        case .Ok: {}
+        else: { return false; }
+    }
+    i = 0;
+    while (i < 32) {
+        if (rbuf[i] != (65 + i).@cast(u8)) {
+            return false;
+        }
+        i += 1;
+    }
+    const rcr: void ! fs.IoError = await fs.close(rf.&);
+    switch (rcr) {
+        case .Ok: {}
+        else: { return false; }
+    }
+    return true;
+}
+
+fn test_concurrent_out_of_order(path: str) bool {
+    const f_res: fs.File ! fs.IoError = await fs.open_mode(path, .ReadWriteCreate);
+    var f: fs.File;
+    switch (f_res) {
+        case .Ok(v): { f = v; }
+        else: { return false; }
+    }
+
+    const w_res = await.all(
+        write_chunk(f.&, 192, 0x40),
+        write_chunk(f.&, 0, 0x10),
+        write_chunk(f.&, 128, 0x30),
+        write_chunk(f.&, 64, 0x20)
+    );
+    if (@not(w_res[0] && w_res[1] && w_res[2] && w_res[3])) {
+        _ = await fs.close(f.&);
+        return false;
+    }
+
+    const r_res = await.all(
+        read_verify_chunk(f.&, 64, 0x20),
+        read_verify_chunk(f.&, 192, 0x40),
+        read_verify_chunk(f.&, 0, 0x10),
+        read_verify_chunk(f.&, 128, 0x30)
+    );
+    const cr: void ! fs.IoError = await fs.close(f.&);
+    switch (cr) {
+        case .Ok: {}
+        else: { return false; }
+    }
+    return r_res[0] && r_res[1] && r_res[2] && r_res[3];
+}
+
+fn test_zero_len_and_lifecycle(path: str) bool {
+    const f_res: fs.File ! fs.IoError = await fs.open_mode(path, .ReadWriteCreate);
+    var f: fs.File;
+    switch (f_res) {
+        case .Ok(v): { f = v; }
+        else: { return false; }
+    }
+
+    var dummy: [4] u8;
+    const z_r: usize ! fs.IoError = await fs.read_at(f.&, dummy[0..0], 0);
+    switch (z_r) {
+        case .Ok(n): {
+            if (n != 0) { return false; }
+        }
+        else: { return false; }
+    }
+    const z_w: usize ! fs.IoError = await fs.write_at(f.&, dummy[0..0], 0);
+    switch (z_w) {
+        case .Ok(n): {
+            if (n != 0) { return false; }
+        }
+        else: { return false; }
+    }
+
+    // Simulate active inflight IO via embedded atomic state -> close must return .Busy(0).
+    if (@not(@atomic_cas(f.state.&, 0, 1))) {
+        return false;
+    }
+    const busy_c: void ! fs.IoError = await fs.close(f.&);
+    var got_busy: bool = false;
+    switch (busy_c) {
+        case .Busy(c): {
+            if (c == 0) { got_busy = true; }
+        }
+        else: {}
+    }
+    _ = @atomic_fetch_sub(f.state.&, 1);
+    if (@not(got_busy)) {
+        return false;
+    }
+
+    // Normal close succeeds.
+    const c1: void ! fs.IoError = await fs.close(f.&);
+    switch (c1) {
+        case .Ok: {}
+        else: { return false; }
+    }
+
+    // Double close returns .Invalid(0).
+    const c2: void ! fs.IoError = await fs.close(f.&);
+    var got_inv_c2: bool = false;
+    switch (c2) {
+        case .Invalid(c): {
+            if (c == 0) { got_inv_c2 = true; }
+        }
+        else: {}
+    }
+    if (@not(got_inv_c2)) { return false; }
+
+    // Post-close zero-len and non-zero IO return .Invalid(0).
+    const post_r: usize ! fs.IoError = await fs.read_at(f.&, dummy[0..0], 0);
+    var got_inv_r: bool = false;
+    switch (post_r) {
+        case .Invalid(c): {
+            if (c == 0) { got_inv_r = true; }
+        }
+        else: {}
+    }
+    const post_w: usize ! fs.IoError = await fs.write_at(f.&, dummy[0..4], 0);
+    var got_inv_w: bool = false;
+    switch (post_w) {
+        case .Invalid(c): {
+            if (c == 0) { got_inv_w = true; }
+        }
+        else: {}
+    }
+    return got_inv_r && got_inv_w;
+}
+
+fn test_direct_aligned_io(path: str) bool {
+    const opts: fs.OpenOptions = fs.OpenOptions {
+        mode: .ReadWriteCreate,
+        direct: true,
+        write_through: true,
+    };
+    const f_res: fs.File ! fs.IoError = await fs.open(path, opts);
+    var f: fs.File;
+    switch (f_res) {
+        case .Ok(v): { f = v; }
+        case .Invalid(_): {
+            // Some container/tmpfs filesystems reject O_DIRECT with EINVAL.
+            return true;
+        }
+        else: { return false; }
+    }
+
+    const alloc: mem.Allocator = mem.page_allocator();
+    const w_res: [] u8 ! mem.AllocError = mem.alloc(alloc, 4096, 4096);
+    var wbuf: [] u8;
+    switch (w_res) {
+        case .Ok(s): { wbuf = s; }
+        else: {
+            _ = await fs.close(f.&);
+            return false;
+        }
+    }
+    defer { mem.free(alloc, wbuf, 4096); }
+
+    const r_res: [] u8 ! mem.AllocError = mem.alloc(alloc, 4096, 4096);
+    var rbuf: [] u8;
+    switch (r_res) {
+        case .Ok(s): { rbuf = s; }
+        else: {
+            _ = await fs.close(f.&);
+            return false;
+        }
+    }
+    defer { mem.free(alloc, rbuf, 4096); }
+
+    var i: usize = 0;
+    while (i < 4096) {
+        wbuf[i] = ((i *% 7) +% 13).@cast(u8);
+        rbuf[i] = 0;
+        i += 1;
+    }
+
+    const wr: void ! fs.IoError = await fs.write_all_at(f.&, wbuf, 0);
+    switch (wr) {
+        case .Ok: {}
+        else: {
+            _ = await fs.close(f.&);
+            return false;
+        }
+    }
+
+    const rr: void ! fs.IoError = await fs.read_exact_at(f.&, rbuf, 0);
+    switch (rr) {
+        case .Ok: {}
+        else: {
+            _ = await fs.close(f.&);
+            return false;
+        }
+    }
+
+    i = 0;
+    while (i < 4096) {
+        if (rbuf[i] != wbuf[i]) {
+            _ = await fs.close(f.&);
+            return false;
+        }
+        i += 1;
+    }
+
+    const cr: void ! fs.IoError = await fs.close(f.&);
+    switch (cr) {
+        case .Ok: { return true; }
+        else: { return false; }
+    }
+    return false;
+}
+
+fn test_error_mapping() bool {
+    const nf: fs.File ! fs.IoError = await fs.open_mode("temp/cev_nonexistent_42_xyz.tmp", .ReadOnly);
+    var ok_nf: bool = false;
+    switch (nf) {
+        case .NotFound(_): { ok_nf = true; }
+        else: {}
+    }
+
+    const nul_p: fs.File ! fs.IoError = await fs.open_mode("temp/bad\x00name.tmp", .ReadOnly);
+    var ok_nul: bool = false;
+    switch (nul_p) {
+        case .Invalid(c): {
+            if (c == 0) { ok_nul = true; }
+        }
+        else: {}
+    }
+
+    const bad_utf8: fs.File ! fs.IoError = await fs.open_mode("temp/bad\xffname.tmp", .ReadOnly);
+    var ok_utf8: bool = false;
+    switch (bad_utf8) {
+        case .Invalid(c): {
+            if (c == 0) { ok_utf8 = true; }
+        }
+        else: {}
+    }
+
+    return ok_nf && ok_nul && ok_utf8;
+}
+
+fn detached_spawn_io(path: str) {
+    const f_res: fs.File ! fs.IoError = await fs.open_mode(path, .WriteCreateTrunc);
+    var f: fs.File;
+    switch (f_res) {
+        case .Ok(v): { f = v; }
+        else: { return; }
+    }
+    var buf: [16] u8;
+    var i: usize = 0;
+    while (i < 16) {
+        buf[i] = 90;
+        i += 1;
+    }
+    _ = await fs.write_all_at(f.&, buf[0..16], 0);
+    _ = await fs.close(f.&);
+}
+
+fn main() i32 {
+    const p1: str = "temp/cev_e2e_42_basic.tmp";
+    const p2: str = "temp/cev_e2e_42_direct.tmp";
+    const p3: str = "temp/cev_e2e_42_spawn.tmp";
+
+    if (@not(await test_basic_roundtrip(p1))) {
+        @print("FAIL_BASIC\n");
+        return 1;
+    }
+    if (@not(await test_concurrent_out_of_order(p1))) {
+        @print("FAIL_CONCURRENT\n");
+        return 2;
+    }
+    if (@not(await test_zero_len_and_lifecycle(p1))) {
+        @print("FAIL_LIFECYCLE\n");
+        return 3;
+    }
+    if (@not(await test_direct_aligned_io(p2))) {
+        @print("FAIL_DIRECT\n");
+        return 4;
+    }
+    if (@not(await test_error_mapping())) {
+        @print("FAIL_ERRMAP\n");
+        return 5;
+    }
+
+    var engine: u32 = 0;
+    var offload_ops: u64 = 0;
+    var uring_ops: u64 = 0;
+    var iocp_ops: u64 = 0;
+    cev_os_io_stats_snapshot(engine.&, offload_ops.&, uring_ops.&, iocp_ops.&);
+    // CEV_RT_STATS=1 (Debug): engine==1 (OFFLOAD) and offload_ops>0.
+    // CEV_RT_STATS=0 (ReleaseFast): snapshot is zero-filled.
+    if ((engine != 0) && ((engine != 1) || (offload_ops == 0))) {
+        @print("FAIL_STATS\n");
+        return 6;
+    }
+
+    // Detached spawn performing async IO; runtime must drain active_tasks cleanly on exit.
+    spawn detached_spawn_io(p3);
+
+    @print("std_fs_ok\n");
+    return 0;
+}

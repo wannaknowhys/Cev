@@ -3626,6 +3626,67 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             e->sema_type = s->ty_void;
             return e->sema_type;
         }
+        if (cev_str_eq_cstr(name, "@__io_submit")) {
+            if (s->runtime_mode == CEV_RT_NONE) {
+                cev_diag_errorf(
+                    s->diags, e->span,
+                    "builtin '@__io_submit' requires hosted runtime (not available with '--runtime=none' / '--freestanding')");
+                return NULL;
+            }
+            if (e->as.builtin.arg_count != 5u) {
+                cev_diag_errorf(s->diags, e->span,
+                                "builtin '@__io_submit' expects 5 arguments (op, handle, buf_ptr, buf_len, offset), got %zu",
+                                e->as.builtin.arg_count);
+                return NULL;
+            }
+            if (s->cur_fn != NULL && s->cur_fn->is_sync) {
+                cev_diag_errorf(s->diags, e->span,
+                                "cannot call '@__io_submit' inside 'sync fn' '%.*s'",
+                                (int)s->cur_fn->name.len, s->cur_fn->name.ptr);
+                return NULL;
+            }
+            if (s->cur_fn != NULL && s->cur_fn->requires_offload) {
+                cev_diag_errorf(s->diags, e->span,
+                                "cannot call '@__io_submit' inside '@mode_require(offload)' function '%.*s' (would break dedicated thread affinity)",
+                                (int)s->cur_fn->name.len, s->cur_fn->name.ptr);
+                return NULL;
+            }
+            SemaType *at0 = check_expr(s, e->as.builtin.args[0]);
+            SemaType *at1 = check_expr(s, e->as.builtin.args[1]);
+            SemaType *at2 = check_expr(s, e->as.builtin.args[2]);
+            SemaType *at3 = check_expr(s, e->as.builtin.args[3]);
+            SemaType *at4 = check_expr(s, e->as.builtin.args[4]);
+            if (at0 == NULL || at1 == NULL || at2 == NULL || at3 == NULL || at4 == NULL) {
+                return NULL;
+            }
+            if (!coerce_expr(s, e->as.builtin.args[0], s->ty_u32)) {
+                cev_diag_errorf(s->diags, e->as.builtin.args[0]->span,
+                                "builtin '@__io_submit' arg 1 (op) expects 'u32'");
+                return NULL;
+            }
+            if (!coerce_expr(s, e->as.builtin.args[1], s->ty_i64)) {
+                cev_diag_errorf(s->diags, e->as.builtin.args[1]->span,
+                                "builtin '@__io_submit' arg 2 (handle) expects 'i64'");
+                return NULL;
+            }
+            if (at2->kind != STY_PTR) {
+                cev_diag_errorf(s->diags, e->as.builtin.args[2]->span,
+                                "builtin '@__io_submit' arg 3 (buf_ptr) expects a pointer");
+                return NULL;
+            }
+            if (!coerce_expr(s, e->as.builtin.args[3], s->ty_usize)) {
+                cev_diag_errorf(s->diags, e->as.builtin.args[3]->span,
+                                "builtin '@__io_submit' arg 4 (buf_len) expects 'usize'");
+                return NULL;
+            }
+            if (!coerce_expr(s, e->as.builtin.args[4], s->ty_u64)) {
+                cev_diag_errorf(s->diags, e->as.builtin.args[4]->span,
+                                "builtin '@__io_submit' arg 5 (offset) expects 'u64'");
+                return NULL;
+            }
+            e->sema_type = s->ty_i64;
+            return e->sema_type;
+        }
         if (cev_str_eq_cstr(name, "@mode_require")) {
             if (s->runtime_mode == CEV_RT_NONE) {
                 cev_diag_errorf(
@@ -3819,7 +3880,8 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         }
         CevExpr *inner = e->as.await_single.expr;
         if (inner != NULL && inner->kind == EXPR_BUILTIN_CALL &&
-            cev_str_eq_cstr(inner->as.builtin.name, "@sleep_ms")) {
+            (cev_str_eq_cstr(inner->as.builtin.name, "@sleep_ms") ||
+             cev_str_eq_cstr(inner->as.builtin.name, "@__io_submit"))) {
             SemaType *rt = check_expr(s, inner);
             if (rt == NULL) return NULL;
             e->sema_type = rt;
@@ -4685,6 +4747,7 @@ static void color_walk_expr(const CevProgram *prog,
         info->own_ops++;
         if (cev_str_eq_cstr(e->as.builtin.name, "@yield") ||
             cev_str_eq_cstr(e->as.builtin.name, "@sleep_ms") ||
+            cev_str_eq_cstr(e->as.builtin.name, "@__io_submit") ||
             cev_str_eq_cstr(e->as.builtin.name, "@offload")) {
             info->has_async_op = true;
         }

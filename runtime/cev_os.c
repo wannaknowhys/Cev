@@ -76,6 +76,8 @@
 #include <stdlib.h>
 #include <time.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/mman.h>
 #if !defined(MAP_ANONYMOUS) && defined(MAP_ANON)
 #define MAP_ANONYMOUS MAP_ANON
@@ -269,7 +271,8 @@ static void cev_cond_timedwait_ms(CevCond *c, CevMutex *m, uint32_t ms) {
 
 typedef enum CevBlkJobKind {
     CEV_BLK_SQE = 0,
-    CEV_BLK_THUNK = 1
+    CEV_BLK_THUNK = 1,
+    CEV_BLK_IO = 2
 } CevBlkJobKind;
 
 typedef struct CevBlkJob {
@@ -279,6 +282,7 @@ typedef struct CevBlkJob {
     void *caller_frame;
     CevOffloadThunkFn thunk;
     void *args_ptr;
+    CevIoReq io_req;
 } CevBlkJob;
 
 typedef struct CevBlkSlot {
@@ -1010,6 +1014,332 @@ static void cev_thread_join(CevThread t) {
 #endif
 }
 
+/*
+ * ===========================================================================
+ * Async IO Channel (CevIoReq) + Hosted std/fs Open/Close & Error Mapping
+ * ===========================================================================
+ */
+static int cev_validate_utf8_no_nul(const uint8_t *p, uint64_t len) {
+    if (p == NULL || len == 0u) {
+        return 0;
+    }
+    uint64_t i = 0u;
+    while (i < len) {
+        uint8_t c = p[i];
+        if (c == 0u) {
+            return 0; /* Embedded NUL rejected */
+        }
+        if (c < 0x80u) {
+            i += 1u;
+        } else if ((c & 0xE0u) == 0xC0u) {
+            if (i + 1u >= len) return 0;
+            uint8_t c1 = p[i + 1u];
+            if ((c1 & 0xC0u) != 0x80u) return 0;
+            uint32_t cp = ((uint32_t)(c & 0x1Fu) << 6u) | (uint32_t)(c1 & 0x3Fu);
+            if (cp < 0x80u) return 0; /* Overlong */
+            i += 2u;
+        } else if ((c & 0xF0u) == 0xE0u) {
+            if (i + 2u >= len) return 0;
+            uint8_t c1 = p[i + 1u];
+            uint8_t c2 = p[i + 2u];
+            if ((c1 & 0xC0u) != 0x80u || (c2 & 0xC0u) != 0x80u) return 0;
+            uint32_t cp = ((uint32_t)(c & 0x0Fu) << 12u) |
+                          ((uint32_t)(c1 & 0x3Fu) << 6u) |
+                          (uint32_t)(c2 & 0x3Fu);
+            if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) return 0; /* Overlong / surrogate */
+            i += 3u;
+        } else if ((c & 0xF8u) == 0xF0u) {
+            if (i + 3u >= len) return 0;
+            uint8_t c1 = p[i + 1u];
+            uint8_t c2 = p[i + 2u];
+            uint8_t c3 = p[i + 3u];
+            if ((c1 & 0xC0u) != 0x80u || (c2 & 0xC0u) != 0x80u || (c3 & 0xC0u) != 0x80u) return 0;
+            uint32_t cp = ((uint32_t)(c & 0x07u) << 18u) |
+                          ((uint32_t)(c1 & 0x3Fu) << 12u) |
+                          ((uint32_t)(c2 & 0x3Fu) << 6u) |
+                          (uint32_t)(c3 & 0x3Fu);
+            if (cp < 0x10000u || cp > 0x10FFFFu) return 0;
+            i += 4u;
+        } else {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void cev_os_io_exec_sync(const CevIoReq *req, CevCqe *out_cqe) {
+    memset(out_cqe, 0, sizeof(*out_cqe));
+#if defined(_WIN32)
+    HANDLE h = (HANDLE)(uintptr_t)req->handle;
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    ov.Offset = (DWORD)(req->offset & 0xFFFFFFFFULL);
+    ov.OffsetHigh = (DWORD)(req->offset >> 32u);
+    DWORD done = 0u;
+    BOOL ok = FALSE;
+    if (req->op == (uint32_t)CEV_IO_OP_READ_AT) {
+        ok = ReadFile(h, req->buf, (DWORD)req->len, &done, &ov);
+        if (!ok && GetLastError() == ERROR_HANDLE_EOF) {
+            out_cqe->tag = 0u;
+            out_cqe->payload[0] = 0u;
+            return;
+        }
+    } else if (req->op == (uint32_t)CEV_IO_OP_WRITE_AT) {
+        ok = WriteFile(h, req->buf, (DWORD)req->len, &done, &ov);
+    } else {
+        DWORD e = ERROR_INVALID_PARAMETER;
+        out_cqe->tag = (uint32_t)e;
+        out_cqe->payload[0] = (uint64_t)(-(int64_t)e);
+        return;
+    }
+    if (!ok) {
+        DWORD e = GetLastError();
+        if (e == 0u) e = ERROR_GEN_FAILURE;
+        out_cqe->tag = (uint32_t)e;
+        out_cqe->payload[0] = (uint64_t)(-(int64_t)e);
+        return;
+    }
+    out_cqe->tag = 0u;
+    out_cqe->payload[0] = (uint64_t)done;
+#else
+    int fd = (int)req->handle;
+    ssize_t n = -1;
+    if (req->op == (uint32_t)CEV_IO_OP_READ_AT) {
+        do {
+            n = pread(fd, req->buf, (size_t)req->len, (off_t)req->offset);
+        } while (n < 0 && errno == EINTR);
+    } else if (req->op == (uint32_t)CEV_IO_OP_WRITE_AT) {
+        do {
+            n = pwrite(fd, req->buf, (size_t)req->len, (off_t)req->offset);
+        } while (n < 0 && errno == EINTR);
+    } else {
+        int32_t e = EINVAL;
+        out_cqe->tag = (uint32_t)e;
+        out_cqe->payload[0] = (uint64_t)(-(int64_t)e);
+        return;
+    }
+    if (n < 0) {
+        int32_t e = (errno > 0) ? errno : EIO;
+        out_cqe->tag = (uint32_t)e;
+        out_cqe->payload[0] = (uint64_t)(-(int64_t)e);
+        return;
+    }
+    out_cqe->tag = 0u;
+    out_cqe->payload[0] = (uint64_t)n;
+#endif
+}
+
+int32_t cev_os_fs_open(const uint8_t *path_ptr,
+                       uint64_t path_len,
+                       uint32_t mode,
+                       uint32_t flags,
+                       int64_t *out_handle) {
+    if (out_handle == NULL || !cev_validate_utf8_no_nul(path_ptr, path_len)) {
+        return -1;
+    }
+    *out_handle = -1;
+#if defined(_WIN32)
+    if (path_len > (uint64_t)INT_MAX) {
+        return -1;
+    }
+    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                   (LPCCH)path_ptr, (int)path_len, NULL, 0);
+    if (wlen <= 0) {
+        return -1;
+    }
+    wchar_t stack_buf[512];
+    wchar_t *wpath = stack_buf;
+    if ((size_t)wlen + 1u > sizeof(stack_buf) / sizeof(stack_buf[0])) {
+        wpath = (wchar_t *)cev_heap_alloc(((size_t)wlen + 1u) * sizeof(wchar_t));
+        if (wpath == NULL) {
+            return (int32_t)ERROR_OUTOFMEMORY;
+        }
+    }
+    int conv = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                   (LPCCH)path_ptr, (int)path_len, wpath, wlen);
+    if (conv <= 0) {
+        if (wpath != stack_buf) cev_heap_free(wpath);
+        return -1;
+    }
+    wpath[wlen] = L'\0';
+
+    DWORD access = 0u;
+    DWORD disp = 0u;
+    if (mode == 0u) {
+        access = GENERIC_READ;
+        disp = OPEN_EXISTING;
+    } else if (mode == 1u) {
+        access = GENERIC_WRITE;
+        disp = CREATE_ALWAYS;
+    } else if (mode == 2u) {
+        access = GENERIC_READ | GENERIC_WRITE;
+        disp = OPEN_ALWAYS;
+    } else {
+        if (wpath != stack_buf) cev_heap_free(wpath);
+        return -1;
+    }
+
+    DWORD attr = FILE_ATTRIBUTE_NORMAL;
+    if ((flags & 1u) != 0u) {
+        attr |= FILE_FLAG_NO_BUFFERING;
+    }
+    if ((flags & 2u) != 0u) {
+        attr |= FILE_FLAG_WRITE_THROUGH;
+    }
+
+    DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    HANDLE h = CreateFileW(wpath, access, share, NULL, disp, attr, NULL);
+    if (wpath != stack_buf) {
+        cev_heap_free(wpath);
+    }
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        return (e != 0u) ? (int32_t)e : (int32_t)ERROR_GEN_FAILURE;
+    }
+    *out_handle = (int64_t)(uintptr_t)h;
+    return 0;
+#else
+    char stack_buf[1024];
+    char *cpath = stack_buf;
+    if (path_len + 1u > sizeof(stack_buf)) {
+        cpath = (char *)cev_heap_alloc((size_t)path_len + 1u);
+        if (cpath == NULL) {
+            return ENOMEM;
+        }
+    }
+    memcpy(cpath, path_ptr, (size_t)path_len);
+    cpath[path_len] = '\0';
+
+    int oflags = O_CLOEXEC;
+    if (mode == 0u) {
+        oflags |= O_RDONLY;
+    } else if (mode == 1u) {
+        oflags |= O_WRONLY | O_CREAT | O_TRUNC;
+    } else if (mode == 2u) {
+        oflags |= O_RDWR | O_CREAT;
+    } else {
+        if (cpath != stack_buf) cev_heap_free(cpath);
+        return -1;
+    }
+    if ((flags & 1u) != 0u) {
+#if defined(O_DIRECT)
+        oflags |= O_DIRECT;
+#endif
+    }
+    if ((flags & 2u) != 0u) {
+#if defined(O_DSYNC)
+        oflags |= O_DSYNC;
+#else
+        oflags |= O_SYNC;
+#endif
+    }
+
+    int fd = -1;
+    do {
+        fd = open(cpath, oflags, 0666);
+    } while (fd < 0 && errno == EINTR);
+    int saved_err = errno;
+    if (cpath != stack_buf) {
+        cev_heap_free(cpath);
+    }
+    if (fd < 0) {
+        return (saved_err > 0) ? (int32_t)saved_err : (int32_t)EIO;
+    }
+#if !defined(O_DIRECT) && defined(F_NOCACHE)
+    if ((flags & 1u) != 0u) {
+        if (fcntl(fd, F_NOCACHE, 1) != 0) {
+            int fe = errno;
+            close(fd);
+            return (fe > 0) ? (int32_t)fe : (int32_t)EINVAL;
+        }
+    }
+#endif
+    *out_handle = (int64_t)fd;
+    return 0;
+#endif
+}
+
+int32_t cev_os_fs_close(int64_t handle) {
+    if (handle < 0) {
+        return -1;
+    }
+#if defined(_WIN32)
+    if (!CloseHandle((HANDLE)(uintptr_t)handle)) {
+        DWORD e = GetLastError();
+        return (e != 0u) ? (int32_t)e : (int32_t)ERROR_GEN_FAILURE;
+    }
+    return 0;
+#else
+    if (close((int)handle) != 0) {
+        int e = errno;
+        return (e > 0) ? (int32_t)e : (int32_t)EIO;
+    }
+    return 0;
+#endif
+}
+
+/* Map platform OS error code to IoError variant kind: 1=NotFound, 2=Permission, 3=Busy, 4=Invalid, 5=Other. */
+int32_t cev_os_io_err_kind(int32_t os_err) {
+#if defined(_WIN32)
+    switch ((DWORD)os_err) {
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND:
+    case ERROR_BAD_PATHNAME:
+        return 1;
+    case ERROR_ACCESS_DENIED:
+    case ERROR_SHARING_VIOLATION:
+    case ERROR_LOCK_VIOLATION:
+        return 2;
+    case ERROR_BUSY:
+    case ERROR_DEVICE_IN_USE:
+        return 3;
+    case ERROR_INVALID_PARAMETER:
+    case ERROR_INVALID_HANDLE:
+    case ERROR_INVALID_NAME:
+    case ERROR_NEGATIVE_SEEK:
+        return 4;
+    default:
+        return 5;
+    }
+#else
+    switch (os_err) {
+    case ENOENT:
+    case ENOTDIR:
+        return 1;
+    case EACCES:
+    case EPERM:
+    case EROFS:
+        return 2;
+    case EBUSY:
+#ifdef ETXTBSY
+    case ETXTBSY:
+#endif
+        return 3;
+    case EINVAL:
+    case EBADF:
+    case EISDIR:
+    case ENAMETOOLONG:
+    case EFAULT:
+        return 4;
+    default:
+        return 5;
+    }
+#endif
+}
+
+void cev_os_io_stats_snapshot(uint32_t *out_engine,
+                              uint64_t *out_offload_ops,
+                              uint64_t *out_uring_ops,
+                              uint64_t *out_iocp_ops) {
+    CevWorker *w = cev_os_current_worker();
+    CevRtStats st;
+    cev_rt_get_stats(w->rt, &st);
+    if (out_engine != NULL) *out_engine = st.io_engine_active;
+    if (out_offload_ops != NULL) *out_offload_ops = st.io_offload_ops;
+    if (out_uring_ops != NULL) *out_uring_ops = st.io_uring_ops;
+    if (out_iocp_ops != NULL) *out_iocp_ops = st.io_iocp_ops;
+}
+
 static void cev_blk_worker_loop(CevWorker *w_ded) {
     CevRt *rt = w_ded->rt;
     CevOsState *os = (CevOsState *)rt->os_state;
@@ -1038,6 +1368,16 @@ static void cev_blk_worker_loop(CevWorker *w_ded) {
 
         if (job->kind == CEV_BLK_SQE) {
             cev_rt_dedicated_run_sqe(w_ded, &job->sqe);
+        } else if (job->kind == CEV_BLK_IO) {
+            CevCqe cqe;
+            cev_os_io_exec_sync(&job->io_req, &cqe);
+#if CEV_RT_STATS
+            cev_mutex_lock(&os->aux_lock);
+            os->io_offload_ops += 1u;
+            cev_mutex_unlock(&os->aux_lock);
+#endif
+            cev_rt_dedicated_complete_thunk(
+                w_ded, job->caller_frame, (int32_t)cqe.tag, cqe.payload[0], cqe.payload[1]);
         } else {
             CevCqe cqe;
             memset(&cqe, 0, sizeof(cqe));
@@ -1270,6 +1610,32 @@ void cev_os_offload_sqe(CevWorker *w) {
     cev_blk_enqueue_job(w->rt, job);
 }
 
+void cev_os_io_submit(CevWorker *w,
+                      void *frame,
+                      uint32_t op,
+                      int64_t handle,
+                      void *buf,
+                      uint64_t len,
+                      uint64_t offset) {
+    if (w == NULL || w->rt == NULL || w->rt->os_state == NULL || frame == NULL) {
+        cev_rt_trap("invalid io_submit context");
+    }
+    CevBlkJob *job = (CevBlkJob *)cev_heap_alloc(sizeof(CevBlkJob));
+    if (job == NULL) {
+        cev_rt_trap("out of memory allocating io_submit job");
+    }
+    memset(job, 0, sizeof(*job));
+    job->kind = CEV_BLK_IO;
+    job->caller_frame = frame;
+    job->io_req.op = op;
+    job->io_req.flags = 0u;
+    job->io_req.handle = handle;
+    job->io_req.buf = buf;
+    job->io_req.len = len;
+    job->io_req.offset = offset;
+    cev_blk_enqueue_job(w->rt, job);
+}
+
 void cev_os_offload_thunk(CevWorker *w,
                           void *caller_frame,
                           CevOffloadThunkFn thunk,
@@ -1380,6 +1746,7 @@ int cev_rt_init(CevRt *rt, const CevRtConfig *cfg) {
     cev_mutex_init(&os->blk_lock);
     cev_cond_init(&os->blk_cv);
     os->max_blocking = max_blk;
+    os->io_engine_active = (uint32_t)CEV_IO_ACTIVE_OFFLOAD;
     cev_mutex_init(&os->timer_lock);
     cev_cond_init(&os->timer_cv);
 
