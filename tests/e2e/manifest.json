@@ -333,6 +333,16 @@
       ],
       "expect_rc": 0,
       "expect_stdout": "std_mem_ok\n"
+    },
+    {
+      "name": "40_std_mem_property_fuzz",
+      "file": "tests/e2e/lang/40_std_mem_property_fuzz.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "std_mem_fuzz_ok\n"
     }
   ],
   "ir_checks": [

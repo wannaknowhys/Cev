@@ -1,4 +1,5 @@
 // std/mem: FixedBufferAllocator (zero OS dependencies, freestanding-safe).
+// Concurrency: NOT concurrency-safe (single-owner; safe to migrate across workers with a single async frame).
 
 pub struct FixedBufferAllocator {
     buf: [] u8,
@@ -23,10 +24,7 @@ sync fn fba_alloc(ctx: .* void, len: usize, align: usize) [] u8 ! AllocError {
     }
     const base_addr: usize = self.*.buf.ptr.@cast(usize);
     const cur_addr: usize = base_addr +% self.*.end_index;
-    const aligned_addr: usize = align_forward(cur_addr, align);
-    if (aligned_addr < cur_addr) {
-        return .OutOfMemory;
-    }
+    const aligned_addr: usize = align_forward_checked(cur_addr, align)!;
     const offset: usize = aligned_addr - base_addr;
     if ((offset > self.*.buf.len) || (len > (self.*.buf.len - offset))) {
         return .OutOfMemory;

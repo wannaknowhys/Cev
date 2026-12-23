@@ -892,7 +892,8 @@ CQE { result, userdata/frame }
 - **总体立场（无 GC、显式传递、双层正交）**：Cev 不引入垃圾回收（与 slab frame、completion buffer 所有权、确定性 drain、freestanding 零 CRT 冲突），而采用**显式分配器模型**。设计上将「接口与组合层」和「默认通用后端」解耦，分别借鉴 Zig 与 mimalloc（两者均为 MIT License，衍生或参考实现须完整保留相应许可证与归属声明）：
   - **接口与组合层（借鉴 Zig `Allocator`）**：
     - 统一使用显式传递的 `Allocator` 胖句柄（`ctx: .* void` + `vtable: .* const AllocatorVTable`），零隐藏全局分配，天然兼容 `--runtime=none` / `--freestanding`。
-    - VTable 核心原语显式携带长度与对齐：`alloc(ctx, len, align) ([] u8) ! AllocError`（或底层 `.* u8` 切片包装）、`resize(ctx, buf, align, new_len) bool`（原地扩缩，不隐式搬迁）、`free(ctx, buf, align) void`。因 `free` 显式传入 `len` 与 `align`，底层可省去传统 `malloc` 为反推块大小付出的额外查表与 padding 开销，并原生支持 `std/fs` Direct I/O 所需的扇区/页对齐缓冲分配。
+    - VTable 核心原语显式携带长度与对齐：`alloc(ctx, len, align) [] u8 ! AllocError`、`resize(ctx, buf, align, new_len) bool`（**严格仅做原地伸缩，绝不搬迁数据、绝不使旧指针失效**；返回 `false` 时由调用方自行 `alloc + copy + free`）、`free(ctx, buf, align) void`。因 `free` 显式传入 `len` 与 `align`，底层可省去传统 `malloc` 为反推块大小付出的额外查表与 padding 开销，并原生支持 `std/fs` Direct I/O 所需的扇区/页对齐缓冲分配。
+    - **并发与溢出契约（2026-12-23 冻结）**：① `Allocator` 接口**默认不承诺并发安全（not concurrency-safe）**：`FixedBufferAllocator` / `ArenaAllocator` 不依赖 OS TLS，可随单个 async frame 按 §14.1 happens-before 边安全跨 worker 迁移，但禁止无同步并发调用；`PageAllocator` / `MiAllocator` 为**并发安全（thread-safe）**，可供多个 `spawn`/`await.all` 任务并发共享。② 对齐算术 `align_forward(addr, align)` 遵循 Cev 默认整数语义（`Debug`/`ReleaseSafe` 溢出 trap），可失败路径提供 `align_forward_checked(addr, align) usize ! AllocError`（非法对齐返回 `.InvalidAlign`，上溢返回 `.OutOfMemory`）。
     - 首批零外部依赖基础分配器：`FixedBufferAllocator`（纯栈/静态字节缓冲，freestanding 可用）、`ArenaAllocator`（线性 bump + 整体 reset/释放，适合请求级/批处理/临时文本处理）、`PageAllocator`（直调 OS 页原语 `VirtualAlloc` / `mmap`）。
   - **默认通用分配器骨干（借鉴 mimalloc 核心架构，剥离外部包袱）**：
     - 仅提取 mimalloc 的三条核心骨干，剥离其 C/C++ `malloc`/`realloc`/`posix_memalign` 兼容层、全局符号劫持、secure guard pages、huge OS pages、NUMA 及重型统计等外部包袱，目标以精简内核（约 500–800 行）支撑常规托管应用：

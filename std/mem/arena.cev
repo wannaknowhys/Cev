@@ -1,4 +1,5 @@
 // std/mem: ArenaAllocator (chained bump allocator over any upstream Allocator).
+// Concurrency: NOT concurrency-safe (single-owner; safe to migrate across workers with a single async frame).
 
 struct ArenaChunk {
     prev: .* ArenaChunk,
@@ -81,15 +82,18 @@ sync fn arena_alloc(ctx: .* void, len: usize, align: usize) [] u8 ! AllocError {
         const cur: .* ArenaChunk = self.*.current;
         const base_addr: usize = cur.@cast(usize);
         const cur_addr: usize = base_addr +% self.*.end_index;
-        const aligned_addr: usize = align_forward(cur_addr, align);
-        if (aligned_addr >= cur_addr) {
-            const offset: usize = aligned_addr - base_addr;
-            if ((offset <= cur.*.chunk_len) && (len <= (cur.*.chunk_len - offset))) {
-                const new_end: usize = offset + len;
-                self.*.end_index = new_end;
-                const raw: .* u8 = cur.@cast(.* u8);
-                return .Ok(raw[offset..new_end]);
+        const aligned_res: usize ! AllocError = align_forward_checked(cur_addr, align);
+        switch (aligned_res) {
+            case .Ok(aligned_addr): {
+                const offset: usize = aligned_addr - base_addr;
+                if ((offset <= cur.*.chunk_len) && (len <= (cur.*.chunk_len - offset))) {
+                    const new_end: usize = offset + len;
+                    self.*.end_index = new_end;
+                    const raw: .* u8 = cur.@cast(.* u8);
+                    return .Ok(raw[offset..new_end]);
+                }
             }
+            else: {}
         }
     }
 
@@ -98,10 +102,7 @@ sync fn arena_alloc(ctx: .* void, len: usize, align: usize) [] u8 ! AllocError {
     if (align > chunk_align) {
         chunk_align = align;
     }
-    const payload_offset: usize = align_forward(hdr_size, align);
-    if (payload_offset < hdr_size) {
-        return .OutOfMemory;
-    }
+    const payload_offset: usize = align_forward_checked(hdr_size, align)!;
     const needed: usize = payload_offset +% len;
     if (needed < payload_offset) {
         return .OutOfMemory;

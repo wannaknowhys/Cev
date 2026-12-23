@@ -1,5 +1,19 @@
 // std/mem: Explicit Allocator interface & alignment utilities.
 // Design inspired by Zig's std.mem.Allocator (fat handle: ctx + vtable).
+//
+// Contracts:
+// 1. Concurrency: Allocator does NOT guarantee concurrency safety by default.
+//    - FixedBufferAllocator / ArenaAllocator: NOT concurrency-safe (must not be
+//      called concurrently by multiple tasks without external synchronization),
+//      but contain no OS TLS and MAY migrate across workers with a single async
+//      frame (guaranteed happens-before per DESIGN.md 14.1).
+//    - PageAllocator / MiAllocator: concurrency-safe (thread-safe).
+// 2. resize(): Strictly IN-PLACE ONLY. Never relocates memory and never
+//    invalidates existing pointers. Returns true if resized in place, false if
+//    the caller must fall back to alloc() + copy() + free().
+// 3. Alignment arithmetic:
+//    - align_forward() uses checked '+' (traps on overflow in Debug/ReleaseSafe).
+//    - align_forward_checked() returns usize ! AllocError (.InvalidAlign / .OutOfMemory).
 
 pub enum AllocError {
     OutOfMemory,
@@ -23,7 +37,19 @@ pub sync fn is_power_of_two(n: usize) bool {
 
 pub sync fn align_forward(addr: usize, align: usize) usize {
     const mask: usize = align - 1;
-    return (addr +% mask) & @bnot(mask);
+    return (addr + mask) & @bnot(mask);
+}
+
+pub sync fn align_forward_checked(addr: usize, align: usize) usize ! AllocError {
+    if (@not(is_power_of_two(align))) {
+        return .InvalidAlign;
+    }
+    const mask: usize = align - 1;
+    const sum: usize = addr +% mask;
+    if (sum < addr) {
+        return .OutOfMemory;
+    }
+    return .Ok(sum & @bnot(mask));
 }
 
 pub sync fn align_backward(addr: usize, align: usize) usize {

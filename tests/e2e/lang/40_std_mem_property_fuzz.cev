@@ -1,0 +1,341 @@
+// Language guarantee: Deterministic property-based fuzzing for std/mem Allocator
+// implementations (reusable across FixedBufferAllocator, ArenaAllocator, and
+// future PageAllocator / MiAllocator).
+//
+// Invariants checked on every step:
+// 1. Returned non-empty slice pointer satisfies (ptr & (align - 1)) == 0.
+// 2. All live intervals [ptr, ptr + len) are pairwise disjoint.
+// 3. Per-allocation byte pattern remains intact across other alloc/resize/free ops.
+// 4. Failed alloc (OutOfMemory / InvalidAlign) and failed resize leave live state intact.
+// 5. reset / deinit returns all upstream allocations to child (0 leaked bytes/chunks).
+const mem = import "std/mem";
+
+global var g_fba_backing: [16384] u8;
+global var g_arena_backing: [65536] u8;
+
+struct LiveSlot {
+    active: bool,
+    buf: [] u8,
+    align: usize,
+    pattern: u8,
+}
+
+global var g_slots: [64] LiveSlot;
+
+sync fn prng_next(state: .* u64) u64 {
+    var x: u64 = state.*;
+    x = x ^ (x >> 12);
+    x = x ^ (x << 25);
+    x = x ^ (x >> 27);
+    state.* = x;
+    return x *% 2685821657736338717;
+}
+
+sync fn fill_pattern(buf: [] u8, pat: u8) {
+    var i: usize = 0;
+    while (i < buf.len) {
+        buf[i] = pat;
+        i += 1;
+    }
+}
+
+sync fn check_pattern(buf: [] u8, pat: u8) bool {
+    var i: usize = 0;
+    while (i < buf.len) {
+        if (buf[i] != pat) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+sync fn intervals_overlap(a_ptr: usize, a_len: usize, b_ptr: usize, b_len: usize) bool {
+    if ((a_len == 0) || (b_len == 0)) {
+        return false;
+    }
+    const a_end: usize = a_ptr +% a_len;
+    const b_end: usize = b_ptr +% b_len;
+    return (a_ptr < b_end) && (b_ptr < a_end);
+}
+
+sync fn check_disjoint_and_intact(skip_idx: usize, cand_ptr: usize, cand_len: usize) i32 {
+    var i: usize = 0;
+    while (i < 64) {
+        if ((i != skip_idx) && g_slots[i].active) {
+            const sp: usize = g_slots[i].buf.ptr.@cast(usize);
+            const sl: usize = g_slots[i].buf.len;
+            if (intervals_overlap(cand_ptr, cand_len, sp, sl)) {
+                return 1;
+            }
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+sync fn verify_all_live() i32 {
+    var i: usize = 0;
+    while (i < 64) {
+        if (g_slots[i].active) {
+            if (@not(check_pattern(g_slots[i].buf, g_slots[i].pattern))) {
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+sync fn clear_slots() {
+    var i: usize = 0;
+    while (i < 64) {
+        g_slots[i].active = false;
+        g_slots[i].buf = [];
+        g_slots[i].align = 1;
+        g_slots[i].pattern = 0;
+        i += 1;
+    }
+}
+
+sync fn pick_align(r: u64) usize {
+    const k: u64 = r & 7;
+    if (k == 0) { return 1; }
+    if (k == 1) { return 2; }
+    if (k == 2) { return 4; }
+    if (k == 3) { return 8; }
+    if (k == 4) { return 16; }
+    if (k == 5) { return 32; }
+    if (k == 6) { return 64; }
+    return 256;
+}
+
+sync fn fuzz_allocator(a: mem.Allocator, seed: u64, steps: usize, max_req: usize) i32 {
+    clear_slots();
+    var rng: u64 = seed;
+    var step: usize = 0;
+    while (step < steps) {
+        const r: u64 = prng_next(rng.&);
+        const op: u64 = r % 10;
+        const slot: usize = ((r >> 8) & 63).@cast(usize);
+
+        if (op < 5) {
+            // ALLOC (or free-then-alloc if slot occupied)
+            if (g_slots[slot].active) {
+                if (@not(check_pattern(g_slots[slot].buf, g_slots[slot].pattern))) {
+                    return 10;
+                }
+                mem.free(a, g_slots[slot].buf, g_slots[slot].align);
+                g_slots[slot].active = false;
+            }
+            const r2: u64 = prng_next(rng.&);
+            var req_len: usize = (r2 % max_req.@cast(u64)).@cast(usize);
+            // Occasionally force 0-len or oversized OOM request
+            if ((r2 & 31) == 0) {
+                req_len = 0;
+            } else if ((r2 & 63) == 1) {
+                req_len = 131072;
+            }
+            var al: usize = pick_align(r2 >> 16);
+            // Occasionally test invalid alignment
+            const expect_bad_align: bool = ((r2 >> 24) & 31) == 0;
+            if (expect_bad_align) {
+                al = 3;
+            }
+
+            const res: [] u8 ! mem.AllocError = mem.alloc(a, req_len, al);
+            switch (res) {
+                case .Ok(buf): {
+                    if (expect_bad_align) { return 11; }
+                    if (buf.len != req_len) { return 12; }
+                    if (req_len > 0) {
+                        const p: usize = buf.ptr.@cast(usize);
+                        if ((p & (al - 1)) != 0) { return 13; }
+                        if (check_disjoint_and_intact(slot, p, buf.len) != 0) {
+                            return 14;
+                        }
+                    }
+                    const pat: u8 = (((step + slot) & 127) + 1).@cast(u8);
+                    fill_pattern(buf, pat);
+                    g_slots[slot].active = true;
+                    g_slots[slot].buf = buf;
+                    g_slots[slot].align = al;
+                    g_slots[slot].pattern = pat;
+                }
+                case .InvalidAlign: {
+                    if (@not(expect_bad_align)) { return 15; }
+                    if (verify_all_live() != 0) { return 16; }
+                }
+                case .OutOfMemory: {
+                    if (expect_bad_align) { return 17; }
+                    if (verify_all_live() != 0) { return 18; }
+                }
+            }
+        } else if (op < 8) {
+            // RESIZE (in-place only)
+            if (g_slots[slot].active) {
+                if (@not(check_pattern(g_slots[slot].buf, g_slots[slot].pattern))) {
+                    return 20;
+                }
+                const old_buf: [] u8 = g_slots[slot].buf;
+                const old_len: usize = old_buf.len;
+                const r2: u64 = prng_next(rng.&);
+                const new_len: usize = (r2 % max_req.@cast(u64)).@cast(usize);
+                const ok: bool = mem.resize(a, old_buf, g_slots[slot].align, new_len);
+                if (ok) {
+                    const resized: [] u8 = old_buf.ptr[0..new_len];
+                    var check_n: usize = old_len;
+                    if (new_len < check_n) {
+                        check_n = new_len;
+                    }
+                    if (@not(check_pattern(resized[0..check_n], g_slots[slot].pattern))) {
+                        return 21;
+                    }
+                    if (new_len > 0) {
+                        if (check_disjoint_and_intact(slot, resized.ptr.@cast(usize), new_len) != 0) {
+                            return 22;
+                        }
+                    }
+                    if (new_len > old_len) {
+                        fill_pattern(resized[old_len..new_len], g_slots[slot].pattern);
+                    }
+                    g_slots[slot].buf = resized;
+                } else {
+                    // Failed resize must leave original contents intact
+                    if (@not(check_pattern(old_buf, g_slots[slot].pattern))) {
+                        return 23;
+                    }
+                }
+            }
+        } else {
+            // FREE
+            if (g_slots[slot].active) {
+                if (@not(check_pattern(g_slots[slot].buf, g_slots[slot].pattern))) {
+                    return 30;
+                }
+                mem.free(a, g_slots[slot].buf, g_slots[slot].align);
+                g_slots[slot].active = false;
+            }
+        }
+        step += 1;
+    }
+
+    // Final integrity check and cleanup of all live slots
+    if (verify_all_live() != 0) { return 31; }
+    var i: usize = 0;
+    while (i < 64) {
+        if (g_slots[i].active) {
+            mem.free(a, g_slots[i].buf, g_slots[i].align);
+            g_slots[i].active = false;
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+struct CountingChild {
+    inner: mem.Allocator,
+    allocs: usize,
+    frees: usize,
+    live_bytes: usize,
+}
+
+sync fn cc_alloc(ctx: .* void, len: usize, align: usize) [] u8 ! mem.AllocError {
+    const self: .* CountingChild = ctx.@cast(.* CountingChild);
+    const s: [] u8 = mem.alloc(self.*.inner, len, align)!;
+    self.*.allocs += 1;
+    self.*.live_bytes += s.len;
+    return .Ok(s);
+}
+
+sync fn cc_resize(ctx: .* void, buf: [] u8, align: usize, new_len: usize) bool {
+    const self: .* CountingChild = ctx.@cast(.* CountingChild);
+    const ok: bool = mem.resize(self.*.inner, buf, align, new_len);
+    if (ok) {
+        self.*.live_bytes = (self.*.live_bytes - buf.len) + new_len;
+    }
+    return ok;
+}
+
+sync fn cc_free(ctx: .* void, buf: [] u8, align: usize) {
+    const self: .* CountingChild = ctx.@cast(.* CountingChild);
+    mem.free(self.*.inner, buf, align);
+    self.*.frees += 1;
+    self.*.live_bytes -= buf.len;
+}
+
+global const CC_VTABLE: mem.AllocatorVTable = mem.AllocatorVTable {
+    alloc: cc_alloc,
+    resize: cc_resize,
+    free: cc_free,
+};
+
+sync fn cc_allocator(self: .* CountingChild) mem.Allocator {
+    return mem.Allocator {
+        ctx: self.@cast(.* void),
+        vtable: CC_VTABLE.&,
+    };
+}
+
+fn test_align_checked_edges() i32 {
+    const max_u: usize = @bnot(0.@cast(usize));
+    const ovf: usize ! mem.AllocError = mem.align_forward_checked(max_u, 16);
+    switch (ovf) {
+        case .OutOfMemory: {}
+        else: { return 40; }
+    }
+    const bad: usize ! mem.AllocError = mem.align_forward_checked(16, 3);
+    switch (bad) {
+        case .InvalidAlign: {}
+        else: { return 41; }
+    }
+    const ok: usize ! mem.AllocError = mem.align_forward_checked(17, 16);
+    switch (ok) {
+        case .Ok(v): {
+            if (v != 32) { return 42; }
+        }
+        else: { return 43; }
+    }
+    return 0;
+}
+
+fn main() i32 {
+    const rc0: i32 = test_align_checked_edges();
+    if (rc0 != 0) { return rc0; }
+
+    // 1. Property fuzz FixedBufferAllocator across 4 reset rounds (2000 ops total)
+    var fba: mem.FixedBufferAllocator = mem.fixed_buffer_init(g_fba_backing[0..16384]);
+    const fa: mem.Allocator = mem.fixed_buffer_allocator(fba.&);
+    var round: u64 = 0;
+    while (round < 4) {
+        const rc: i32 = fuzz_allocator(fa, 123456789 + (round * 997), 500, 320);
+        if (rc != 0) { return rc; }
+        mem.fixed_buffer_reset(fba.&);
+        if (fba.end_index != 0) { return 50; }
+        round += 1;
+    }
+
+    // 2. Property fuzz ArenaAllocator over CountingChild across 4 rounds + deinit leak check
+    var fba2: mem.FixedBufferAllocator = mem.fixed_buffer_init(g_arena_backing[0..65536]);
+    var cc: CountingChild = CountingChild {
+        inner: mem.fixed_buffer_allocator(fba2.&),
+        allocs: 0,
+        frees: 0,
+        live_bytes: 0,
+    };
+    var arena: mem.ArenaAllocator = mem.arena_init_with_chunk_size(cc_allocator(cc.&), 256);
+    const aa: mem.Allocator = mem.arena_allocator(arena.&);
+    round = 0;
+    while (round < 4) {
+        const rc: i32 = fuzz_allocator(aa, 987654321 + (round * 1337), 500, 384);
+        if (rc != 0) { return rc; }
+        mem.arena_reset(arena.&);
+        round += 1;
+    }
+    mem.arena_deinit(arena.&);
+    if (cc.allocs != cc.frees) { return 51; }
+    if (cc.live_bytes != 0) { return 52; }
+
+    @println("std_mem_fuzz_ok");
+    return 0;
+}

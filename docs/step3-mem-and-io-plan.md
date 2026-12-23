@@ -77,9 +77,10 @@
    - 基于调用方传入的 `[] u8`（栈数组或静态数组）做对齐 bump 分配，支持尾部块原地 `resize` / `free` 与整体 `reset()`；零 OS 依赖，兼容 `--freestanding`。
 3. **`ArenaAllocator`**（`std/mem/arena.cev`）：
    - 挂接任意上游 `child: Allocator`，按块链式 bump 分配，支持 `reset()`（保留首块复用或全部归还）与 `deinit()` 一次性释放全部块。
-4. **验收测试（Phase A1）**：
-   - `FixedBufferAllocator` 对齐分配（8B / 64B / 4096B）、OOM 返回 `.OutOfMemory`、非法对齐返回 `.InvalidAlign`、`reset` 复用、`--freestanding` 零未定义符号编译通过。
-   - `ArenaAllocator` 多块扩容、大对齐请求、`deinit` 全部归还上游（配合计数测试分配器验证 0 泄漏）。
+4. **冻结契约与验收测试（Phase A1）**：
+   - **冻结契约**：`Allocator` 默认不承诺并发安全（`FixedBufferAllocator` / `ArenaAllocator` 可随单 async frame 安全跨 worker 迁移，但禁止无同步并发调用；`PageAllocator` / `MiAllocator` 并发安全）；`resize` 严格仅做原地伸缩；`align_forward` 溢出 trap、`align_forward_checked` 返回 `usize ! AllocError`。
+   - **功能与 Freestanding 测试**：`tests/e2e/lang/38_std_mem_allocators.cev`（对齐/OOM/`resize`/`free`/`reset`/`deinit` 零泄漏）、`tests/e2e/compiler/39_std_mem_freestanding.cev`（`--freestanding` 零 `@cev_rt_`/`@cev_os_` 符号）。
+   - **可复用 Property Fuzz Harness**：`tests/e2e/lang/40_std_mem_property_fuzz.cev`（确定性 PRNG 随机 `alloc`/`resize`/`free`/`reset` 序列 + 影子存活表校验 5 条不变量：对齐、区间互不重叠、字节模式完整性、OOM/非法对齐不破坏状态、`deinit` 零泄漏；Phase A2 直接复用同一 harness 测 `PageAllocator` 与 `MiAllocator`）。
 
 ### Phase A2：`PageAllocator` + 精简 mimalloc 三骨干默认分配器
 
@@ -93,8 +94,12 @@
      2. **线程局部页（Thread-Local Page）+ Size Class 分片**（8B..8KiB 离散档位，超 8KiB 直接透传 `PageAllocator`）：本线程 alloc / free 零锁；
      3. **三链表模型（`free` / `local_free` / 原子无锁 `thread_free` LIFO）**：跨线程 `free` 仅用 `@atomic_cas` 挂入页的 `thread_free`，由所属线程在 `free` 耗尽时一次性 `@atomic_swap` 回收；
    - 与 `Allocator` 接口无缝对接，作为托管程序的默认通用堆分配器；同时直接支持 `std/fs` `direct: true` 的 4096B 对齐缓冲分配与释放。
-3. **验收测试（Phase A2）**：
-   - Win + Alpine 双平台：单线程多 size-class 压测、4096B/64KiB 对齐验证、多线程 `spawn` 跨线程分配+释放（验证 `thread_free` 无锁回收无泄漏/无崩溃）、大块透传释放验证。
+3. **对照参照与高规格验收测试（Phase A2）**：
+   - **对照上游 mimalloc（仅本地临时参考与 oracle，不入库源码）**：浅克隆 `microsoft/mimalloc` 边对照边实现 `runtime/cev_alloc.c`（重点校验 `thread_free` 无锁 LIFO/ABA、页退役时机、size-class 边界、大块/超大对齐透传、`Debug` 填充与 double-free 检测）。
+   - **复用 A1 Property Harness + Sanitizers + 多线程压测**：
+     - 复用 `std/mem` property fuzz harness 验证 `PageAllocator` 与 `MiAllocator`；
+     - 在 Linux 下对 `runtime/cev_alloc.c` 启用 Clang **ASan / UBSan / TSan** 跑随机序列影子模型与 `test-stress` 风格多线程跨线程分配/转移/释放压测；
+     - **与上游 mimalloc 做三项对照**：① 正确性 oracle（同随机序列零崩/零踩内存）；② 病理吞吐下限检测（防 20x 级退化）；③ RSS 占用量化（完整性能 benchmark 留待 Phase B `std/fs` 真实 IO 负载）。
 
 ---
 
