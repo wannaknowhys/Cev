@@ -407,6 +407,7 @@ typedef struct CevOsState {
     uint32_t max_blocking;
     uint32_t blk_spawned;
     uint32_t blk_idle;
+    uint32_t blk_queued;
     int blk_shutdown;
     uint64_t offload_jobs_executed;
 
@@ -1608,6 +1609,9 @@ static void cev_blk_worker_loop(CevWorker *w_ded) {
         if (os->blk_head == NULL) {
             os->blk_tail = NULL;
         }
+        if (os->blk_queued > 0u) {
+            os->blk_queued -= 1u;
+        }
 #if CEV_RT_STATS
         os->offload_jobs_executed += 1u;
 #endif
@@ -1663,11 +1667,15 @@ static void cev_blk_enqueue_job(CevRt *rt, CevBlkJob *job) {
         os->blk_head = job;
         os->blk_tail = job;
     }
+    os->blk_queued += 1u;
 
-    if (os->blk_idle > 0u) {
+    if (os->blk_queued <= os->blk_idle) {
         cev_cond_signal(&os->blk_cv);
         cev_mutex_unlock(&os->blk_lock);
         return;
+    }
+    if (os->blk_idle > 0u) {
+        cev_cond_signal(&os->blk_cv);
     }
 
     if (os->blk_spawned < os->max_blocking) {

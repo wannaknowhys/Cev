@@ -1,0 +1,51 @@
+// P1-1 regression: blocking offload pool must scale up when queued jobs > idle workers
+// even immediately after a warmup job leaves 1 worker idle.
+
+global var g_go: i32 = 0;
+
+sync fn warmup_noop() i32 {
+    return 1;
+}
+
+sync fn blocking_waiter() i32 {
+    var spins: i32 = 0;
+    while ((@atomic_load(g_go.&) == 0) && (spins < 50000000)) {
+        spins += 1;
+    }
+    return @atomic_load(g_go.&);
+}
+
+sync fn blocking_setter() i32 {
+    @atomic_store(g_go.&, 1);
+    return 1;
+}
+
+fn run_waiter() i32 {
+    return @offload(blocking_waiter());
+}
+
+fn run_setter() i32 {
+    return @offload(blocking_setter());
+}
+
+fn main() i32 {
+    var round: i32 = 0;
+    while (round < 5) {
+        @atomic_store(g_go.&, 0);
+        // Warmup so at least 1 blocking worker is idle when await.all enqueues 2 jobs back-to-back.
+        const w: i32 = @offload(warmup_noop());
+        if (w != 1) {
+            @print("FAIL_WARMUP\n");
+            return 1;
+        }
+        @sleep_ms(2);
+        const r: [2] i32 = await.all(run_waiter(), run_setter());
+        if ((r[0] != 1) || (r[1] != 1)) {
+            @print("FAIL_SCALING\n");
+            return 2;
+        }
+        round += 1;
+    }
+    @print("offload_scaling_ok\n");
+    return 0;
+}

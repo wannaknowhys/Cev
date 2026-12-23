@@ -924,6 +924,17 @@ check_budget:
 
 try_sq_forced:
   store i32 32, ptr %bud_p, align 4
+  %f_ovc_p = getelementptr inbounds %CevRt, ptr %rt, i32 0, i32 5
+  %f_ovc = load atomic i32, ptr %f_ovc_p monotonic, align 4
+  %f_has_ov = icmp sgt i32 %f_ovc, 0
+  br i1 %f_has_ov, label %pop_overflow_forced, label %try_sq_forced_pop
+
+pop_overflow_forced:
+  %ov_ff = call ptr @cev_os_overflow_pop(ptr %rt)
+  %got_ov_ff = icmp ne ptr %ov_ff, null
+  br i1 %got_ov_ff, label %dispatch_ov, label %try_sq_forced_pop
+
+try_sq_forced_pop:
   %got_sq_f = call preserve_nonecc i1 @cev_ring_try_pop(ptr %sq_ring, ptr %sqe_buf, i64 64)
   br i1 %got_sq_f, label %dispatch_sq, label %cq_loop
 
@@ -937,6 +948,12 @@ cq_pop:
   br i1 %got_cq, label %inspect_cq, label %cq_empty
 
 cq_empty:
+  %ce_ovc_p = getelementptr inbounds %CevRt, ptr %rt, i32 0, i32 5
+  %ce_ovc = load atomic i32, ptr %ce_ovc_p monotonic, align 4
+  %ce_no_ov = icmp sle i32 %ce_ovc, 0
+  br i1 %ce_no_ov, label %cq_empty_reset, label %try_sq
+
+cq_empty_reset:
   store i32 32, ptr %bud_p, align 4
   br label %try_sq
 
@@ -978,6 +995,25 @@ dispatch_cq_norm:
   ret void
 
 try_sq:
+  %sq_ovc_p = getelementptr inbounds %CevRt, ptr %rt, i32 0, i32 5
+  %sq_ovc = load atomic i32, ptr %sq_ovc_p monotonic, align 4
+  %sq_has_ov = icmp sgt i32 %sq_ovc, 0
+  br i1 %sq_has_ov, label %try_sq_ov_fair, label %try_sq_pop
+
+try_sq_ov_fair:
+  %ov_rem = load i32, ptr %bud_p, align 4
+  %ov_rem1 = sub i32 %ov_rem, 1
+  %ov_hit = icmp sle i32 %ov_rem1, 0
+  %ov_next = select i1 %ov_hit, i32 8, i32 %ov_rem1
+  store i32 %ov_next, ptr %bud_p, align 4
+  br i1 %ov_hit, label %pop_overflow_fair, label %try_sq_pop
+
+pop_overflow_fair:
+  %ov_fair_frame = call ptr @cev_os_overflow_pop(ptr %rt)
+  %got_ov_fair = icmp ne ptr %ov_fair_frame, null
+  br i1 %got_ov_fair, label %dispatch_ov, label %try_sq_pop
+
+try_sq_pop:
   %got_sq = call preserve_nonecc i1 @cev_ring_try_pop(ptr %sq_ring, ptr %sqe_buf, i64 64)
   br i1 %got_sq, label %dispatch_sq, label %try_overflow
 
@@ -1008,11 +1044,12 @@ try_overflow:
   br i1 %has_ov, label %pop_overflow, label %check_exit
 
 pop_overflow:
-  %ov_frame = call ptr @cev_os_overflow_pop(ptr %rt)
-  %got_ov = icmp ne ptr %ov_frame, null
+  %ov_idle_frame = call ptr @cev_os_overflow_pop(ptr %rt)
+  %got_ov = icmp ne ptr %ov_idle_frame, null
   br i1 %got_ov, label %dispatch_ov, label %check_exit
 
 dispatch_ov:
+  %ov_frame = phi ptr [ %ov_idle_frame, %pop_overflow ], [ %ov_fair_frame, %pop_overflow_fair ], [ %ov_ff, %pop_overflow_forced ]
   %ov_fl_p = getelementptr inbounds %CevFrameHdr, ptr %ov_frame, i32 0, i32 5
   %ov_fl = load i8, ptr %ov_fl_p, align 1
   %ov_re_b = and i8 %ov_fl, 4

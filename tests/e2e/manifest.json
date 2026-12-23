@@ -429,6 +429,27 @@
       ],
       "expect_rc": 0,
       "expect_stdout": "indirect_large_frame_ok\n"
+    },
+    {
+      "name": "44_overflow_queue_fairness",
+      "file": "tests/e2e/lang/44_overflow_queue_fairness.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "overflow_fair_ok\n"
+    },
+    {
+      "name": "45_offload_pool_scaling",
+      "file": "tests/e2e/lang/45_offload_pool_scaling.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "offload_scaling_ok\n"
     }
   ],
   "ir_checks": [
