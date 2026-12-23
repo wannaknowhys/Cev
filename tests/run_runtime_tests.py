@@ -48,6 +48,7 @@ def main() -> int:
     exe_ext = ".exe" if os.name == "nt" else ""
 
     obj_os = out_dir / "cev_os.o"
+    obj_alloc = out_dir / "cev_alloc.o"
     obj_rt = out_dir / "cev_rt.o"
     obj_tasks = out_dir / "test_tasks.o"
     obj_test = out_dir / "test_rt_mpmc.o"
@@ -58,6 +59,7 @@ def main() -> int:
 
     steps = [
         ("compile cev_os.c", [clang, *c_flags, str(rt_dir / "cev_os.c"), "-o", str(obj_os)]),
+        ("compile cev_alloc.c", [clang, *c_flags, str(rt_dir / "cev_alloc.c"), "-o", str(obj_alloc)]),
         ("compile cev_rt.ll", [clang, *ll_flags, str(rt_dir / "cev_rt.ll"), "-o", str(obj_rt)]),
         ("compile test_tasks.ll", [clang, *ll_flags, str(test_dir / "test_tasks.ll"), "-o", str(obj_tasks)]),
         ("compile test_rt_mpmc.c", [clang, *c_flags, str(test_dir / "test_rt_mpmc.c"), "-o", str(obj_test)]),
@@ -67,7 +69,7 @@ def main() -> int:
         if rc != 0:
             return rc
 
-    link_cmd = [clang, "-O2", str(obj_os), str(obj_rt), str(obj_tasks), str(obj_test), "-o", str(exe)]
+    link_cmd = [clang, "-O2", str(obj_os), str(obj_alloc), str(obj_rt), str(obj_tasks), str(obj_test), "-o", str(exe)]
     if os.name != "nt":
         link_cmd.append("-pthread")
     rc = run_step("link test_rt_mpmc", link_cmd)

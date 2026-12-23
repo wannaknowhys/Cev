@@ -348,76 +348,79 @@ typedef struct CevOsState {
     uint64_t io_offload_ops;
 } CevOsState;
 
-static void *cev_heap_alloc(size_t size) {
-#if defined(_WIN32)
-    return HeapAlloc(GetProcessHeap(), 0u, size == 0u ? 1u : size);
-#else
-    return malloc(size == 0u ? 1u : size);
-#endif
-}
-
-static void *cev_heap_calloc(size_t count, size_t size) {
-    if (count != 0u && size > (SIZE_MAX / count)) {
-        return NULL;
-    }
-#if defined(_WIN32)
-    size_t total = count * size;
-    return HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, total == 0u ? 1u : total);
-#else
-    return calloc(count == 0u ? 1u : count, size == 0u ? 1u : size);
-#endif
-}
-
-static void cev_heap_free(void *ptr) {
-    if (ptr == NULL) {
-        return;
-    }
-#if defined(_WIN32)
-    (void)HeapFree(GetProcessHeap(), 0u, ptr);
-#else
-    free(ptr);
-#endif
-}
+/*
+ * Runtime internal allocations route through Cev's own zero-CRT MiAllocator
+ * (runtime/cev_alloc.c -> VirtualAlloc/mmap), eliminating libc malloc/free
+ * and Win32 HeapAlloc/HeapFree dependencies from runtime/cev_os.c.
+ */
+typedef struct CevRtAllocHdr {
+    uint64_t total_len;
+    uint64_t align;
+    void *base;
+    uint64_t _pad;
+} CevRtAllocHdr;
 
 static void *cev_aligned_alloc(size_t alignment, size_t size) {
-    if (alignment < sizeof(void *)) {
-        alignment = sizeof(void *);
+    if (alignment < 16u) {
+        alignment = 16u;
+    }
+    if ((alignment & (alignment - 1u)) != 0u) {
+        size_t p = 16u;
+        while (p < alignment && p <= (SIZE_MAX >> 1)) {
+            p <<= 1;
+        }
+        alignment = p;
     }
     if (size == 0u) {
-        size = alignment;
+        size = 1u;
     }
-#if defined(_WIN32)
-    size_t extra = alignment + sizeof(void *);
-    if (size > SIZE_MAX - extra) {
+    size_t hdr_span = (sizeof(CevRtAllocHdr) + alignment - 1u) & ~(alignment - 1u);
+    if (size > SIZE_MAX - hdr_span) {
         return NULL;
     }
-    void *raw = HeapAlloc(GetProcessHeap(), 0u, size + extra);
-    if (raw == NULL) {
+    size_t total = hdr_span + size;
+    void *base = cev_mi_alloc((uint64_t)total, (uint64_t)alignment);
+    if (base == NULL) {
         return NULL;
     }
-    uintptr_t base = (uintptr_t)raw + sizeof(void *);
-    uintptr_t aligned = (base + (alignment - 1u)) & ~(uintptr_t)(alignment - 1u);
-    ((void **)aligned)[-1] = raw;
-    return (void *)aligned;
-#else
-    void *ptr = NULL;
-    if (posix_memalign(&ptr, alignment, size) != 0) {
-        return NULL;
-    }
-    return ptr;
-#endif
+    uint8_t *user = (uint8_t *)base + hdr_span;
+    CevRtAllocHdr *hdr = ((CevRtAllocHdr *)user) - 1;
+    hdr->total_len = (uint64_t)total;
+    hdr->align = (uint64_t)alignment;
+    hdr->base = base;
+    hdr->_pad = 0u;
+    return (void *)user;
 }
 
 static void cev_aligned_free(void *ptr) {
     if (ptr == NULL) {
         return;
     }
-#if defined(_WIN32)
-    void *raw = ((void **)ptr)[-1];
-    (void)HeapFree(GetProcessHeap(), 0u, raw);
-#else
-    free(ptr);
-#endif
+    CevRtAllocHdr *hdr = ((CevRtAllocHdr *)ptr) - 1;
+    void *base = hdr->base;
+    uint64_t total_len = hdr->total_len;
+    uint64_t align = hdr->align;
+    cev_mi_free(base, total_len, align);
+}
+
+static void *cev_heap_alloc(size_t size) {
+    return cev_aligned_alloc(16u, size);
+}
+
+static void *cev_heap_calloc(size_t count, size_t size) {
+    if (count != 0u && size > (SIZE_MAX / count)) {
+        return NULL;
+    }
+    size_t total = count * size;
+    void *p = cev_aligned_alloc(16u, total);
+    if (p != NULL && total > 0u) {
+        memset(p, 0, total);
+    }
+    return p;
+}
+
+static void cev_heap_free(void *ptr) {
+    cev_aligned_free(ptr);
 }
 
 /*
