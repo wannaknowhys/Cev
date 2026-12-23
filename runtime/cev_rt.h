@@ -43,8 +43,7 @@ enum CevSqeFlags {
     CEV_SQE_PLACE_SPREAD = 0x0002u,
 
     CEV_SQE_F_DETACHED = 0x0010u,
-    CEV_SQE_F_ROOT = 0x0020u,
-    CEV_SQE_F_HAS_SRET = 0x0040u
+    CEV_SQE_F_ROOT = 0x0020u
 };
 
 /* CQE completion flags. */

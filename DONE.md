@@ -67,3 +67,21 @@
   - 落地 16B `{ ptr, len }` 切片（`.ptr`/`.len`、下标、切片构造 `x[lo..hi]`、`p[lo..hi]`、空切片 `[]` 对齐非空哨兵 `inttoptr(align_of(T))`、非 `inbounds` 子切片 GEP、仅最外层协变、禁止右值数组切片与 `extern fn` 按值传切片、Route A 局部切片逃逸追踪）；
   - 落地 `str` 字节下标 `s[i]`、切片 `s[lo..hi]` 与零成本 `.@cast([] const u8)` / `bytes.@cast(str)`；
   - 落地 Zig 模型统一越界检查（`Debug`/`ReleaseSafe` 对数组、切片与 `str` 检查负索引与越界并 trap，`ReleaseFast`/`ReleaseSmall` 省略，常量负索引编译期报错）；Windows（`77/77` e2e）与 Alpine Linux（`78/78` e2e）双平台零警告通过。
+
+## 2026-12-23 — 扁平化 `T ! E` + `CevCqe` 直通、`--target` 链接修复与三路审计收口
+
+- [x] **平台后缀回归加固、工具链探测与路线图同步**
+  - 拒绝同包 `_macos` / `_darwin` 冲突，补齐 `--target` 平台后缀回归与 `_posix` 回退用例；加固 `run_e2e_tests.py` 的 `CC` 筛选（拒绝 `gcc`）与 `llvm-nm` 动态版本扫描；同步 `TODO.md` 与 `DESIGN.md §11.4/§11.5`。
+- [x] **去 `.Err` 单层扁平 `T ! E` 与 32B `CevCqe` 1:1 直通**
+  - 移除外层 `.Err` 包装，展平为单层 `u32` tag（`0 = .Ok`，`1 + k` = `E` 变体），支持 `switch` 扁平匹配与 `else (e):` 重新打包；`<= 16B` 载荷全程走内联 `CevCqe.tag + payload[2]` 零 `sret`，`IoError` 升级为带 `i32` 载荷枚举。
+- [x] **`--target` 链接路径生效与交叉编译护栏修复**
+  - 修复 `cev_driver_compile_ll` 透传 `--target`；`*-none-*` 目标在 `--emit-ll` 自动解析为 freestanding 并在 hosted 链接模式显式拒绝；拦截跨 OS 链接与不支持的 target triple。
+- [x] **审计收口 Commit 1：高危崩溃/UB 修复与 hosted 紧急 `_exit`**
+  - 禁止 `defer`/`errdefer` 内嵌套 `return`/`defer`（消除 segfault）；拒绝空包目录入口（消除 segfault）；修复间接 `extern` 函数指针误入异步调度；禁止跨包访问/导入 `pub main` / `on_exit`；`@mode_require(offload)` 禁止 `@sleep_ms` 等挂起；hosted 紧急退出跳过 `join` 直走 `_exit(128+sig)` / `TerminateProcess`（库模式保持安全 `join`）；`expr.@size` 彻底禁止运行期求值。
+- [x] **审计收口 Commit 2：`extern await fn`、`sync` 内 `spawn`、子目录递归与语义护栏**
+  - 落地三档显式 FFI 语法（`extern sync fn` / `extern await fn` / `@offload`，禁止裸 `extern fn`）、`await ext()`/`await @sleep_ms(...)` 且单 `await` 不单独置 `has_async_op`、`await.all`/`await.any`/`spawn` 自动生成 `extern await fn` offload thunk；
+  - 放开普通 `sync fn` 内 `spawn`（经 worker TLS `cev_os_current_worker()`，脱离运行时线程直接 trap）；
+  - 落地包内子目录 `.cev` 递归与子包 `cev.pkg` 边界停穿、单文件平台后缀校验、`cev.pkg` 未知/重复键报错、未知平台后缀跳过、`--freestanding` 拒绝平台后缀、hosted 无 `main` 包级诊断；
+  - 落地私有函数 `define internal`、禁跨包访问/构造私有结构体、禁跨包重复/冲突 `extern`、Route A 穿透 `block break`、`spawn`/`await.all` 拦截 `T ! E` 裸丢弃、左到右求值快照补齐、C ABI 递归指针检查、`else-if` 穷尽返回与 `null` 函数指针（含 `==`/`!=`）；Windows（`36/36` syntax、`113/113` sema、`98/98` e2e）与 Alpine Linux（`36/36` syntax、`113/113` sema、`99/99` e2e）双平台 `-Werror` 零警告通过。
+- [x] **审计收口 Commit 3：文档清洗、工程取舍归档与 `CEV_SQE_F_HAS_SRET` 清理**
+  - 移除未使用的 `CEV_SQE_F_HAS_SRET`；清洗 `DESIGN.md` 历史矛盾，补齐 `defer` 独立规格、CLI 标志总表、三档 FFI 表格及 #8/#27/#30/#32/#34 工程取舍；同步归档 `DONE.md` 并去重清理 `TODO.md`。

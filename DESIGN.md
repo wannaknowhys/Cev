@@ -147,44 +147,25 @@ return baz(b);
 
 ---
 
-## 5. 并发：start / await any / await all
+## 5. 并发：`await` / `await.all` / `await.any` / `spawn`
 
-并发控制被抽象成控制流层面的原语：
+并发控制被抽象成控制流层面的原语（**直接操作多个正在运行的 computation/frame**，而不是把 Future 当普通 value 传递）：
 
-```
-a = start foo()
-b = start bar()
-
-x = await any(a, b)      # 任一完成
-```
-
-```
-a = start foo()
-b = start bar()
-
-x, y = await all(a, b)   # 全部完成
+```cev
+const x = await.any(foo(), bar());        // 首个完成胜出
+const (a, b) = await.all(foo(), bar());   // 并发等待全部完成（异构解构）
+const arr = await.all(f1(), f2());        // 同构分支返回定长数组 [2]T
+spawn bg_task();                          // fire-and-forget 独立任务
 ```
 
-重点：**直接操作多个正在运行的 computation/frame**，
-而不是把一堆 Future 当普通 value 玩。并发是控制流层面的东西。
-
-**`start` 必须写在 `await any/all` 里面（2026-11-18 用户拍板，结构化并发）**：
-`await all(start foo(), start bar())` 才是并发的写法；`start` 不得作为
-独立语句先启动、后 `await`。理由：普通调用默认 `await`（串行），`start`
-若脱离 `await any/all` 的词法作用域，子 frame 的 owner、lifetime 与
-`await` 点的对应关系就得靠程序员心算；收进 `await` 里面，子 frame 的
-owner = any-frame、lifetime = 该 `await` 表达式的作用域，结构上不可能
-漏 `await`、不可能泄漏。`spawn` 仍是唯一的 fire-and-forget（不返回可
-`await` 的 handle，见 §5 any-frame 与 Q8）。旧写法
-`a = start foo(); b = start bar(); await all(a, b)` 自本条起作废，
-见 §18 Q3 更新与 Q26。
+> *[历史演进注]* 早期草案曾使用 `start foo()` 关键字；2026-11-18 收紧为结构化并发（禁止独立 `start`），2026-12-22 正式砍掉 `start` 关键字并定型为上述点号控制流原语。
 
 **2026-12-22 拍板修订（砍掉 `start`、点号语法 `await.all`/`await.any`、路线 A 解构与退出语义）**：
 - **砍掉 `start` 关键字**：既然 `start` 禁止独立使用，在 `await.all(...)` / `await.any(...)` 参数位重复写 `start` 属于纯语法噪音。并发控制流收敛为 4 个原语、2 个关键字（`await` / `spawn`）：
   - `await f(x)`（或默认串行调用 `f(x)`）：单调用挂起等待；
   - `await.all(f(x), g(y))`：并发启动并等待全部完成；
   - `await.any(f(x), g(y))`：并发启动并等待首个完成（输家由自持有可重入 `any-frame` 静默吸收）；
-  - `spawn f(x);`：fire-and-forget 独立任务（无返回值、不阻塞调用方，只能在异步 `fn` 中调用异步 `fn`）。
+  - `spawn f(x);`：fire-and-forget 独立任务（无返回值、不阻塞调用方；目标须为异步 `fn` 或 `extern await fn`，且**禁止返回 `T ! E`**；在普通 `fn` 与普通 `sync fn` 中均可调用——`sync fn` 通过 worker TLS `cev_os_current_worker()` 投递 SQE，若脱离 Cev 运行时线程调用则 trap；`on_exit` 与 `--freestanding` 中编译期禁止）。
 - **`await.all` 异构返回值走路线 A（暂不引入一等匿名 tuple 类型）**：
   - 同构分支返回固定长度数组 `[N]T`；
   - 异构分支只提供解构绑定语法 `const (a, b) = await.all(f(), g());`（与未来若引入一等 tuple 100% 向前兼容）。
@@ -199,7 +180,7 @@ owner = any-frame、lifetime = 该 `await` 表达式的作用域，结构上不�
     5. **进程级退出钩子 `sync fn on_exit(code: i32) i32`**（唯一固定签名，不开重载；不改退出码直接 `return code;`）：仅允许定义于含 `main` 的 hosted 可执行包，不可被 `import`，`--freestanding` 下编译期禁止；且 hosted 模式下 `main` 与 `on_exit` 均**禁止由用户代码显式调用或作为函数值取用**（仅由运行时调度器触发）。*[当前实现状态]* 单文件 `on_exit` 与紧急信号退出已落地；多包 `init`/`fini` 逆拓扑序管线待包模型落地时接入。利用现有 `sync fn` 契约天然禁止在退出钩子内再次 `spawn`、`@yield()` 或调用非 `sync` 函数；它在全部包 `fini()` 完成后于单线程静止期同步调用，对 `main` 与所有已排空任务具有完整 happens-before 保证。**资源边界**：此时各包异步状态已 `fini`，`on_exit` 不应依赖已卸载包的异步资源（异步刷盘归各包 `fini()`）；但静态代码与 `global` 内存并未解除映射，读取静止态 `global`、调用 `@print`/`@println`、`extern sync fn`（C FFI）或不依赖已销毁异步状态的纯 `sync fn` 辅助函数均合法；
     6. Runtime 销毁（slab、worker 线程与阻塞 offload 线程池回收）→ OS 退出（返回 `on_exit` 的最终退出码）。
   - **强制信号紧急退出（`SIGINT` / `SIGTERM` / `CTRL_C_EVENT`）**：
-    - **首次信号**：信号处理器内仅执行异步信号安全操作（原子置 `emergency_shutdown = 1`、记录信号号、唤醒休眠 worker；绝不在信号上下文运行 Cev 代码或获取业务锁）；**跳过排空、跳过包 `fini()`、且不执行普通 `on_exit`**（避免在非静止并发态上叠加数据竞争或二次卡死），尽快收拢后按标准信号退出码（POSIX `128 + sig` / Windows 对应退出码）退出。
+    - **首次信号（#8 hosted 与库模式分治）**：信号处理器内仅执行异步信号安全操作（原子置 `emergency_shutdown = 1`、记录信号号、唤醒休眠 worker；绝不在信号上下文运行 Cev 代码或获取业务锁）；**跳过排空、跳过包 `fini()`、且不执行普通 `on_exit`**（避免在非静止并发态上叠加数据竞争或二次卡死）。在 **hosted 可执行文件模式**下，主入口检测到紧急退出后跳过 `cev_rt_destroy` 的线程 `join` 直接执行 OS 硬退（POSIX `_exit(128 + sig)` / Windows `TerminateProcess`），确保即便 dedicated 线程阻塞在外部 C 调用中也能在 0–1ms 内立即退出且无 UAF（进程资源由 OS 整体回收）；在 **库/嵌入模式** 下，宿主进程需继续存活，`cev_rt_destroy` 仍执行安全 `join` 避免释放后访问。
     - **二次信号立即强退**：紧急收拢期间若再次收到强制信号，信号处理器直接立即硬退出（POSIX `_exit(128 + sig)` / Windows 立即终止），不再等待收拢完成。
 - **重申无取消语义（§9）**：全语言不提供 task cancellation 原语（`await.any` 输家与超时后台任务均不被取消，而是自然跑完由自持有 `any-frame` 静默吸收）；唯一能主动“停下来”的机制只有 `stop` 一个 `stream`（向 source 注入 EOF completion）。
 - **临时定时器内建 `@sleep_ms(ms: u64)`**：当前作为最小异步定时原语挂在编译器内建（由 `CevRt` 懒启动实例级定时器最小堆线程驱动，经 CQE 唤醒调用者 frame；禁用于 `sync fn`），**将来随模块系统与标准库落地后迁移至 `std`** 并从编译器内建移除。
@@ -222,17 +203,7 @@ owner = any-frame、lifetime = 该 `await` 表达式的作用域，结构上不�
   一个子 frame 完成才析构。await 提前返回且有输家存活时，any-frame 在脱离
   caller 链的瞬间转自持有（detach = ownership 转 self 的实例）。
   析构条件形式化：结果已交付 ∧ 所有子 frame 完成。
-- **`await all` 语义**（2026-10-08 用户拍板）：any-frame 对错误**穿透不截流**——
-  子任务错误在执行中即沿调用链做 handler 搜索（上游 handler 可多次触发；
-  waiter 挂起中 handler 可重入，await-all 继续等待不解除挂起）；
-  搜索到头无人认领则该子任务的数组槽位记为 `Err(E)`（整体不失败）。
-  `await all` **永远等待全部子任务返回**，最终以数组形式返回各子任务结果，
-  拆包（谁成功谁失败）是 caller 的事。`await all` **整体永不失败**——数组
-  元素为 tagged union（ok/err），err 元素应携带处置元数据（被哪个 handler
-  认领过 / 无人认领），避免上游与 caller 对同一错误重复处置。
-
-> 注：无取消语义（§9）的前提下，drop `start` 返回的 handle 只能是 detach
->（fire-and-forget），待最终确认。`await any` 中没被选中的子任务归宿见 §18 Q13。
+- **`await.all` 语义（路线 A + 扁平 `T ! E`）**：`await.all` **永远等待全部子任务返回**且整体不隐式失败——同构分支返回定长数组 `[N]T`（若元素为 `T ! E`，则结果 `[N](T ! E)` 同样受 must-use 约束，禁止裸语句静默丢弃），异构分支采用解构绑定 `const (a, b) = await.all(f(), g());`（路线 A，不引入一等匿名 tuple）。各分支的错误值原样写入对应槽位，拆包与处理由 caller 显式完成（`await.all` 分支实参维持零拷贝借用；未来 Phase 1 动态 handler 搜索接入后对错误穿透不截流）。
 
 ### 5.1 Stream：可重入 frame（2026-10-07 用户拍板；2026-11-18 起由 §5.2 Pipe 模型取代，见下）
 
@@ -742,9 +713,11 @@ CQE
 这和 SQ/CQ 模型是统一的。注意：**没有 cancelled 分支**——frame 不可取消（§9）；
 `stream.stop()` 是独立机制，不是 CQE 的一种（其语义见 §18 Q15）。
 
-### 错误处理两阶段（2026-10-08 用户拍板）
+### 错误处理两阶段（长期规划；v1 先落地扁平 `T ! E` 值形态）
 
-**先抢救（代数效应式），抢救失败退化为值（错误码式）**——全程无隐式 terminate：
+> *[当前实现边界]* 下述 Phase 1（动态 handler 搜索 / fixer / 处置元数据 / `main` 错误递交平台终止处理器）为远期扩展规划，待 `std` 真实 IO 稳定后再增量挂入触发点；**当前 v1 唯一生效实现为文末「v1 表面语法与底层 `CevCqe` 直通」所述的单层扁平 `T ! E` + `CevCqe` 方案**（`spawn` 禁止返回 `T ! E`，`main` 返回 `void` 或 `i32`）。
+
+**先抢救（代数效应式，未来 Phase 1），抢救失败退化为值（错误码式，v1 已落地）**——全程无隐式 terminate：
 
 1. **抢救阶段**：子任务以错误完成时，按 callee 所在包 → caller 函数 →
    caller 所在包 → 沿调用链上溯做 handler 搜索。认领的 handler 按其结局执行：
@@ -765,9 +738,9 @@ CQE
 推论：**没有任何错误会隐式炸掉进程**。语言不提供 abort/exit 原语——
 终止是**库（平台）**的事，不在语言里：hosted 下"退出"有 OS 可接，
 freestanding 下根本没有"退出"的概念（无进程可退、无 OS 可接退出码），
-语义只能由平台库定义。语言只保证两件事：错误模型本身不依赖任何退出概念
+语义只能由平台库定义。语言只保证两件事：错误模型本身不依赖任何退出概念（第二阶段结束于“值物化”），以及未来 `main` 的错误值可递交给平台终止处理器。
 
-### 触发点定义：事件 vs 值（2026-10-12 用户拍板）
+### 触发点定义：事件 vs 值（2026-10-12 规划，Phase 1 触发器）
 
 10-08 的 phase 1（handler 搜索）一直缺触发器定义，此处补完。
 **错误是 tagged union 值，但"触碰"它是事件**：
@@ -801,7 +774,6 @@ freestanding 下根本没有"退出"的概念（无进程可退、无 OS 可接�
   （一个 fixer 只处理一次 failure attempt，search cursor 从外侧继续）。
 - 编译器优化联动：静态可证明 handler 链为空的触发点，可消除为纯值构造
   （与 Q3 的 may-suspend effect 分析是同一套分析，一鱼两吃）。
-（第二阶段结束于"值物化"），以及 main 的错误值会被递交给平台终止处理器。
 
 > **v1 表面语法与底层 `CevCqe` 直通拍板（2026-12-22 扁平化重构）**：
 > - **去 `.Err` 概念、单层扁平 tagged union**：错误联合类型采用 **`T ! E`**（不可嵌套：`(T ! E1) ! E2` 与 `expr!!` 为编译错误），其中 **`E` 必须为具名 `enum` 且不能声明 `Ok` 变体**。编译器将 `T ! E` 展平为单层 `u32` tag 的 tagged union：**`tag == 0` 恒为 `.Ok(T)`**（`T == void` 时 `.Ok` 无载荷），**`tag == 1 + k` 直接对应 `E` 的第 `k` 个变体及其载荷**——无外层 `.Err(...)` 包装、无双重 tag、无套娃 `switch`。
@@ -857,29 +829,38 @@ CQE { result, userdata/frame }
 
 - **双层切分与一次性跨界**：`runtime/cev_os.c`（Pure ISO C11 `ccc`，负责跨平台 OS 线程启动、休眠唤醒、大块对齐内存与慢路径溢出队列）+ `runtime/cev_rt.ll`（平台无关文本 LLVM IR，全 `preserve_nonecc` 核心）。每个 OS Worker 线程在启动入口通过桥接函数一次性从 `ccc` 跨入 `preserve_nonecc @cev_worker_next`（避免 Win64 下每次跨界保存/恢复 17 个 callee-saved 寄存器的固定开销），内部调度循环与所有 Frame 步进函数统一签名 `preserve_nonecc void (ptr %w, ptr %frame)` 并通过 `musttail` 闭环尾跳（零栈增长、零 callee-saved 寄存器保存税）。
 - **64B `CevSqe` / 32B `CevCqe` / 64B `CevFrameHdr` 定长布局**：
-  - `CevSqe`（64B，1 cache line）：`opcode: u16`、`flags: u16`（含位置偏好位 `AUTO / LOCAL / SPREAD` 与 `DETACHED / ROOT / HAS_SRET`）、`slot: u16`、`kind: u16`、`target: u64`、`user_data: u64`、`aux: u64`、`args: [4 x u64]`（32B 内联参数区）。
+  - `CevSqe`（64B，1 cache line）：`opcode: u16`、`flags: u16`（含位置偏好位 `AUTO / LOCAL / SPREAD` 与 `DETACHED / ROOT`）、`slot: u16`、`kind: u16`、`target: u64`、`user_data: u64`、`aux: u64`、`args: [4 x u64]`（32B 内联参数区）。
   - `CevCqe`（32B，1/2 cache line）：`user_data: u64`、`tag: u32`（`0` = Ok，非 `0` = error number）、`flags: u16`、`slot: u16`、`payload: [2 x u64]`（16B 内联载荷，原生装下 64 位标量/指针、`str` `{ptr, len}` 双字切片或双字错误上下文）。
   - `CevFrameHdr`（64B，1 cache line）：`step_fn: ptr`（偏移 0）、`parent: ptr`、`next_ready: ptr`（空闲时复用为 slab freelist 链，饱和时复用为侵入式溢出就绪链）、`ip: u32`、`size_class: u8`、`flags: u8`、`parent_slot: u16`、以及偏移 32 处内嵌的 32B `CevCqe inbox`（可直接承接 Cev CQE 或 `<= 32B` 原始硬件 CQE）；用户局部变量从偏移 64 起步。
 - **实例级 `CevRt` 与无锁 MPMC 环**：遵守 Q24 零全局可变状态，首版单 `CevRt` 实例配一对基于平行 `u64 seqs[cap]` 序号数组的 Vyukov 无锁有界 MPMC 内联环（消除 64B/32B 多线程半写撕裂，默认 `CQ = 2 * SQ`）+ 每 Worker 本地 size-class（`64B..2048B`）侵入式 Frame freelist + `cq_budget = 32` 防饿死轮转 + 环满时零丢事件溢出队列兜底。
 - **内核/硬件直通与两级队列演进准则**：硬件环直通分两类——带 64 位 `user_data` 的队列（`io_uring`、RDMA）直接挂 `Frame*`，仅回传 `u16 cid` 的 PCIe DMA 队列（如 NVMe）通过队列侧定长 `pending[cid]` 表还原 `Frame*`（免疫 DMA 指针伪造），配合 `await all(start ...)` 挂起边界做门铃批处理；未来多核两级队列的位置偏好按 `Caller SQE flags > 目标资源/实例亲和 > Runtime 默认局域优先` 叠落，且 `Local SQ` 与 `Global SQ` 为非对称上下级（`Local -> Global` 满时批量上溢保单生产者零 CAS，`Global -> Local` 空时批量拉取回填；CQ 借信用或 `FrameHdr.next_ready` 侵入式备用链保证永不阻塞死锁）。
 - **默认后端切换与持续 Bootstrap 架构（2026-12-20 拍板）**：`cevc`（Pure C11 前端，核心为无全局状态 `cev_core`）默认后端切换为**文本 LLVM IR + `runtime/`**，作为长期持续更新的 bootstrap 编译器；未来自举的 Cev 前端直接复用同一套主体前端代码，编译在 Cev `runtime` 之上即天然具备高并发处理能力。
 - **每线程预留 `scratch_sqe`/`scratch_cqe` 快路径与 1-cycle 摊销时钟抢占（2026-12-20 拍板）**：`%CevWorker` 扩展为 256B（4 条 cache line），内嵌 `slice_budget: i32`（默认 64 步）、`deadline_ticks: u64`、64B `scratch_sqe`（偏移 128）与 32B `scratch_cqe`（偏移 192）。Track 2 Frame 函数统一通过 `@cev_fast_call_sqe`、`@cev_fast_ret_cqe`、`@cev_fast_yield`（均为 `(ptr %w, ptr %frame) -> void` 签名）闭环 `musttail` 尾跳：未超时时零原子指令、零 MPMC 环开销，直接在当前核本地 freelist 分配/回收并经 `scratch_sqe`/`scratch_cqe`（返回同步写 `parent->inbox`）直跳；当 `slice_budget` 归零且高精度单调时钟超过 `deadline_ticks`（默认 `200µs`）时，自动将驻留 QE / Frame 刷入 MPMC `SQ`/`CQ` 环并切回 `@cev_worker_next`。
+- **现阶段工程取舍与边界（2026-12-23 拍板）**：
+  - **hosted 信号桥接与库模式实例隔离（#30）**：OS 信号处理器无法接收用户指针参数，hosted 可执行文件单实例通过原子全局指针桥接紧急退出信号；库/嵌入模式不注册全局信号处理器，多个 `CevRt` 实例彼此隔离（由宿主自行协调信号）。
+  - **Slab 内存底座（#32）**：现阶段 frame slab 走标准对齐分配器（Windows `HeapAlloc`/对齐封装、POSIX `posix_memalign`）保证零平台黑魔法与可移植性；待后续引入 guard page 或 Direct I/O 页对齐硬需求时再切换至 `VirtualAlloc` / `mmap` 页原语。
+  - **Frame 完成与回收顺序（#34）**：`cev_frame_complete` / `@cev_fast_ret_cqe` 严格保证 callee **先将返回载荷拷出至 `parent->inbox`（或 `sret`）再自回收当前 frame**；任何指向 callee 局部数据的借用/切片须在 frame 回收前消费完毕。
 
-### 11.2 同步 C FFI 双档执行模型与阻塞小线程池（2026-12-21 拍板）
+### 11.2 C FFI 三档显式执行模型与阻塞专门线程池（2026-12-21 初定，2026-12-23 升级为三档显式语法）
 
-- **`extern fn foo(...)`（默认档：走 `CevRt` 阻塞 FFI 小线程池，防冻死 Worker 核）**：不带 `sync` 的外部 C 函数默认视为“可能阻塞 OS 线程 / 可挂起 Frame”，归属默认异步世界（仅普通 `fn` 可调用，`sync fn` 调用则在编译期被防“踏空”规则拦截）。调用时 Caller Frame 全程不离开 `preserve_nonecc`，将实参落入自身 Frame 槽位、封装阻塞池请求并记下 `frame->ip = K` 后直接 `musttail @cev_worker_next`（Cev 核心 Worker 核零阻塞）；由纯 `ccc` 的阻塞池 OS 线程执行 C 函数并将返回值封装为 32B `CevCqe`（`>16B` 写入 Caller Frame 的 `sret` 槽）推回 `rt->cq` 唤醒 Caller Frame。
-- **`extern sync fn memcpy(...)`（显式非阻塞档：原地 `call ccc` 直调）**：显式标注 `sync` 表示程序员承诺该 C 函数绝不阻塞 OS 线程；编译为当前 Worker OS 临时栈上的直接 `call ccc`（`preserve_nonecc → ccc` 由 C 被调函数保护 callee-saved 寄存器，零线程切换、零入环、返回后原地无缝继续 `preserve_nonecc`），在 `sync fn` 与普通 `fn` 中均可直接调用。
+为消除裸 `extern fn` 语义模糊，FFI 强制要求显式标明执行档位（**禁止裸 `extern fn`，禁止 `extern await fn` 带函数体，禁止非 `extern` 的 `await fn`**）：
+
+| 档位 | 语法形态 | 执行位置与机制 | 允许调用上下文 | 典型场景 |
+|---|---|---|---|---|
+| **1. 原地直调** | `extern sync fn f(...) T;`（或带 `{ ... }` 导出给 C 的回调） | 当前线程 OS 栈直接 `call ccc`（零线程切换、零入环） | `fn`、`sync fn`、`on_exit`、`--freestanding` | `memcpy`、`qsort` 回调、纯计算/非阻塞 C 接口 |
+| **2. 池化阻塞** | `extern await fn f(...) T;`（仅声明，支持函数指针类型） | 在异步核上经 `CevRt` 阻塞专门线程池卸载并挂起 Frame；若当前已在 `is_dedicated == 1` 线程则直接原地 `call ccc` | `fn`（支持裸调、`await f()`、`await.all`/`await.any`/`spawn`）；`sync fn` 禁调 | 单次可能阻塞的 C/OS 库调用（不依赖跨挂起点线程亲和） |
+| **3. 整块亲和卸载** | `@offload(foo(...))` + 函数首行 `@mode_require(offload);` | 将整棵调用子树发配到单个 `is_dedicated == 1` 专门线程连续执行；`@mode_require(offload)` 内部禁止 `@sleep_ms` 或其他切回异步核的挂起操作，保证 `errno`/TLS 连续性 | `fn`（`Debug`/`ReleaseSafe` 对间接调用附加运行期 `is_dedicated` 检查） | 跨多次阻塞 C 调用需共享同一 OS 线程 TLS/`errno` 或避免反复乒乓 |
 - **实例级共享专门线程池（零双份编译，2026-12-21 拍板）**：所有核心 async Worker 共享 `CevRt` 实例名下同一个**按需懒启动**专门线程池（不按每条 async 线程私有拆分；未使用时 0 额外线程，`CevRtConfig.max_blocking_threads` 控制上限，严守 Q24 实例隔离）。每条专门线程挂载一个 `is_dedicated = 1` 且关闭时间片抢占的 `256B %CevWorker`——因此普通 Cev `fn` 无需双份编译即可在专门线程内经本地 `scratch_sqe/cqe` + `musttail` 连续执行；专门线程内再调任何阻塞 `extern fn` 时检测到 `w->is_dedicated == 1` 直接原地 `call ccc`（将 N 次阻塞 C 调用合并为进出共 1 次跨线程），根任务返回时经 `COUNTED` 慢完成路径将 `CevCqe` 推回异步 `rt->cq`。
 - **调用点提升 `@offload(...)` 与函数首行契约 `@mode_require(offload);`（2026-12-21 拍板）**：`sync` 专指“留在当前线程原地跑、绝不切线程”；整块任务发配专门线程采用调用点前置内建 **`@offload(foo(a, b))`**（若当前已在 `is_dedicated == 1` 专门线程内则直接原地继续执行，防池满自锁）。对要求必须在专门线程连续执行的普通 `fn`（如跨多次 C 调用依赖同一 OS 线程 `errno`/TLS，或防大批量阻塞 C 调用误在异步核逐次乒乓），支持在**函数体首行**写参数化契约 **`@mode_require(offload);`**：编译期静态拦截 `sync` 上下文调用及从异步入口未经 `@offload` 直达的静态调用链；运行期对函数指针间接调用做 `w->is_dedicated` 检查（**安全模式策略**而非语言不变量：`Debug` 与 `ReleaseSafe` 触发 trap，`ReleaseFast` 与 `ReleaseSmall` 剥离为 0 指令；编译期静态检查在全部四档永远生效）。
 - **外部声明 vs 导出 `ccc` 回调定义（2026-12-21 拍板）**：统一以是否携带函数体 `{ ... }` 区分——无函数体（`;`）为外部 C 函数声明，带函数体（`{ ... }`）为由 Cev 实现、按原生 `ccc` ABI 导出（可传给 `qsort` 等 C 接口）的回调函数定义。
-- **同步上下文反向呼叫异步世界的两大原语（2026-12-21 拍板）**：① **脱离原语 `spawn foo(...)`**（向 `CevRt` 投递 `DETACHED` SQE 后立即返回空结果，使异步任务逃逸回灵活调度世界）；② **阻塞等待原语 `rt.block_on(...)`**（向 `CevRt` 投递 SQE 并在当前非核心 Worker 的 OS 线程栈上休眠死等 CQE 结果；严禁在 `CevRt` 核心异步 Worker 线程上调用以防自锁）。
+- **同步上下文反向呼叫异步世界的两大原语（2026-12-21 拍板，2026-12-23 落地 ①）**：① **脱离原语 `spawn foo(...)`**（普通 `sync fn` 内通过 worker TLS `cev_os_current_worker()` 获取当前 `CevWorker` 并向 `CevRt` 投递 `DETACHED` SQE 后立即返回；脱离 Cev 运行时线程调用直接 trap，`on_exit` 与 `--freestanding` 编译期禁止）；② **阻塞等待原语 `rt.block_on(...)`**（待后续落地：在非核心 Worker OS 线程栈上休眠等 CQE，严禁在核心异步 Worker 上调用以防自锁）。
 
 ### 11.3 CFG-MIR 中间层、Track 2 稀疏预算与显式大栈（2026-12-21 拍板）
 
 - **Sema → 极简 CFG-MIR → `frame_plan` / `codegen_ll`**：在语义分析与后端之间引入非 SSA、基于 place/basic-block 的极简 CFG-MIR（`compiler/core/mir.h`、`mir_lower.c`、`mir_dump.c`，CLI 支持 `cevc --dump-mir`）。所有 `defer` 展开、短路求值、具名 `break`/`continue`、复杂左值求值顺序与挂起点（`MIR_TERM_YIELD` / `MIR_TERM_CALL_SUSPEND`）均在 `mir_lower.c` 一次性降级为显式控制流图；`frame_plan` 与 `codegen_ll` 共同消费同一份 `MirFn`，彻底消除 AST 镜像遍历。
 - **CFG 支配树自然循环与边级 spill/reload**：`frame_plan` 直接在 `MirFn` CFG 上运行标准数据流活跃性分析、Cooper-Harvey-Kennedy 迭代支配树与自然循环识别，生成精确的 `edge_spills` / `edge_reloads`（覆盖 preheader 外提、loop-exit 下沉与具名 `break :outer` 跨层跳出边），`codegen_ll` 通过按需生成的 `edge_<from>_<to>` trampoline 块落盘，影子槽标量读写按 `min(align, 8)` 自然对齐。
 - **Track 2 栈/堆稀疏预算表与 Runtime 显式大栈**：`frame_plan` 引入 4 档稀疏目标预算配置表（`DESKTOP` 默认：`shadow_max=32B`、`alloca_only_max_slot=32 KiB`、`step_budget=64 KiB`、`recommended_worker_stack=4 MiB`；另有 `SERVER` / `EMBEDDED` / `TINY_MCU` 档位，未填字段按档位回退），不跨挂起点的中大型局部对象优先留在 Worker 临时栈，超预算才降级至 `%Frame` 固定字段。`CevRtConfig` 同步新增 `worker_stack_size` 与 `blocking_stack_size`（默认均 4 MiB；Windows 走 `STACK_SIZE_PARAM_IS_A_RESERVATION` 虚址保留按需提交，POSIX 走 `pthread_attr_setstacksize`），Runtime 统计通过 `CEV_RT_STATS` 条件编译与 CLI `--rt-stats`/`--no-rt-stats` 控制（`Debug`/`ReleaseSafe` 默认开启、`ReleaseFast`/`ReleaseSmall` 默认关闭，关闭时剥离 `cev_os.c` 与 `cev_rt.ll` 热路径全部计数指令；开启时采用单写者 relaxed 原子无 `lock` 读写，支持运行期近似快照与静止期精确聚合），且 `CevWorker`/`CevRt`/`CevRtStats` 布局与 `cev_rt_get_stats` 导出符号在开关两态下保持 100% 二进制 ABI 兼容（支持 Windows EXE/DLL 与 Linux 可执行文件/`.so` 混接）。
-- **Windows 零 CRT 原生路线与分阶段 C 工具链策略（2026-12-21 拍板）**：① **纯 Cev 程序（无 C FFI）**：参考 Zig 路线，Windows 侧直接调用官方稳定 ABI 的 `kernel32.dll`（`CreateThread` / `SRWLOCK` / `CONDITION_VARIABLE` / `VirtualAlloc` / `HeapAlloc` / `WriteFile` / `QueryPerformanceCounter` / `ExitProcess`，避免非公开 `ntdll` syscall 触发 EDR 误报与版本风险），配合极简入口桩与最小 `compiler-rt` 子集实现零 CRT、零 `vcruntime140.dll` / `ucrtbase.dll` 依赖，彻底消除静态 MSVC CRT 带来的 100 KB+ 体积底噪。② **带 C FFI / `--c-src` 场景分两阶段**：v0/v1 阶段暂不在仓库内自维护全套 C 工具链，直接复用宿主 `clang`（Windows 侧走动态 `ucrtbase.dll` + 静态 `libvcruntime.lib` 的 Hybrid CRT，避免 `vcruntime140.dll` 分发依赖并保证跨 EXE/DLL 堆一致）或复用外部 `zig cc`；待语言成型构建独立发行版时，再采用 **Zig 精简过的 `mingw-w64` 头文件/CRT（ZPL 2.1 / Public Domain / MIT） + 标准 `.def`（或预生成 `.lib`） + LLVM 上游 `compiler-rt` & `libunwind`（Apache-2.0 WITH LLVM-exception）** 打包零 GPL 传染的自包含交叉编译底盘（不搬运 Zig 的 `.zig` 版 `compiler_rt` 与私有压缩 `.def` 格式），不做 `ucrt` 运行期 fallback `msvcrt`，32 位 Windows 历史包袱亦不纳入 64-bit 主线基线。
+- **Windows 零 CRT 原生路线与分阶段 C 工具链策略（2026-12-21 拍板）**：① **纯 Cev 程序（无 C FFI）**：参考 Zig 路线，Windows 侧直接调用官方稳定 ABI 的 `kernel32.dll`（`CreateThread` / `SRWLOCK` / `CONDITION_VARIABLE` / `VirtualAlloc` / `HeapAlloc` / `WriteFile` / `QueryPerformanceCounter` / `ExitProcess`，避免非公开 `ntdll` syscall 触发 EDR 误报与版本风险），配合极简入口桩与最小 `compiler-rt` 子集实现零 CRT、零 `vcruntime140.dll` / `ucrtbase.dll` 依赖，彻底消除静态 MSVC CRT 带来的 100 KB+ 体积底噪。② **带 C FFI / `--c-src` 场景分两阶段**：v0/v1 阶段暂不在仓库内自维护全套 C 工具链，driver 默认探测 `clang`（`zig cc` 兜底，仅接受能编译文本 LLVM IR 的后端，`Debug` 档下用户 Cev IR 按 `-O0` 编译而 `runtime/` 按 `-O2` 编译以兼顾调试体验与调度性能；Windows 侧链接 libc 时走动态 `ucrtbase.dll` + 静态 `libvcruntime.lib` 的 Hybrid CRT，避免 `vcruntime140.dll` 分发依赖并保证跨 EXE/DLL 堆一致）；待语言成型构建独立发行版时，再采用 **Zig 精简过的 `mingw-w64` 头文件/CRT（ZPL 2.1 / Public Domain / MIT） + 标准 `.def`（或预生成 `.lib`） + LLVM 上游 `compiler-rt` & `libunwind`（Apache-2.0 WITH LLVM-exception）** 打包零 GPL 传染的自包含交叉编译底盘（不搬运 Zig 的 `.zig` 版 `compiler_rt` 与私有压缩 `.def` 格式），不做 `ucrt` 运行期 fallback `msvcrt`，32 位 Windows 历史包袱亦不纳入 64-bit 主线基线。
 - **去 CRT 解耦、`freestanding` 模式与 `rt-core` / `rt-machine` 依赖倒置（2026-12-21 拍板）**：① **CRT 与 C FFI 解耦**：不因出现 `--c-src` 或 `extern fn` 自动隐式塞入 CRT（兼容 Windows 无 CRT C 程序与 freestanding C）；是否链接 libc 由显式开关 `--link-libc` 声明，未声明时若存在未解析 libc 符号则在链接期直接报错（fail-fast；*[当前实现状态]* `--link-libc` 目前仅在 Windows 侧生效，Linux hosted 目标当前默认链接宿主 libc，零 libc `_start` 垫片延后见 `TODO.md`）。② **依赖倒置两层架构**：将运行时正式拆为平台无关的 **`rt-core`**（`cev_rt.ll` + `cev_rt.h` 契约，本身即 freestanding，向下仅依赖 10 个 `cev_os_*` 钩子）与可替换的 **`rt-machine`**（平台适配层）：Hosted 内置三套后端——**`rt-machine-win32`**（纯 `kernel32.dll`，未来接 IOCP / I/O Rings）、**`rt-machine-linux`**（Linux 一等公民原生实现：`io_uring` + `futex` + `mmap`，不受 POSIX 最低公分母拖累）、**`rt-machine-posix`**（macOS / BSD 等通用 POSIX 兜底：`pthread` + `mmap` + `kqueue`/`poll`）；**`--freestanding`** 下允许用户直接用 Cev `sync fn`（或 C）自写 `rt-machine` 钩子将异步调度跑在裸机/MCU/内核态（单核 MCU 可用静态池 + `wfi` 零堆零锁运行），或以 **`--runtime=none`** 彻底剥离调度器仅用 `sync fn` 编写 BIOS/UEFI/引导程序。③ **最小底座分配器与用户态分配器分层**：`rt-machine` 最小底座仅提供基于 OS 页（`VirtualAlloc`/`mmap`）的极简 slab/oversize 分配，不硬绑 `mimalloc`；用户态通用堆（如 `Arena`、`FixedBuffer`、`SmpAllocator` 或可选 `mimalloc`）留给 `std` 按需插拔。
 ### 11.4 正交双轴（`--runtime=` / `--io=`）、通用 IO 通道与 `std/fs` 第一刀规格（2026-12-22 拍板）
 
@@ -995,7 +976,7 @@ native boundary → explicit conversion → dynamic value
 - **一元运算符全后缀（无优先级）**：
   - 所有值访问与变换一元操作一律右置、从左到右按序应用（如 `p.*[4]`、`x.&`、`x.@cast(i32)`），串内无空格，串与外部由空格、括号、逗号、分号等分隔；彻底消除一元优先级表。
   - 与类型表达式方向同构（声明模仿使用，如 `.*[4]i32`，“切在哪里，右边剩下的就是类型”；暂试省略类型链中间的 `:`，只保留声明处分隔名字与类型的 `:`，如 `var p: .* const .* const i32;`，若后续遇文法冲突再调）。
-  - 逻辑非、变量取负、按位非不作符号前缀，统一走前置内建函数：`@not(x)`、`@neg(x)`、`@bnot(x)`；由此把后缀 `!` 完整让渡给两阶段错误解包（`f()!`），零符号冲突。
+  - 逻辑非、按位非不作符号前缀，统一走前置内建函数：`@not(x)`、`@bnot(x)`；由此把后缀 `!` 完整让渡给两阶段错误解包（`f()!`），零符号冲突（2026-12-22 放行前缀一元 `-x` 脱糖 `@neg(x)`，见 §13.3）。
   - **词法负字面量**：`-1`、`-3.14` 等由词法层直接识别为带符号数字字面量，无需写成 `@neg(1)`。
 - **二元运算符（借鉴 Zig + 受控显式括号）**：
   - 整数算术分三类：普通（`+ - *`，对齐 Zig——有符号和无符号一视同仁，Debug/ReleaseSafe 下溢出中止、ReleaseFast 下 UB；v0 用纯 C11 `static inline` helper 检查溢出并中止）、回绕（`+% -% *%`，确定性截断回绕）、饱和（`+| -| *|`，钳位到类型上下界）。
@@ -1017,7 +998,7 @@ native boundary → explicit conversion → dynamic value
   - 数组字面量与 `.len`：`[1, 2, 3]`（目标上下文推断元素类型并查范围，无上下文默认 `i32`/`f64`）；定长数组与字符串均支持 `.len`（返回 `usize`）。
   - 类型别名：`typedef ArrPtr = .* [4]i32;`（禁止循环 `typedef`）。
 - **`null`、`char` 字面量、多进制整数、复合赋值与 `.ptr`（2026-12-12 拍板）**：
-  - **`null` 空指针字面量**：无类型空指针关键字，仅可匹配任意指针类型（`var p: .* Node = null;`、`p == null` / `p != null`），严禁赋值给整数或与整数比较。
+  - **`null` 空指针字面量**：无类型空指针关键字，可匹配任意指针类型与函数指针类型（`var p: .* Node = null;`、`var cb: sync fn(i32) i32 = null;`、`cb == null` / `cb != null` / `null.@cast(...)`），严禁赋值给整数或与整数比较。
   - **字符字面量 `'a'` 与前端转义解码**：前端在 `cev_core` 内将 `'...'` 与 `"..."` 中的转义序列（`\n`、`\t`、`\r`、`\0`、`\\`、`\"`、`\'`、`\xHH`；不支持 C 八进制转义）解码为精确字节值/字节数组；`'a'` 作为无类型字节/整数常量可按目标整数类型范围检查定型，无上下文时默认 `u8`。字符串字面量可包含 `\0`，`.len` 严格为解码后字节数，且 `.rodata` 末尾仍隐式补 `\0`。
   - **多进制整数字面量**：支持十进制、`0x` 十六进制、`0b` 二进制、`0o` 八进制（均支持 `_` 分隔符）。
   - **复合赋值语句**：支持全部 16 个二元算术/位运算复合赋值（`+=`、`-=`、`*=`、`/=`、`%=`、`+%=`、`-%=`、`*%=`、`+|=`、`-|=`, `*|=`, `&=`、`|=`, `^=`、`<<=`、`>>=`）；仅作语句（非表达式，禁止链式赋值），右侧表达式整体结合，`lhs` 仅求值一次，且严格遵守 `const` 不可变与零隐式数值转换规则。
@@ -1033,7 +1014,7 @@ native boundary → explicit conversion → dynamic value
 - **默认异步 `fn` 与显式硬契约 `sync fn`（2026-12-20 拍板，收口史料 A2 分叉）**：
   - **默认异步与显式 `sync`**：普通 `fn` 默认异步，函数指针类型同样默认异步（`fn(...)`）；强制连续执行的同步函数与同步函数指针显式标记为 `sync fn ...` 与 `sync fn(...)`。
   - **防“踏空”静态调用传染规则**：`sync fn` 是硬语义契约（承诺强制连续执行、绝不挂起、绝不被 Runtime 时间片切走，用于悲观锁临界区、内核中断/回调与极致热循环），**编译期严禁调用任何未标 `sync` 的普通 `fn` 或默认异步函数指针**（`sync` 要求向所有 callee 静态强制传染）；反之普通 `fn` 可自由调用普通 `fn` 与 `sync fn`。
-  - **FFI 边界归属**（2026-12-20 初定“普通 `extern` 默认归属同步世界”，**2026-12-21 修订取代**，见 §11.2）：为防止未经显式审查的阻塞式 C 函数冻死固定数量的 Cev Worker 核，并与 Cev 内部“`fn` 默认异步可挂起、`sync fn` 显式同步不挂起”哲学保持 100% 统一，修订为 **`extern fn` 默认走 `CevRt` 按需懒启动的阻塞小线程池（可挂起 Frame，`sync fn` 内严禁调用），显式非阻塞快 C 函数标为 `extern sync fn`（原地 `call ccc` 直调，`sync fn` 与普通 `fn` 均可调用）**；原生异步 FFI 另走 §11 submit/complete SQ/CQ 协议。反向回调（`C → Cev`）边界待拍板。
+  - **FFI 边界归属（2026-12-23 定型为三档显式语法，详见 §11.2）**：禁止裸 `extern fn`；原地非阻塞直调写 `extern sync fn`（带 `{ ... }` 函数体则为导出给 C 的 `ccc` 回调定义），池化阻塞调用写 `extern await fn`（仅异步 `fn` 可调，支持 `await`/`await.all`/`await.any`/`spawn`），整块线程亲和卸载写 `@offload(...)` + `@mode_require(offload);`。原生异步 FFI 另走 §11 submit/complete SQ/CQ 协议。
   - **严格从左到右串行求值**：函数实参、二元操作数与复合字面量元素统一按从左到右确定性串行求值（`foo(bar(1), baz(2))` 等价于 `t0 = bar(1); t1 = baz(2); foo(t0, t1)`，保证副作用/错误触发顺序确定且单槽 `scratch_sqe`/`scratch_cqe` 绝不嵌套冲槽），现阶段不引入数组展开传参语法糖。
   - **双轨物理 ABI 与有界短函数下沉门槛**：显式 `sync fn` 无条件走“纯 CPU 寄存器 + OS 线程临时栈 `preserve_nonecc` 直接 `call/ret`”；未标 `sync` 的普通 `fn` 若经调用图逆向不动点分析满足“无异步/`@yield()` ∧ 无循环/递归 ∧ 静态传递指令成本 `cost(f) <= K`（如 `K = 256`）”，自动下沉至同一套纯寄存器 `preserve_nonecc` 快路径（封死无循环指数倍增 DAG 时间爆炸）；其余普通 `fn` 走“Slab Frame + 每线程复用 `w->scratch_sqe`/`w->scratch_cqe` + `musttail` 直跳 + 超时刷入真实 SQ/CQ”。
   - **Track 2 Heap Frame 影子提升与时序紧凑化（2026-12-21 落地）**：由 `sema` 为左值根变量打标 `CEV_LOCAL_ADDR_TAKEN`（沿 `.field` / `[i]` 追根、遇 `.*` 截断；`switch (s)` 下 `.Variant(r.&)` 标 `s` 而非 `r`），并由 `compiler/core/frame_plan.c` 对每个 Track 2 函数构建与 `codegen_ll.c` 严格同构的段图（`G_full` / `G_epoch`，含 `defer` 展开与 Path C2 菱形分支），完成三类槽划分（`CEV_SLOT_ALLOCA_ONLY` / `CEV_SLOT_FRAME_ONLY` / `CEV_SLOT_SHADOW`）、切点精确 spill/reload 集计算（将 `spill_bits` 与 `loop_pre_spill_bits` 视为隐式 `use` 封死条件部分写 `undef` 覆写 `%Frame`）、循环不变量 preheader spill 外提与纯冷只透传变量 loop-exit reload 下沉，以及 `[W x i64]` First-Fit 字节偏移池复用（固定占 `%Frame_<name>` 第 `2` 字段，`sret`/`ret_slot`/`out_args_slot`/`blk_args_slot` 与 `>32B` 大聚合及跨切点一次性临时槽归 `FRAME_ONLY`，局部根左值跨切点赋值/下标仅暂存字节偏移而非 `alloca` 指针）。
@@ -1041,7 +1022,7 @@ native boundary → explicit conversion → dynamic value
   - **四档构建优化与安全模式（借鉴 Zig，2026-12-21 拍板）**：通过显式 `-O Debug | ReleaseSafe | ReleaseFast | ReleaseSmall`（兼容小写 `debug | release-safe | release-fast | release-small`，故意不设含糊的 `--release`）正交解耦优化器力度与运行期安全护栏——① **`Debug`（默认）**：`-O0`，开启普通整数算术（`+ - * / %`、`@neg`）溢出/除零 trap 与 `@mode_require` 运行期检查；② **`ReleaseSafe`**：`-O2`，保留上述全部轻量 O(1) 运行期安全熔断；③ **`ReleaseFast`**：`-O3`，关闭运行期安全检查（普通整数 `+ - *` 与 `@neg` 生成 `nsw`/`nuw` 释放激进向量化，`@mode_require` 运行期分支剥离为 0 指令；编译期静态检查仍 100% 生效）；④ **`ReleaseSmall`**：`-Os`，语义同 `ReleaseFast` 并以代码体积为优化目标。
 - **表面一致性与推荐排版风格（2026-12-22 拍板）**：
   - **多空格推荐排版**：类型前缀/修饰符之间推荐保留空格（如 `.* i32`、`.* const i32`、`[4] i32`、`[2] .* i32`），视觉层级更清晰；词法层兼容无空格紧贴写法，未来 `cev fmt` 以多空格风格作为规范输出。
-  - **`@size` 与 `@tag` 语义界定**：`expr.@size` 始终是**编译期静态 `sizeof(typeof(expr))`**（返回 `usize`，与 C `sizeof(expr)` 一致，非运行期动态长度；运行期字节长度一律用 `.len`）；`x.@tag` 统一语义为“读取 `enum` 的底层 tag 整数值”（纯枚举即枚举值本身，tagged union 即当前激活变体的判别式）。
+  - **`@size` 与 `@tag` 语义界定**：`expr.@size` 始终是**编译期静态 `sizeof(typeof(expr))` 且绝不对 `expr` 做运行期求值**（零副作用，返回 `usize`，与 C `sizeof(expr)` 一致；运行期字节长度一律用 `.len`）；`x.@tag` 统一语义为“读取 `enum` 的底层 tag 整数值”（纯枚举即枚举值本身，tagged union 即当前激活变体的判别式）。
   - **一元内建 vs 二元操作符分工**：`@not(x)` / `@neg(x)` / `@bnot(x)` 走前置内建而 `&&` / `||` 保留中缀符号，是因为中缀二元运算已有 4 档优先级白名单 + 强制括号约束无歧义，而消除一切前缀一元符号可彻底消灭前/后缀一元优先级表，并将 `!` 完整让渡给两阶段错误解包（`f()!`）。
 
 ### 13.2 原子原语与底层硬件扩展边界（2026-12-22 拍板）
@@ -1085,6 +1066,31 @@ native boundary → explicit conversion → dynamic value
 - **窄版未使用值检查**：
   - 仅检查两类错误：① **`T ! E` 裸语句丢弃报错**，显式忽略必须写 `_ = expr;`（裸丢弃属于隐式忽略，`_ =` 才是显式选择）；② **未使用的局部 `const`/`var` 绑定报错**（`_` 开头名称豁免）。
   - 函数参数、`import` 别名与普通非 `Result` 表达式语句丢弃暂不限制（当前无 warning 通道，避免误伤接口占位参数）。
+
+### 13.4 `defer` 独立规格与 `cevc` CLI 标志总表（2026-12-23 归档）
+
+- **`defer` 清理语句规格**：
+  - **块级 LIFO**：`defer { ... }`（或单语句 `defer stmt;`）在所属词法块退出时按注册逆序执行（正常落出块、`return`、`break`、`continue` 及 `expr!` 错误传播均会沿退出路径逐层展开活跃块清理栈）；与 `errdefer` 共用同一套块级 LIFO 清理栈。
+  - **按引用捕获与异步支持**：`defer` 体内直接按引用访问外层局部变量（看到清理执行时刻的最新值），并原生支持调用异步 `fn` / `await`（经 CFG-MIR `mir_lower.c` 展开为显式控制流边）。
+  - **静态控制流护栏**：`defer` / `errdefer` 体内禁止出现 `return`、`break`、`continue`、嵌套 `defer` / `errdefer` 或后缀 `!` 传播（编译期显式报错，绝不静默丢弃或崩溃）。
+- **`cevc` CLI 标志总表**：
+
+| 标志 | 说明 |
+|---|---|
+| `<entry.cev \| pkg_dir>` | 输入单文件或含 `cev.pkg` 的包目录（包内递归发现子目录 `.cev`，遇子包 `cev.pkg` 停止穿透；单文件入口同样校验平台后缀） |
+| `-o <path>` | 输出文件路径（可执行文件、目标文件或 `.ll`） |
+| `-c` / `--emit-obj` | 仅编译至目标文件 `.o` / `.obj`（不链接 hosted runtime；禁止显式 `--io`） |
+| `--emit-ll` | 仅输出文本 LLVM IR（禁止显式 `--io`） |
+| `--dump-ast` / `--dump-mir` | 输出前端 AST / CFG-MIR 调试视图（禁止显式 `--io`） |
+| `-O Debug\|ReleaseSafe\|ReleaseFast\|ReleaseSmall` | 四档优化与运行期安全检查模式（默认 `Debug`；`Debug` 下用户 IR `-O0`、runtime `-O2`） |
+| `--target <triple>` | 目标三元组（驱动平台后缀筛选、LLVM IR `target triple`、交叉校验与 `-c` 交叉目标文件编译；`*-none-*` 自动解析为 `--runtime=none`） |
+| `--runtime=auto\|win32\|posix\|none` | OS 平台底座选择（`--freestanding` 等价 `--runtime=none`，`hosted` 为 `auto` 兼容别名） |
+| `--io=auto\|io_uring\|iocp\|offload` | 异步 IO 完成引擎选择（与 `--target` 交叉校验，仅 hosted 链接模式可用） |
+| `--cc <path>` | 显式指定编译 LLVM IR 与 runtime 的 C 编译器（默认探测 `clang`，兜底 `zig cc`） |
+| `--c-src <file.c>` | 附加直链 C 源文件（当前临时上限 16 个） |
+| `--link-libc` | 显式链接宿主 libc（Windows 默认零 CRT；Linux hosted 暂默认链 libc） |
+| `--rt-stats` / `--no-rt-stats` | 开关 `CEV_RT_STATS` 运行时热路径统计（`Debug`/`ReleaseSafe` 默认开，`ReleaseFast`/`ReleaseSmall` 默认关，ABI 100% 兼容） |
+| `--std <dir>` | 指定标准库根路径（用于 `import "std/..."` 解析） |
 
 ---
 
@@ -1196,20 +1202,8 @@ Language
 - [x] **Q1 名字**（2026-12-12 拍板）：正式定名 **Cev**（扩展名 `.cev`），取代原暂定名「Jav」，评估见 §0。
 - [ ] **Q2 目标平台**：首要目标是 Linux（io_uring）吗？Windows IOCP / macOS kqueue
       进不进首版？裸机 / 嵌入式在不在 scope 里？
-- [x] **Q3 start/await 语义**（2026-10-07 已定大半，10-08 细化 any/all；
-      2026-11-18 更新：`start` 必须写在 `await any/all` 里面）：
-      `await any/all` 创建 any-frame，子任务 return 即唤醒并记录，满足条件后
-      自行退出。`await.any` = 首个完成胜出（2026-12-22 修订，原样返回 `T ! E`，
-      不吞错、不隐式聚合；“首个 `.Ok` 胜出”留待未来 `await.any_ok` 或可重入 collector）；`await all` = 错误穿透（执行中即做 handler 搜索），
-      永远等全部子任务返回数组，整体永不失败，拆包是 caller 的事。
-      无取消语义，故 drop handle 只能是 detach（待最终确认）。
-      `await any` 没被选中的子任务归宿见新增 Q13。
-      （2026-11-18 追加拍板：`start` 只许出现在 `await any/all` 的参数里，
-      写法为 `await all(start foo(), start bar())`；独立语句
-      `a = start foo(); b = start bar(); await all(a, b)` 作废。理由见 §5：
-      结构化并发，子 frame 的 owner/lifetime 锚定在该 `await` 表达式上，
-      不可能漏 `await`、不可能泄漏。适用范围待定：是否所有 `start` 都如此，
-      还是仅 pipe 的 `start` 如此，见 Q26。）
+- [x] **Q3 `await` / `await.all` / `await.any` 语义**（2026-12-22 最终定型，砍掉 `start` 关键字）：
+      `await.any` = 首个完成胜出（原样返回 `T ! E`，输家由自持有 `any-frame` 静默吸收，详见 Q13）；`await.all` = 并发等待全部完成，同构返回 `[N]T`、异构走路线 A 解构 `const (a, b) = await.all(...)`（详见 §5）。
 - [x] **Q4 取消与 owner**（2026-10-07 已定一半）：**无取消语义**；唯一能停的是
       `stream.stop()`。owner 身份已定（2026-10-17）：普通 frame owner = caller，
       上溯至 main（根，自持有）；spawn frame 二选一（包对象持有 / 自持有）。
@@ -1223,7 +1217,7 @@ Language
       具体是哪些？（2026-12-20 基线补充见 §11.1：首版单 `CevRt` 实例一对原子 MPMC SQ/CQ 环；未来两级队列位置偏好按 `Caller SQE flags > 目标资源/实例亲和 > Runtime 默认局域优先` 叠落，且 `Local SQ -> Global SQ` 单向批量上溢、`Global SQ -> Local SQ` 空时回填。）
 - [ ] **Q7 类型系统**：泛型要到什么程度？有 comptime / 宏吗？
       `struct` 布局是否完全 C 兼容（packed / align 可控）？
-- [ ] **Q8 错误语法**：`x = await foo()` 失败时具体怎么写？
+- [x] **Q8 错误语法（v1 扁平 `T ! E` + `CevCqe` 已落地，Phase 1 动态 handler 搜索延后至 v2）**：`T ! E` 单层扁平 tagged union（`tag == 0` = `.Ok`，`tag == 1+k` = `E` 变体，零 `.Err` 包装）、`switch` + `else (e):`、后缀 `expr!`、`errdefer` 与 must-use（含 `spawn`/`await.all`）已全部落地（详见 §10 与 §13.3）。以下保留早期 Phase 1 讨论记录备查：`x = await foo()` 失败时具体怎么写？
       `if err` 分支？Result 式返回值？取消和错误在语法层面是否可见区分？
       （2026-10-08 已定 handler 搜索语义：错误即 CQE 中的 tagged union 值；
       搜索顺序：callee 所在包 → caller 函数 → caller 所在包 → 沿调用链上溯；
@@ -1265,7 +1259,7 @@ Language
       v0 故意一个新概念都不引入：起步的意义是让工具链先转起来，
       不是把设计一次性兑现。（2026-12-12 `/grill-me` 细化：v0 同时允许
       `fn main()` 与 `fn main() i32`；驱动层支持 `--cc` / `CC` / `clang`/`cc`/`zig cc`。）（2026-12-20 更新：`cevc` 默认后端正式切向文本 LLVM IR + `runtime/`，作为持续更新的 Pure C11 bootstrap。）
-- [ ] **Q12 语法与自举**：已定（2026-11-18、2026-12-12、2026-12-20，见 §13.1/§19）：C/Zig 风格大括号 + 分号；Go/Zig 风格函数签名（`fn add(a: i32, b: i32) i32`，无返回值省略）；表达式/语句界已定；一元全后缀 + `@not`/`@neg`/`@bnot` + 词法负字面量；二元借鉴 Zig 三类算术（普通整数有符号/无符号统一 Debug/ReleaseSafe 下溢出中止、ReleaseFast 下 UB）+ 4 档白名单/其余强制括号；未标注字面量上下文推断定型（无上下文默认 `i32`/`f64`）；v0 `@print` 与 `@println` 两者皆留（值列表风格）；`@` 内建唯一写法，严禁前/后缀双写；`const`/`var` 外层绑定分工 + 类型链任意层插入 `const`（内联穿透、指针截断、单向加 `const` 收窄）+ 暂试省略类型链中间 `:`；字符串 `.len` 为物理字节长度且字面量 `.rodata` 末尾补 `\0`（普通切片不承诺）；`struct` / 数组字面量 `[...]` / `typedef` / 具名 `break`/`continue` 与具名块（含未用标签报错）已定；`null` 空指针字面量、`'a'` 字符字面量与前端转义解码（`\n \t \r \0 \\ \" \' \xHH`）、`0b`/`0o` 多进制整数字面量、16 个复合赋值语句（`lhs` 单次求值）与 `.ptr` 属性（仅显式获取，数组不隐式退化）已定；统一 `enum`（纯枚举 + 单类型载荷内联 tagged union、可选 `: IntType` 与显式值、`x.@tag`、纯枚举支持 `==` 而带载荷无默认 `==`）与现代无贯穿 `switch`（`case Pattern: Body` + `else: Body`、不劫持 `break`、`.Variant` 简写、`switch (s.&)` 与 `.Variant(r.&)` 双入口解构、穷尽检查与禁冗余 `else`、整数/字符 `switch`）已定；默认异步 `fn` + 显式 `sync fn`（严禁调非 `sync` 防“踏空”）+ `sync fn(...)` 函数指针已定；`extern fn` 默认走 `CevRt` 实例级共享懒启动专门线程池 + `extern sync fn` 显式非阻塞原地 `call ccc`（带 `{ ... }` 函数体则为导出给 C 的原生 `ccc` 回调定义）+ 调用点 `@offload(foo(...))` 整块提升与函数首行 `@mode_require(offload);` 契约已定；编译器拆为 `cev_core` 静态库 + `cevc` CLI 壳（Pure C11 持续 bootstrap + Cev 复用主体代码自举并发前端已定）。待定：`await` 语法细节（四档构建模式 `Debug` / `ReleaseSafe` / `ReleaseFast` / `ReleaseSmall` 已定）。
+- [x] **Q12 语法与自举（v1 表面语法基线与 Pure C11 `cevc` bootstrap 已定型，详见 §11.2 / §13.1 / §13.3 / §13.4）**：已定（2026-11-18、2026-12-12、2026-12-20、2026-12-23）：C/Zig 风格大括号 + 分号；Go/Zig 风格函数签名（`fn add(a: i32, b: i32) i32`，无返回值省略）；表达式/语句界已定；一元全后缀 + `@not`/`@neg`/`@bnot` + 词法负字面量；二元借鉴 Zig 三类算术（普通整数有符号/无符号统一 Debug/ReleaseSafe 下溢出中止、ReleaseFast 下 UB）+ 4 档白名单/其余强制括号；未标注字面量上下文推断定型（无上下文默认 `i32`/`f64`）；v0 `@print` 与 `@println` 两者皆留（值列表风格）；`@` 内建唯一写法，严禁前/后缀双写；`const`/`var` 外层绑定分工 + 类型链任意层插入 `const`（内联穿透、指针截断、单向加 `const` 收窄）+ 暂试省略类型链中间 `:`；字符串 `.len` 为物理字节长度且字面量 `.rodata` 末尾补 `\0`（普通切片不承诺）；`struct` / 数组字面量 `[...]` / `typedef` / 具名 `break`/`continue` 与具名块（含未用标签报错）已定；`null` 空指针字面量、`'a'` 字符字面量与前端转义解码（`\n \t \r \0 \\ \" \' \xHH`）、`0b`/`0o` 多进制整数字面量、16 个复合赋值语句（`lhs` 单次求值）与 `.ptr` 属性（仅显式获取，数组不隐式退化）已定；统一 `enum`（纯枚举 + 单类型载荷内联 tagged union、可选 `: IntType` 与显式值、`x.@tag`、纯枚举支持 `==` 而带载荷无默认 `==`）与现代无贯穿 `switch`（`case Pattern: Body` + `else: Body`、不劫持 `break`、`.Variant` 简写、`switch (s.&)` 与 `.Variant(r.&)` 双入口解构、穷尽检查与禁冗余 `else`、整数/字符 `switch`）已定；默认异步 `fn` + 显式 `sync fn`（严禁调非 `sync` 防“踏空”）+ `sync fn(...)` 函数指针已定；`extern fn` 默认走 `CevRt` 实例级共享懒启动专门线程池 + `extern sync fn` 显式非阻塞原地 `call ccc`（带 `{ ... }` 函数体则为导出给 C 的原生 `ccc` 回调定义）+ 调用点 `@offload(foo(...))` 整块提升与函数首行 `@mode_require(offload);` 契约已定；编译器拆为 `cev_core` 静态库 + `cevc` CLI 壳（Pure C11 持续 bootstrap + Cev 复用主体代码自举并发前端已定）。待定：`await` 语法细节（四档构建模式 `Debug` / `ReleaseSafe` / `ReleaseFast` / `ReleaseSmall` 已定）。
 - [ ] **Q13 await any 的"输家"归宿**：无取消语义下，`await any` 先返回后，
       没被选中的子任务怎么办？继续跑完（detach）？有没有办法让它们停
       （比如包一层 stream 再 stop）？——这是"无取消"最直接的代价。
@@ -1697,3 +1691,4 @@ Language
 - 2026-12-22（续4）：扩展 `@mode_require(offload)` 静态 BFS 根集合覆盖全部 `spawn`/`await.all`/`await.any` 目标与无 `main` 库入口（147/147 测试全绿）；在 §5 统筹定稿包级 `init`/`fini`、进程级唯一签名 `sync fn on_exit(code: i32) i32`、排空汇合条件（`fini` 完成 ∧ `active_tasks == 0`）、`on_exit` 资源边界与强制信号紧急退出（含二次信号立即 `_exit` 强退）。
 - 2026-12-22（续5）：新增 §11.5 显式内存分配器草案（无 GC 立场；Zig 风格显式 `Allocator` 接口/组合层 + 剥离外部包袱后的精简 mimalloc 三骨干默认通用分配器，并明文遵守 MIT 许可归属）。
 - 2026-12-22（续6）：拍板并写入 §13.3（Slice `[]T` v1、空切片 `[]` 对齐非空哨兵、`str` UTF-8 约定、Zig 模型数组/切片统一越界检查、前缀 `-x`、块级按引用捕获且支持 `await` 的 `errdefer`、以及窄版未使用检查 `T ! E` 须 `_ =` + 未使用局部绑定报错），同步更新 §9 Route A「不是 Rust、合理尽力」边界与 §11.4 目标驱动 `--runtime`/`--io` 校验及 `std/fs` 切片签名。
+- 2026-12-23：完成三路全量设计审计与 3 个专项收口提交——① 修复高危崩溃与运行期护栏（`defer` 嵌套 `return`/`defer`、空包入口、`@offload` 挂起亲和、hosted 紧急退出直走 `_exit(128+sig)` vs 库模式安全 `join`、`expr.@size` 零求值与 `--target` 完整透传）；② 落地三档显式 FFI 语法（`extern sync fn` / `extern await fn` / `@offload`，禁止裸 `extern fn`）、普通 `sync fn` 内经 worker TLS `spawn`、包内子目录 `.cev` 递归与子包边界停穿、单文件平台后缀校验、私有函数 `define internal` 与跨包私结构体/重复 `extern` 护栏、Route A 穿透 `block break`、`spawn`/`await.all` 拦截 `T ! E` 裸丢弃、左到右求值快照补齐、C ABI 递归指针检查、`else-if` 穷尽返回与 `null` 函数指针；③ 清洗 `DESIGN.md`（清理 `start`/§10 过时残留、补齐 `defer` 独立规格与 CLI 标志总表、明文归档 #8/#27/#30/#32/#34 工程取舍、移除未用 `CEV_SQE_F_HAS_SRET`）并同步 `DONE.md` / `TODO.md`。

@@ -1,7 +1,7 @@
 # Cev TODO（放行边界与后续演进待办）
 
 > 与根目录 [`DESIGN.md`](DESIGN.md)、[`DONE.md`](DONE.md) 并列维护，记录已明确“暂时放行”的工程边界及后续排期任务；已完成并验证的条目按规范原文归档至 `DONE.md`。
-> 基线：Windows + Alpine Linux (musl) 双平台全套测试零警告通过（正交双轴 `--runtime=auto|posix|win32|none` + `--io=auto|io_uring|iocp|offload`、`on_exit` + 两阶段信号紧急退出、`main`/`on_exit` 禁止显式调用、`CLOCK_MONOTONIC` 条件变量）。
+> 基线：Windows + Alpine Linux (musl) 双平台 `-Werror` 全套测试零警告通过（`36/36` syntax、`113/113` sema、`98/98` Win / `99/99` Linux e2e；扁平 `T ! E` + `CevCqe`、Slice `[]T` v1、三档显式 FFI、`sync` 内 `spawn`、子目录递归包模型、hosted 紧急 `_exit`）。
 
 ---
 
@@ -49,11 +49,8 @@
 
 ## 2. 后续核心演进路线
 
-- [ ] **首个真实异步 IO 与 `std` 最小原型**（下一阶段主线）
-  - 结合 Windows IOCP / Linux `io_uring` + POSIX fallback 验证真实文件/网络异步 I/O 在双轨 ABI 与 SQ/CQ 调度下的端到端吞吐与边界。
-
-- [ ] **包模型、包级 `global` 单例与 `init`/`fini` 逆拓扑序生命周期**（`DESIGN.md` §5 / §6.1 / §10）
-  - 单文件 `global var`/`global const` 与 `on_exit` 已落地；多包阶段补齐 `import`、`pub` 可见性、`global struct` 进程级单例以及按拓扑序/逆拓扑序执行的 `await pkg.init()` / `await pkg.fini()`（汇合条件：`fini` 完成 ∧ `active_tasks == 0`）。
+- [ ] **包级 `global struct` 单例与 `init`/`fini` 逆拓扑序生命周期**（`DESIGN.md` §5 / §6.1 / §10）
+  - Package v1（`cev.pkg`、`import`、`pub`、子目录递归、单平台后缀）与单文件 `on_exit` 已落地归档；后续补齐 `global struct` 进程级单例以及按拓扑序/逆拓扑序执行的 `await pkg.init()` / `await pkg.fini()`（汇合条件：`fini` 完成 ∧ `active_tasks == 0`）。
 
 - [ ] **`move` 语义（延后至首个非 POD owned 资源落地时一并实施）**（`DESIGN.md` §8–§9）
   - 待引入堆分配器 / 堆 buffer、`stream` 或 OS fd 等线性资源句柄后，统一在 `spawn` / `await.any` 与所有权转移边界落地 `move` 语义及 use-after-move 静态检查（避免在纯 POD 阶段空转）。
@@ -68,8 +65,8 @@
   - 具名 `switch` 的 `continue :label val`（Milestone 4 延后项）。
   - 跨挂起点具名块清理链完善。
 
-- [ ] **两阶段错误处理 v2：静态空 handler 链零开销值化消除**（`DESIGN.md` §10 / §18 Q8）
-  - `T ! E` v1 与后缀 `!` / `errdefer` 已落地归档；后续补齐静态空 handler 链的值化降级优化。
+- [ ] **两阶段错误处理 Phase 1：动态 handler 搜索 / fixer（延后至 `std` 真实 IO 稳定后）**（`DESIGN.md` §10 / §18 Q8）
+  - 扁平 `T ! E` + `CevCqe` 直通、`expr!`、`errdefer` 与 must-use 已全部落地归档；待 `std` 真实 IO 跑通后，再评估增量挂入动态 handler 搜索（并配合静态空 handler 链零开销消除）。
 
 - [ ] **Runtime 两级队列与原生 OS 异步 I/O 环**（`DESIGN.md` §11.1 / §18 Q2）
   - 每核 Local SQ/CQ + Global 溢出两级队列及偏好 Hint。

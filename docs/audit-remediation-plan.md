@@ -84,15 +84,15 @@
 
 目标：彻底消除第五节中的历史遗留矛盾，把本次全部拍板与工程取舍写清。
 
-- [ ] 清理 `DESIGN.md` 内部历史矛盾：
+- [x] 清理 `DESIGN.md` 内部历史矛盾：
   - 删除 `start` 旧模型残留与 §10 handler 搜索现在时表述，与扁平化 `T ! E` + `CevCqe` 现状一致。
   - 统一 `await.all` 路线 A 语义、前缀 `-x`、双轨 ABI、Option A 载荷预算、Q8/Q12 状态标记。
   - 补齐 `defer` 独立规格小节、CLI 标志总表、`extern sync fn` / `extern await fn` / `@offload` 三档表格。
-- [ ] 明文写清工程取舍：
+- [x] 明文写清工程取舍：
   - **#8**：hosted 紧急退出 `_exit(128+sig)` vs 库模式安全 `join`。
   - **#27**：driver 默认 `clang`、`zig cc` 兜底；Debug 下用户代码 `-O0`、runtime `-O2`。
   - **#30**：hosted 单实例信号桥接的原子全局指针与库模式多实例隔离边界（并清理/校验多实例冲突）。
   - **#32**：现阶段 slab 走标准对齐分配器，未来 guard page / direct IO 再切 OS 页原语。
   - **#34**：callee 在 `cev_frame_complete` 先拷出 payload 再自回收 frame，slice 逃逸判据以 frame 回收前用完为准。
   - **#38**：移除未使用的 `HAS_SRET` 枚举（或确认无引用后清理）。
-- [ ] 同步 `DONE.md`（归档本次审计收口提交）及 `TODO.md`（去重并清理已完成条目）。
+- [x] 同步 `DONE.md`（归档本次审计收口提交）及 `TODO.md`（去重并清理已完成条目）。
