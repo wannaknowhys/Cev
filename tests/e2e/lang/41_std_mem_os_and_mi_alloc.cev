@@ -1,0 +1,442 @@
+// Language guarantee: Hosted PageAllocator and MiAllocator (general_purpose_allocator)
+// obey all std/mem Allocator contracts:
+// 1. Property-based fuzzing (alignment, pairwise disjointness, byte integrity, resize, InvalidAlign).
+// 2. Direct I/O (4096B), 64 KiB, and 128 KiB (>64 KiB Win32 prefix / POSIX trim) alignments.
+// 3. Resize boundary invariants (strictly in-place; never crosses small/large boundary).
+// 4. Multi-task concurrent alloc + cross-worker remote free stress (MPSC thread_free).
+const mem = import "std/mem";
+
+struct LiveSlot {
+    active: bool,
+    buf: [] u8,
+    align: usize,
+    pattern: u8,
+}
+
+struct XferItem {
+    ptr: .* u8,
+    len: usize,
+    align: usize,
+    pat: u8,
+}
+
+global var g_slots: [64] LiveSlot;
+global var g_xfer: [256] XferItem;
+
+sync fn prng_next(state: .* u64) u64 {
+    var x: u64 = state.*;
+    x = x ^ (x >> 12);
+    x = x ^ (x << 25);
+    x = x ^ (x >> 27);
+    state.* = x;
+    return x *% 2685821657736338717;
+}
+
+sync fn fill_pattern(buf: [] u8, pat: u8) {
+    var i: usize = 0;
+    while (i < buf.len) {
+        buf[i] = pat;
+        i += 1;
+    }
+}
+
+sync fn check_pattern(buf: [] u8, pat: u8) bool {
+    var i: usize = 0;
+    while (i < buf.len) {
+        if (buf[i] != pat) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+sync fn intervals_overlap(a_ptr: usize, a_len: usize, b_ptr: usize, b_len: usize) bool {
+    if ((a_len == 0) || (b_len == 0)) {
+        return false;
+    }
+    const a_end: usize = a_ptr +% a_len;
+    const b_end: usize = b_ptr +% b_len;
+    return (a_ptr < b_end) && (b_ptr < a_end);
+}
+
+sync fn check_disjoint(skip_idx: usize, cand_ptr: usize, cand_len: usize) i32 {
+    var i: usize = 0;
+    while (i < 64) {
+        if ((i != skip_idx) && g_slots[i].active) {
+            const sp: usize = g_slots[i].buf.ptr.@cast(usize);
+            const sl: usize = g_slots[i].buf.len;
+            if (intervals_overlap(cand_ptr, cand_len, sp, sl)) {
+                return 1;
+            }
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+sync fn verify_all_live() i32 {
+    var i: usize = 0;
+    while (i < 64) {
+        if (g_slots[i].active) {
+            if (@not(check_pattern(g_slots[i].buf, g_slots[i].pattern))) {
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+sync fn clear_slots() {
+    var i: usize = 0;
+    while (i < 64) {
+        g_slots[i].active = false;
+        g_slots[i].buf = [];
+        g_slots[i].align = 1;
+        g_slots[i].pattern = 0;
+        i += 1;
+    }
+}
+
+sync fn pick_align(r: u64) usize {
+    const k: u64 = r & 7;
+    if (k == 0) { return 1; }
+    if (k == 1) { return 8; }
+    if (k == 2) { return 16; }
+    if (k == 3) { return 64; }
+    if (k == 4) { return 256; }
+    if (k == 5) { return 1024; }
+    if (k == 6) { return 4096; }
+    return 65536;
+}
+
+sync fn fuzz_allocator(a: mem.Allocator, seed: u64, steps: usize, max_req: usize) i32 {
+    clear_slots();
+    var rng: u64 = seed;
+    var step: usize = 0;
+    while (step < steps) {
+        const r: u64 = prng_next(rng.&);
+        const op: u64 = r % 10;
+        const slot: usize = ((r >> 8) & 63).@cast(usize);
+
+        if (op < 5) {
+            // Allocate (replacing existing slot if active)
+            if (g_slots[slot].active) {
+                if (@not(check_pattern(g_slots[slot].buf, g_slots[slot].pattern))) {
+                    return 10;
+                }
+                mem.free(a, g_slots[slot].buf, g_slots[slot].align);
+                g_slots[slot].active = false;
+            }
+            const req_len: usize = (((r >> 16) % max_req.@cast(u64)) + 1).@cast(usize);
+            const req_align: usize = pick_align(r >> 32);
+            const res: [] u8 ! mem.AllocError = mem.alloc(a, req_len, req_align);
+            switch (res) {
+                case .Ok(buf): {
+                    if (buf.len != req_len) {
+                        return 11;
+                    }
+                    const p: usize = buf.ptr.@cast(usize);
+                    if ((p & (req_align - 1)) != 0) {
+                        return 12;
+                    }
+                    if (check_disjoint(slot, p, buf.len) != 0) {
+                        return 13;
+                    }
+                    const pat: u8 = ((step % 251) + 1).@cast(u8);
+                    fill_pattern(buf, pat);
+                    g_slots[slot].active = true;
+                    g_slots[slot].buf = buf;
+                    g_slots[slot].align = req_align;
+                    g_slots[slot].pattern = pat;
+                }
+                else: {
+                    return 14;
+                }
+            }
+        } else if (op < 8) {
+            // Free
+            if (g_slots[slot].active) {
+                if (@not(check_pattern(g_slots[slot].buf, g_slots[slot].pattern))) {
+                    return 20;
+                }
+                mem.free(a, g_slots[slot].buf, g_slots[slot].align);
+                g_slots[slot].active = false;
+            }
+        } else if (op == 8) {
+            // In-place resize
+            if (g_slots[slot].active) {
+                const old_buf: [] u8 = g_slots[slot].buf;
+                const old_align: usize = g_slots[slot].align;
+                const old_pat: u8 = g_slots[slot].pattern;
+                const new_len: usize = (((r >> 20) % max_req.@cast(u64)) + 1).@cast(usize);
+                const resized: bool = mem.resize(a, old_buf, old_align, new_len);
+                if (resized) {
+                    const new_buf: [] u8 = old_buf.ptr[0..new_len];
+                    var check_len: usize = old_buf.len;
+                    if (new_len < check_len) {
+                        check_len = new_len;
+                    }
+                    if (@not(check_pattern(new_buf[0..check_len], old_pat))) {
+                        return 30;
+                    }
+                    if (check_disjoint(slot, new_buf.ptr.@cast(usize), new_buf.len) != 0) {
+                        return 31;
+                    }
+                    fill_pattern(new_buf, old_pat);
+                    g_slots[slot].buf = new_buf;
+                } else {
+                    if (@not(check_pattern(old_buf, old_pat))) {
+                        return 32;
+                    }
+                }
+            }
+        } else {
+            // Invalid align must fail cleanly without corrupting live allocations
+            const bad: [] u8 ! mem.AllocError = mem.alloc(a, 64, 3);
+            switch (bad) {
+                case .Ok(_): { return 40; }
+                case .InvalidAlign: {}
+                else: { return 41; }
+            }
+            if (verify_all_live() != 0) {
+                return 42;
+            }
+        }
+
+        step += 1;
+    }
+
+    if (verify_all_live() != 0) {
+        return 50;
+    }
+    var i: usize = 0;
+    while (i < 64) {
+        if (g_slots[i].active) {
+            mem.free(a, g_slots[i].buf, g_slots[i].align);
+            g_slots[i].active = false;
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+sync fn test_alignments(a: mem.Allocator) i32 {
+    const aligns: [5] usize = [64, 4096, 65536, 131072, 262144];
+    const sizes: [5] usize = [100, 4096, 5000, 12000, 70000];
+    var i: usize = 0;
+    while (i < 5) {
+        const al: usize = aligns[i];
+        const sz: usize = sizes[i];
+        const res: [] u8 ! mem.AllocError = mem.alloc(a, sz, al);
+        switch (res) {
+            case .Ok(buf): {
+                const addr: usize = buf.ptr.@cast(usize);
+                if ((addr & (al - 1)) != 0) {
+                    return 60;
+                }
+                const pat: u8 = (i + 33).@cast(u8);
+                fill_pattern(buf, pat);
+                if (@not(check_pattern(buf, pat))) {
+                    return 61;
+                }
+                mem.free(a, buf, al);
+            }
+            else: {
+                return 62;
+            }
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+sync fn test_resize_boundaries() i32 {
+    const gpa: mem.Allocator = mem.general_purpose_allocator();
+
+    // Small allocation: resize within block_size succeeds; crossing to large fails
+    const sres: [] u8 ! mem.AllocError = mem.alloc(gpa, 50, 8);
+    switch (sres) {
+        case .Ok(buf): {
+            fill_pattern(buf, 0x5A);
+            // bin for 50 is 64 -> resizing to 60 succeeds in place
+            if (@not(mem.resize(gpa, buf, 8, 60))) {
+                return 70;
+            }
+            // Crossing small->large (>8192) MUST fail
+            if (mem.resize(gpa, buf.ptr[0..60], 8, 16384)) {
+                return 71;
+            }
+            // Shrinking to 0 MUST fail
+            if (mem.resize(gpa, buf.ptr[0..60], 8, 0)) {
+                return 72;
+            }
+            if (@not(check_pattern(buf, 0x5A))) {
+                return 73;
+            }
+            mem.free(gpa, buf.ptr[0..60], 8);
+        }
+        else: { return 74; }
+    }
+
+    // Large allocation: crossing large->small MUST fail; same OS page span succeeds
+    const lres: [] u8 ! mem.AllocError = mem.alloc(gpa, 10000, 4096);
+    switch (lres) {
+        case .Ok(buf): {
+            fill_pattern(buf, 0xA5);
+            // Crossing large->small (<=8192) MUST fail
+            if (mem.resize(gpa, buf, 4096, 128)) {
+                return 75;
+            }
+            // Same 12 KiB OS page span (10000 -> 12000) succeeds
+            if (@not(mem.resize(gpa, buf, 4096, 12000))) {
+                return 76;
+            }
+            // Growing across page boundary fails
+            if (mem.resize(gpa, buf.ptr[0..12000], 4096, 20000)) {
+                return 77;
+            }
+            if (@not(check_pattern(buf, 0xA5))) {
+                return 78;
+            }
+            mem.free(gpa, buf.ptr[0..12000], 4096);
+        }
+        else: { return 79; }
+    }
+    return 0;
+}
+
+fn producer_worker(base: usize, count: usize) i32 {
+    const gpa: mem.Allocator = mem.general_purpose_allocator();
+    var i: usize = 0;
+    while (i < count) {
+        const idx: usize = base + i;
+        const sz: usize = ((idx * 37) % 12000) + 16;
+        var al: usize = 8;
+        if ((idx & 7) == 0) {
+            al = 4096;
+        } else if ((idx & 3) == 0) {
+            al = 64;
+        }
+        const res: [] u8 ! mem.AllocError = mem.alloc(gpa, sz, al);
+        switch (res) {
+            case .Ok(buf): {
+                const pat: u8 = ((idx % 239) + 7).@cast(u8);
+                fill_pattern(buf, pat);
+                g_xfer[idx] = XferItem {
+                    ptr: buf.ptr,
+                    len: buf.len,
+                    align: al,
+                    pat: pat,
+                };
+            }
+            else: { return 80; }
+        }
+        if ((i & 7) == 7) {
+            @yield();
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+fn consumer_worker(base: usize, count: usize) i32 {
+    const gpa: mem.Allocator = mem.general_purpose_allocator();
+    var i: usize = 0;
+    while (i < count) {
+        const idx: usize = base + i;
+        const item: XferItem = g_xfer[idx];
+        const buf: [] u8 = item.ptr[0..item.len];
+        if (@not(check_pattern(buf, item.pat))) {
+            return 90;
+        }
+        mem.free(gpa, buf, item.align);
+        if ((i & 7) == 7) {
+            @yield();
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+fn main() i32 {
+    const page: mem.Allocator = mem.page_allocator();
+    const gpa: mem.Allocator = mem.general_purpose_allocator();
+
+    // 1. Property fuzz on PageAllocator (120 steps, up to 16 KiB)
+    const r_page: i32 = fuzz_allocator(page, 0xCAFEBABE11223344, 120, 16384);
+    if (r_page != 0) {
+        @print("page_fuzz_fail=");
+        @print(r_page);
+        @print("\n");
+        return 1;
+    }
+
+    // 2. Property fuzz on MiAllocator (1000 steps, mixing small <=8KiB & large >8KiB)
+    const r_mi: i32 = fuzz_allocator(gpa, 0xDEADBEEF55667788, 1000, 12000);
+    if (r_mi != 0) {
+        @print("mi_fuzz_fail=");
+        @print(r_mi);
+        @print("\n");
+        return 2;
+    }
+
+    // 3. Direct I/O (4096B), 64 KiB, and >64 KiB alignments on both allocators
+    if (test_alignments(page) != 0) {
+        @print("page_align_fail\n");
+        return 3;
+    }
+    if (test_alignments(gpa) != 0) {
+        @print("mi_align_fail\n");
+        return 4;
+    }
+
+    // 4. Resize small/large boundary checks
+    const r_res: i32 = test_resize_boundaries();
+    if (r_res != 0) {
+        @print("resize_fail=");
+        @print(r_res);
+        @print("\n");
+        return 5;
+    }
+
+    // 5. ArenaAllocator backed by MiAllocator
+    var arena: mem.ArenaAllocator = mem.arena_init(gpa);
+    const aa: mem.Allocator = mem.arena_allocator(arena.&);
+    if (fuzz_allocator(aa, 0x123456789ABCDEF0, 200, 2048) != 0) {
+        @print("arena_mi_fail\n");
+        return 6;
+    }
+    mem.arena_deinit(arena.&);
+
+    // 6. Multi-task concurrent alloc + cross-worker remote free stress (4 rounds)
+    var round: usize = 0;
+    while (round < 4) {
+        const prod_res: [4] i32 = await.all(
+            producer_worker(0, 64),
+            producer_worker(64, 64),
+            producer_worker(128, 64),
+            producer_worker(192, 64),
+        );
+        if ((prod_res[0] != 0) || (prod_res[1] != 0) || (prod_res[2] != 0) || (prod_res[3] != 0)) {
+            @print("prod_fail\n");
+            return 7;
+        }
+        // Consumers free slices in reversed shards to maximize cross-thread remote frees
+        const cons_res: [4] i32 = await.all(
+            consumer_worker(192, 64),
+            consumer_worker(128, 64),
+            consumer_worker(64, 64),
+            consumer_worker(0, 64),
+        );
+        if ((cons_res[0] != 0) || (cons_res[1] != 0) || (cons_res[2] != 0) || (cons_res[3] != 0)) {
+            @print("cons_fail\n");
+            return 8;
+        }
+        round += 1;
+    }
+
+    @print("std_mem_os_mi_ok\n");
+    return 0;
+}

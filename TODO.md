@@ -7,7 +7,7 @@
 
 ## 1. 近期明确“放行”与边界待收口项
 
-- [ ] **Phase A：显式内存分配器 `std/mem`（当前主线，`DESIGN.md` §11.5，详案见 `docs/step3-mem-and-io-plan.md`）**
+- [x] **Phase A：显式内存分配器 `std/mem`（已完成，`DESIGN.md` §11.5，详案见 `docs/step3-mem-and-io-plan.md`）**
   - 三层架构：平台相关对齐页底座（Win32 `VirtualAlloc` / POSIX `mmap` 裁边对齐）+ 平台无关切分层（纯 Cev `FixedBufferAllocator` / `ArenaAllocator` + 纯 C11 自写零 CRT 精简 mimalloc 三骨干 `runtime/cev_alloc.c`）+ `Allocator` 胖句柄接口（`ctx` + `vtable{alloc, resize, free}`），为 Direct I/O 4096B 对齐缓冲及后续标准容器提供底座。
 
 - [ ] **Phase B（Step 3）：`CevIoReq` 通道（`offload` / `io_uring` / `IOCP`）+ `std/fs` 第一刀（紧随 Phase A，`DESIGN.md` §11.4）**

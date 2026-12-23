@@ -343,6 +343,16 @@
       ],
       "expect_rc": 0,
       "expect_stdout": "std_mem_fuzz_ok\n"
+    },
+    {
+      "name": "41_std_mem_os_and_mi_alloc",
+      "file": "tests/e2e/lang/41_std_mem_os_and_mi_alloc.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "std_mem_os_mi_ok\n"
     }
   ],
   "ir_checks": [

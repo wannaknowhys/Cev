@@ -308,6 +308,28 @@ void cev_rt_print_ptr(const void *p);
 void cev_rt_print_byte(int32_t ch);
 void cev_rt_trap(const char *msg);
 
+/*
+ * Hosted aligned page allocator and allocator OS hooks (runtime/cev_os.c).
+ * Used by std/mem PageAllocator and runtime/cev_alloc.c (MiAllocator).
+ */
+void *cev_os_page_alloc_aligned(uint64_t len, uint64_t align);
+int32_t cev_os_page_resize_aligned(void *ptr, uint64_t old_len, uint64_t align, uint64_t new_len);
+void cev_os_page_free_aligned(void *ptr, uint64_t len, uint64_t align);
+void *cev_os_alloc_tls_get(void);
+void cev_os_alloc_tls_set(void *heap);
+void cev_os_alloc_global_lock(void);
+void cev_os_alloc_global_unlock(void);
+
+/*
+ * Platform-independent general-purpose allocator (runtime/cev_alloc.c).
+ * Inspired by Microsoft mimalloc (MIT). Concurrency-safe (thread-safe).
+ */
+void *cev_mi_alloc(uint64_t len, uint64_t align);
+int32_t cev_mi_resize(void *ptr, uint64_t old_len, uint64_t align, uint64_t new_len);
+void cev_mi_free(void *ptr, uint64_t len, uint64_t align);
+void cev_mi_thread_abandon_heap(void *heap_ptr);
+void cev_mi_thread_abandon_current(void);
+
 #ifdef __cplusplus
 }
 #endif

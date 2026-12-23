@@ -561,20 +561,26 @@ bool cev_driver_compile_ll(const char *ll_path,
 
     char rt_ll[1088];
     char rt_os[1088];
+    char rt_alloc[1088];
     char obj_prog[1088];
     char obj_rt[1088];
     char obj_os[1088];
+    char obj_alloc[1088];
 
     int n1 = snprintf(rt_ll, sizeof(rt_ll), "%s/cev_rt.ll", rt_dir);
     int n2 = snprintf(rt_os, sizeof(rt_os), "%s/cev_os.c", rt_dir);
+    int n2b = snprintf(rt_alloc, sizeof(rt_alloc), "%s/cev_alloc.c", rt_dir);
     int n3 = snprintf(obj_prog, sizeof(obj_prog), "%s.prog.tmp.o", exe_path);
     int n4 = snprintf(obj_rt, sizeof(obj_rt), "%s.rt.tmp.o", exe_path);
     int n5 = snprintf(obj_os, sizeof(obj_os), "%s.os.tmp.o", exe_path);
+    int n5b = snprintf(obj_alloc, sizeof(obj_alloc), "%s.alloc.tmp.o", exe_path);
     if (n1 < 0 || (size_t)n1 >= sizeof(rt_ll) ||
         n2 < 0 || (size_t)n2 >= sizeof(rt_os) ||
+        n2b < 0 || (size_t)n2b >= sizeof(rt_alloc) ||
         n3 < 0 || (size_t)n3 >= sizeof(obj_prog) ||
         n4 < 0 || (size_t)n4 >= sizeof(obj_rt) ||
-        n5 < 0 || (size_t)n5 >= sizeof(obj_os)) {
+        n5 < 0 || (size_t)n5 >= sizeof(obj_os) ||
+        n5b < 0 || (size_t)n5b >= sizeof(obj_alloc)) {
         fprintf(stderr, "cevc: path too long\n");
         return false;
     }
@@ -609,6 +615,21 @@ bool cev_driver_compile_ll(const char *ll_path,
               compile_rt_os_obj(cc, target_triple, rt_dir, rt_os, obj_os, rt_opt_flag, rt_backend, io_engine, rt_stats_enabled);
     if (has_rt_ll_tmp) {
         remove(rt_ll_tmp);
+    }
+
+    if (ok) {
+        char alloc_flags[1100];
+#ifdef _WIN32
+        int afn = snprintf(alloc_flags, sizeof(alloc_flags), "-I%s %s", rt_dir, link_libc ? "-D_DLL" : "-fno-builtin");
+#else
+        int afn = snprintf(alloc_flags, sizeof(alloc_flags), "-I%s", rt_dir);
+#endif
+        if (afn < 0 || (size_t)afn >= sizeof(alloc_flags)) {
+            fprintf(stderr, "cevc: runtime include path too long\n");
+            ok = false;
+        } else {
+            ok = compile_c_obj(cc, target_triple, rt_alloc, obj_alloc, rt_opt_flag, alloc_flags);
+        }
     }
 
 #ifdef _WIN32
@@ -681,6 +702,8 @@ bool cev_driver_compile_ll(const char *ll_path,
         append_arg(inner, sizeof(inner), &pos, obj_rt, false);
         append_raw(inner, sizeof(inner), &pos, " ");
         append_arg(inner, sizeof(inner), &pos, obj_os, false);
+        append_raw(inner, sizeof(inner), &pos, " ");
+        append_arg(inner, sizeof(inner), &pos, obj_alloc, false);
 #ifdef _WIN32
         if (has_obj_nostdlib) {
             append_raw(inner, sizeof(inner), &pos, " ");
@@ -728,6 +751,7 @@ bool cev_driver_compile_ll(const char *ll_path,
     remove(obj_prog);
     remove(obj_rt);
     remove(obj_os);
+    remove(obj_alloc);
     return ok;
 }
 
