@@ -31,7 +31,17 @@ Cev 的多项核心设计直接受以下开源项目启发，特此致谢：
 Cev 不是"给 C 加 async/await"，而是：
 
 > 以 completion / event 为底层抽象、以顺序式控制流为表层语法、
-> 以 module/actor 为资源与生命周期边界的现代系统语言。
+> 以 module/frame owner 链为资源归属边界的现代系统语言。
+
+### 安全模型声明
+
+Cev 不证明内存安全；它让寿命责任有明确归属，并拦住最常见的明显错误。
+
+| 责任主体 | 范围与内容 |
+|---|---|
+| **编译器静态检查** | 强类型与显式转型、`const` 穿透、`enum`/`switch` 穷尽性、`Result` (`T ! E`) must-use、`sync fn` 禁调异步、`@mode_require(offload)` 静态调用链、Route A 明显局部逃逸拦截（`return` / `spawn` / `await.any` 及保守调用污点传播）、`await.any` 禁传形参指针/切片 |
+| **运行期检查（`Debug` / `ReleaseSafe`）** | 普通整数算术溢出与除零 trap、数组/切片下标越界 trap、`@mode_require(offload)` 间接调用线程亲和检查（`ReleaseFast` / `ReleaseSmall` 关闭） |
+| **程序员负责** | 跨函数借用寿命、`spawn` detached 任务的共享指针寿命、异步 I/O 在飞 buffer 冻结至 CQE、`Allocator` `ctx` 寿命、共享可变结构的并发同步与寿命 |
 
 ### 明确不想走的路
 
@@ -428,8 +438,9 @@ drain 走**自己的 switch**：改业务对象就改业务对象（标记关闭
 看见共享结构的变化（标志位 / 状态机已变），再自行转换到对应流程：
 重试或退出。协调靠共享结构 + 下一个事件的检查，不靠取消、不靠隐式
 kill。共享结构由创建两条 pipe 的 caller 持有（owner = caller），两条
-pipe 按 §9 默认传指针借用（caller 存活期 ⊇ pipe 执行期，caller 挂在
-`await all` 上等两条 pipe 完，不会先死）。
+pipe 按 §9 默认传指针借用——此处的寿命契约前提是 caller 用 `await.all`
+等两条 pipe 全部结束后再退出（若改用 `await.any` 或 `spawn` 发生 detach，
+该前提不再成立，悬垂风险由调用方自负）。
 
 **共享结构用户自己创建、自己加锁（2026-11-18 用户拍板）：**
 共享的数据结构由用户自己创建、自己加锁，runtime 不替用户顺序化、
@@ -444,8 +455,8 @@ runtime 不登记、不计数、不限制几路绑一个结构，聚合是用户
 （见 Q30）：互斥锁的 guard 寿命不得跨过 `await` 点，前端应检查；
 乐观锁天然不跨 `await`（不持锁、只在提交时 CAS），故为 async 代码
 的首选。寿命仍走 owner 链：锁只管变更互斥，不管寿命；session/window
-若提前死，借用它的 pipe 须以 `Err(CLOSED)` 完成其 pending 的 `next()` /
-`on_data`，不得留悬垂指针，见 Q28/Q30。
+若提前死，协议层须在销毁前将借用它的 pipe 以 `Err(CLOSED)` 收尾其 pending 的
+`next()` / `on_data`（此为待定型的设计契约目标，并非当前编译器强制保证，见 Q28/Q30）。
 
 **全事件触发、没有轮询/阻塞等（2026-11-18 用户拍板，设计理念）：**
 死循环接 SQE/CQE，类比 Win32 死循环接 MSG，只不过消息是 tagged union
@@ -647,12 +658,12 @@ object                        module
 
 但不希望程序员每天写 `'a` / `&mut` / `Arc<>` / `Pin<>` / `Send` / `Sync`……
 
-方向：**ownership/lifetime 是 runtime/compiler 的结构性约束，
-而不是把整个语言变成 lifetime theorem prover**。
+方向：**ownership/lifetime 是 runtime/compiler 的结构性纪律，
+而不是把整个语言变成 lifetime theorem prover**（编译器仅执行 Route A 明显逃逸检查，不提供借用证明；跨界借用寿命由程序员按契约负责）。
 
 > ownership explicit ≠ ownership ceremony-heavy
 
-> 设计注脚（2026-10-15）：Rust 的教训可概括为"正则写业务"——精确 lifetime 判定在图灵完备语言中不可判定，任何可停机的 checker 必然保守；Rust 把"补全证明"的工作交给程序员，而证明语言（`'a` 标记）是非图灵完备的约束系统。写不出的证明三种下场（重构代码迎合 checker／`Arc<Mutex<>>` 套娃／unsafe 开口子），恰如正则写业务的三种死法。Cev 取"结构即证明"：completion 模型里 frame 天生有唯一 owner，无物可证，故无需证明语言。
+> 设计注脚（2026-10-15，2026-12-23 校准）：Cev 刻意不引入 `'a` 生命周期证明系统。completion 模型里每个 frame 有唯一 owner 负责回收，使寿命归属清晰可追踪，但 owner 链本身并不证明指针形参、切片或 `Allocator` `ctx` 的借用安全（例如 `await.any` 输家 detach 或 `spawn` 共享借用）。编译器只执行 §9 Route A 的局部/形参明显逃逸检查，其余借用寿命由程序员按契约负责。
 
 ---
 
@@ -683,13 +694,12 @@ failure、资源回收从此有了真正的语义归属。
 - **调用传参语义**（2026-10-17 细化，取代 blanket 复制规则）：普通呼叫链
   **默认传指针**（零拷贝）；callee 可能活过 caller 时（spawn / start /
   detach）参数必须 **move**（所有权转移进新 frame）。
-  安全论证即 owner 链本身：caller 存活期 ⊇ callee 执行期——caller 在 callee
-  完成前不可能被销毁（销毁只能由 owner 在完成后发起，链上溯至 main；
-  **无取消语义是这条论证的承重墙**，有取消则指针悬空）。
-  推论：spawn/start 的参数一律 move——spawned frame 生命周期独立于 spawner，
-  不能赌 spawner 先不走（`start` 后面可能接 `await any`，输家 detach 活过
-  starter，故 `start` 按 spawn-like 处理）。
-- **Route A 静态局部指针逃逸检查（2026-12-22 落地）**：在 `spawn` 与 `await.any` 实参位，编译期拦截源自当前函数局部变量的指针（含 `local.&`、局部字段/元素 `.&`、局部数组 `.ptr`、结构体/数组/enum 字面量包装、局部数组切片 `arr[..]`/子切片，以及经局部指针/切片变量单调传递的别名）；**原则（「不是 Rust，合理尽力」）与已知有意边界**：拦得住的明显悬垂就拦，绝不建设借用检查器；经中间辅助函数形参透传、装入结构体再传出等不透明路径明文归为已知边界（调用者自负），完整 `move` 所有权语义延后至首个 owned 资源类型引入时落地；普通调用、`await` 与 `await.all` 维持零拷贝局部借用。
+  上述“caller 存活期 ⊇ callee 执行期”的纪律**仅适用于普通调用、`await` 与 `await.all`**（无取消语义保证 caller 在 callee 完成前不销毁自身 frame）。`spawn` 与 `await.any`（输家分支 detach）是 **detach 边界**：跨界借用属契约禁止而非编译器全量证明，违反即悬垂（例如经中间函数形参将调用方局部指针透传给 `await.any` 的输家分支，会因输家活过调用方 frame 而读到已回收内存）。
+  目标语义（待 `move` 落地）：`spawn`/`start` 参数按 move 转移所有权（当前版本尚未实现 `move`，仍为按值拷贝，详见 §18）。
+- **Route A 静态逃逸检查（2026-12-22 落地，2026-12-23 补齐 G2/G1-hybrid）**：
+  - **局部指针/切片逃逸拦截**：在 `return`、`spawn` 与 `await.any` 处，编译期拦截源自当前函数局部变量的指针或切片（含 `local.&`、局部字段/元素 `.&`、局部数组 `.ptr`、结构体/数组/enum 字面量包装、局部数组切片 `arr[..]`/子切片、经局部变量单调传递的别名，以及经函数调用返回指针/切片/含指针聚合时的保守污点传播，如 `id(a[..])`、`fixed_buffer_allocator(fba.&)`）。
+  - **`await.any` 形参借用收紧**：因 `await.any` 输家 detach 极易导致隐蔽悬垂，编译期额外禁止将源自函数形参的指针或切片直接传入 `await.any` 分支实参（请改传值或堆所有权句柄；待未来 `move`/逃逸标注落地后再按标注放行）。`spawn` 暂保留允许传入形参指针（如 `std/fs` 将共享 `.* File` 传入并发 `spawn` 读写），该路径的借用寿命由调用方显式保证。
+  - **已知有意边界（调用者自负）**：Cev 不建设通用借用检查器；经 `global`/out 参数写入局部地址、经不透明 FFI 传递等路径属已知边界，由程序员负责；普通调用、`await` 与 `await.all` 维持零拷贝局部借用。
 - **owner 不能先于 owned 消亡**（一般原则，2026-10-17）：消亡请求是异步的，
   completion 在 owned frame 清零时到达。实例：**包卸载是异步的**——包里的
   function frame 未消失不能完成卸载（正如栈没空时 unload library 会跑飞）；
@@ -881,7 +891,7 @@ CQE { result, userdata/frame }
   - 通道最小字段：`op`（第一刀 `READ_AT`/`WRITE_AT`）、不透明 OS `handle`、`buf ptr + len`、显式 `offset`、`user_data`（frame 指针）、结果（`bytes` 或 OS 错误码）。
   - 四条语言级不变量：① **恰好一次 completion**（提交成功必有且仅有一个 CQE）；② **completion 是 happens-before 边**（提交前写对内核可见、CQE 到达后调用方才能碰 buffer，与 §14.1 内存模型并列）；③ **drain 计数包含在飞 IO**（含 detached `spawn` 发起的 IO，不归零则不进 `on_exit`）；④ **紧急退出跳过 drain 且不取消内核 op**（进程随即退出由 OS 回收）。
 - **Buffer 冻结契约与不可取消保证（第一刀正式升格）**：
-  - 调用方分配的 buffer 自提交起到 CQE 到达前处于**冻结态**（不得读写、释放或重复提交）；已提交 op **不可取消**。调用方若用 `await.any` + `@sleep_ms` 做有界等待，输掉的 IO op 仍会自然完成、其 buffer 仍冻结至对应 CQE，竞速不释放 buffer。第一刀 IO 提交点暂以契约明文约定，不新增额外 sema escape 检查（`await` 形由 frame 寿命保护，`spawn` 入口已有 Route A 拦截）。
+  - 调用方分配的 buffer 自提交起到 CQE 到达前处于**冻结态**（不得读写、释放或重复提交）；已提交 op **不可取消**。调用方若用 `await.any` + `@sleep_ms` 做有界等待，输掉的 IO op 仍会自然完成、其 buffer 仍冻结至对应 CQE，竞速不释放 buffer。第一刀 IO 提交点以契约明文约定：`await` / `await.all` 形态下 caller frame 活到 op 完成，而在 `await.any` 竞速或 `spawn` 场景下，frame **不保护** detached 的在飞 op——调用方须自行确保 buffer 活到对应 CQE 到达（`spawn` 与 `await.any` 入口另有 §9 Route A 静态检查）。
 - **`std/fs` 第一刀表面与 Package v1 范围**：
   - 第一刀先落单个标准包 `std/fs`（`IoError` 放包内，不提前猜 `std/core`；包级 `init`/`fini` 延后至首个需要包级状态的包如 `std/net`），Package v1 实现五件套：`cev.pkg` 解析、顶层 `const name = import "...";`、`pub` 可见性、跨包 mangling、按 `--target`（未指定时回退宿主）驱动的单平台后缀文件筛选（`*_linux.cev`/`*_win32.cev`/`*_macos.cev`/`*_darwin.cev`/`*_posix.cev`；Linux/macOS 下具体平台文件按同前缀覆盖 `_posix` 兜底，无 OS 目标如 `--target *-none-*` 或 `--freestanding` 仅加载无后缀文件）。
   - `std/fs` 核心 async 原语（随 Slice `[]T` v1 落地，缓冲区采用 `[] u8` / `[] const u8` 切片；路径统一为 UTF-8 `str`，含内嵌 `\0` 或非法 UTF-8 返回 `.Invalid(0)`，Win32 侧转 UTF-16 调 `CreateFileW`，POSIX 侧补 NUL 调 `open`/`openat`）：`open(path: str, opts: OpenOptions) File ! IoError`（其中 `pub enum OpenMode { ReadOnly, WriteCreateTrunc, ReadWriteCreate }`（不放 `AppendCreate`，避免与显式 `offset` 语义打架；未来原子追加单独提供无 offset 的 `append` 原语），`pub struct OpenOptions { mode: OpenMode, direct: bool, write_through: bool }`；`direct: true` 对应 Linux `O_DIRECT` / Windows `FILE_FLAG_NO_BUFFERING` / macOS `F_NOCACHE`，`write_through: true` 对应 Linux `O_DSYNC` / Windows `FILE_FLAG_WRITE_THROUGH`；`direct: true` 下 buffer 地址、`len` 与 `offset` 须按底层扇区对齐，不做隐式 bounce/staging 拷贝，也不对 `EINVAL`（如 `tmpfs`/虚拟盘不支持）做静默降级回 buffered——不对齐或不支持直接由内核错误映射为 `.Invalid(raw)`，由调用方显式决定是否回退；跨平台对齐内存分配与纯对齐算术归 `std/mem`、`std/fs` 可提供对齐粒度查询，应用层 staging 池与搬运策略留给业务层；可辅以 `open_mode(path: str, mode: OpenMode)` 快捷函数）、`read_at(f: .* File, buf: [] u8, offset: u64) usize ! IoError`、`write_at(f: .* File, buf: [] const u8, offset: u64) usize ! IoError`、`close(f: .* File) void ! IoError`（显式 offset，无共享文件游标；短读/短写/EOF=`.Ok(0)` 均为正常 completion）。`File` 为不透明值包装（内部持有 OS 句柄，`close` 时将句柄置为无效哨兵 `-1`，单份句柄下 double-close 与 close 后读写在全档位确定性拦截；move 语义落地前按单所有权契约约定禁止按值复制活动句柄，不引入全局带锁句柄表，待后续自定义哨兵 niche 与线性/move 语义落地后自然承接）。
@@ -1028,7 +1038,9 @@ native boundary → explicit conversion → dynamic value
   - **双轨物理 ABI 与有界短函数下沉门槛**：显式 `sync fn` 无条件走“纯 CPU 寄存器 + OS 线程临时栈 `preserve_nonecc` 直接 `call/ret`”；未标 `sync` 的普通 `fn` 若经调用图逆向不动点分析满足“无异步/`@yield()` ∧ 无循环/递归 ∧ 静态传递指令成本 `cost(f) <= K`（如 `K = 256`）”，自动下沉至同一套纯寄存器 `preserve_nonecc` 快路径（封死无循环指数倍增 DAG 时间爆炸）；其余普通 `fn` 走“Slab Frame + 每线程复用 `w->scratch_sqe`/`w->scratch_cqe` + `musttail` 直跳 + 超时刷入真实 SQ/CQ”。
   - **Track 2 Heap Frame 影子提升与时序紧凑化（2026-12-21 落地）**：由 `sema` 为左值根变量打标 `CEV_LOCAL_ADDR_TAKEN`（沿 `.field` / `[i]` 追根、遇 `.*` 截断；`switch (s)` 下 `.Variant(r.&)` 标 `s` 而非 `r`），并由 `compiler/core/frame_plan.c` 对每个 Track 2 函数构建与 `codegen_ll.c` 严格同构的段图（`G_full` / `G_epoch`，含 `defer` 展开与 Path C2 菱形分支），完成三类槽划分（`CEV_SLOT_ALLOCA_ONLY` / `CEV_SLOT_FRAME_ONLY` / `CEV_SLOT_SHADOW`）、切点精确 spill/reload 集计算（将 `spill_bits` 与 `loop_pre_spill_bits` 视为隐式 `use` 封死条件部分写 `undef` 覆写 `%Frame`）、循环不变量 preheader spill 外提与纯冷只透传变量 loop-exit reload 下沉，以及 `[W x i64]` First-Fit 字节偏移池复用（固定占 `%Frame_<name>` 第 `2` 字段，`sret`/`ret_slot`/`out_args_slot`/`blk_args_slot` 与 `>32B` 大聚合及跨切点一次性临时槽归 `FRAME_ONLY`，局部根左值跨切点赋值/下标仅暂存字节偏移而非 `alloca` 指针）。
   - **纯计算循环尊重放行与 1-cycle `@yield()`**：无 Frame 调用的纯算术 `while` 循环默认连续跑完（保 LLVM 寄存器化与 SIMD 向量化），同时提供前置内建 `@yield()`（仅允许在非 `sync` 函数中调用，编译为 1-cycle `slice_budget` 倒计数 + 真超时才入环让出）。
-  - **四档构建优化与安全模式（借鉴 Zig，2026-12-21 拍板）**：通过显式 `-O Debug | ReleaseSafe | ReleaseFast | ReleaseSmall`（兼容小写 `debug | release-safe | release-fast | release-small`，故意不设含糊的 `--release`）正交解耦优化器力度与运行期安全护栏——① **`Debug`（默认）**：`-O0`，开启普通整数算术（`+ - * / %`、`@neg`）溢出/除零 trap 与 `@mode_require` 运行期检查；② **`ReleaseSafe`**：`-O2`，保留上述全部轻量 O(1) 运行期安全熔断；③ **`ReleaseFast`**：`-O3`，关闭运行期安全检查（普通整数 `+ - *` 与 `@neg` 生成 `nsw`/`nuw` 释放激进向量化，`@mode_require` 运行期分支剥离为 0 指令；编译期静态检查仍 100% 生效）；④ **`ReleaseSmall`**：`-Os`，语义同 `ReleaseFast` 并以代码体积为优化目标。
+  - **四档构建优化与检查模式（借鉴 Zig，2026-12-21 拍板，2026-12-23 明确边界）**：通过显式 `-O Debug | ReleaseSafe | ReleaseFast | ReleaseSmall`（兼容小写 `debug | release-safe | release-fast | release-small`，故意不设含糊的 `--release`）正交解耦优化器力度与运行期检查——① **`Debug`（默认）**：`-O0`，开启运行期检查；② **`ReleaseSafe`**：`-O2`，保留全部轻量 O(1) 运行期检查；③ **`ReleaseFast`**：`-O3`，关闭运行期检查（普通整数 `+ - *` 与 `@neg` 生成 `nsw`/`nuw` 释放向量化，`@mode_require` 运行期分支剥离为 0 指令；编译期静态检查仍 100% 生效）；④ **`ReleaseSmall`**：`-Os`，语义同 `ReleaseFast` 并以代码体积为优化目标。
+  - **`Debug` / `ReleaseSafe` 运行期检查清单**：普通整数算术（`+ - * / %`、`@neg`）溢出与除零 trap、数组/切片下标越界 trap、`@mode_require(offload)` 间接调用线程亲和检查。
+  - **明确不查清单**：`ReleaseSafe` **不查**悬垂借用、use-after-free、double-free 或数据竞争（寿命与并发安全属于程序员契约责任，见 §1 安全模型声明）。
 - **表面一致性与推荐排版风格（2026-12-22 拍板）**：
   - **多空格推荐排版**：类型前缀/修饰符之间推荐保留空格（如 `.* i32`、`.* const i32`、`[4] i32`、`[2] .* i32`），视觉层级更清晰；词法层兼容无空格紧贴写法，未来 `cev fmt` 以多空格风格作为规范输出。
   - **`@size` 与 `@tag` 语义界定**：`expr.@size` 始终是**编译期静态 `sizeof(typeof(expr))` 且绝不对 `expr` 做运行期求值**（零副作用，返回 `usize`，与 C `sizeof(expr)` 一致；运行期字节长度一律用 `.len`）；`x.@tag` 统一语义为“读取 `enum` 的底层 tag 整数值”（纯枚举即枚举值本身，tagged union 即当前激活变体的判别式）。

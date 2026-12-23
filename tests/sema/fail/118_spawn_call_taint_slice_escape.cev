@@ -1,0 +1,15 @@
+// EXPECT-ERROR: cannot pass pointer to local variable into 'spawn' (local frame may not outlive spawned task; use 'global' or heap storage)
+// G2 regression: passing a local slice through a helper call into spawn must be rejected.
+sync fn id(s: [] i32) [] i32 {
+    return s;
+}
+
+fn child(s: [] i32) {
+    _ = s.len;
+}
+
+fn main() i32 {
+    var a: [4] i32 = [1, 2, 3, 4];
+    spawn child(id(a[..]));
+    return 0;
+}

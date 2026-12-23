@@ -1,0 +1,11 @@
+// EXPECT-ERROR: cannot return pointer or slice referencing a local variable (dangling reference after frame exit)
+// G2 regression: returning a slice referencing a local array must be rejected.
+fn mk() [] i32 {
+    var a: [4] i32 = [1, 2, 3, 4];
+    return a[..];
+}
+
+fn main() i32 {
+    const s: [] i32 = mk();
+    return s[0];
+}

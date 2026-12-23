@@ -1,0 +1,20 @@
+// EXPECT-ERROR: cannot pass pointer to local variable into 'spawn' (local frame may not outlive spawned task; use 'global' or heap storage)
+// G2 regression: struct wrapping a local pointer via constructor call cannot escape into spawn.
+struct Handle {
+    ctx: .* i32,
+}
+
+sync fn make_handle(p: .* i32) Handle {
+    return Handle { ctx: p };
+}
+
+fn worker(h: Handle) {
+    _ = h.ctx.*;
+}
+
+fn main() i32 {
+    var x: i32 = 42;
+    const h: Handle = make_handle(x.&);
+    spawn worker(h);
+    return 0;
+}

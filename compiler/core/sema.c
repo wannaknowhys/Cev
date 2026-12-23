@@ -55,8 +55,8 @@ typedef struct {
     const CevExpr *allow_mode_require_expr;
     const CevExpr *allow_sync_spawn_call;
     uint8_t *typedef_state; /* 0 = unvisited, 1 = visiting, 2 = done */
-    bool *local_has_local_ptr;
-    size_t local_has_local_ptr_cap;
+    uint8_t *local_ptr_taint;
+    size_t local_ptr_taint_cap;
 
     SemaType *ty_void;
     SemaType *ty_bool;
@@ -2351,139 +2351,183 @@ static bool is_atomic_scalar_type(const SemaType *t, bool allow_ptr_and_bool) {
     return false;
 }
 
-static void mark_local_has_local_ptr(Sema *s, size_t local_id) {
-    if (local_id >= s->local_has_local_ptr_cap) {
-        size_t new_cap = s->local_has_local_ptr_cap == 0u ? 32u : s->local_has_local_ptr_cap * 2u;
-        while (new_cap <= local_id) new_cap *= 2u;
-        bool *nb = cev_arena_alloc(s->arena, new_cap * sizeof(bool), 1u);
-        if (nb == NULL) {
-            s->diags->oom = true;
-            return;
-        }
-        memset(nb, 0, new_cap * sizeof(bool));
-        if (s->local_has_local_ptr != NULL && s->local_has_local_ptr_cap > 0u) {
-            memcpy(nb, s->local_has_local_ptr, s->local_has_local_ptr_cap * sizeof(bool));
-        }
-        s->local_has_local_ptr = nb;
-        s->local_has_local_ptr_cap = new_cap;
-    }
-    s->local_has_local_ptr[local_id] = true;
-}
+#define CEV_TAINT_LOCAL 1u
+#define CEV_TAINT_PARAM 2u
 
-static bool get_local_has_local_ptr(const Sema *s, size_t local_id) {
-    if (local_id >= s->local_has_local_ptr_cap || s->local_has_local_ptr == NULL) return false;
-    return s->local_has_local_ptr[local_id];
-}
-
-static bool expr_may_contain_local_ptr(const Sema *s, const CevExpr *e);
-
-static bool expr_is_local_place_or_derived(const Sema *s, const CevExpr *e) {
-    if (e == NULL) return false;
-    switch (e->kind) {
-    case EXPR_IDENT:
-        return e->as.ident.is_local;
-    case EXPR_POSTFIX_UNWRAP:
-    case EXPR_RESULT_LIFT:
-        return expr_is_local_place_or_derived(s, e->as.unary.target);
-    case EXPR_POSTFIX_FIELD:
-        if (e->as.field.is_pkg_global || e->as.field.is_pkg_fn || e->as.field.is_enum_val) {
-            return false;
-        }
-        return expr_is_local_place_or_derived(s, e->as.field.target);
-    case EXPR_POSTFIX_INDEX:
-        if (e->as.index.target != NULL && e->as.index.target->sema_type != NULL) {
-            if (e->as.index.target->sema_type->kind == STY_ARRAY) {
-                return expr_is_local_place_or_derived(s, e->as.index.target);
-            }
-            if (e->as.index.target->sema_type->kind == STY_PTR ||
-                e->as.index.target->sema_type->kind == STY_SLICE) {
-                return expr_may_contain_local_ptr(s, e->as.index.target);
+static bool type_may_contain_ptr_depth(const SemaType *t, int depth) {
+    if (t == NULL || depth > 16) return false;
+    switch (t->kind) {
+    case STY_PTR:
+    case STY_SLICE:
+        return true;
+    case STY_ARRAY:
+        return type_may_contain_ptr_depth(t->as.array.elem, depth + 1);
+    case STY_STRUCT:
+        if (t->as.strct.decl == NULL) return false;
+        for (size_t i = 0u; i < t->as.strct.decl->field_count; i++) {
+            if (type_may_contain_ptr_depth(t->as.strct.decl->fields[i].resolved_type, depth + 1)) {
+                return true;
             }
         }
         return false;
-    case EXPR_POSTFIX_DEREF:
-        return expr_may_contain_local_ptr(s, e->as.unary.target);
+    case STY_ENUM:
+        if (t->as.enm.decl == NULL) return false;
+        for (size_t i = 0u; i < t->as.enm.decl->variant_count; i++) {
+            if (t->as.enm.decl->variants[i].resolved_payload != NULL &&
+                type_may_contain_ptr_depth(t->as.enm.decl->variants[i].resolved_payload, depth + 1)) {
+                return true;
+            }
+        }
+        return false;
     default:
         return false;
     }
 }
 
-static bool expr_may_contain_local_ptr(const Sema *s, const CevExpr *e) {
-    if (e == NULL) return false;
+static bool type_may_contain_ptr(const SemaType *t) {
+    return type_may_contain_ptr_depth(t, 0);
+}
+
+static void mark_local_ptr_taint(Sema *s, size_t local_id, uint8_t bits) {
+    if (bits == 0u) return;
+    if (local_id >= s->local_ptr_taint_cap) {
+        size_t new_cap = s->local_ptr_taint_cap == 0u ? 32u : s->local_ptr_taint_cap * 2u;
+        while (new_cap <= local_id) new_cap *= 2u;
+        uint8_t *nb = cev_arena_alloc(s->arena, new_cap * sizeof(uint8_t), 1u);
+        if (nb == NULL) {
+            s->diags->oom = true;
+            return;
+        }
+        memset(nb, 0, new_cap * sizeof(uint8_t));
+        if (s->local_ptr_taint != NULL && s->local_ptr_taint_cap > 0u) {
+            memcpy(nb, s->local_ptr_taint, s->local_ptr_taint_cap * sizeof(uint8_t));
+        }
+        s->local_ptr_taint = nb;
+        s->local_ptr_taint_cap = new_cap;
+    }
+    s->local_ptr_taint[local_id] |= bits;
+}
+
+static uint8_t get_local_ptr_taint(const Sema *s, size_t local_id) {
+    if (local_id >= s->local_ptr_taint_cap || s->local_ptr_taint == NULL) return 0u;
+    return s->local_ptr_taint[local_id];
+}
+
+static uint8_t expr_ptr_taint(const Sema *s, const CevExpr *e);
+
+static uint8_t expr_place_taint(const Sema *s, const CevExpr *e) {
+    if (e == NULL) return 0u;
     switch (e->kind) {
     case EXPR_IDENT:
-        return e->as.ident.is_local && get_local_has_local_ptr(s, e->as.ident.local_id);
-    case EXPR_POSTFIX_ADDR:
-        return expr_is_local_place_or_derived(s, e->as.unary.target);
+        return e->as.ident.is_local ? (uint8_t)CEV_TAINT_LOCAL : 0u;
+    case EXPR_POSTFIX_UNWRAP:
+    case EXPR_RESULT_LIFT:
+        return expr_place_taint(s, e->as.unary.target);
     case EXPR_POSTFIX_FIELD:
         if (e->as.field.is_pkg_global || e->as.field.is_pkg_fn || e->as.field.is_enum_val) {
-            return false;
+            return 0u;
+        }
+        return expr_place_taint(s, e->as.field.target);
+    case EXPR_POSTFIX_INDEX:
+        if (e->as.index.target != NULL && e->as.index.target->sema_type != NULL) {
+            if (e->as.index.target->sema_type->kind == STY_ARRAY) {
+                return expr_place_taint(s, e->as.index.target);
+            }
+            if (e->as.index.target->sema_type->kind == STY_PTR ||
+                e->as.index.target->sema_type->kind == STY_SLICE) {
+                return expr_ptr_taint(s, e->as.index.target);
+            }
+        }
+        return 0u;
+    case EXPR_POSTFIX_DEREF:
+        return expr_ptr_taint(s, e->as.unary.target);
+    default:
+        return 0u;
+    }
+}
+
+static uint8_t expr_ptr_taint(const Sema *s, const CevExpr *e) {
+    if (e == NULL) return 0u;
+    switch (e->kind) {
+    case EXPR_IDENT:
+        return e->as.ident.is_local ? get_local_ptr_taint(s, e->as.ident.local_id) : 0u;
+    case EXPR_POSTFIX_ADDR:
+        return expr_place_taint(s, e->as.unary.target);
+    case EXPR_POSTFIX_FIELD:
+        if (e->as.field.is_pkg_global || e->as.field.is_pkg_fn || e->as.field.is_enum_val) {
+            return 0u;
         }
         if (e->as.field.target != NULL && e->as.field.target->sema_type != NULL &&
             e->as.field.target->sema_type->kind == STY_ARRAY &&
             cev_str_eq_cstr(e->as.field.field, "ptr")) {
-            return expr_is_local_place_or_derived(s, e->as.field.target);
+            return expr_place_taint(s, e->as.field.target);
         }
-        return expr_may_contain_local_ptr(s, e->as.field.target);
+        return expr_ptr_taint(s, e->as.field.target);
     case EXPR_POSTFIX_INDEX:
         if (e->as.index.target != NULL && e->as.index.target->sema_type != NULL &&
             (e->as.index.target->sema_type->kind == STY_ARRAY ||
-             e->as.index.target->sema_type->kind == STY_SLICE)) {
-            return expr_may_contain_local_ptr(s, e->as.index.target);
+             e->as.index.target->sema_type->kind == STY_SLICE ||
+             e->as.index.target->sema_type->kind == STY_PTR)) {
+            return expr_ptr_taint(s, e->as.index.target);
         }
-        return false;
+        return 0u;
     case EXPR_POSTFIX_SLICE:
         if (e->as.slice.target != NULL && e->as.slice.target->sema_type != NULL) {
             if (e->as.slice.target->sema_type->kind == STY_ARRAY) {
-                return expr_is_local_place_or_derived(s, e->as.slice.target);
+                return expr_place_taint(s, e->as.slice.target);
             }
-            return expr_may_contain_local_ptr(s, e->as.slice.target);
+            return expr_ptr_taint(s, e->as.slice.target);
         }
-        return false;
+        return 0u;
     case EXPR_POSTFIX_UNWRAP:
     case EXPR_RESULT_LIFT:
-        return expr_may_contain_local_ptr(s, e->as.unary.target);
+        return expr_ptr_taint(s, e->as.unary.target);
     case EXPR_DOT_VARIANT:
-        return e->as.dot_variant.has_arg &&
-               expr_may_contain_local_ptr(s, e->as.dot_variant.arg);
+        return e->as.dot_variant.has_arg ? expr_ptr_taint(s, e->as.dot_variant.arg) : 0u;
     case EXPR_POSTFIX_CAST:
-        return expr_may_contain_local_ptr(s, e->as.cast.target);
-    case EXPR_STRUCT_LIT:
+        return expr_ptr_taint(s, e->as.cast.target);
+    case EXPR_STRUCT_LIT: {
+        uint8_t t = 0u;
         for (size_t i = 0u; i < e->as.struct_lit.field_count; i++) {
-            if (expr_may_contain_local_ptr(s, e->as.struct_lit.fields[i].value)) return true;
+            t |= expr_ptr_taint(s, e->as.struct_lit.fields[i].value);
         }
-        return false;
-    case EXPR_ARRAY_LIT:
+        return t;
+    }
+    case EXPR_ARRAY_LIT: {
+        uint8_t t = 0u;
         for (size_t i = 0u; i < e->as.array_lit.elem_count; i++) {
-            if (expr_may_contain_local_ptr(s, e->as.array_lit.elems[i])) return true;
+            t |= expr_ptr_taint(s, e->as.array_lit.elems[i]);
         }
-        return false;
-    case EXPR_CALL:
-        if (e->as.call.is_enum_init) {
+        return t;
+    }
+    case EXPR_CALL: {
+        uint8_t t = 0u;
+        if (e->as.call.is_enum_init || type_may_contain_ptr(e->sema_type)) {
             for (size_t i = 0u; i < e->as.call.arg_count; i++) {
-                if (expr_may_contain_local_ptr(s, e->as.call.args[i])) return true;
+                t |= expr_ptr_taint(s, e->as.call.args[i]);
             }
         }
-        return false;
+        return t;
+    }
     case EXPR_IF:
-        return expr_may_contain_local_ptr(s, e->as.if_expr.then_branch) ||
-               expr_may_contain_local_ptr(s, e->as.if_expr.else_branch);
-    case EXPR_SWITCH:
+        return expr_ptr_taint(s, e->as.if_expr.then_branch) |
+               expr_ptr_taint(s, e->as.if_expr.else_branch);
+    case EXPR_SWITCH: {
+        uint8_t t = 0u;
         for (size_t i = 0u; i < e->as.switch_expr.arm_count; i++) {
-            if (expr_may_contain_local_ptr(s, e->as.switch_expr.arms[i].body)) return true;
+            t |= expr_ptr_taint(s, e->as.switch_expr.arms[i].body);
         }
-        return false;
+        return t;
+    }
     case EXPR_BLOCK: {
+        uint8_t t = 0u;
         if (e->as.block.stmt_count > 0u) {
             const CevStmt *last = e->as.block.stmts[e->as.block.stmt_count - 1u];
-            if (last != NULL && last->kind == STMT_EXPR &&
-                expr_may_contain_local_ptr(s, last->as.expr_stmt.expr)) {
-                return true;
+            if (last != NULL && last->kind == STMT_EXPR) {
+                t |= expr_ptr_taint(s, last->as.expr_stmt.expr);
             }
         }
-        /* Also walk block body for any 'break :blk val;' targeting this block. */
         size_t target_id = e->as.block.codegen_id;
-        /* Iterative/recursive scan over statements targeting this block_id. */
         const CevStmt *stack[128];
         size_t sp = 0u;
         for (size_t i = 0u; i < e->as.block.stmt_count && sp < 128u; i++) {
@@ -2494,7 +2538,7 @@ static bool expr_may_contain_local_ptr(const Sema *s, const CevExpr *e) {
             if (st == NULL) continue;
             if (st->kind == STMT_BREAK && st->as.brk.target_id == target_id &&
                 st->as.brk.value != NULL) {
-                if (expr_may_contain_local_ptr(s, st->as.brk.value)) return true;
+                t |= expr_ptr_taint(s, st->as.brk.value);
             } else if (st->kind == STMT_WHILE && st->as.while_stmt.body != NULL &&
                        st->as.while_stmt.body->kind == EXPR_BLOCK) {
                 for (size_t i = 0u; i < st->as.while_stmt.body->as.block.stmt_count && sp < 128u; i++) {
@@ -2537,7 +2581,7 @@ static bool expr_may_contain_local_ptr(const Sema *s, const CevExpr *e) {
                 }
             }
         }
-        return false;
+        return t;
     }
     default:
         return false;
@@ -3940,10 +3984,17 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             }
             if (is_any) {
                 for (size_t ai = 0u; ai < c->as.call.arg_count; ai++) {
-                    if (expr_may_contain_local_ptr(s, c->as.call.args[ai])) {
+                    uint8_t taint = expr_ptr_taint(s, c->as.call.args[ai]);
+                    if ((taint & CEV_TAINT_LOCAL) != 0u) {
                         cev_diag_errorf(
                             s->diags, c->as.call.args[ai]->span,
                             "cannot pass pointer to local variable into 'await.any' (losing branches may outlive the current frame; use 'global' or heap storage)");
+                        return NULL;
+                    }
+                    if ((taint & CEV_TAINT_PARAM) != 0u) {
+                        cev_diag_errorf(
+                            s->diags, c->as.call.args[ai]->span,
+                            "cannot pass parameter-derived pointer or slice into 'await.any' (losing branches detach and may outlive the caller's borrow; pass by value or heap-owned handle)");
                         return NULL;
                     }
                 }
@@ -4108,8 +4159,11 @@ static bool check_stmt(Sema *s, CevStmt *st) {
             return false;
         }
         s->scope->vars[s->scope->count - 1u].check_unused = true;
-        if (init != NULL && expr_may_contain_local_ptr(s, init)) {
-            mark_local_has_local_ptr(s, st->as.var_decl.local_id);
+        if (init != NULL) {
+            uint8_t taint = expr_ptr_taint(s, init);
+            if (taint != 0u) {
+                mark_local_ptr_taint(s, st->as.var_decl.local_id, taint);
+            }
         }
         return true;
     }
@@ -4153,10 +4207,13 @@ static bool check_stmt(Sema *s, CevStmt *st) {
             }
         }
         if (!coerce_expr(s, rhs, lt)) return false;
-        if (op == TOK_ASSIGN && expr_may_contain_local_ptr(s, rhs)) {
-            size_t root_id = 0u;
-            if (find_root_local_id(lhs, &root_id)) {
-                mark_local_has_local_ptr(s, root_id);
+        if (op == TOK_ASSIGN) {
+            uint8_t taint = expr_ptr_taint(s, rhs);
+            if (taint != 0u) {
+                size_t root_id = 0u;
+                if (find_root_local_id(lhs, &root_id)) {
+                    mark_local_ptr_taint(s, root_id, taint);
+                }
             }
         }
         return true;
@@ -4183,7 +4240,15 @@ static bool check_stmt(Sema *s, CevStmt *st) {
             return false;
         }
         if (check_expr(s, val) == NULL) return false;
-        return coerce_expr(s, val, s->cur_ret_type);
+        if (!coerce_expr(s, val, s->cur_ret_type)) return false;
+        if (type_may_contain_ptr(s->cur_ret_type) &&
+            (expr_ptr_taint(s, val) & CEV_TAINT_LOCAL) != 0u) {
+            cev_diag_errorf(
+                s->diags, val->span,
+                "cannot return pointer or slice referencing a local variable (dangling reference after frame exit)");
+            return false;
+        }
+        return true;
     }
     case STMT_DEFER: {
         for (TargetFrame *p = s->targets; p != NULL; p = p->parent) {
@@ -4260,7 +4325,7 @@ static bool check_stmt(Sema *s, CevStmt *st) {
             return false;
         }
         for (size_t ai = 0u; ai < call->as.call.arg_count; ai++) {
-            if (expr_may_contain_local_ptr(s, call->as.call.args[ai])) {
+            if ((expr_ptr_taint(s, call->as.call.args[ai]) & CEV_TAINT_LOCAL) != 0u) {
                 cev_diag_errorf(
                     s->diags, call->as.call.args[ai]->span,
                     "cannot pass pointer to local variable into 'spawn' (local frame may not outlive spawned task; use 'global' or heap storage)");
@@ -5858,13 +5923,16 @@ bool cev_sema_check(CevProgram *prog,
         s.cur_file_id = fn->file_id;
         s.cur_fn = fn;
         s.cur_ret_type = fn->resolved_ret_type;
-        s.local_has_local_ptr = NULL;
-        s.local_has_local_ptr_cap = 0u;
+        s.local_ptr_taint = NULL;
+        s.local_ptr_taint_cap = 0u;
         if (!push_scope(&s)) return false;
         for (size_t k = 0u; k < fn->param_count; k++) {
             if (fn->params[k].resolved_type != NULL) {
                 declare_var(&s, fn->params[k].name, fn->params[k].resolved_type,
                             false, fn->params[k].span, &fn->params[k].local_id);
+                if (type_may_contain_ptr(fn->params[k].resolved_type)) {
+                    mark_local_ptr_taint(&s, fn->params[k].local_id, CEV_TAINT_PARAM);
+                }
             }
         }
         if (fn->body != NULL) {

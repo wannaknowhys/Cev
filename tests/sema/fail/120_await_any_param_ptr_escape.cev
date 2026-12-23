@@ -1,0 +1,20 @@
+// EXPECT-ERROR: cannot pass parameter-derived pointer or slice into 'await.any' (losing branches detach and may outlive the caller's borrow; pass by value or heap-owned handle)
+// G1 hybrid regression: parameter-derived pointer cannot be passed into await.any
+// because losing branches detach and may outlive the caller's borrow.
+fn fast() i32 {
+    return 1;
+}
+
+fn slow(p: .* i32) i32 {
+    @sleep_ms(10);
+    return p.*;
+}
+
+fn race(p: .* i32) i32 {
+    return await.any(fast(), slow(p));
+}
+
+fn main() i32 {
+    var x: i32 = 42;
+    return race(x.&);
+}
