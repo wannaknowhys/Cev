@@ -254,6 +254,16 @@
       ],
       "expect_rc": 0,
       "expect_stdout": ""
+    },
+    {
+      "name": "30_prefix_neg_errdefer_discard",
+      "file": "tests/e2e/compiler/30_prefix_neg_errdefer_discard.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "neg_prec= 14  min8= -128\nok_trace= 3\nerr_trace= 43\ndyn_ok= 0\ndyn_err= 1000\nloop_by_ref= 33\n"
     }
   ],
   "ir_checks": [

@@ -1,0 +1,6 @@
+// EXPECT-ERROR: errdefer
+fn main() i32 {
+    var x: i32 = 1;
+    errdefer x = 2;
+    return x;
+}

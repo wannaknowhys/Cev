@@ -1,0 +1,10 @@
+// EXPECT-ERROR: error propagation is not allowed inside
+enum E { Bad }
+fn fail() i32 ! E { return .Err(.Bad); }
+fn f() i32 ! E {
+    errdefer {
+        _ = fail()!;
+    }
+    return .Ok(1);
+}
+fn main() i32 { _ = f(); return 0; }

@@ -1,0 +1,19 @@
+enum Err { Fail }
+
+fn helper(x: i32) i32 ! Err {
+    errdefer {
+        _ = x;
+    }
+    if (x < 0) {
+        return .Err(.Fail);
+    }
+    return .Ok(-x);
+}
+
+fn main() i32 {
+    const a = 5;
+    const b = -a;
+    const c = - a;
+    _ = helper(b + c);
+    return 0;
+}

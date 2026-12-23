@@ -302,6 +302,7 @@ struct CevStmt {
         } ret;
         struct {
             CevStmt *stmt;
+            bool is_errdefer;
         } defer_stmt;
         struct {
             CevExpr *call; /* EXPR_CALL */

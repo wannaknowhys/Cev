@@ -15,7 +15,10 @@ typedef struct MirScope {
     MirBlockId break_bb;
     MirBlockId continue_bb;
     MirLocalId break_val_local;
-    const CevStmt **defers;
+    struct {
+        const CevStmt *stmt;
+        bool is_errdefer;
+    } *defers;
     size_t defer_count;
     size_t defer_cap;
     struct MirScope *parent;
@@ -308,27 +311,40 @@ static void pop_scope(MirBuilder *b) {
     }
 }
 
-static void record_defer(MirBuilder *b, const CevStmt *st) {
+static void record_defer(MirBuilder *b, const CevStmt *st, bool is_errdefer) {
     MirScope *sc = b->scope_top;
     if (sc == NULL) {
         return;
     }
     if (sc->defer_count == sc->defer_cap) {
         size_t new_cap = (sc->defer_cap == 0u) ? 4u : sc->defer_cap * 2u;
-        const CevStmt **nd = mir_alloc(b, new_cap * sizeof(const CevStmt *), sizeof(void *));
+        void *nd = mir_alloc(b, new_cap * sizeof(*sc->defers), sizeof(void *));
         if (nd == NULL) {
             return;
         }
         if (sc->defer_count > 0u) {
-            memcpy(nd, sc->defers, sc->defer_count * sizeof(const CevStmt *));
+            memcpy(nd, sc->defers, sc->defer_count * sizeof(*sc->defers));
         }
         sc->defers = nd;
         sc->defer_cap = new_cap;
     }
-    sc->defers[sc->defer_count++] = st;
+    sc->defers[sc->defer_count].stmt = st;
+    sc->defers[sc->defer_count].is_errdefer = is_errdefer;
+    sc->defer_count++;
 }
 
-static void emit_scope_defers(MirBuilder *b, const MirScope *sc) {
+static bool has_active_errdefers(const MirBuilder *b) {
+    for (const MirScope *sc = b->scope_top; sc != NULL; sc = sc->parent) {
+        for (size_t i = 0u; i < sc->defer_count; i++) {
+            if (sc->defers[i].is_errdefer) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static void emit_scope_defers(MirBuilder *b, const MirScope *sc, bool include_errdefers) {
     if (sc == NULL || sc->defer_count == 0u) {
         return;
     }
@@ -336,7 +352,10 @@ static void emit_scope_defers(MirBuilder *b, const MirScope *sc) {
         if (b->oom || is_terminated(b)) {
             break;
         }
-        lower_stmt(b, sc->defers[i - 1u]);
+        if (sc->defers[i - 1u].is_errdefer && !include_errdefers) {
+            continue;
+        }
+        lower_stmt(b, sc->defers[i - 1u].stmt);
     }
 }
 
@@ -350,12 +369,12 @@ static MirScope *find_target_scope(MirBuilder *b, size_t target_id) {
     return NULL;
 }
 
-static void emit_defers_up_to(MirBuilder *b, const MirScope *stop, bool inclusive) {
+static void emit_defers_up_to(MirBuilder *b, const MirScope *stop, bool inclusive, bool include_errdefers) {
     for (MirScope *sc = b->scope_top; sc != NULL; sc = sc->parent) {
         if (!inclusive && sc == stop) {
             break;
         }
-        emit_scope_defers(b, sc);
+        emit_scope_defers(b, sc, include_errdefers);
         if (b->oom || is_terminated(b)) {
             break;
         }
@@ -715,7 +734,7 @@ static MirOperand lower_block(MirBuilder *b, const CevExpr *blk, bool is_fn_body
     }
 
     if (!b->oom && !is_terminated(b)) {
-        emit_scope_defers(b, &sc);
+        emit_scope_defers(b, &sc, false);
     }
     pop_scope(b);
 
@@ -1188,7 +1207,7 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
         ein.as.enum_init.payload = make_local_op(b, err_val_loc);
         emit_inst(b, ein);
 
-        emit_defers_up_to(b, NULL, true);
+        emit_defers_up_to(b, NULL, true, true);
         if (!b->oom && !is_terminated(b)) {
             MirTerm rt;
             memset(&rt, 0, sizeof(rt));
@@ -1615,6 +1634,13 @@ static void lower_stmt(MirBuilder *b, const CevStmt *st) {
         break;
     }
     case STMT_ASSIGN: {
+        if (st->as.assign.op == TOK_ASSIGN &&
+            st->as.assign.lhs->kind == EXPR_IDENT &&
+            st->as.assign.lhs->as.ident.name.len == 1u &&
+            st->as.assign.lhs->as.ident.name.ptr[0] == '_') {
+            (void)lower_expr(b, st->as.assign.rhs);
+            break;
+        }
         bool is_compound = (st->as.assign.op != TOK_ASSIGN);
         MirPlace dst = lower_place(b, st->as.assign.lhs, is_compound);
         if (b->oom || is_terminated(b)) break;
@@ -1673,14 +1699,75 @@ static void lower_stmt(MirBuilder *b, const CevStmt *st) {
         bool has_val = (st->as.ret.value != NULL);
         MirOperand rv;
         memset(&rv, 0, sizeof(rv));
+        MirLocalId ret_tmp = 0u;
         if (has_val) {
             rv = lower_expr(b, st->as.ret.value);
             if (b->oom || is_terminated(b)) break;
             /* Snapshot return value before defers run so defers cannot overwrite it. */
-            MirLocalId ret_tmp = operand_to_local(b, rv, st->span, true);
+            ret_tmp = operand_to_local(b, rv, st->span, true);
             rv = make_local_op(b, ret_tmp);
         }
-        emit_defers_up_to(b, NULL, true);
+        if (has_val && has_active_errdefers(b) &&
+            b->fn->decl->resolved_ret_type != NULL &&
+            b->fn->decl->resolved_ret_type->kind == STY_ENUM &&
+            b->fn->decl->resolved_ret_type->as.enm.decl != NULL &&
+            b->fn->decl->resolved_ret_type->as.enm.decl->is_result) {
+            const CevEnumDecl *ret_decl = b->fn->decl->resolved_ret_type->as.enm.decl;
+            MirLocalId tag_loc = new_temp(b, ret_decl->resolved_tag_type);
+            MirInst ti;
+            memset(&ti, 0, sizeof(ti));
+            ti.kind = MIR_INST_ENUM_TAG;
+            ti.span = st->span;
+            ti.as.enum_tag.dst = tag_loc;
+            ti.as.enum_tag.decl = ret_decl;
+            ti.as.enum_tag.src = make_local_op(b, ret_tmp);
+            emit_inst(b, ti);
+
+            MirBlockId ok_bb = new_block(b);
+            MirBlockId err_bb = new_block(b);
+            MirSwitchCase *sc = mir_alloc(b, sizeof(MirSwitchCase), sizeof(void *));
+            if (b->oom || sc == NULL) break;
+            sc[0].is_signed = false;
+            sc[0].s_val = 0;
+            sc[0].u_val = 0u;
+            sc[0].target_bb = ok_bb;
+
+            MirTerm swt;
+            memset(&swt, 0, sizeof(swt));
+            swt.kind = MIR_TERM_SWITCH_INT;
+            swt.span = st->span;
+            swt.as.switch_int.discr = make_local_op(b, tag_loc);
+            swt.as.switch_int.cases = sc;
+            swt.as.switch_int.case_count = 1u;
+            swt.as.switch_int.default_bb = err_bb;
+            set_term(b, swt);
+
+            b->cur_bb = ok_bb;
+            emit_defers_up_to(b, NULL, true, false);
+            if (!b->oom && !is_terminated(b)) {
+                MirTerm rt;
+                memset(&rt, 0, sizeof(rt));
+                rt.kind = MIR_TERM_RETURN;
+                rt.span = st->span;
+                rt.as.ret.has_val = true;
+                rt.as.ret.val = rv;
+                set_term(b, rt);
+            }
+
+            b->cur_bb = err_bb;
+            emit_defers_up_to(b, NULL, true, true);
+            if (!b->oom && !is_terminated(b)) {
+                MirTerm rt;
+                memset(&rt, 0, sizeof(rt));
+                rt.kind = MIR_TERM_RETURN;
+                rt.span = st->span;
+                rt.as.ret.has_val = true;
+                rt.as.ret.val = rv;
+                set_term(b, rt);
+            }
+            break;
+        }
+        emit_defers_up_to(b, NULL, true, false);
         if (!b->oom && !is_terminated(b)) {
             MirTerm rt;
             memset(&rt, 0, sizeof(rt));
@@ -1693,7 +1780,7 @@ static void lower_stmt(MirBuilder *b, const CevStmt *st) {
         break;
     }
     case STMT_DEFER:
-        record_defer(b, st->as.defer_stmt.stmt);
+        record_defer(b, st->as.defer_stmt.stmt, st->as.defer_stmt.is_errdefer);
         break;
     case STMT_SPAWN: {
         const CevExpr *call = st->as.spawn_stmt.call;
@@ -1786,7 +1873,7 @@ static void lower_stmt(MirBuilder *b, const CevStmt *st) {
                 emit_assign_local(b, tgt->break_val_local, bv, st->span);
             }
         }
-        emit_defers_up_to(b, tgt, true);
+        emit_defers_up_to(b, tgt, true, false);
         if (!b->oom && !is_terminated(b)) {
             emit_br(b, tgt->break_bb, st->span);
         }
@@ -1795,7 +1882,7 @@ static void lower_stmt(MirBuilder *b, const CevStmt *st) {
     case STMT_CONTINUE: {
         MirScope *tgt = find_target_scope(b, st->as.cont.target_id);
         if (tgt == NULL) break;
-        emit_defers_up_to(b, tgt, false);
+        emit_defers_up_to(b, tgt, false, false);
         if (!b->oom && !is_terminated(b)) {
             emit_br(b, tgt->continue_bb, st->span);
         }

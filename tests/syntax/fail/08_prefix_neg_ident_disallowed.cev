@@ -1,4 +1,0 @@
-// EXPECT-ERROR: prefix '-' is only allowed on numeric literals
-fn test(x: i32) i32 {
-    return -x;
-}

@@ -1,0 +1,7 @@
+// EXPECT-ERROR: cannot be silently discarded
+enum E { Bad }
+fn may_fail() i32 ! E { return .Ok(1); }
+fn main() i32 {
+    may_fail();
+    return 0;
+}

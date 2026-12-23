@@ -10,6 +10,8 @@ typedef struct {
     bool is_const;
     size_t local_id;
     CevSpan span;
+    bool check_unused;
+    bool used;
 } SemaVar;
 
 typedef struct SemaScope SemaScope;
@@ -408,7 +410,17 @@ static bool push_scope(Sema *s) {
 
 static void pop_scope(Sema *s) {
     if (s->scope != NULL) {
-        s->scope = s->scope->parent;
+        SemaScope *sc = s->scope;
+        for (size_t i = 0u; i < sc->count; i++) {
+            const SemaVar *v = &sc->vars[i];
+            if (v->check_unused && !v->used &&
+                !(v->name.len >= 1u && v->name.ptr[0] == '_')) {
+                cev_diag_errorf(s->diags, v->span,
+                                "unused local variable '%.*s' (prefix with '_' to ignore)",
+                                (int)v->name.len, v->name.ptr);
+            }
+        }
+        s->scope = sc->parent;
     }
 }
 
@@ -497,6 +509,8 @@ static bool declare_var(Sema *s,
     v->is_const = is_const;
     v->local_id = lid;
     v->span = span;
+    v->check_unused = false;
+    v->used = false;
     if (out_local_id != NULL) {
         *out_local_id = lid;
     }
@@ -537,6 +551,7 @@ static SemaVar *lookup_var(Sema *s, CevStr name) {
     for (SemaScope *sc = s->scope; sc != NULL; sc = sc->parent) {
         for (size_t i = 0u; i < sc->count; i++) {
             if (cev_str_eq(sc->vars[i].name, name)) {
+                sc->vars[i].used = true;
                 return &sc->vars[i];
             }
         }
@@ -3425,6 +3440,10 @@ static bool check_stmt(Sema *s, CevStmt *st) {
             if (!declare_var(s, b->name, ann, st->as.destruct_var.is_const, b->span, &b->local_id)) {
                 return false;
             }
+            s->scope->vars[s->scope->count - 1u].check_unused = true;
+            if (false) {
+                return false;
+            }
         }
         init->sema_type = s->ty_void;
         return true;
@@ -3459,6 +3478,7 @@ static bool check_stmt(Sema *s, CevStmt *st) {
                          st->span, &st->as.var_decl.local_id)) {
             return false;
         }
+        s->scope->vars[s->scope->count - 1u].check_unused = true;
         if (init != NULL && expr_may_contain_local_ptr(s, init)) {
             mark_local_has_local_ptr(s, st->as.var_decl.local_id);
         }
@@ -3467,6 +3487,15 @@ static bool check_stmt(Sema *s, CevStmt *st) {
     case STMT_ASSIGN: {
         CevExpr *lhs = st->as.assign.lhs;
         CevExpr *rhs = st->as.assign.rhs;
+        if (st->as.assign.op == TOK_ASSIGN &&
+            lhs->kind == EXPR_IDENT &&
+            lhs->as.ident.name.len == 1u && lhs->as.ident.name.ptr[0] == '_') {
+            SemaType *rt = check_expr(s, rhs);
+            if (rt == NULL) return false;
+            if (!finalize_default_type(s, rhs)) return false;
+            lhs->sema_type = rhs->sema_type;
+            return true;
+        }
         SemaType *lt = check_expr(s, lhs);
         SemaType *rt = check_expr(s, rhs);
         if (lt == NULL || rt == NULL) return false;
@@ -3521,6 +3550,16 @@ static bool check_stmt(Sema *s, CevStmt *st) {
         return coerce_expr(s, val, s->cur_ret_type);
     }
     case STMT_DEFER: {
+        if (st->as.defer_stmt.is_errdefer) {
+            if (s->cur_ret_type == NULL ||
+                s->cur_ret_type->kind != STY_ENUM ||
+                s->cur_ret_type->as.enm.decl == NULL ||
+                !s->cur_ret_type->as.enm.decl->is_result) {
+                cev_diag_errorf(s->diags, st->span,
+                                "'errdefer' is only allowed in functions returning a Result type ('T ! E')");
+                return false;
+            }
+        }
         if (st->as.defer_stmt.stmt != NULL && st->as.defer_stmt.stmt->kind == STMT_RETURN) {
             cev_diag_errorf(s->diags, st->as.defer_stmt.stmt->span,
                             "'return' is not allowed inside 'defer'");
@@ -3716,7 +3755,17 @@ static bool check_stmt(Sema *s, CevStmt *st) {
     case STMT_EXPR: {
         CevExpr *ex = st->as.expr_stmt.expr;
         if (check_expr(s, ex) == NULL) return false;
-        return finalize_default_type(s, ex);
+        if (!finalize_default_type(s, ex)) return false;
+        if (ex->sema_type != NULL &&
+            ex->sema_type->kind == STY_ENUM &&
+            ex->sema_type->as.enm.decl != NULL &&
+            ex->sema_type->as.enm.decl->is_result) {
+            cev_diag_errorf(s->diags, ex->span,
+                            "Result value ('%s') cannot be silently discarded; handle it or explicitly discard with '_ = ...;'",
+                            type_str(s, ex->sema_type));
+            return false;
+        }
+        return true;
     }
     }
     return false;

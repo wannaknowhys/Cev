@@ -86,6 +86,7 @@ static void *alloc_node(Parser *p, size_t size) {
 static CevType *parse_type(Parser *p);
 static CevExpr *parse_primary(Parser *p);
 static CevExpr *parse_postfix(Parser *p);
+static CevExpr *parse_unary(Parser *p);
 static CevExpr *parse_expr(Parser *p);
 static CevExpr *parse_block(Parser *p);
 static CevStmt *parse_stmt(Parser *p);
@@ -780,10 +781,8 @@ static CevExpr *parse_primary(Parser *p) {
             node->as.num_lit.is_neg = true;
             return node;
         }
-        cev_diag_errorf(
-            p->diags, t->span,
-            "prefix '-' is only allowed on numeric literals; use @neg(expr) for expressions");
-        return NULL;
+        /* General prefix '-' expression is handled in parse_unary(); fall through to parse_unary. */
+        return parse_unary(p);
     }
 
     if (t->kind == TOK_BANG) {
@@ -1377,8 +1376,41 @@ static CevExpr *make_binary(Parser *p, CevTokenKind op, CevExpr *lhs, CevExpr *r
     return node;
 }
 
+static CevExpr *parse_unary(Parser *p) {
+    const CevToken *t = cur(p);
+    if (t->kind == TOK_MINUS) {
+        const CevToken *next = peek(p, 1u);
+        if ((next->kind == TOK_INT_LIT || next->kind == TOK_FLOAT_LIT) &&
+            is_adjacent(t, next)) {
+            return parse_postfix(p);
+        }
+        advance(p);
+        CevExpr *operand = parse_unary(p);
+        if (operand == NULL) {
+            return NULL;
+        }
+        CevExpr *node = alloc_node(p, sizeof(CevExpr));
+        if (node == NULL) {
+            return NULL;
+        }
+        CevExpr **args = cev_arena_alloc(p->arena, sizeof(CevExpr *), sizeof(void *));
+        if (args == NULL) {
+            p->diags->oom = true;
+            return NULL;
+        }
+        args[0] = operand;
+        node->kind = EXPR_BUILTIN_CALL;
+        node->span = span_cover(t->span, operand->span);
+        node->as.builtin.name = cev_str_from("@neg", 4u);
+        node->as.builtin.args = args;
+        node->as.builtin.arg_count = 1u;
+        return node;
+    }
+    return parse_postfix(p);
+}
+
 static CevExpr *parse_binary(Parser *p) {
-    CevExpr *first = parse_postfix(p);
+    CevExpr *first = parse_unary(p);
     if (first == NULL) {
         return NULL;
     }
@@ -1430,7 +1462,7 @@ static CevExpr *parse_binary(Parser *p) {
 
         advance(p);
         ops[op_sp++] = next_op;
-        CevExpr *rhs = parse_postfix(p);
+        CevExpr *rhs = parse_unary(p);
         if (rhs == NULL) return NULL;
         vals[val_sp++] = rhs;
     }
@@ -1599,7 +1631,8 @@ static CevStmt *parse_stmt(Parser *p) {
         return st;
     }
 
-    if (t->kind == TOK_KW_DEFER) {
+    if (t->kind == TOK_KW_DEFER || t->kind == TOK_KW_ERRDEFER) {
+        bool is_err = (t->kind == TOK_KW_ERRDEFER);
         advance(p);
         CevStmt *inner = parse_stmt(p);
         if (inner == NULL) return NULL;
@@ -1608,6 +1641,7 @@ static CevStmt *parse_stmt(Parser *p) {
         st->kind = STMT_DEFER;
         st->span = span_cover(t->span, inner->span);
         st->as.defer_stmt.stmt = inner;
+        st->as.defer_stmt.is_errdefer = is_err;
         return st;
     }
 

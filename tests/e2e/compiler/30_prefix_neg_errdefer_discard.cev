@@ -1,0 +1,88 @@
+global var g_trace: i32 = 0;
+
+enum MyErr { Boom }
+
+fn async_cleanup(delta: i32) void {
+    @yield();
+    g_trace = g_trace * 10 + delta;
+}
+
+fn get_val(fail: bool) i32 ! MyErr {
+    if (fail) {
+        return .Err(.Boom);
+    }
+    return .Ok(7);
+}
+
+fn test_neg_precedence(fail: bool) i32 ! MyErr {
+    const v = -get_val(fail)!;
+    const spaced = - v;
+    return .Ok(spaced - v);
+}
+
+fn test_errdefer_lifo_and_async(should_fail: bool) i32 ! MyErr {
+    var tag: i32 = 1;
+    defer {
+        g_trace = g_trace * 10 + tag;
+    }
+    errdefer {
+        async_cleanup(tag + 1);
+    }
+    {
+        errdefer {
+            g_trace = g_trace * 10 + 9;
+        }
+    }
+    tag = 3;
+    const _ok_val = get_val(should_fail)!;
+    return .Ok(_ok_val);
+}
+
+fn test_dynamic_return_res(res: i32 ! MyErr) i32 ! MyErr {
+    errdefer {
+        g_trace = g_trace + 1000;
+    }
+    return res;
+}
+
+fn test_loop_by_ref() void {
+    var acc: i32 = 0;
+    var i: i32 = 0;
+    while (i < 3) {
+        var v: i32 = i;
+        defer {
+            acc = acc + v;
+        }
+        v = v + 10;
+        i += 1;
+    }
+    @println("loop_by_ref=", acc);
+}
+
+fn main() i32 {
+    const min8: i8 = -128;
+    const n1 = test_neg_precedence(false);
+    switch (n1) {
+        case .Ok(v): { @println("neg_prec=", v, " min8=", min8); }
+        case .Err(_): { return 1; }
+    }
+
+    g_trace = 0;
+    _ = test_errdefer_lifo_and_async(false);
+    @println("ok_trace=", g_trace);
+
+    g_trace = 0;
+    _ = test_errdefer_lifo_and_async(true);
+    @println("err_trace=", g_trace);
+
+    g_trace = 0;
+    _ = test_dynamic_return_res(.Ok(1));
+    @println("dyn_ok=", g_trace);
+
+    g_trace = 0;
+    _ = test_dynamic_return_res(.Err(.Boom));
+    @println("dyn_err=", g_trace);
+
+    test_loop_by_ref();
+    return 0;
+}

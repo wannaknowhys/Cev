@@ -1,0 +1,5 @@
+// EXPECT-ERROR: unused local variable
+fn main() i32 {
+    const unused_val = 42;
+    return 0;
+}

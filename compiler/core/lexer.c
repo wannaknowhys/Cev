@@ -151,6 +151,7 @@ static CevTokenKind keyword_or_ident(CevStr text) {
     if (cev_str_eq_cstr(text, "continue")) return TOK_KW_CONTINUE;
     if (cev_str_eq_cstr(text, "return")) return TOK_KW_RETURN;
     if (cev_str_eq_cstr(text, "defer")) return TOK_KW_DEFER;
+    if (cev_str_eq_cstr(text, "errdefer")) return TOK_KW_ERRDEFER;
     if (cev_str_eq_cstr(text, "spawn")) return TOK_KW_SPAWN;
     if (cev_str_eq_cstr(text, "await")) return TOK_KW_AWAIT;
     if (cev_str_eq_cstr(text, "true")) return TOK_KW_TRUE;
@@ -526,6 +527,7 @@ const char *cev_token_kind_name(CevTokenKind kind) {
     case TOK_KW_CONTINUE: return "continue";
     case TOK_KW_RETURN: return "return";
     case TOK_KW_DEFER: return "defer";
+    case TOK_KW_ERRDEFER: return "errdefer";
     case TOK_KW_SPAWN: return "spawn";
     case TOK_KW_AWAIT: return "await";
     case TOK_KW_TRUE: return "true";
