@@ -1,4 +1,7 @@
 global const G_EMPTY_U64: [] const u64 = [];
+global const G_ARR: [4] i32 = [11, 22, 33, 44];
+global const G_SLICE_FULL: [] const i32 = G_ARR[..];
+global const G_SLICE_SUB: [] const i32 = G_ARR[1..3];
 
 struct Span {
     data: [] const i32,
@@ -49,5 +52,7 @@ fn main() i32 {
     var buf: [3] u8 = ['o', 'k', '!'];
     const buf_str: str = buf[..].@cast(str);
     @println("str=", greeting[0], sub_s, back, buf_str, bytes.len);
+    @println("gslice=", G_SLICE_FULL.len, G_SLICE_FULL[0], G_SLICE_FULL[3],
+             G_SLICE_SUB.len, G_SLICE_SUB[0], G_SLICE_SUB[1]);
     return 0;
 }

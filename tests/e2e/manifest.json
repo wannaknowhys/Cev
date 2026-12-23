@@ -273,7 +273,7 @@
         "ReleaseFast"
       ],
       "expect_rc": 0,
-      "expect_stdout": "slices= 25 3 3 3 25 30 155 95\nempty= 0 1 0 8 0 8 0\nstr= 104 cev hello ok! 9\n"
+      "expect_stdout": "slices= 25 3 3 3 25 30 155 95\nempty= 0 1 0 8 0 8 0\nstr= 104 cev hello ok! 9\ngslice= 4 11 44 2 22 33\n"
     },
     {
       "name": "32_bounds_trap_array",
@@ -503,6 +503,21 @@
       "contains": [
         "store i32 1, ptr %slot_0"
       ]
+    },
+    {
+      "name": "Target none: --target x86_64-unknown-none-elf --emit-ll auto-resolves to freestanding",
+      "file": "tests/e2e/compiler/18_freestanding_bare_metal.cev",
+      "extra_args": [
+        "--target",
+        "x86_64-unknown-none-elf"
+      ],
+      "contains": [
+        "define i32 @kmain("
+      ],
+      "not_contains": [
+        "@cev_rt_init",
+        "define i32 @main("
+      ]
     }
   ],
   "freestanding": {
@@ -678,6 +693,53 @@
         "@repo/tests/e2e/pkg/plat_macos_conflict"
       ],
       "expect_stderr_sub": "conflicting macOS platform files",
+      "platform": "any"
+    },
+    {
+      "name": "CLI guardrail: Windows rejects cross-linking Linux executable",
+      "args": [
+        "--target",
+        "x86_64-unknown-linux-gnu",
+        "@repo/examples/hello.cev",
+        "-o",
+        "@out/cli_cross_bad.exe"
+      ],
+      "expect_stderr_sub": "cross-linking executable",
+      "platform": "win32"
+    },
+    {
+      "name": "CLI guardrail: Linux rejects cross-linking Windows executable",
+      "args": [
+        "--target",
+        "x86_64-pc-windows-msvc",
+        "@repo/examples/hello.cev",
+        "-o",
+        "@out/cli_cross_bad"
+      ],
+      "expect_stderr_sub": "cross-linking executable",
+      "platform": "posix"
+    },
+    {
+      "name": "CLI guardrail: bare-metal none target rejected in executable link mode",
+      "args": [
+        "--target",
+        "x86_64-unknown-none-elf",
+        "@repo/tests/e2e/compiler/18_freestanding_bare_metal.cev",
+        "-o",
+        "@out/cli_none_bad"
+      ],
+      "expect_stderr_sub": "cannot link a hosted executable",
+      "platform": "any"
+    },
+    {
+      "name": "CLI guardrail: unsupported OS triple rejected",
+      "args": [
+        "--target",
+        "x86_64-unknown-freebsd",
+        "--emit-ll",
+        "@repo/examples/hello.cev"
+      ],
+      "expect_stderr_sub": "unsupported or unrecognized target triple",
       "platform": "any"
     }
   ]

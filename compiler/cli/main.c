@@ -441,32 +441,86 @@ int main(int argc, char **argv) {
     }
 
     CevTargetOs target_os = cev_pkg_resolve_target_os(target_triple, runtime_mode);
+    if (target_os == CEV_TARGET_OS_UNKNOWN) {
+        fprintf(stderr,
+                "cevc: unsupported or unrecognized target triple '%s' "
+                "(supported OSes: windows/win32/msvc/mingw, linux, macos/darwin, or bare-metal 'none')\n",
+                target_triple != NULL ? target_triple : "");
+        return 2;
+    }
 
-    /* Cross-validate --runtime and --io against resolved target OS. */
-    if (runtime_mode != CEV_RT_NONE) {
-        const char *os_name = "unknown";
-        switch (target_os) {
-            case CEV_TARGET_OS_WIN32: os_name = "win32"; break;
-            case CEV_TARGET_OS_LINUX: os_name = "linux"; break;
-            case CEV_TARGET_OS_MACOS: os_name = "macos"; break;
-            case CEV_TARGET_OS_NONE:  os_name = "none";  break;
+    const char *os_name = "unknown";
+    switch (target_os) {
+        case CEV_TARGET_OS_WIN32:   os_name = "win32"; break;
+        case CEV_TARGET_OS_LINUX:   os_name = "linux"; break;
+        case CEV_TARGET_OS_MACOS:   os_name = "macos"; break;
+        case CEV_TARGET_OS_NONE:    os_name = "none";  break;
+        case CEV_TARGET_OS_UNKNOWN: os_name = "unknown"; break;
+    }
+
+    /* Bare-metal / none targets cannot use hosted runtimes; auto resolves to --runtime=none. */
+    if (target_os == CEV_TARGET_OS_NONE) {
+        if (rt_backend == CEV_RT_BACKEND_WIN32) {
+            fprintf(stderr,
+                    "cevc: target OS is 'none' but '--runtime=win32' was requested; "
+                    "for Windows targets pass '--target x86_64-pc-windows-msvc' or use '--runtime=none'\n");
+            return 2;
         }
+        if (rt_backend == CEV_RT_BACKEND_POSIX) {
+            fprintf(stderr,
+                    "cevc: target OS is 'none' but '--runtime=posix' was requested; "
+                    "for Linux targets pass '--target x86_64-unknown-linux-gnu' or use '--runtime=none'\n");
+            return 2;
+        }
+        runtime_mode = CEV_RT_NONE;
+        if (io_explicit) {
+            fprintf(stderr,
+                    "cevc: '--io' cannot be used with bare-metal/none target '%s' (no hosted runtime linked)\n",
+                    target_triple != NULL ? target_triple : "none");
+            return 2;
+        }
+        if (mode == MODE_BUILD) {
+            fprintf(stderr,
+                    "cevc: bare-metal/none target '%s' cannot link a hosted executable; "
+                    "use '-c' to emit an object file or '--emit-ll' for LLVM IR\n",
+                    target_triple != NULL ? target_triple : "none");
+            return 2;
+        }
+    }
+
+    /* Cross-validate --runtime, --io, and cross-linking against resolved target OS. */
+    if (runtime_mode != CEV_RT_NONE) {
         if (rt_backend == CEV_RT_BACKEND_WIN32 && target_os != CEV_TARGET_OS_WIN32) {
             fprintf(stderr,
                     "cevc: target OS is '%s' but '--runtime=win32' was requested; "
-                    "for Windows cross-compilation pass '--target x86_64-pc-windows-msvc'\n",
+                    "for Windows targets pass '--target x86_64-pc-windows-msvc'\n",
                     os_name);
             return 2;
         }
-        if (rt_backend == CEV_RT_BACKEND_POSIX &&
-            (target_os == CEV_TARGET_OS_WIN32 || target_os == CEV_TARGET_OS_NONE)) {
+        if (rt_backend == CEV_RT_BACKEND_POSIX && target_os == CEV_TARGET_OS_WIN32) {
             fprintf(stderr,
                     "cevc: target OS is '%s' but '--runtime=posix' was requested; "
-                    "for Linux cross-compilation pass '--target x86_64-unknown-linux-gnu'\n",
+                    "for Linux targets pass '--target x86_64-unknown-linux-gnu'\n",
                     os_name);
             return 2;
         }
         if (mode == MODE_BUILD) {
+            CevTargetOs host_os = cev_pkg_host_os();
+            if (target_triple != NULL && target_triple[0] != '\0' && target_os != host_os) {
+                const char *host_name = "unknown";
+                switch (host_os) {
+                    case CEV_TARGET_OS_WIN32:   host_name = "win32"; break;
+                    case CEV_TARGET_OS_LINUX:   host_name = "linux"; break;
+                    case CEV_TARGET_OS_MACOS:   host_name = "macos"; break;
+                    case CEV_TARGET_OS_NONE:    host_name = "none";  break;
+                    case CEV_TARGET_OS_UNKNOWN: host_name = "unknown"; break;
+                }
+                fprintf(stderr,
+                        "cevc: cross-linking executable for '--target %s' (%s) on host OS '%s' is not yet supported; "
+                        "use '-c' to emit an object file or '--emit-ll' for LLVM IR\n",
+                        target_triple, os_name, host_name);
+                return 2;
+            }
             if (io_engine == CEV_IO_ENGINE_IO_URING) {
                 if (target_os != CEV_TARGET_OS_LINUX) {
                     fprintf(stderr, "cevc: '--io=io_uring' is only supported on Linux targets (target OS is '%s')\n", os_name);
@@ -686,7 +740,7 @@ int main(int argc, char **argv) {
                         (rt_stats_override >= 0)
                             ? (rt_stats_override != 0)
                             : (opt_mode == CEV_OPT_DEBUG || opt_mode == CEV_OPT_RELEASE_SAFE);
-                    if (!cev_driver_compile_ll(tmp_ll, exe_out, cc_override,
+                    if (!cev_driver_compile_ll(tmp_ll, exe_out, cc_override, target_triple,
                                                runtime_dir_override, argv[0],
                                                opt_mode, rt_backend, io_engine,
                                                rt_stats_enabled, link_libc,

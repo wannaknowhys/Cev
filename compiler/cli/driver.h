@@ -29,6 +29,7 @@ typedef enum {
 bool cev_driver_compile_ll(const char *ll_path,
                            const char *exe_path,
                            const char *cc_override,
+                           const char *target_triple,
                            const char *runtime_dir_override,
                            const char *argv0,
                            CevOptMode opt_mode,

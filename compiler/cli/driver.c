@@ -31,43 +31,76 @@ static bool run_shell_quiet_probe(const char *cc) {
     return system(cmd) == 0;
 }
 
+static const char *next_cc_token(const char *p, const char **out_start, const char **out_end) {
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '\0') {
+        *out_start = p;
+        *out_end = p;
+        return p;
+    }
+    if (*p == '"' || *p == '\'') {
+        char q = *p++;
+        *out_start = p;
+        while (*p != '\0' && *p != q) p++;
+        *out_end = p;
+        if (*p == q) p++;
+        return p;
+    }
+    *out_start = p;
+    while (*p != '\0' && *p != ' ' && *p != '\t') p++;
+    *out_end = p;
+    return p;
+}
+
 static bool env_cc_supports_llvm_ir(const char *spec) {
     if (spec == NULL) return false;
-    while (*spec == ' ' || *spec == '\t') spec++;
-    if (*spec == '\0') return false;
-    const char *tok_end = spec;
-    while (*tok_end != '\0' && *tok_end != ' ' && *tok_end != '\t') tok_end++;
-    const char *base = spec;
-    for (const char *p = spec; p < tok_end; p++) {
-        if (*p == '/' || *p == '\\') base = p + 1;
-    }
-    size_t blen = (size_t)(tok_end - base);
-    if (blen >= 4u &&
-        (base[blen - 4u] == '.') &&
-        (base[blen - 3u] == 'e' || base[blen - 3u] == 'E') &&
-        (base[blen - 2u] == 'x' || base[blen - 2u] == 'X') &&
-        (base[blen - 1u] == 'e' || base[blen - 1u] == 'E')) {
-        blen -= 4u;
-    }
-    if (blen == 5u && memcmp(base, "clang", 5u) == 0) {
-        return true;
-    }
-    if (blen > 6u && memcmp(base, "clang-", 6u) == 0) {
-        bool all_digits = true;
-        for (size_t i = 6u; i < blen; i++) {
-            if (base[i] < '0' || base[i] > '9') {
-                all_digits = false;
-                break;
-            }
+    const char *cur = spec;
+    for (int depth = 0; depth < 3; depth++) {
+        const char *tok_start = NULL;
+        const char *tok_end = NULL;
+        cur = next_cc_token(cur, &tok_start, &tok_end);
+        if (tok_start == tok_end) return false;
+
+        const char *base = tok_start;
+        for (const char *p = tok_start; p < tok_end; p++) {
+            if (*p == '/' || *p == '\\') base = p + 1;
         }
-        if (all_digits) return true;
-    }
-    if (blen == 3u && memcmp(base, "zig", 3u) == 0) {
-        const char *p = tok_end;
-        while (*p == ' ' || *p == '\t') p++;
-        if (p[0] == 'c' && p[1] == 'c' && (p[2] == '\0' || p[2] == ' ' || p[2] == '\t')) {
+        size_t blen = (size_t)(tok_end - base);
+        if (blen >= 4u &&
+            base[blen - 4u] == '.' &&
+            (base[blen - 3u] == 'e' || base[blen - 3u] == 'E') &&
+            (base[blen - 2u] == 'x' || base[blen - 2u] == 'X') &&
+            (base[blen - 1u] == 'e' || base[blen - 1u] == 'E')) {
+            blen -= 4u;
+        }
+        /* Unwrap common compiler launcher wrappers. */
+        if ((blen == 6u && memcmp(base, "ccache", 6u) == 0) ||
+            (blen == 7u && memcmp(base, "sccache", 7u) == 0) ||
+            (blen == 6u && memcmp(base, "distcc", 6u) == 0)) {
+            continue;
+        }
+        if (blen == 5u && memcmp(base, "clang", 5u) == 0) {
             return true;
         }
+        if (blen > 6u && memcmp(base, "clang-", 6u) == 0) {
+            bool all_digits = true;
+            for (size_t i = 6u; i < blen; i++) {
+                if (base[i] < '0' || base[i] > '9') {
+                    all_digits = false;
+                    break;
+                }
+            }
+            if (all_digits) return true;
+        }
+        if (blen == 3u && memcmp(base, "zig", 3u) == 0) {
+            const char *ns = NULL;
+            const char *ne = NULL;
+            (void)next_cc_token(cur, &ns, &ne);
+            if ((size_t)(ne - ns) == 2u && ns[0] == 'c' && ns[1] == 'c') {
+                return true;
+            }
+        }
+        return false;
     }
     return false;
 }
@@ -278,11 +311,19 @@ static const char *opt_mode_cc_flag(CevOptMode mode) {
     return "-O0";
 }
 
-static bool compile_ll_obj(const char *cc, const char *ll_path, const char *obj_path, const char *opt_flag) {
+static bool compile_ll_obj(const char *cc,
+                           const char *target_triple,
+                           const char *ll_path,
+                           const char *obj_path,
+                           const char *opt_flag) {
     char inner[4096];
     size_t pos = 0u;
     inner[0] = '\0';
     append_arg(inner, sizeof(inner), &pos, cc, true);
+    if (target_triple != NULL && target_triple[0] != '\0') {
+        append_raw(inner, sizeof(inner), &pos, " --target=");
+        append_arg(inner, sizeof(inner), &pos, target_triple, false);
+    }
     append_raw(inner, sizeof(inner), &pos, " -c -Wno-override-module ");
     append_raw(inner, sizeof(inner), &pos, opt_flag);
     append_raw(inner, sizeof(inner), &pos, " ");
@@ -379,6 +420,7 @@ static const char *io_engine_define_flag(CevIoEngine io_engine) {
 }
 
 static bool compile_rt_os_obj(const char *cc,
+                              const char *target_triple,
                               const char *rt_dir,
                               const char *os_c_path,
                               const char *obj_path,
@@ -397,6 +439,10 @@ static bool compile_rt_os_obj(const char *cc,
     size_t pos = 0u;
     inner[0] = '\0';
     append_arg(inner, sizeof(inner), &pos, cc, true);
+    if (target_triple != NULL && target_triple[0] != '\0') {
+        append_raw(inner, sizeof(inner), &pos, " --target=");
+        append_arg(inner, sizeof(inner), &pos, target_triple, false);
+    }
     append_raw(inner, sizeof(inner), &pos, " -c -std=c11 ");
     append_raw(inner, sizeof(inner), &pos, rt_opt_flag);
     append_raw(inner, sizeof(inner), &pos, rt_stats_enabled ? " -DCEV_RT_STATS=1 " : " -DCEV_RT_STATS=0 ");
@@ -415,6 +461,7 @@ static bool compile_rt_os_obj(const char *cc,
 }
 
 static bool compile_c_obj(const char *cc,
+                          const char *target_triple,
                           const char *c_path,
                           const char *obj_path,
                           const char *opt_flag,
@@ -423,6 +470,10 @@ static bool compile_c_obj(const char *cc,
     size_t pos = 0u;
     inner[0] = '\0';
     append_arg(inner, sizeof(inner), &pos, cc, true);
+    if (target_triple != NULL && target_triple[0] != '\0') {
+        append_raw(inner, sizeof(inner), &pos, " --target=");
+        append_arg(inner, sizeof(inner), &pos, target_triple, false);
+    }
     append_raw(inner, sizeof(inner), &pos, " -c -std=c11 ");
     append_raw(inner, sizeof(inner), &pos, opt_flag);
     if (extra_flags != NULL && extra_flags[0] != '\0') {
@@ -443,6 +494,7 @@ static bool compile_c_obj(const char *cc,
 bool cev_driver_compile_ll(const char *ll_path,
                            const char *exe_path,
                            const char *cc_override,
+                           const char *target_triple,
                            const char *runtime_dir_override,
                            const char *argv0,
                            CevOptMode opt_mode,
@@ -552,9 +604,9 @@ bool cev_driver_compile_ll(const char *ll_path,
         has_rt_ll_tmp = true;
     }
 
-    bool ok = compile_ll_obj(cc, ll_path, obj_prog, opt_flag) &&
-              compile_ll_obj(cc, rt_ll_input, obj_rt, rt_opt_flag) &&
-              compile_rt_os_obj(cc, rt_dir, rt_os, obj_os, rt_opt_flag, rt_backend, io_engine, rt_stats_enabled);
+    bool ok = compile_ll_obj(cc, target_triple, ll_path, obj_prog, opt_flag) &&
+              compile_ll_obj(cc, target_triple, rt_ll_input, obj_rt, rt_opt_flag) &&
+              compile_rt_os_obj(cc, target_triple, rt_dir, rt_os, obj_os, rt_opt_flag, rt_backend, io_engine, rt_stats_enabled);
     if (has_rt_ll_tmp) {
         remove(rt_ll_tmp);
     }
@@ -571,7 +623,7 @@ bool cev_driver_compile_ll(const char *ll_path,
             fprintf(stderr, "cevc: path too long\n");
             ok = false;
         } else {
-            ok = compile_c_obj(cc, rt_nostdlib, obj_nostdlib, rt_opt_flag, "-fno-builtin");
+            ok = compile_c_obj(cc, target_triple, rt_nostdlib, obj_nostdlib, rt_opt_flag, "-fno-builtin");
             if (ok) {
                 has_obj_nostdlib = true;
             } else {
@@ -593,7 +645,7 @@ bool cev_driver_compile_ll(const char *ll_path,
             ok = false;
             break;
         }
-        ok = compile_c_obj(cc, extra_c_srcs[i], extra_objs[i], opt_flag, c_extra_flags);
+        ok = compile_c_obj(cc, target_triple, extra_c_srcs[i], extra_objs[i], opt_flag, c_extra_flags);
         if (ok) {
             built_extras = i + 1u;
         } else {
@@ -606,6 +658,10 @@ bool cev_driver_compile_ll(const char *ll_path,
         size_t pos = 0u;
         inner[0] = '\0';
         append_arg(inner, sizeof(inner), &pos, cc, true);
+        if (target_triple != NULL && target_triple[0] != '\0') {
+            append_raw(inner, sizeof(inner), &pos, " --target=");
+            append_arg(inner, sizeof(inner), &pos, target_triple, false);
+        }
 #ifdef _WIN32
         if (!link_libc) {
             append_raw(inner, sizeof(inner), &pos,

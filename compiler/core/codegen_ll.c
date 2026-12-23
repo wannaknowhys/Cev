@@ -3362,6 +3362,28 @@ static uint64_t parse_const_u64_text(CevStr text) {
     return v;
 }
 
+static uint64_t parse_u64_lit_ll(CevStr text) {
+    uint64_t base = 10u;
+    size_t i = 0u;
+    if (text.len >= 2u && text.ptr[0] == '0') {
+        if (text.ptr[1] == 'x' || text.ptr[1] == 'X') { base = 16u; i = 2u; }
+        else if (text.ptr[1] == 'b' || text.ptr[1] == 'B') { base = 2u; i = 2u; }
+        else if (text.ptr[1] == 'o' || text.ptr[1] == 'O') { base = 8u; i = 2u; }
+    }
+    uint64_t val = 0u;
+    for (; i < text.len; i++) {
+        char c = text.ptr[i];
+        if (c == '_') continue;
+        uint64_t d = 0u;
+        if (c >= '0' && c <= '9') d = (uint64_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (uint64_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (uint64_t)(c - 'A' + 10);
+        else break;
+        val = val * base + d;
+    }
+    return val;
+}
+
 static const char *emit_ll_const_init(LlCg *cg, const CevExpr *e, const SemaType *ty) {
     if (e == NULL) return "zeroinitializer";
     switch (e->kind) {
@@ -3464,6 +3486,43 @@ static const char *emit_ll_const_init(LlCg *cg, const CevExpr *e, const SemaType
             return format_int_imm(cg, ed->resolved_tag_type, v->tag_signed, v->tag_unsigned);
         }
         return "zeroinitializer";
+    }
+    case EXPR_POSTFIX_SLICE: {
+        const CevExpr *t = e->as.slice.target;
+        const CevGlobalDecl *gd = NULL;
+        if (t != NULL && t->kind == EXPR_IDENT && t->as.ident.is_global) {
+            gd = t->as.ident.global_decl;
+        } else if (t != NULL && t->kind == EXPR_POSTFIX_FIELD && t->as.field.is_pkg_global) {
+            gd = t->as.field.global_decl;
+        }
+        if (gd == NULL || t->sema_type == NULL || t->sema_type->kind != STY_ARRAY) {
+            return "zeroinitializer";
+        }
+        uint64_t arr_len = t->sema_type->as.array.len;
+        uint64_t lo = 0u;
+        uint64_t hi = arr_len;
+        if (e->as.slice.lo != NULL && e->as.slice.lo->kind == EXPR_INT) {
+            lo = parse_u64_lit_ll(e->as.slice.lo->as.num_lit.text);
+        }
+        if (e->as.slice.hi != NULL && e->as.slice.hi->kind == EXPR_INT) {
+            hi = parse_u64_lit_ll(e->as.slice.hi->as.num_lit.text);
+        }
+        uint64_t slen = (hi >= lo) ? (hi - lo) : 0u;
+        CevBuf b;
+        cev_buf_init(&b, cg->arena);
+        if (slen == 0u) {
+            uint64_t ealign = cev_ll_type_layout(t->sema_type->as.array.elem).align;
+            if (ealign == 0u) ealign = 1u;
+            cev_buf_printf(&b, "{ ptr inttoptr (i64 %llu to ptr), i64 0 }", (unsigned long long)ealign);
+        } else {
+            CevStr gs = global_sym(gd);
+            const char *arr_ll = ll_type(cg, t->sema_type);
+            cev_buf_printf(&b,
+                           "{ ptr getelementptr inbounds (%s, ptr @cev_g_%.*s, i64 0, i64 %llu), i64 %llu }",
+                           arr_ll, (int)gs.len, gs.ptr,
+                           (unsigned long long)lo, (unsigned long long)slen);
+        }
+        return arena_dup_buf(cg, &b);
     }
     case EXPR_ARRAY_LIT: {
         if (ty != NULL && ty->kind == STY_SLICE) {

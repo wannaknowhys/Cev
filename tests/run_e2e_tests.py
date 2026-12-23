@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import signal
+import shlex
 import subprocess
 import sys
 import threading
@@ -22,7 +23,12 @@ def resolve_arg(arg: str, repo_root: Path) -> str:
 
 
 def _is_llvm_ir_cc(cc_spec: str) -> bool:
-    tokens = cc_spec.strip().split()
+    try:
+        tokens = [t.strip('"').strip("'") for t in shlex.split(cc_spec, posix=(os.name != "nt"))]
+    except ValueError:
+        tokens = cc_spec.strip().split()
+    while tokens and Path(tokens[0]).stem.lower() in ("ccache", "sccache", "distcc"):
+        tokens = tokens[1:]
     if not tokens:
         return False
     stem = Path(tokens[0]).stem.lower()

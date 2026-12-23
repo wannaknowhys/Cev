@@ -2231,6 +2231,24 @@ static bool is_const_global_init(const CevExpr *e) {
                ((t->kind == EXPR_IDENT && t->as.ident.is_global) ||
                 (t->kind == EXPR_POSTFIX_FIELD && t->as.field.is_pkg_global));
     }
+    case EXPR_POSTFIX_SLICE: {
+        const CevExpr *t = e->as.slice.target;
+        if (t == NULL || t->sema_type == NULL || t->sema_type->kind != STY_ARRAY) {
+            return false;
+        }
+        bool is_glob = (t->kind == EXPR_IDENT && t->as.ident.is_global) ||
+                       (t->kind == EXPR_POSTFIX_FIELD && t->as.field.is_pkg_global);
+        if (!is_glob) return false;
+        if (e->as.slice.lo != NULL &&
+            (e->as.slice.lo->kind != EXPR_INT || e->as.slice.lo->as.num_lit.is_neg)) {
+            return false;
+        }
+        if (e->as.slice.hi != NULL &&
+            (e->as.slice.hi->kind != EXPR_INT || e->as.slice.hi->as.num_lit.is_neg)) {
+            return false;
+        }
+        return true;
+    }
     case EXPR_IDENT:
         return !e->as.ident.is_local && !e->as.ident.is_global &&
                e->sema_type != NULL && e->sema_type->kind == STY_FN;

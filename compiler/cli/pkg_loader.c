@@ -262,6 +262,18 @@ static bool contains_ci(const char *hay, const char *needle) {
     return false;
 }
 
+CevTargetOs cev_pkg_host_os(void) {
+#if defined(_WIN32)
+    return CEV_TARGET_OS_WIN32;
+#elif defined(__linux__)
+    return CEV_TARGET_OS_LINUX;
+#elif defined(__APPLE__)
+    return CEV_TARGET_OS_MACOS;
+#else
+    return CEV_TARGET_OS_NONE;
+#endif
+}
+
 CevTargetOs cev_pkg_resolve_target_os(const char *target_triple, CevRuntimeMode runtime_mode) {
     if (target_triple != NULL && target_triple[0] != '\0') {
         if (contains_ci(target_triple, "windows") ||
@@ -277,20 +289,20 @@ CevTargetOs cev_pkg_resolve_target_os(const char *target_triple, CevRuntimeMode 
             contains_ci(target_triple, "macos")) {
             return CEV_TARGET_OS_MACOS;
         }
-        return CEV_TARGET_OS_NONE;
+        if (contains_ci(target_triple, "none") ||
+            contains_ci(target_triple, "freestanding") ||
+            contains_ci(target_triple, "wasm") ||
+            contains_ci(target_triple, "uefi") ||
+            contains_ci(target_triple, "-elf") ||
+            contains_ci(target_triple, "-eabi")) {
+            return CEV_TARGET_OS_NONE;
+        }
+        return CEV_TARGET_OS_UNKNOWN;
     }
     if (runtime_mode == CEV_RT_NONE) {
         return CEV_TARGET_OS_NONE;
     }
-#if defined(_WIN32)
-    return CEV_TARGET_OS_WIN32;
-#elif defined(__linux__)
-    return CEV_TARGET_OS_LINUX;
-#elif defined(__APPLE__)
-    return CEV_TARGET_OS_MACOS;
-#else
-    return CEV_TARGET_OS_NONE;
-#endif
+    return cev_pkg_host_os();
 }
 
 typedef enum {
@@ -374,6 +386,7 @@ static bool file_selected_for_target(const char *filename,
     }
     switch (target_os) {
     case CEV_TARGET_OS_NONE:
+    case CEV_TARGET_OS_UNKNOWN:
         return false;
     case CEV_TARGET_OS_WIN32:
         return suf == SUF_WIN32;

@@ -10,7 +10,8 @@ typedef enum {
     CEV_TARGET_OS_NONE = 0,
     CEV_TARGET_OS_WIN32,
     CEV_TARGET_OS_LINUX,
-    CEV_TARGET_OS_MACOS
+    CEV_TARGET_OS_MACOS,
+    CEV_TARGET_OS_UNKNOWN
 } CevTargetOs;
 
 typedef struct {
@@ -35,6 +36,7 @@ typedef struct {
     CevPkgSourceFile *scratch_views;
 } CevPkgLoaderCtx;
 
+CevTargetOs cev_pkg_host_os(void);
 CevTargetOs cev_pkg_resolve_target_os(const char *target_triple, CevRuntimeMode runtime_mode);
 
 void cev_pkg_loader_init(CevPkgLoaderCtx *ctx,
