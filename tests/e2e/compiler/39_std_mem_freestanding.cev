@@ -1,0 +1,25 @@
+// Compiler implementation note: std/mem FixedBufferAllocator and ArenaAllocator
+// compile cleanly under --freestanding with zero OS or runtime symbol references.
+const mem = import "std/mem";
+
+global var g_fs_buf: [1024] u8;
+
+pub extern sync fn kmem_smoke() usize {
+    var fba: mem.FixedBufferAllocator = mem.fixed_buffer_init(g_fs_buf[0..1024]);
+    const a: mem.Allocator = mem.fixed_buffer_allocator(fba.&);
+    var arena: mem.ArenaAllocator = mem.arena_init_with_chunk_size(a, 128);
+    const aa: mem.Allocator = mem.arena_allocator(arena.&);
+    const s_res: [] u8 ! mem.AllocError = mem.alloc(aa, 64, 32);
+    switch (s_res) {
+        case .Ok(s): {
+            mem.zero(s);
+            const len: usize = s.len;
+            mem.arena_deinit(arena.&);
+            return len;
+        }
+        else: {
+            mem.arena_deinit(arena.&);
+            return 0;
+        }
+    }
+}

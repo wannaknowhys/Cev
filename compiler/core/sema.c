@@ -5464,6 +5464,7 @@ bool cev_sema_check(CevProgram *prog,
     }
     for (size_t i = 0u; i < prog->enum_count; i++) {
         CevEnumDecl *ed = prog->enums[i];
+        if (ed->is_result) continue;
         s.cur_pkg_id = ed->pkg_id;
         s.cur_file_id = ed->file_id;
         if (ed->tag_type == NULL) {

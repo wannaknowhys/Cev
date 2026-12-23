@@ -323,6 +323,16 @@
       "file": "tests/e2e/pkg/subdir_app",
       "expect_rc": 0,
       "expect_stdout": "subdir: 77\n"
+    },
+    {
+      "name": "38_std_mem_allocators",
+      "file": "tests/e2e/lang/38_std_mem_allocators.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "std_mem_ok\n"
     }
   ],
   "ir_checks": [
@@ -546,6 +556,20 @@
       "not_contains": [
         "@cev_rt_init",
         "define i32 @main("
+      ]
+    },
+    {
+      "name": "Freestanding std/mem: zero @cev_rt_/@cev_os_ symbols",
+      "file": "tests/e2e/compiler/39_std_mem_freestanding.cev",
+      "extra_args": [
+        "--freestanding"
+      ],
+      "contains": [
+        "define i64 @kmem_smoke("
+      ],
+      "not_contains": [
+        "@cev_rt_",
+        "@cev_os_"
       ]
     }
   ],

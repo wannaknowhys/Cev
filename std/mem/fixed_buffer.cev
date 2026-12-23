@@ -1,0 +1,87 @@
+// std/mem: FixedBufferAllocator (zero OS dependencies, freestanding-safe).
+
+pub struct FixedBufferAllocator {
+    buf: [] u8,
+    end_index: usize,
+}
+
+pub sync fn fixed_buffer_init(buf: [] u8) FixedBufferAllocator {
+    return FixedBufferAllocator {
+        buf: buf,
+        end_index: 0,
+    };
+}
+
+pub sync fn fixed_buffer_reset(self: .* FixedBufferAllocator) {
+    self.*.end_index = 0;
+}
+
+sync fn fba_alloc(ctx: .* void, len: usize, align: usize) [] u8 ! AllocError {
+    const self: .* FixedBufferAllocator = ctx.@cast(.* FixedBufferAllocator);
+    if (len == 0) {
+        return .Ok(self.*.buf[self.*.end_index..self.*.end_index]);
+    }
+    const base_addr: usize = self.*.buf.ptr.@cast(usize);
+    const cur_addr: usize = base_addr +% self.*.end_index;
+    const aligned_addr: usize = align_forward(cur_addr, align);
+    if (aligned_addr < cur_addr) {
+        return .OutOfMemory;
+    }
+    const offset: usize = aligned_addr - base_addr;
+    if ((offset > self.*.buf.len) || (len > (self.*.buf.len - offset))) {
+        return .OutOfMemory;
+    }
+    const new_end: usize = offset + len;
+    self.*.end_index = new_end;
+    return .Ok(self.*.buf[offset..new_end]);
+}
+
+sync fn fba_resize(ctx: .* void, buf: [] u8, _align: usize, new_len: usize) bool {
+    const self: .* FixedBufferAllocator = ctx.@cast(.* FixedBufferAllocator);
+    if (buf.len == 0) {
+        return new_len == 0;
+    }
+    const base_addr: usize = self.*.buf.ptr.@cast(usize);
+    const ptr_addr: usize = buf.ptr.@cast(usize);
+    if (ptr_addr < base_addr) {
+        return false;
+    }
+    const offset: usize = ptr_addr - base_addr;
+    if ((offset + buf.len) != self.*.end_index) {
+        return new_len <= buf.len;
+    }
+    if (new_len > (self.*.buf.len - offset)) {
+        return false;
+    }
+    self.*.end_index = offset + new_len;
+    return true;
+}
+
+sync fn fba_free(ctx: .* void, buf: [] u8, _align: usize) {
+    const self: .* FixedBufferAllocator = ctx.@cast(.* FixedBufferAllocator);
+    if (buf.len == 0) {
+        return;
+    }
+    const base_addr: usize = self.*.buf.ptr.@cast(usize);
+    const ptr_addr: usize = buf.ptr.@cast(usize);
+    if (ptr_addr < base_addr) {
+        return;
+    }
+    const offset: usize = ptr_addr - base_addr;
+    if ((offset + buf.len) == self.*.end_index) {
+        self.*.end_index = offset;
+    }
+}
+
+global const FBA_VTABLE: AllocatorVTable = AllocatorVTable {
+    alloc: fba_alloc,
+    resize: fba_resize,
+    free: fba_free,
+};
+
+pub sync fn fixed_buffer_allocator(self: .* FixedBufferAllocator) Allocator {
+    return Allocator {
+        ctx: self.@cast(.* void),
+        vtable: FBA_VTABLE.&,
+    };
+}

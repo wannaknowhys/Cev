@@ -18,6 +18,14 @@
 
 ---
 
+### 致谢与设计灵感（Acknowledgments）
+
+Cev 的多项核心设计直接受以下开源项目启发，特此致谢：
+- **Zig**（MIT License）：三类整数二元算术运算符（默认检查溢出 `+`/`-`/`*`、显式环绕 `+%`/`-%`/`*%`、显式饱和 `+|`/`-|`/`*|`）、四档构建模式（`Debug` / `ReleaseSafe` / `ReleaseFast` / `ReleaseSmall`）、无 GC 显式 `Allocator` 胖句柄接口（`ctx` + `vtable{alloc, resize, free}`）以及 Windows 零 CRT 原生路线。
+- **Microsoft mimalloc**（MIT License）：线程局部页（Thread-Local Page）+ Size-Class 分片、`free` / `local_free` / 原子无锁 `thread_free` 三链表模型，以及固定边界段对齐页头（Segment Alignment）O(1) 反查架构（Cev 运行时自研精简 C11 内核仅借鉴其核心算法思想，若未来引入上游源码须完整保留原 MIT 许可与版权声明）。
+
+---
+
 ## 1. 总体定位
 
 Cev 不是"给 C 加 async/await"，而是：

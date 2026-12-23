@@ -1,0 +1,183 @@
+// std/mem: ArenaAllocator (chained bump allocator over any upstream Allocator).
+
+struct ArenaChunk {
+    prev: .* ArenaChunk,
+    chunk_len: usize,
+    chunk_align: usize,
+}
+
+pub struct ArenaAllocator {
+    child: Allocator,
+    current: .* ArenaChunk,
+    end_index: usize,
+    min_chunk_size: usize,
+}
+
+pub sync fn arena_init(child: Allocator) ArenaAllocator {
+    return ArenaAllocator {
+        child: child,
+        current: null,
+        end_index: 0,
+        min_chunk_size: 4096,
+    };
+}
+
+pub sync fn arena_init_with_chunk_size(child: Allocator, min_chunk_size: usize) ArenaAllocator {
+    var sz: usize = min_chunk_size;
+    if (sz < 64) {
+        sz = 64;
+    }
+    return ArenaAllocator {
+        child: child,
+        current: null,
+        end_index: 0,
+        min_chunk_size: sz,
+    };
+}
+
+pub sync fn arena_deinit(self: .* ArenaAllocator) {
+    var cur: .* ArenaChunk = self.*.current;
+    while (cur != null) {
+        const prev: .* ArenaChunk = cur.*.prev;
+        const c_len: usize = cur.*.chunk_len;
+        const c_align: usize = cur.*.chunk_align;
+        const raw: .* u8 = cur.@cast(.* u8);
+        free(self.*.child, raw[0..c_len], c_align);
+        cur = prev;
+    }
+    self.*.current = null;
+    self.*.end_index = 0;
+}
+
+pub sync fn arena_reset(self: .* ArenaAllocator) {
+    const cur: .* ArenaChunk = self.*.current;
+    if (cur == null) {
+        self.*.end_index = 0;
+        return;
+    }
+    var old: .* ArenaChunk = cur.*.prev;
+    while (old != null) {
+        const prev: .* ArenaChunk = old.*.prev;
+        const c_len: usize = old.*.chunk_len;
+        const c_align: usize = old.*.chunk_align;
+        const raw: .* u8 = old.@cast(.* u8);
+        free(self.*.child, raw[0..c_len], c_align);
+        old = prev;
+    }
+    cur.*.prev = null;
+    self.*.end_index = (null.@cast(.* ArenaChunk)).*.@size;
+}
+
+sync fn arena_alloc(ctx: .* void, len: usize, align: usize) [] u8 ! AllocError {
+    const self: .* ArenaAllocator = ctx.@cast(.* ArenaAllocator);
+    if (len == 0) {
+        const empty_slice: [] u8 = [];
+        return .Ok(empty_slice);
+    }
+    const hdr_size: usize = (null.@cast(.* ArenaChunk)).*.@size;
+
+    // Fast path: try to bump inside the current chunk
+    if (self.*.current != null) {
+        const cur: .* ArenaChunk = self.*.current;
+        const base_addr: usize = cur.@cast(usize);
+        const cur_addr: usize = base_addr +% self.*.end_index;
+        const aligned_addr: usize = align_forward(cur_addr, align);
+        if (aligned_addr >= cur_addr) {
+            const offset: usize = aligned_addr - base_addr;
+            if ((offset <= cur.*.chunk_len) && (len <= (cur.*.chunk_len - offset))) {
+                const new_end: usize = offset + len;
+                self.*.end_index = new_end;
+                const raw: .* u8 = cur.@cast(.* u8);
+                return .Ok(raw[offset..new_end]);
+            }
+        }
+    }
+
+    // Slow path: allocate a new chunk from child
+    var chunk_align: usize = 16;
+    if (align > chunk_align) {
+        chunk_align = align;
+    }
+    const payload_offset: usize = align_forward(hdr_size, align);
+    if (payload_offset < hdr_size) {
+        return .OutOfMemory;
+    }
+    const needed: usize = payload_offset +% len;
+    if (needed < payload_offset) {
+        return .OutOfMemory;
+    }
+    var req_size: usize = self.*.min_chunk_size;
+    if (self.*.current != null) {
+        const doubled: usize = self.*.current.*.chunk_len *% 2;
+        if ((doubled > req_size) && (doubled > self.*.current.*.chunk_len)) {
+            req_size = doubled;
+        }
+    }
+    if (needed > req_size) {
+        req_size = needed;
+    }
+
+    const mem: [] u8 = alloc(self.*.child, req_size, chunk_align)!;
+    const chunk: .* ArenaChunk = mem.ptr.@cast(.* ArenaChunk);
+    chunk.*.prev = self.*.current;
+    chunk.*.chunk_len = mem.len;
+    chunk.*.chunk_align = chunk_align;
+    self.*.current = chunk;
+    self.*.end_index = payload_offset + len;
+    return .Ok(mem[payload_offset..(payload_offset + len)]);
+}
+
+sync fn arena_resize(ctx: .* void, buf: [] u8, _align: usize, new_len: usize) bool {
+    const self: .* ArenaAllocator = ctx.@cast(.* ArenaAllocator);
+    if (buf.len == 0) {
+        return new_len == 0;
+    }
+    if (self.*.current == null) {
+        return false;
+    }
+    const cur: .* ArenaChunk = self.*.current;
+    const base_addr: usize = cur.@cast(usize);
+    const ptr_addr: usize = buf.ptr.@cast(usize);
+    if ((ptr_addr < base_addr) || (ptr_addr > (base_addr +% cur.*.chunk_len))) {
+        return new_len <= buf.len;
+    }
+    const offset: usize = ptr_addr - base_addr;
+    if ((offset + buf.len) != self.*.end_index) {
+        return new_len <= buf.len;
+    }
+    if (new_len > (cur.*.chunk_len - offset)) {
+        return false;
+    }
+    self.*.end_index = offset + new_len;
+    return true;
+}
+
+sync fn arena_free(ctx: .* void, buf: [] u8, _align: usize) {
+    const self: .* ArenaAllocator = ctx.@cast(.* ArenaAllocator);
+    if ((buf.len == 0) || (self.*.current == null)) {
+        return;
+    }
+    const cur: .* ArenaChunk = self.*.current;
+    const base_addr: usize = cur.@cast(usize);
+    const ptr_addr: usize = buf.ptr.@cast(usize);
+    if ((ptr_addr < base_addr) || (ptr_addr > (base_addr +% cur.*.chunk_len))) {
+        return;
+    }
+    const offset: usize = ptr_addr - base_addr;
+    if ((offset + buf.len) == self.*.end_index) {
+        self.*.end_index = offset;
+    }
+}
+
+global const ARENA_VTABLE: AllocatorVTable = AllocatorVTable {
+    alloc: arena_alloc,
+    resize: arena_resize,
+    free: arena_free,
+};
+
+pub sync fn arena_allocator(self: .* ArenaAllocator) Allocator {
+    return Allocator {
+        ctx: self.@cast(.* void),
+        vtable: ARENA_VTABLE.&,
+    };
+}

@@ -1,0 +1,77 @@
+// std/mem: Explicit Allocator interface & alignment utilities.
+// Design inspired by Zig's std.mem.Allocator (fat handle: ctx + vtable).
+
+pub enum AllocError {
+    OutOfMemory,
+    InvalidAlign,
+}
+
+pub struct AllocatorVTable {
+    alloc: sync fn(.* void, usize, usize) [] u8 ! AllocError,
+    resize: sync fn(.* void, [] u8, usize, usize) bool,
+    free: sync fn(.* void, [] u8, usize),
+}
+
+pub struct Allocator {
+    ctx: .* void,
+    vtable: .* const AllocatorVTable,
+}
+
+pub sync fn is_power_of_two(n: usize) bool {
+    return (n != 0) && ((n & (n - 1)) == 0);
+}
+
+pub sync fn align_forward(addr: usize, align: usize) usize {
+    const mask: usize = align - 1;
+    return (addr +% mask) & @bnot(mask);
+}
+
+pub sync fn align_backward(addr: usize, align: usize) usize {
+    const mask: usize = align - 1;
+    return addr & @bnot(mask);
+}
+
+pub sync fn alloc(a: Allocator, len: usize, align: usize) [] u8 ! AllocError {
+    if (@not(is_power_of_two(align))) {
+        return .InvalidAlign;
+    }
+    return a.vtable.*.alloc(a.ctx, len, align);
+}
+
+pub sync fn alloc_bytes(a: Allocator, len: usize) [] u8 ! AllocError {
+    return alloc(a, len, 1);
+}
+
+pub sync fn resize(a: Allocator, buf: [] u8, align: usize, new_len: usize) bool {
+    if (@not(is_power_of_two(align))) {
+        return false;
+    }
+    return a.vtable.*.resize(a.ctx, buf, align, new_len);
+}
+
+pub sync fn free(a: Allocator, buf: [] u8, align: usize) {
+    if (@not(is_power_of_two(align))) {
+        return;
+    }
+    a.vtable.*.free(a.ctx, buf, align);
+}
+
+pub sync fn zero(buf: [] u8) {
+    var i: usize = 0;
+    while (i < buf.len) {
+        buf[i] = 0;
+        i += 1;
+    }
+}
+
+pub sync fn copy(dst: [] u8, src: [] const u8) {
+    var n: usize = dst.len;
+    if (src.len < n) {
+        n = src.len;
+    }
+    var i: usize = 0;
+    while (i < n) {
+        dst[i] = src[i];
+        i += 1;
+    }
+}

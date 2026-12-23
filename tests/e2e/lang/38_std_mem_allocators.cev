@@ -1,0 +1,231 @@
+// Language guarantee: std/mem explicit Allocator fat-handle interface,
+// alignment arithmetic, FixedBufferAllocator, and ArenaAllocator work
+// deterministically with zero hidden heap allocation.
+const mem = import "std/mem";
+
+global var g_fba_buf: [2048] u8;
+global var g_arena_buf: [8192] u8;
+
+struct CountingAlloc {
+    inner: mem.Allocator,
+    alloc_count: usize,
+    free_count: usize,
+    live_bytes: usize,
+}
+
+sync fn cnt_alloc(ctx: .* void, len: usize, align: usize) [] u8 ! mem.AllocError {
+    const self: .* CountingAlloc = ctx.@cast(.* CountingAlloc);
+    const slice: [] u8 = mem.alloc(self.*.inner, len, align)!;
+    self.*.alloc_count += 1;
+    self.*.live_bytes += slice.len;
+    return .Ok(slice);
+}
+
+sync fn cnt_resize(ctx: .* void, buf: [] u8, align: usize, new_len: usize) bool {
+    const self: .* CountingAlloc = ctx.@cast(.* CountingAlloc);
+    const ok: bool = mem.resize(self.*.inner, buf, align, new_len);
+    if (ok) {
+        self.*.live_bytes = (self.*.live_bytes - buf.len) + new_len;
+    }
+    return ok;
+}
+
+sync fn cnt_free(ctx: .* void, buf: [] u8, align: usize) {
+    const self: .* CountingAlloc = ctx.@cast(.* CountingAlloc);
+    mem.free(self.*.inner, buf, align);
+    self.*.free_count += 1;
+    self.*.live_bytes -= buf.len;
+}
+
+global const CNT_VTABLE: mem.AllocatorVTable = mem.AllocatorVTable {
+    alloc: cnt_alloc,
+    resize: cnt_resize,
+    free: cnt_free,
+};
+
+sync fn counting_allocator(self: .* CountingAlloc) mem.Allocator {
+    return mem.Allocator {
+        ctx: self.@cast(.* void),
+        vtable: CNT_VTABLE.&,
+    };
+}
+
+fn test_alignment_utils() i32 {
+    if (mem.is_power_of_two(0)) { return 1; }
+    if (@not(mem.is_power_of_two(1))) { return 2; }
+    if (@not(mem.is_power_of_two(64))) { return 3; }
+    if (mem.is_power_of_two(63)) { return 4; }
+    if (mem.align_forward(1, 16) != 16) { return 5; }
+    if (mem.align_forward(16, 16) != 16) { return 6; }
+    if (mem.align_forward(17, 16) != 32) { return 7; }
+    if (mem.align_backward(31, 16) != 16) { return 8; }
+    if (mem.align_backward(32, 16) != 32) { return 9; }
+    return 0;
+}
+
+fn test_fixed_buffer() i32 {
+    var fba: mem.FixedBufferAllocator = mem.fixed_buffer_init(g_fba_buf[0..2048]);
+    const a: mem.Allocator = mem.fixed_buffer_allocator(fba.&);
+
+    // Invalid alignment rejected
+    const bad0: [] u8 ! mem.AllocError = mem.alloc(a, 16, 0);
+    switch (bad0) {
+        case .Ok(_): { return 10; }
+        case .InvalidAlign: {}
+        case .OutOfMemory: { return 11; }
+    }
+    const bad3: [] u8 ! mem.AllocError = mem.alloc(a, 16, 3);
+    switch (bad3) {
+        case .Ok(_): { return 12; }
+        case .InvalidAlign: {}
+        case .OutOfMemory: { return 13; }
+    }
+
+    // Zero-length alloc succeeds
+    const z: [] u8 ! mem.AllocError = mem.alloc(a, 0, 16);
+    switch (z) {
+        case .Ok(s): {
+            if (s.len != 0) { return 14; }
+        }
+        else: { return 15; }
+    }
+
+    // Basic + aligned allocs
+    const s1_res: [] u8 ! mem.AllocError = mem.alloc_bytes(a, 13);
+    var s1: [] u8 = [];
+    switch (s1_res) {
+        case .Ok(v): { s1 = v; }
+        else: { return 16; }
+    }
+    if (s1.len != 13) { return 17; }
+    s1[0] = 42;
+    s1[12] = 99;
+
+    const s2_res: [] u8 ! mem.AllocError = mem.alloc(a, 64, 64);
+    var s2: [] u8 = [];
+    switch (s2_res) {
+        case .Ok(v): { s2 = v; }
+        else: { return 18; }
+    }
+    if (((s2.ptr.@cast(usize)) & 63) != 0) { return 19; }
+    if (s2.len != 64) { return 20; }
+
+    // Tail resize grow & shrink
+    if (@not(mem.resize(a, s2, 64, 128))) { return 21; }
+    if (@not(mem.resize(a, s2.ptr[0..128], 64, 32))) { return 22; }
+
+    // Tail free reclaims space
+    const end_before_free: usize = fba.end_index;
+    mem.free(a, s2.ptr[0..32], 64);
+    if (fba.end_index >= end_before_free) { return 23; }
+
+    // High alignment (512B)
+    const s3_res: [] u8 ! mem.AllocError = mem.alloc(a, 512, 512);
+    switch (s3_res) {
+        case .Ok(v): {
+            if (((v.ptr.@cast(usize)) & 511) != 0) { return 24; }
+            mem.zero(v);
+            if (v[511] != 0) { return 25; }
+        }
+        else: { return 26; }
+    }
+
+    // OOM check
+    const oom: [] u8 ! mem.AllocError = mem.alloc(a, 4096, 8);
+    switch (oom) {
+        case .Ok(_): { return 27; }
+        case .OutOfMemory: {}
+        case .InvalidAlign: { return 28; }
+    }
+
+    // Reset allows reuse
+    mem.fixed_buffer_reset(fba.&);
+    if (fba.end_index != 0) { return 29; }
+    const again: [] u8 ! mem.AllocError = mem.alloc(a, 1024, 16);
+    switch (again) {
+        case .Ok(v): {
+            if (v.len != 1024) { return 30; }
+        }
+        else: { return 31; }
+    }
+
+    return 0;
+}
+
+fn test_arena() i32 {
+    var fba: mem.FixedBufferAllocator = mem.fixed_buffer_init(g_arena_buf[0..8192]);
+    var cnt: CountingAlloc = CountingAlloc {
+        inner: mem.fixed_buffer_allocator(fba.&),
+        alloc_count: 0,
+        free_count: 0,
+        live_bytes: 0,
+    };
+    const child: mem.Allocator = counting_allocator(cnt.&);
+
+    var arena: mem.ArenaAllocator = mem.arena_init_with_chunk_size(child, 128);
+    const a: mem.Allocator = mem.arena_allocator(arena.&);
+
+    // Allocate across multiple chunks
+    const b1_res: [] u8 ! mem.AllocError = mem.alloc(a, 64, 8);
+    var b1: [] u8 = [];
+    switch (b1_res) {
+        case .Ok(v): { b1 = v; }
+        else: { return 40; }
+    }
+    b1[0] = 11;
+    b1[63] = 22;
+
+    const b2_res: [] u8 ! mem.AllocError = mem.alloc(a, 200, 16);
+    var b2: [] u8 = [];
+    switch (b2_res) {
+        case .Ok(v): { b2 = v; }
+        else: { return 41; }
+    }
+    b2[0] = 33;
+    b2[199] = 44;
+
+    // Large alignment (> ArenaChunk.@size)
+    const b3_res: [] u8 ! mem.AllocError = mem.alloc(a, 256, 256);
+    switch (b3_res) {
+        case .Ok(v): {
+            if (((v.ptr.@cast(usize)) & 255) != 0) { return 42; }
+            v[0] = 55;
+            v[255] = 66;
+        }
+        else: { return 43; }
+    }
+
+    // Earlier chunks preserved
+    if ((b1[0] != 11) || (b1[63] != 22) || (b2[0] != 33) || (b2[199] != 44)) {
+        return 44;
+    }
+
+    // Copy helper check
+    var dst: [4] u8 = [0, 0, 0, 0];
+    const src: [4] u8 = [7, 8, 9, 10];
+    mem.copy(dst[0..4], src[0..4]);
+    if ((dst[0] != 7) || (dst[3] != 10)) { return 45; }
+
+    // Reset frees older chunks, retains newest chunk
+    if (cnt.alloc_count < 2) { return 46; }
+    mem.arena_reset(arena.&);
+    if (cnt.free_count == 0) { return 47; }
+
+    // Deinit frees all remaining chunks -> zero live bytes
+    mem.arena_deinit(arena.&);
+    if (cnt.alloc_count != cnt.free_count) { return 48; }
+    if (cnt.live_bytes != 0) { return 49; }
+
+    return 0;
+}
+
+fn main() i32 {
+    const r1: i32 = test_alignment_utils();
+    if (r1 != 0) { return r1; }
+    const r2: i32 = test_fixed_buffer();
+    if (r2 != 0) { return r2; }
+    const r3: i32 = test_arena();
+    if (r3 != 0) { return r3; }
+    @println("std_mem_ok");
+    return 0;
+}
