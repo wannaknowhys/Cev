@@ -575,18 +575,67 @@ void cev_owned_pkg_free(CevOwnedPkg *pkg) {
     memset(pkg, 0, sizeof(*pkg));
 }
 
+typedef struct {
+    char **dirs;
+    size_t count;
+    size_t cap;
+} VisitedDirs;
+
+static void visited_dirs_free(VisitedDirs *v) {
+    for (size_t i = 0u; i < v->count; i++) free(v->dirs[i]);
+    free(v->dirs);
+    v->dirs = NULL;
+    v->count = 0u;
+    v->cap = 0u;
+}
+
+static bool visited_dirs_enter(VisitedDirs *v, const char *dir_path, bool *out_oom) {
+    char *canon = canonical_dir_alloc(dir_path);
+    if (canon == NULL) {
+        return false; /* unreadable or dangling symlink: skip safely */
+    }
+    for (size_t i = 0u; i < v->count; i++) {
+        if (strcmp(v->dirs[i], canon) == 0) {
+            free(canon);
+            return false; /* already visited (symlink/junction cycle or alias) */
+        }
+    }
+    if (v->count == v->cap) {
+        size_t nc = v->cap == 0u ? 16u : v->cap * 2u;
+        char **nd = realloc(v->dirs, nc * sizeof(char *));
+        if (nd == NULL) {
+            free(canon);
+            *out_oom = true;
+            return false;
+        }
+        v->dirs = nd;
+        v->cap = nc;
+    }
+    v->dirs[v->count++] = canon;
+    return true;
+}
+
 static bool collect_pkg_cev_files_rec(const char *root_dir,
                                       const char *rel_prefix,
+                                      VisitedDirs *visited,
+                                      size_t depth,
                                       char ***out_names,
                                       size_t *out_count,
                                       size_t *out_cap,
                                       bool *out_oom) {
+    if (depth > 64u) {
+        return true;
+    }
     char *cur_dir = (rel_prefix == NULL || rel_prefix[0] == '\0')
                         ? dup_cstr(root_dir)
                         : join_path2(root_dir, rel_prefix);
     if (cur_dir == NULL) {
         *out_oom = true;
         return false;
+    }
+    if (!visited_dirs_enter(visited, cur_dir, out_oom)) {
+        free(cur_dir);
+        return !(*out_oom);
     }
 
 #if defined(_WIN32)
@@ -651,7 +700,7 @@ static bool collect_pkg_cev_files_rec(const char *root_dir,
                 bool is_subpkg = cev_pkg_file_exists(sub_manifest);
                 free(sub_manifest);
                 if (!is_subpkg) {
-                    if (!collect_pkg_cev_files_rec(root_dir, rel_entry, out_names, out_count, out_cap, out_oom)) {
+                    if (!collect_pkg_cev_files_rec(root_dir, rel_entry, visited, depth + 1u, out_names, out_count, out_cap, out_oom)) {
                         free(rel_entry);
                         FindClose(h);
                         free(cur_dir);
@@ -723,7 +772,7 @@ static bool collect_pkg_cev_files_rec(const char *root_dir,
             bool is_subpkg = cev_pkg_file_exists(sub_manifest);
             free(sub_manifest);
             if (!is_subpkg) {
-                if (!collect_pkg_cev_files_rec(root_dir, rel_entry, out_names, out_count, out_cap, out_oom)) {
+                if (!collect_pkg_cev_files_rec(root_dir, rel_entry, visited, depth + 1u, out_names, out_count, out_cap, out_oom)) {
                     free(rel_entry);
                     closedir(dp);
                     free(cur_dir);
@@ -801,8 +850,12 @@ bool cev_pkg_load_dir(const char *dir_path,
     char **names = NULL;
     size_t name_count = 0u;
 
+    VisitedDirs visited;
+    memset(&visited, 0, sizeof(visited));
     bool rec_oom = false;
-    if (!collect_pkg_cev_files_rec(canon, NULL, &all_names, &all_count, &all_cap, &rec_oom)) {
+    bool rec_ok = collect_pkg_cev_files_rec(canon, NULL, &visited, 0u, &all_names, &all_count, &all_cap, &rec_oom);
+    visited_dirs_free(&visited);
+    if (!rec_ok) {
         if (rec_oom) goto oom;
         snprintf(err_buf, err_cap, "failed to scan package directory '%s'", canon);
         free(canon);

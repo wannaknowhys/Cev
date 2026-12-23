@@ -747,6 +747,20 @@ bool cev_unit_emit_ll(CevUnit *unit, CevStr *out) {
     return true;
 }
 
+bool cev_unit_has_entry_main(const CevUnit *unit) {
+    if (unit == NULL || !unit->checked) {
+        return false;
+    }
+    for (size_t i = 0u; i < unit->prog.fn_count; i++) {
+        const CevFnDecl *fn = unit->prog.fns[i];
+        if (fn != NULL && fn->pkg_id == 0u && !fn->is_extern &&
+            cev_str_eq_cstr(fn->name, "main")) {
+            return true;
+        }
+    }
+    return false;
+}
+
 size_t cev_unit_diag_count(const CevUnit *unit) {
     if (unit == NULL) {
         return 0u;

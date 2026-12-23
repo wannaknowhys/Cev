@@ -1283,6 +1283,103 @@ static void emit_mir_print(LlCg *cg, const MirOperand *args, uint32_t argc, bool
 }
 
 
+static size_t emit_offload_thunk(LlCg *cg,
+                                 const SemaType *ft,
+                                 const char *fn_ref,
+                                 bool is_direct,
+                                 bool is_extern,
+                                 const char *args_ll,
+                                 bool uses_sret,
+                                 char *out_tname,
+                                 size_t out_tcap) {
+    uint32_t argc = (uint32_t)ft->as.fn.param_count;
+    const SemaType *ret_ty = ft->as.fn.ret_type;
+    bool has_ret = (ret_ty != NULL && ret_ty->kind != STY_VOID);
+    size_t tid = cg->thunk_id++;
+    snprintf(out_tname, out_tcap, "@__cev_blk_thunk_%zu", tid);
+    cev_buf_printf(&cg->thunks_buf,
+                   "define internal void %s(ptr %%w_ded, ptr %%ap, ptr %%cqe_p) {\nentry:\n",
+                   out_tname);
+    size_t tfi = 0u;
+    const char *tcal = fn_ref;
+    if (!is_direct) {
+        cev_buf_printf(&cg->thunks_buf,
+                       "  %%t_cfp = getelementptr inbounds %s, ptr %%ap, i32 0, i32 %zu\n"
+                       "  %%t_cal = load ptr, ptr %%t_cfp, align 8\n",
+                       args_ll, tfi++);
+        tcal = "%t_cal";
+    }
+    if (uses_sret) {
+        cev_buf_printf(&cg->thunks_buf,
+                       "  %%t_sfp = getelementptr inbounds %s, ptr %%ap, i32 0, i32 %zu\n"
+                       "  %%t_sret = load ptr, ptr %%t_sfp, align 8\n",
+                       args_ll, tfi++);
+    }
+    for (uint32_t i = 0u; i < argc; i++) {
+        const char *pty = ll_type(cg, ft->as.fn.param_types[i]);
+        cev_buf_printf(&cg->thunks_buf,
+                       "  %%t_afp_%u = getelementptr inbounds %s, ptr %%ap, i32 0, i32 %zu\n"
+                       "  %%t_a_%u = load %s, ptr %%t_afp_%u, align 1\n",
+                       (unsigned)i, args_ll, tfi++, (unsigned)i, pty, (unsigned)i);
+    }
+    const char *rty = has_ret ? ll_type(cg, ret_ty) : "void";
+    if (is_extern) {
+        if (!has_ret) cev_buf_printf(&cg->thunks_buf, "  call void %s(", tcal);
+        else cev_buf_printf(&cg->thunks_buf, "  %%t_rv = call %s %s(", rty, tcal);
+        for (uint32_t i = 0u; i < argc; i++) {
+            if (i > 0u) cev_buf_puts(&cg->thunks_buf, ", ");
+            cev_buf_printf(&cg->thunks_buf, "%s %%t_a_%u",
+                           ll_type(cg, ft->as.fn.param_types[i]), (unsigned)i);
+        }
+        cev_buf_puts(&cg->thunks_buf, ")\n");
+    } else {
+        if (!has_ret) cev_buf_printf(&cg->thunks_buf, "  call preserve_nonecc void %s(ptr %%w_ded", tcal);
+        else cev_buf_printf(&cg->thunks_buf, "  %%t_rv = call preserve_nonecc %s %s(ptr %%w_ded", rty, tcal);
+        for (uint32_t i = 0u; i < argc; i++) {
+            cev_buf_printf(&cg->thunks_buf, ", %s %%t_a_%u",
+                           ll_type(cg, ft->as.fn.param_types[i]), (unsigned)i);
+        }
+        cev_buf_puts(&cg->thunks_buf, ")\n");
+    }
+    if (has_ret) {
+        if (is_result_type(ret_ty)) {
+            const CevEnumDecl *ed = ret_ty->as.enm.decl;
+            cev_buf_puts(&cg->thunks_buf,
+                         "  %t_tagp = getelementptr inbounds %CevCqe, ptr %cqe_p, i32 0, i32 1\n");
+            if (!ed->has_payload) {
+                cev_buf_puts(&cg->thunks_buf, "  store i32 %t_rv, ptr %t_tagp, align 4\n");
+            } else {
+                CevStr en = enum_sym(ed);
+                cev_buf_printf(&cg->thunks_buf, "  %%t_tag = extractvalue %%cev_e_%.*s %%t_rv, 0\n",
+                               (int)en.len, en.ptr);
+                cev_buf_puts(&cg->thunks_buf, "  store i32 %t_tag, ptr %t_tagp, align 4\n");
+                if (uses_sret) {
+                    cev_buf_printf(&cg->thunks_buf, "  store %s %%t_rv, ptr %%t_sret, align 1\n", rty);
+                } else {
+                    uint64_t unit = emit_enum_pay_unit_bytes(ed);
+                    uint64_t max_sz = enum_payload_size_bytes(ed);
+                    uint64_t count = (max_sz + unit - 1u) / unit;
+                    if (count == 0u) count = 1u;
+                    cev_buf_printf(&cg->thunks_buf, "  %%t_pay = extractvalue %%cev_e_%.*s %%t_rv, 1\n",
+                                   (int)en.len, en.ptr);
+                    cev_buf_puts(&cg->thunks_buf,
+                                 "  %t_p0 = getelementptr inbounds %CevCqe, ptr %cqe_p, i32 0, i32 4, i32 0\n");
+                    cev_buf_printf(&cg->thunks_buf, "  store [%llu x i%llu] %%t_pay, ptr %%t_p0, align 1\n",
+                                   (unsigned long long)count, (unsigned long long)(unit * 8u));
+                }
+            }
+        } else if (uses_sret) {
+            cev_buf_printf(&cg->thunks_buf, "  store %s %%t_rv, ptr %%t_sret, align 1\n", rty);
+        } else {
+            cev_buf_puts(&cg->thunks_buf,
+                         "  %t_p0 = getelementptr inbounds %CevCqe, ptr %cqe_p, i32 0, i32 4, i32 0\n");
+            cev_buf_printf(&cg->thunks_buf, "  store %s %%t_rv, ptr %%t_p0, align 1\n", rty);
+        }
+    }
+    cev_buf_puts(&cg->thunks_buf, "  ret void\n}\n\n");
+    return tid;
+}
+
 static void emit_extern_await_step_wrapper(LlCg *cg,
                                            const SemaType *ft,
                                            const CevFnDecl *direct_decl,
@@ -1294,7 +1391,6 @@ static void emit_extern_await_step_wrapper(LlCg *cg,
     bool is_direct = (direct_decl != NULL);
     uint32_t argc = (uint32_t)ft->as.fn.param_count;
     const SemaType *ret_ty = ft->as.fn.ret_type;
-    bool has_ret = (ret_ty != NULL && ret_ty->kind != STY_VOID);
     bool uses_sret = ret_type_uses_sret(ret_ty);
     *out_uses_sret = uses_sret;
 
@@ -1332,87 +1428,17 @@ static void emit_extern_await_step_wrapper(LlCg *cg,
     *out_args_ll = args_ll;
     *out_abytes = abytes;
 
-    size_t tid = cg->thunk_id++;
-    char tname[64];
-    snprintf(tname, sizeof(tname), "@__cev_ext_thunk_%zu", tid);
-    snprintf(out_step_name, out_step_cap, "@__cev_ext_step_%zu", tid);
-
-    /* 1) Dedicated-thread C offload thunk. */
-    cev_buf_printf(&cg->thunks_buf,
-                   "define internal void %s(ptr %%w_ded, ptr %%ap, ptr %%cqe_p) {\nentry:\n",
-                   tname);
-    size_t tfi = 0u;
-    const char *tcal = NULL;
+    const char *direct_ref = NULL;
     if (is_direct) {
         CevBuf cb;
         cev_buf_init(&cb, cg->arena);
         cev_buf_printf(&cb, "@%.*s", (int)direct_decl->name.len, direct_decl->name.ptr);
-        tcal = cb.data != NULL ? cb.data : "";
-    } else {
-        cev_buf_printf(&cg->thunks_buf,
-                       "  %%t_fnp = getelementptr inbounds %s, ptr %%ap, i32 0, i32 %zu\n"
-                       "  %%t_fn = load ptr, ptr %%t_fnp, align 8\n",
-                       args_ll, tfi++);
-        tcal = "%t_fn";
+        direct_ref = cb.data != NULL ? cb.data : "";
     }
-    if (uses_sret) {
-        cev_buf_printf(&cg->thunks_buf,
-                       "  %%t_sfp = getelementptr inbounds %s, ptr %%ap, i32 0, i32 %zu\n"
-                       "  %%t_sret = load ptr, ptr %%t_sfp, align 8\n",
-                       args_ll, tfi++);
-    }
-    for (uint32_t i = 0u; i < argc; i++) {
-        const char *pty = ll_type(cg, ft->as.fn.param_types[i]);
-        cev_buf_printf(&cg->thunks_buf,
-                       "  %%t_afp_%u = getelementptr inbounds %s, ptr %%ap, i32 0, i32 %zu\n"
-                       "  %%t_a_%u = load %s, ptr %%t_afp_%u, align 1\n",
-                       (unsigned)i, args_ll, tfi++, (unsigned)i, pty, (unsigned)i);
-    }
-    const char *rty = has_ret ? ll_type(cg, ret_ty) : "void";
-    if (!has_ret) cev_buf_printf(&cg->thunks_buf, "  call void %s(", tcal);
-    else cev_buf_printf(&cg->thunks_buf, "  %%t_rv = call %s %s(", rty, tcal);
-    for (uint32_t i = 0u; i < argc; i++) {
-        if (i > 0u) cev_buf_puts(&cg->thunks_buf, ", ");
-        cev_buf_printf(&cg->thunks_buf, "%s %%t_a_%u",
-                       ll_type(cg, ft->as.fn.param_types[i]), (unsigned)i);
-    }
-    cev_buf_puts(&cg->thunks_buf, ")\n");
-    if (has_ret) {
-        if (is_result_type(ret_ty)) {
-            const CevEnumDecl *ed = ret_ty->as.enm.decl;
-            cev_buf_puts(&cg->thunks_buf,
-                         "  %t_tagp = getelementptr inbounds %CevCqe, ptr %cqe_p, i32 0, i32 1\n");
-            if (!ed->has_payload) {
-                cev_buf_puts(&cg->thunks_buf, "  store i32 %t_rv, ptr %t_tagp, align 4\n");
-            } else {
-                CevStr en = enum_sym(ed);
-                cev_buf_printf(&cg->thunks_buf, "  %%t_tag = extractvalue %%cev_e_%.*s %%t_rv, 0\n",
-                               (int)en.len, en.ptr);
-                cev_buf_puts(&cg->thunks_buf, "  store i32 %t_tag, ptr %t_tagp, align 4\n");
-                if (uses_sret) {
-                    cev_buf_printf(&cg->thunks_buf, "  store %s %%t_rv, ptr %%t_sret, align 1\n", rty);
-                } else {
-                    uint64_t unit = emit_enum_pay_unit_bytes(ed);
-                    uint64_t max_sz = enum_payload_size_bytes(ed);
-                    uint64_t count = (max_sz + unit - 1u) / unit;
-                    if (count == 0u) count = 1u;
-                    cev_buf_printf(&cg->thunks_buf, "  %%t_pay = extractvalue %%cev_e_%.*s %%t_rv, 1\n",
-                                   (int)en.len, en.ptr);
-                    cev_buf_puts(&cg->thunks_buf,
-                                 "  %t_p0 = getelementptr inbounds %CevCqe, ptr %cqe_p, i32 0, i32 4, i32 0\n");
-                    cev_buf_printf(&cg->thunks_buf, "  store [%llu x i%llu] %%t_pay, ptr %%t_p0, align 1\n",
-                                   (unsigned long long)count, (unsigned long long)(unit * 8u));
-                }
-            }
-        } else if (uses_sret) {
-            cev_buf_printf(&cg->thunks_buf, "  store %s %%t_rv, ptr %%t_sret, align 1\n", rty);
-        } else {
-            cev_buf_puts(&cg->thunks_buf,
-                         "  %t_p0 = getelementptr inbounds %CevCqe, ptr %cqe_p, i32 0, i32 4, i32 0\n");
-            cev_buf_printf(&cg->thunks_buf, "  store %s %%t_rv, ptr %%t_p0, align 1\n", rty);
-        }
-    }
-    cev_buf_puts(&cg->thunks_buf, "  ret void\n}\n\n");
+    char tname[64];
+    size_t tid = emit_offload_thunk(cg, ft, direct_ref, is_direct, true, args_ll, uses_sret,
+                                    tname, sizeof(tname));
+    snprintf(out_step_name, out_step_cap, "@__cev_ext_step_%zu", tid);
 
     /* 2) Synthesized 2-state preserve_nonecc step function (frame size = 96B). */
     cev_buf_printf(&cg->thunks_buf,
@@ -2423,91 +2449,9 @@ static void emit_call_suspend(LlCg *cg, MirBlockId from_bb, const MirTerm *term)
                 emit_store_val(cg, fp, ft->as.fn.param_types[i], av);
             }
 
-            size_t tid = cg->thunk_id++;
             char tname[64];
-            snprintf(tname, sizeof(tname), "@__cev_blk_thunk_%zu", tid);
-            cev_buf_printf(&cg->thunks_buf,
-                           "define internal void %s(ptr %%w_ded, ptr %%ap, ptr %%cqe_p) {\nentry:\n",
-                           tname);
-            size_t tfi = 0u;
-            const char *tcal = fn_ref;
-            if (!is_direct) {
-                cev_buf_printf(&cg->thunks_buf,
-                               "  %%t_cfp = getelementptr inbounds %s, ptr %%ap, i32 0, i32 %zu\n",
-                               blk_args_ll, tfi++);
-                cev_buf_puts(&cg->thunks_buf, "  %t_cal = load ptr, ptr %t_cfp, align 8\n");
-                tcal = "%t_cal";
-            }
-            if (uses_sret) {
-                cev_buf_printf(&cg->thunks_buf,
-                               "  %%t_sfp = getelementptr inbounds %s, ptr %%ap, i32 0, i32 %zu\n",
-                               blk_args_ll, tfi++);
-                cev_buf_puts(&cg->thunks_buf, "  %t_sret = load ptr, ptr %t_sfp, align 8\n");
-            }
-            for (uint32_t i = 0u; i < argc; i++) {
-                const char *pty = ll_type(cg, ft->as.fn.param_types[i]);
-                cev_buf_printf(&cg->thunks_buf,
-                               "  %%t_afp_%u = getelementptr inbounds %s, ptr %%ap, i32 0, i32 %zu\n",
-                               (unsigned)i, blk_args_ll, tfi++);
-                cev_buf_printf(&cg->thunks_buf,
-                               "  %%t_a_%u = load %s, ptr %%t_afp_%u, align 1\n",
-                               (unsigned)i, pty, (unsigned)i);
-            }
-            const char *rty = ll_type(cg, ret_ty);
-            if (is_extern) {
-                if (!has_ret) cev_buf_printf(&cg->thunks_buf, "  call void %s(", tcal);
-                else cev_buf_printf(&cg->thunks_buf, "  %%t_rv = call %s %s(", rty, tcal);
-                for (uint32_t i = 0u; i < argc; i++) {
-                    if (i > 0u) cev_buf_puts(&cg->thunks_buf, ", ");
-                    cev_buf_printf(&cg->thunks_buf, "%s %%t_a_%u",
-                                   ll_type(cg, ft->as.fn.param_types[i]), (unsigned)i);
-                }
-                cev_buf_puts(&cg->thunks_buf, ")\n");
-            } else {
-                if (!has_ret) cev_buf_printf(&cg->thunks_buf, "  call preserve_nonecc void %s(ptr %%w_ded", tcal);
-                else cev_buf_printf(&cg->thunks_buf, "  %%t_rv = call preserve_nonecc %s %s(ptr %%w_ded", rty, tcal);
-                for (uint32_t i = 0u; i < argc; i++) {
-                    cev_buf_printf(&cg->thunks_buf, ", %s %%t_a_%u",
-                                   ll_type(cg, ft->as.fn.param_types[i]), (unsigned)i);
-                }
-                cev_buf_puts(&cg->thunks_buf, ")\n");
-            }
-            if (has_ret) {
-                if (is_result_type(ret_ty)) {
-                    const CevEnumDecl *ed = ret_ty->as.enm.decl;
-                    cev_buf_puts(&cg->thunks_buf,
-                                 "  %t_tagp = getelementptr inbounds %CevCqe, ptr %cqe_p, i32 0, i32 1\n");
-                    if (!ed->has_payload) {
-                        cev_buf_puts(&cg->thunks_buf, "  store i32 %t_rv, ptr %t_tagp, align 4\n");
-                    } else {
-                        CevStr en = enum_sym(ed);
-                        cev_buf_printf(&cg->thunks_buf, "  %%t_tag = extractvalue %%cev_e_%.*s %%t_rv, 0\n",
-                                       (int)en.len, en.ptr);
-                        cev_buf_puts(&cg->thunks_buf, "  store i32 %t_tag, ptr %t_tagp, align 4\n");
-                        if (uses_sret) {
-                            cev_buf_printf(&cg->thunks_buf, "  store %s %%t_rv, ptr %%t_sret, align 1\n", rty);
-                        } else {
-                            uint64_t unit = emit_enum_pay_unit_bytes(ed);
-                            uint64_t max_sz = enum_payload_size_bytes(ed);
-                            uint64_t count = (max_sz + unit - 1u) / unit;
-                            if (count == 0u) count = 1u;
-                            cev_buf_printf(&cg->thunks_buf, "  %%t_pay = extractvalue %%cev_e_%.*s %%t_rv, 1\n",
-                                           (int)en.len, en.ptr);
-                            cev_buf_puts(&cg->thunks_buf,
-                                         "  %t_p0 = getelementptr inbounds %CevCqe, ptr %cqe_p, i32 0, i32 4, i32 0\n");
-                            cev_buf_printf(&cg->thunks_buf, "  store [%llu x i%llu] %%t_pay, ptr %%t_p0, align 1\n",
-                                           (unsigned long long)count, (unsigned long long)(unit * 8u));
-                        }
-                    }
-                } else if (uses_sret) {
-                    cev_buf_printf(&cg->thunks_buf, "  store %s %%t_rv, ptr %%t_sret, align 1\n", rty);
-                } else {
-                    cev_buf_puts(&cg->thunks_buf,
-                                 "  %t_p0 = getelementptr inbounds %CevCqe, ptr %cqe_p, i32 0, i32 4, i32 0\n");
-                    cev_buf_printf(&cg->thunks_buf, "  store %s %%t_rv, ptr %%t_p0, align 1\n", rty);
-                }
-            }
-            cev_buf_puts(&cg->thunks_buf, "  ret void\n}\n\n");
+            (void)emit_offload_thunk(cg, ft, fn_ref, is_direct, is_extern, blk_args_ll, uses_sret,
+                                     tname, sizeof(tname));
 
             emit_cut_spills(cg, cut_id);
             const char *ip_p = fresh_tmp(cg);

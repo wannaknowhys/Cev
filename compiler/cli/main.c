@@ -752,8 +752,7 @@ int main(int argc, char **argv) {
                         (rt_stats_override >= 0)
                             ? (rt_stats_override != 0)
                             : (opt_mode == CEV_OPT_DEBUG || opt_mode == CEV_OPT_RELEASE_SAFE);
-        if (runtime_mode != CEV_RT_NONE &&
-            (ll_src.ptr == NULL || strstr(ll_src.ptr, "define i32 @main()") == NULL)) {
+        if (runtime_mode != CEV_RT_NONE && !cev_unit_has_entry_main(unit)) {
             fprintf(stderr,
                     "cevc: cannot build executable: no 'main' entry function found (use '-c' or '--emit-ll' for library packages)\n");
             exit_code = 1;
