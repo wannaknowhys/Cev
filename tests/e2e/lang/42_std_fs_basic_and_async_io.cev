@@ -567,12 +567,13 @@ fn main() i32 {
     var iocp_ops: u64 = 0;
     cev_os_io_stats_snapshot(engine.&, offload_ops.&, uring_ops.&, iocp_ops.&);
     // CEV_RT_STATS=1 (Debug): engine==1 (OFFLOAD) with offload_ops>0,
-    //   or engine==2 (IO_URING) with uring_ops>0.
+    //   engine==2 (IO_URING) with uring_ops>0, or engine==3 (IOCP) with iocp_ops>0.
     // CEV_RT_STATS=0 (ReleaseFast): snapshot is zero-filled.
     if (engine != 0) {
         const ok_offload: bool = (engine == 1) && (offload_ops > 0);
         const ok_uring: bool = (engine == 2) && (uring_ops > 0);
-        if (@not(ok_offload || ok_uring)) {
+        const ok_iocp: bool = (engine == 3) && (iocp_ops > 0);
+        if (@not(ok_offload || ok_uring || ok_iocp)) {
             @print("FAIL_STATS\n");
             return 8;
         }

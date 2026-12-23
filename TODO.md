@@ -10,10 +10,10 @@
 - [x] **Phase A：显式内存分配器 `std/mem`（已完成，`DESIGN.md` §11.5，详案见 `docs/step3-mem-and-io-plan.md`）**
   - 三层架构：平台相关对齐页底座（Win32 `VirtualAlloc` / POSIX `mmap` 裁边对齐）+ 平台无关切分层（纯 Cev `FixedBufferAllocator` / `ArenaAllocator` + 纯 C11 自写零 CRT 精简 mimalloc 三骨干 `runtime/cev_alloc.c`）+ `Allocator` 胖句柄接口（`ctx` + `vtable{alloc, resize, free}`），为 Direct I/O 4096B 对齐缓冲及后续标准容器提供底座。
 
-- [ ] **Phase B（Step 3）：`CevIoReq` 通道（`offload` / `io_uring` / `IOCP`）+ `std/fs` 第一刀（紧随 Phase A，`DESIGN.md` §11.4）**
+- [x] **Phase B（Step 3）：`CevIoReq` 通道（`offload` / `io_uring` / `IOCP`）+ `std/fs` 第一刀（紧随 Phase A，`DESIGN.md` §11.4）**
   - Step 3a / 3a.1（已完成，Win + Alpine 双平台验证通过）：`@__io_submit` + `CevIoReq` + `offload` + `std/fs`（正交 `OpenAccess`/`OpenDisposition`/`perm` + `open_mode` 便捷封装、`IoError` 含 `AlreadyExists`/`UnexpectedEof`/`WriteZero`/`Misaligned` 失败后诊断、全平台 `File` 原子 `state` 防 `close` 竞态）。
-  - Step 3b（已完成，Win + Alpine 双平台验证通过）：Linux raw-syscall `io_uring`（零 `liburing` / 零 `linux-headers`，`--io=auto` 优先探测并支持回退，`--io=io_uring` 严格模式）+ `eventfd`/self-pipe 替换 POSIX 20ms park 轮询。
-  - 待办：Step 3c（Windows IOCP + `--io=iocp`）。
+  - Step 3b.0 / 3b（已完成，Win + Alpine 双平台验证通过）：`runtime/cev_os.c` 全量切至 `cev_mi_alloc`；Linux raw-syscall `io_uring`（零 `liburing` / 零 `linux-headers`，`--io=auto` 优先探测并支持回退，`--io=io_uring` 严格模式）+ `eventfd`/self-pipe 替换 POSIX 20ms park 轮询。
+  - Step 3c（已完成，Win + Alpine 双平台验证通过）：Windows 原生 IOCP 引擎（零 CRT，纯 `kernel32.dll`，`--io=auto` 优先 IOCP 并支持回退，`--io=iocp` 严格模式，按需懒启动单 poller 线程）。
 
 - [ ] **Linux 零 libc `_start` 垫片与 `--link-libc` 对齐**（`runtime/cev_os.c`、`compiler/cli/driver.c`）
   - 现状：POSIX worker park 已通过 `eventfd`/self-pipe 实现零轮询真阻塞唤醒，且 `runtime/cev_os.c` 已全面切至 `cev_mi_alloc` 去除 `malloc`/`HeapAlloc` 依赖；Linux hosted 目标当前仍依赖宿主 libc 提供 `pthread`/syscall 封装，`--link-libc` 仅在 Windows 侧生效。

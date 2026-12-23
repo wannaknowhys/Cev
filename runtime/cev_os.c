@@ -7,10 +7,9 @@
  * - CEV_RT_BACKEND_WIN32: explicit Win32 platform backend.
  *
  * Axis 2 - Async IO completion engine (--io=auto|io_uring|iocp|offload):
- * - CEV_IO_ENGINE_AUTO (default): binary-redistribution mode. Target design on
- *   Linux compiles in raw-syscall io_uring (zero liburing.so) + offload/POSIX
- *   fallback probed at startup in cev_rt_init(); Windows uses IOCP. Current
- *   status: runs the offload fallback path until native IO engines land.
+ * - CEV_IO_ENGINE_AUTO (default): binary-redistribution mode. Linux uses
+ *   raw-syscall io_uring (zero liburing.so) with offload fallback probed at
+ *   startup in cev_rt_init(); Windows uses native IOCP with offload fallback.
  * - CEV_IO_ENGINE_IO_URING: strict Linux io_uring with no fallback.
  * - CEV_IO_ENGINE_IOCP: strict Windows IOCP engine.
  * - CEV_IO_ENGINE_OFFLOAD: portable blocking offload pool fallback.
@@ -38,9 +37,6 @@
 #endif
 #if CEV_IO_ENGINE == CEV_IO_ENGINE_IO_URING
 #error "CEV_IO_ENGINE_IO_URING is only supported on Linux"
-#endif
-#if CEV_IO_ENGINE == CEV_IO_ENGINE_IOCP
-#error "CEV_IO_ENGINE_IOCP is not implemented yet; use CEV_IO_ENGINE_AUTO or CEV_IO_ENGINE_OFFLOAD"
 #endif
 #else
 #if CEV_RT_BACKEND == CEV_RT_BACKEND_WIN32
@@ -441,6 +437,15 @@ typedef struct CevOsState {
 #else
     int park_pipe[2];
 #endif
+#endif
+
+#if defined(_WIN32)
+    /* Windows native IOCP state (lazily spawns poller thread on first IO). */
+    HANDLE iocp_handle;
+    CevMutex iocp_lock;
+    CevThread iocp_poller_thread;
+    CevWorker *iocp_poller_worker;
+    int iocp_poller_started;
 #endif
 
 #if defined(__linux__)
@@ -1386,7 +1391,21 @@ int32_t cev_os_fs_open(const uint8_t *path_ptr,
         disp = TRUNCATE_EXISTING;
     }
 
+    int use_iocp = 0;
+    HANDLE iocp_port = NULL;
+    CevWorker *cur_w = cev_tls_get_worker();
+    if (cur_w != NULL && cur_w->rt != NULL && cur_w->rt->os_state != NULL) {
+        CevOsState *os = (CevOsState *)cur_w->rt->os_state;
+        if (os->io_engine_active == (uint32_t)CEV_IO_ACTIVE_IOCP && os->iocp_handle != NULL) {
+            use_iocp = 1;
+            iocp_port = os->iocp_handle;
+        }
+    }
+
     DWORD attr = FILE_ATTRIBUTE_NORMAL;
+    if (use_iocp) {
+        attr |= FILE_FLAG_OVERLAPPED;
+    }
     if ((flags & 1u) != 0u) {
         attr |= FILE_FLAG_NO_BUFFERING;
     }
@@ -1402,6 +1421,13 @@ int32_t cev_os_fs_open(const uint8_t *path_ptr,
     if (h == INVALID_HANDLE_VALUE) {
         DWORD e = GetLastError();
         return (e != 0u) ? (int32_t)e : (int32_t)ERROR_GEN_FAILURE;
+    }
+    if (use_iocp) {
+        if (CreateIoCompletionPort(h, iocp_port, (ULONG_PTR)1u, 0u) == NULL) {
+            DWORD e = GetLastError();
+            CloseHandle(h);
+            return (e != 0u) ? (int32_t)e : (int32_t)ERROR_GEN_FAILURE;
+        }
     }
     *out_handle = (int64_t)(uintptr_t)h;
     return 0;
@@ -2082,6 +2108,185 @@ static void cev_io_uring_submit(CevRt *rt,
 }
 #endif
 
+#if defined(_WIN32)
+typedef struct CevIocpOp {
+    OVERLAPPED ov;
+    void *frame;
+    uint32_t op;
+    uint32_t _pad;
+} CevIocpOp;
+
+static int cev_iocp_init(CevOsState *os) {
+    HANDLE port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, (ULONG_PTR)0u, 1u);
+    if (port == NULL) {
+        return 0;
+    }
+    os->iocp_handle = port;
+    cev_mutex_init(&os->iocp_lock);
+    os->iocp_poller_worker = NULL;
+    os->iocp_poller_started = 0;
+    return 1;
+}
+
+static void cev_iocp_destroy(CevOsState *os) {
+    cev_mutex_lock(&os->iocp_lock);
+    int started = os->iocp_poller_started;
+    os->iocp_poller_started = 0;
+    cev_mutex_unlock(&os->iocp_lock);
+
+    if (started != 0 && os->iocp_handle != NULL) {
+        (void)PostQueuedCompletionStatus(os->iocp_handle, 0u, (ULONG_PTR)0u, NULL);
+        cev_thread_join(os->iocp_poller_thread);
+    }
+    if (os->iocp_poller_worker != NULL) {
+        cev_aligned_free(os->iocp_poller_worker);
+        os->iocp_poller_worker = NULL;
+    }
+    if (os->iocp_handle != NULL) {
+        CloseHandle(os->iocp_handle);
+        os->iocp_handle = NULL;
+    }
+    cev_mutex_destroy(&os->iocp_lock);
+}
+
+static DWORD WINAPI cev_iocp_poller_proc(LPVOID arg) {
+    CevWorker *w_poller = (CevWorker *)arg;
+    CevRt *rt = w_poller->rt;
+    CevOsState *os = (CevOsState *)rt->os_state;
+    cev_tls_set_worker(w_poller);
+
+    for (;;) {
+        DWORD bytes = 0u;
+        ULONG_PTR key = 0u;
+        LPOVERLAPPED ov = NULL;
+        BOOL ok = GetQueuedCompletionStatus(os->iocp_handle, &bytes, &key, &ov, INFINITE);
+        DWORD io_err = ok ? 0u : GetLastError();
+        if (ov == NULL) {
+            if (key == (ULONG_PTR)0u) {
+                break;
+            }
+            continue;
+        }
+        CevIocpOp *iop = (CevIocpOp *)ov;
+        void *frame = iop->frame;
+        uint32_t op = iop->op;
+        cev_heap_free(iop);
+
+        int32_t tag = 0;
+        uint64_t p0 = 0u;
+        if (ok) {
+            tag = 0;
+            p0 = (uint64_t)bytes;
+        } else {
+            DWORD e = io_err;
+            if (e == ERROR_HANDLE_EOF && op == (uint32_t)CEV_IO_OP_READ_AT) {
+                tag = 0;
+                p0 = 0u;
+            } else {
+                if (e == 0u) e = ERROR_GEN_FAILURE;
+                tag = (int32_t)e;
+                p0 = (uint64_t)(-(int64_t)e);
+            }
+        }
+#if CEV_RT_STATS
+        cev_mutex_lock(&os->aux_lock);
+        os->io_iocp_ops += 1u;
+        cev_mutex_unlock(&os->aux_lock);
+#endif
+        cev_rt_dedicated_complete_thunk(w_poller, frame, tag, p0, 0u);
+    }
+
+    cev_mi_thread_abandon_current();
+    cev_tls_set_worker(NULL);
+    return 0u;
+}
+
+static void cev_iocp_submit(CevWorker *w,
+                            void *frame,
+                            uint32_t op,
+                            int64_t handle,
+                            void *buf,
+                            uint64_t len,
+                            uint64_t offset) {
+    CevRt *rt = w->rt;
+    CevOsState *os = (CevOsState *)rt->os_state;
+    atomic_fetch_add_explicit((_Atomic int64_t *)&rt->active_tasks, 1, memory_order_seq_cst);
+
+    cev_mutex_lock(&os->iocp_lock);
+    if (os->iocp_poller_started == 0) {
+        CevWorker *wp = (CevWorker *)cev_aligned_alloc(64u, sizeof(CevWorker));
+        if (wp == NULL) {
+            cev_mutex_unlock(&os->iocp_lock);
+            cev_rt_trap("out of memory allocating iocp poller worker");
+        }
+        memset(wp, 0, sizeof(CevWorker));
+        wp->rt = rt;
+        wp->worker_id = rt->num_workers + os->max_blocking + 2u;
+        wp->cq_budget_rem = CEV_CQ_BUDGET_DEFAULT;
+        wp->slice_budget = 0x7fffffff;
+        wp->is_dedicated = 1u;
+
+        if (!cev_thread_spawn(&os->iocp_poller_thread, cev_iocp_poller_proc, wp, os->worker_stack_size)) {
+            cev_aligned_free(wp);
+            cev_mutex_unlock(&os->iocp_lock);
+            cev_rt_trap("failed to spawn iocp poller thread");
+        }
+        os->iocp_poller_worker = wp;
+        os->iocp_poller_started = 1;
+    }
+    cev_mutex_unlock(&os->iocp_lock);
+
+    CevIocpOp *iop = (CevIocpOp *)cev_heap_alloc(sizeof(CevIocpOp));
+    if (iop == NULL) {
+        cev_rt_trap("out of memory allocating iocp overlapped op");
+    }
+    memset(iop, 0, sizeof(*iop));
+    iop->ov.Offset = (DWORD)(offset & 0xFFFFFFFFULL);
+    iop->ov.OffsetHigh = (DWORD)(offset >> 32);
+    iop->frame = frame;
+    iop->op = op;
+
+    HANDLE h = (HANDLE)(uintptr_t)handle;
+    DWORD nbytes = (len > 0x7ffff000ULL) ? 0x7ffff000u : (DWORD)len;
+    BOOL ok = FALSE;
+    if (op == (uint32_t)CEV_IO_OP_READ_AT) {
+        ok = ReadFile(h, buf, nbytes, NULL, &iop->ov);
+    } else if (op == (uint32_t)CEV_IO_OP_WRITE_AT) {
+        ok = WriteFile(h, buf, nbytes, NULL, &iop->ov);
+    } else {
+        cev_heap_free(iop);
+        DWORD e = ERROR_INVALID_PARAMETER;
+        cev_rt_dedicated_complete_thunk(w, frame, (int32_t)e, (uint64_t)(-(int64_t)e), 0u);
+        return;
+    }
+
+    if (!ok) {
+        DWORD e = GetLastError();
+        if (e != ERROR_IO_PENDING) {
+            cev_heap_free(iop);
+            int32_t tag = 0;
+            uint64_t p0 = 0u;
+            if (e == ERROR_HANDLE_EOF && op == (uint32_t)CEV_IO_OP_READ_AT) {
+                tag = 0;
+                p0 = 0u;
+            } else {
+                if (e == 0u) e = ERROR_GEN_FAILURE;
+                tag = (int32_t)e;
+                p0 = (uint64_t)(-(int64_t)e);
+            }
+#if CEV_RT_STATS
+            cev_mutex_lock(&os->aux_lock);
+            os->io_iocp_ops += 1u;
+            cev_mutex_unlock(&os->aux_lock);
+#endif
+            cev_rt_dedicated_complete_thunk(w, frame, tag, p0, 0u);
+            return;
+        }
+    }
+    /* Both ok == TRUE and ERROR_IO_PENDING deliver completion packets to os->iocp_handle. */
+}
+#endif
+
 void cev_os_io_submit(CevWorker *w,
                       void *frame,
                       uint32_t op,
@@ -2092,7 +2297,13 @@ void cev_os_io_submit(CevWorker *w,
     if (w == NULL || w->rt == NULL || w->rt->os_state == NULL || frame == NULL) {
         cev_rt_trap("invalid io_submit context");
     }
-#if defined(__linux__)
+#if defined(_WIN32)
+    CevOsState *os = (CevOsState *)w->rt->os_state;
+    if (os->io_engine_active == (uint32_t)CEV_IO_ACTIVE_IOCP) {
+        cev_iocp_submit(w, frame, op, handle, buf, len, offset);
+        return;
+    }
+#elif defined(__linux__)
     CevOsState *os = (CevOsState *)w->rt->os_state;
     if (os->io_engine_active == (uint32_t)CEV_IO_ACTIVE_IO_URING) {
         cev_io_uring_submit(w->rt, frame, op, handle, buf, len, offset);
@@ -2237,6 +2448,20 @@ int cev_rt_init(CevRt *rt, const CevRtConfig *cfg) {
         (void)fcntl(os->park_pipe[1], F_SETFL, O_NONBLOCK);
         (void)fcntl(os->park_pipe[0], F_SETFD, FD_CLOEXEC);
         (void)fcntl(os->park_pipe[1], F_SETFD, FD_CLOEXEC);
+    }
+#endif
+#endif
+#if defined(_WIN32)
+    os->iocp_handle = NULL;
+#if CEV_IO_ENGINE == CEV_IO_ENGINE_IOCP
+    if (cev_iocp_init(os)) {
+        os->io_engine_active = (uint32_t)CEV_IO_ACTIVE_IOCP;
+    } else {
+        cev_rt_trap("CreateIoCompletionPort failed under explicit --io=iocp");
+    }
+#elif CEV_IO_ENGINE == CEV_IO_ENGINE_AUTO
+    if (cev_iocp_init(os)) {
+        os->io_engine_active = (uint32_t)CEV_IO_ACTIVE_IOCP;
     }
 #endif
 #endif
@@ -2590,6 +2815,11 @@ void cev_rt_destroy(CevRt *rt) {
     }
     CevOsState *os = (CevOsState *)rt->os_state;
 
+#if defined(_WIN32)
+    if (os->iocp_handle != NULL || os->iocp_poller_started != 0) {
+        cev_iocp_destroy(os);
+    }
+#endif
 #if defined(__linux__)
     if (os->uring_fd >= 0 || os->uring_poller_started != 0) {
         cev_io_uring_destroy(os);

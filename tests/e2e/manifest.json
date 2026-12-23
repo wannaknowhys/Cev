@@ -391,6 +391,33 @@
       ],
       "expect_rc": 0,
       "expect_stdout": "std_fs_ok\n"
+    },
+    {
+      "name": "42_std_fs_iocp_win32",
+      "file": "tests/e2e/lang/42_std_fs_basic_and_async_io.cev",
+      "platform": "win32",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "extra_args": [
+        "--io=iocp"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "std_fs_ok\n"
+    },
+    {
+      "name": "42_std_fs_offload_win32",
+      "file": "tests/e2e/lang/42_std_fs_basic_and_async_io.cev",
+      "platform": "win32",
+      "opt_modes": [
+        "Debug"
+      ],
+      "extra_args": [
+        "--io=offload"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "std_fs_ok\n"
     }
   ],
   "ir_checks": [
@@ -707,17 +734,6 @@
         "@out/cli_bad_1.exe"
       ],
       "expect_stderr_sub": "only supported on Linux",
-      "platform": "win32"
-    },
-    {
-      "name": "CLI guardrail: Windows rejects unimplemented --io=iocp",
-      "args": [
-        "--io=iocp",
-        "@repo/examples/hello.cev",
-        "-o",
-        "@out/cli_bad_2.exe"
-      ],
-      "expect_stderr_sub": "not implemented yet",
       "platform": "win32"
     },
     {

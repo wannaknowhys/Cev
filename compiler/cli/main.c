@@ -532,10 +532,6 @@ int main(int argc, char **argv) {
                     fprintf(stderr, "cevc: '--io=iocp' is only supported on Windows targets (target OS is '%s')\n", os_name);
                     return 2;
                 }
-                fprintf(stderr,
-                        "cevc: '--io=iocp' engine is not implemented yet "
-                        "(use '--io=auto' or '--io=offload')\n");
-                return 2;
             }
         }
     }

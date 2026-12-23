@@ -517,12 +517,6 @@ bool cev_driver_compile_ll(const char *ll_path,
         fprintf(stderr, "cevc: '--io=io_uring' is only supported on Linux targets\n");
         return false;
     }
-    if (io_engine == CEV_IO_ENGINE_IOCP) {
-        fprintf(stderr,
-                "cevc: '--io=iocp' engine is not implemented yet "
-                "(use '--io=auto' or '--io=offload')\n");
-        return false;
-    }
 #else
     if (rt_backend == CEV_RT_BACKEND_WIN32) {
         fprintf(stderr, "cevc: '--runtime=win32' is only supported on Windows targets\n");
