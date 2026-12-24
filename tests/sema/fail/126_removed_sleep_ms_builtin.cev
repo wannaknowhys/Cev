@@ -1,0 +1,4 @@
+// EXPECT-ERROR: unknown prefix builtin '@sleep_ms'
+fn main() {
+    @sleep_ms(10);
+}

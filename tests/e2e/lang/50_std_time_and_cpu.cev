@@ -1,0 +1,83 @@
+// E2E test: std/time (Duration, Instant, Timestamp, sleep_ms, sleep, await.any timeout)
+// and std/cpu (ticks).
+
+const time = import "std/time";
+const cpu = import "std/cpu";
+
+fn slow_void(ms: u64) {
+    time.sleep_ms(ms);
+}
+
+fn main() i32 {
+    // 1. Duration conversions and saturating arithmetic.
+    const d_ms: time.Duration = time.from_ms(25);
+    if (time.as_ms(d_ms) != 25 || time.as_us(d_ms) != 25000 || time.as_ns(d_ms) != 25000000) {
+        @println("FAIL duration conv");
+        return 1;
+    }
+    const d_s: time.Duration = time.from_secs(2);
+    if (time.as_secs(d_s) != 2 || time.as_ms(d_s) != 2000) {
+        @println("FAIL duration secs");
+        return 2;
+    }
+    const d_zero: time.Duration = time.saturating_sub(time.from_ms(5), time.from_ms(10));
+    if (time.as_ns(d_zero) != 0) {
+        @println("FAIL saturating_sub");
+        return 3;
+    }
+    const d_max: time.Duration = time.saturating_add(time.from_ns(18446744073709551610), time.from_ns(100));
+    if (time.as_ns(d_max) != 18446744073709551615) {
+        @println("FAIL saturating_add");
+        return 4;
+    }
+
+    // 2. Instant monotonic clock + sleep_ms / sleep.
+    const t0: time.Instant = time.now();
+    time.sleep(time.from_ms(15));
+    const el: time.Duration = time.elapsed(t0);
+    if (time.as_ms(el) < 10) {
+        @println("FAIL monotonic elapsed");
+        return 5;
+    }
+
+    // 3. Direct await.any timeout idiom with time.sleep_ms (DESIGN.md section 5).
+    const t_race: time.Instant = time.now();
+    await.any(slow_void(200), time.sleep_ms(15));
+    if (time.as_ms(time.elapsed(t_race)) >= 180) {
+        @println("FAIL await.any timeout");
+        return 6;
+    }
+
+    // 4. Timestamp (wall-clock UTC Unix epoch): sanity check > 2020-01-01T00:00:00Z.
+    const ts: time.Timestamp = time.unix_now();
+    if (time.unix_secs(ts) < 1577836800) {
+        @println("FAIL unix_secs");
+        return 7;
+    }
+    if (time.unix_ms(ts) < 1577836800000) {
+        @println("FAIL unix_ms");
+        return 8;
+    }
+    const ts_rt: time.Timestamp = time.timestamp_from_unix_secs(1700000000);
+    if (time.unix_secs(ts_rt) != 1700000000 || time.timestamp_diff_ns(ts_rt, time.timestamp_from_unix_secs(1699999999)) != 1000000000) {
+        @println("FAIL timestamp helpers");
+        return 9;
+    }
+
+    // 5. std/cpu ticks() hardware counter.
+    const c0: u64 = cpu.ticks();
+    var acc: u64 = 0;
+    var i: u64 = 0;
+    while (i < 1000) {
+        acc += i;
+        i += 1;
+    }
+    const c1: u64 = cpu.ticks();
+    if (acc == 0 || (c0 == 0 && c1 == 0)) {
+        @println("FAIL cpu ticks");
+        return 10;
+    }
+
+    @println("STD_TIME_CPU_OK");
+    return 0;
+}

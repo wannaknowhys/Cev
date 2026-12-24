@@ -2205,6 +2205,13 @@ static void emit_mir_inst(LlCg *cg, const MirInst *in) {
             emit_store_val(cg, slot_ptr(cg, in->as.builtin.dst), dst_ty, r);
             break;
         }
+        case MIR_BUILTIN_READ_CYCLE_COUNTER: {
+            const SemaType *dst_ty = cg->mir_fn->locals[in->as.builtin.dst].type;
+            const char *r = fresh_tmp(cg);
+            cev_buf_printf(&cg->body_buf, "  %s = call i64 @llvm.readcyclecounter()\n", r);
+            emit_store_val(cg, slot_ptr(cg, in->as.builtin.dst), dst_ty, r);
+            break;
+        }
         case MIR_BUILTIN_ATOMIC_LOAD: {
             const SemaType *elem_ty = in->as.builtin.target_type;
             const SemaType *dst_ty = cg->mir_fn->locals[in->as.builtin.dst].type;
@@ -3137,6 +3144,7 @@ static void emit_runtime_preamble(LlCg *cg) {
             "declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)\n"
             "declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)\n"
             "declare void @llvm.trap()\n"
+            "declare i64 @llvm.readcyclecounter()\n"
         );
     } else {
         cev_buf_puts(&cg->globals_buf,
@@ -3147,6 +3155,7 @@ static void emit_runtime_preamble(LlCg *cg) {
             "@.trap.oob = private unnamed_addr constant [20 x i8] c\"index out of bounds\\00\", align 1\n\n"
             "declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)\n"
             "declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)\n"
+            "declare i64 @llvm.readcyclecounter()\n"
             "declare i32 @cev_rt_init(ptr, ptr)\n"
             "declare i32 @cev_rt_submit(ptr, ptr)\n"
             "declare i32 @cev_rt_run(ptr, ptr)\n"

@@ -3850,28 +3850,28 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             }
             return e->sema_type;
         }
-        if (cev_str_eq_cstr(name, "@sleep_ms")) {
+        if (cev_str_eq_cstr(name, "@__sleep_ms")) {
             if (s->runtime_mode == CEV_RT_NONE) {
                 cev_diag_errorf(
                     s->diags, e->span,
-                    "builtin '@sleep_ms' requires hosted runtime (not available with '--runtime=none' / '--freestanding')");
+                    "builtin '@__sleep_ms' requires hosted runtime (not available with '--runtime=none' / '--freestanding')");
                 return NULL;
             }
             if (e->as.builtin.arg_count != 1u) {
                 cev_diag_errorf(s->diags, e->span,
-                                "builtin '@sleep_ms' expects 1 argument (ms: u64), got %zu",
+                                "builtin '@__sleep_ms' expects 1 argument (ms: u64), got %zu",
                                 e->as.builtin.arg_count);
                 return NULL;
             }
             if (s->cur_fn != NULL && s->cur_fn->is_sync) {
                 cev_diag_errorf(s->diags, e->span,
-                                "cannot call '@sleep_ms' inside 'sync fn' '%.*s'",
+                                "cannot call '@__sleep_ms' inside 'sync fn' '%.*s'",
                                 (int)s->cur_fn->name.len, s->cur_fn->name.ptr);
                 return NULL;
             }
             if (s->cur_fn != NULL && s->cur_fn->requires_offload) {
                 cev_diag_errorf(s->diags, e->span,
-                                "cannot call '@sleep_ms' inside '@mode_require(offload)' function '%.*s' (would break dedicated thread affinity)",
+                                "cannot call '@__sleep_ms' inside '@mode_require(offload)' function '%.*s' (would break dedicated thread affinity)",
                                 (int)s->cur_fn->name.len, s->cur_fn->name.ptr);
                 return NULL;
             }
@@ -3879,10 +3879,20 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             if (at == NULL) return NULL;
             if (!coerce_expr(s, e->as.builtin.args[0], s->ty_u64)) {
                 cev_diag_errorf(s->diags, e->as.builtin.args[0]->span,
-                                "builtin '@sleep_ms' expects 'u64' duration in milliseconds");
+                                "builtin '@__sleep_ms' expects 'u64' duration in milliseconds");
                 return NULL;
             }
             e->sema_type = s->ty_void;
+            return e->sema_type;
+        }
+        if (cev_str_eq_cstr(name, "@__read_cycle_counter")) {
+            if (e->as.builtin.arg_count != 0u) {
+                cev_diag_errorf(s->diags, e->span,
+                                "builtin '@__read_cycle_counter' expects 0 arguments, got %zu",
+                                e->as.builtin.arg_count);
+                return NULL;
+            }
+            e->sema_type = s->ty_u64;
             return e->sema_type;
         }
         if (cev_str_eq_cstr(name, "@__io_submit")) {
@@ -4139,7 +4149,7 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         }
         CevExpr *inner = e->as.await_single.expr;
         if (inner != NULL && inner->kind == EXPR_BUILTIN_CALL &&
-            (cev_str_eq_cstr(inner->as.builtin.name, "@sleep_ms") ||
+            (cev_str_eq_cstr(inner->as.builtin.name, "@__sleep_ms") ||
              cev_str_eq_cstr(inner->as.builtin.name, "@__io_submit"))) {
             SemaType *rt = check_expr(s, inner);
             if (rt == NULL) return NULL;
@@ -4997,7 +5007,7 @@ static void color_walk_expr(const CevProgram *prog,
     case EXPR_BUILTIN_CALL:
         info->own_ops++;
         if (cev_str_eq_cstr(e->as.builtin.name, "@yield") ||
-            cev_str_eq_cstr(e->as.builtin.name, "@sleep_ms") ||
+            cev_str_eq_cstr(e->as.builtin.name, "@__sleep_ms") ||
             cev_str_eq_cstr(e->as.builtin.name, "@__io_submit") ||
             cev_str_eq_cstr(e->as.builtin.name, "@offload")) {
             info->has_async_op = true;

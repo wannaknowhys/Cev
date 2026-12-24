@@ -6,6 +6,7 @@
 //   - Direct CevCqe.tag + CevCqe.payload[2] ABI: payload <= 16B (including str ! IoError and
 //     ([] const u8) ! IoError) transfers inline with zero sret; >16B falls back to sret.
 
+const time = import "std/time";
 enum SmallErr : u8 {
     Invalid,
     Busy,
@@ -134,7 +135,7 @@ fn async_race_fast_err() i32 ! SmallErr {
 }
 
 fn async_race_slow_ok() i32 ! SmallErr {
-    @sleep_ms(50);
+    time.sleep_ms(50);
     return .Ok(123);
 }
 

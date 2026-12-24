@@ -35,9 +35,6 @@
   - 现状：`extern` 边界当前拒绝按值传/返 `str`、数组、带载荷 `enum` 与 `struct`（要求显式传指针 `.* T` 与 `.ptr`/`.len`），且暂不支持 C 可变参数 `...`。
   - 待办：若后续需直连按值传小结构体的 C 库，需在 `codegen_ll` 补齐目标平台 C ABI 前端分类降级（Win64 `<= 8B` 整数寄存器 / `> 8B` 隐式指针 vs SysV x86_64 eightbyte 拆分）；同步评估 `extern union` 裸联合体、C11 匿名成员 FFI 边界提升以及可变参数 `...`。
 
-- [ ] **临时定时器内建 `@sleep_ms(ms: u64)` 迁入 `std`**（`DESIGN.md` §5）
-  - 现状：`@sleep_ms` 暂挂在编译器内建，由 `CevRt` 实例级懒启动最小堆定时线程驱动。
-  - 待办：待模块系统与标准库落地后，迁移至 `std`（如 `std.time.sleep_ms`）并从编译器内建移除。
 
 - [ ] **编译器全分支 `return` 后死代码 / unreachable 诊断警告（P2，不阻断主线）**
   - 现状：sema 已支持穷尽 `switch` 各分支均 `return` 时无需尾随 `return`，但若手写多余尾随 `return` 目前静默忽略。

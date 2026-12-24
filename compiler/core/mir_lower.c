@@ -1476,7 +1476,19 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
             b->cur_bb = resume_bb;
             return empty;
         }
-        if (cev_str_eq_cstr(n, "@sleep_ms")) {
+        if (cev_str_eq_cstr(n, "@__read_cycle_counter")) {
+            MirLocalId dst = new_temp(b, e->sema_type);
+            MirInst in;
+            memset(&in, 0, sizeof(in));
+            in.kind = MIR_INST_BUILTIN;
+            in.span = e->span;
+            in.as.builtin.kind = MIR_BUILTIN_READ_CYCLE_COUNTER;
+            in.as.builtin.dst = dst;
+            in.as.builtin.arg_count = 0u;
+            emit_inst(b, in);
+            return make_local_op(b, dst);
+        }
+        if (cev_str_eq_cstr(n, "@__sleep_ms")) {
             MirOperand ms_op = lower_expr(b, e->as.builtin.args[0]);
             uint32_t cut_id = b->fn->cut_count++;
             MirBlockId resume_bb = new_block(b);

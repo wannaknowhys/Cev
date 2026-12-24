@@ -6,7 +6,7 @@ fn fast() i32 {
 }
 
 fn slow(p: .* i32) i32 {
-    @sleep_ms(10);
+    @__sleep_ms(10);
     return p.*;
 }
 

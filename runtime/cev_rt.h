@@ -356,6 +356,8 @@ void cev_rt_trap(const char *msg);
  * Hosted aligned page allocator and allocator OS hooks (runtime/cev_os.c).
  * Used by std/mem PageAllocator and runtime/cev_alloc.c (MiAllocator).
  */
+uint64_t cev_os_monotonic_ns(void);
+int64_t cev_os_unix_ns(void);
 void *cev_os_page_alloc_aligned(uint64_t len, uint64_t align);
 int32_t cev_os_page_resize_aligned(void *ptr, uint64_t old_len, uint64_t align, uint64_t new_len);
 void cev_os_page_free_aligned(void *ptr, uint64_t len, uint64_t align);

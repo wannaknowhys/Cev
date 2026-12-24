@@ -1,0 +1,147 @@
+// std/time: Portable OS clocks, durations, Unix timestamps, and async sleep.
+// Scope: zero timezone database, zero calendar math (reserved for future std/date).
+// Instant (monotonic) and Timestamp (wall-clock UTC Unix epoch) are distinct types.
+
+extern sync fn cev_os_monotonic_ns() u64;
+extern sync fn cev_os_unix_ns() i64;
+
+pub global const NS_PER_US: u64 = 1000;
+pub global const NS_PER_MS: u64 = 1000000;
+pub global const NS_PER_S: u64 = 1000000000;
+pub global const US_PER_MS: u64 = 1000;
+pub global const MS_PER_S: u64 = 1000;
+
+global const MAX_U64: u64 = 18446744073709551615;
+global const I64_NS_PER_US: i64 = 1000;
+global const I64_NS_PER_MS: i64 = 1000000;
+global const I64_NS_PER_S: i64 = 1000000000;
+
+// Non-negative time span in nanoseconds.
+pub struct Duration {
+    ns: u64,
+}
+
+// Monotonic clock instant (non-decreasing, immune to NTP / wall-clock jumps).
+pub struct Instant {
+    ns: u64,
+}
+
+// Wall-clock UTC Unix timestamp in nanoseconds since 1970-01-01T00:00:00Z.
+pub struct Timestamp {
+    ns: i64,
+}
+
+pub sync fn from_ns(ns: u64) Duration {
+    return Duration { ns: ns };
+}
+
+pub sync fn from_us(us: u64) Duration {
+    return Duration { ns: us * NS_PER_US };
+}
+
+pub sync fn from_ms(ms: u64) Duration {
+    return Duration { ns: ms * NS_PER_MS };
+}
+
+pub sync fn from_secs(secs: u64) Duration {
+    return Duration { ns: secs * NS_PER_S };
+}
+
+pub sync fn as_ns(d: Duration) u64 {
+    return d.ns;
+}
+
+pub sync fn as_us(d: Duration) u64 {
+    return d.ns / NS_PER_US;
+}
+
+pub sync fn as_ms(d: Duration) u64 {
+    return d.ns / NS_PER_MS;
+}
+
+pub sync fn as_secs(d: Duration) u64 {
+    return d.ns / NS_PER_S;
+}
+
+pub sync fn saturating_add(a: Duration, b: Duration) Duration {
+    if (a.ns > (MAX_U64 - b.ns)) {
+        return Duration { ns: MAX_U64 };
+    }
+    return Duration { ns: a.ns + b.ns };
+}
+
+pub sync fn saturating_sub(a: Duration, b: Duration) Duration {
+    if (a.ns <= b.ns) {
+        return Duration { ns: 0 };
+    }
+    return Duration { ns: a.ns - b.ns };
+}
+
+pub sync fn monotonic_ns() u64 {
+    return cev_os_monotonic_ns();
+}
+
+pub sync fn now() Instant {
+    return Instant { ns: cev_os_monotonic_ns() };
+}
+
+pub sync fn duration_since(later: Instant, earlier: Instant) Duration {
+    if (later.ns <= earlier.ns) {
+        return Duration { ns: 0 };
+    }
+    return Duration { ns: later.ns - earlier.ns };
+}
+
+pub sync fn elapsed(start: Instant) Duration {
+    return duration_since(now(), start);
+}
+
+pub sync fn unix_now() Timestamp {
+    return Timestamp { ns: cev_os_unix_ns() };
+}
+
+pub sync fn unix_ns(t: Timestamp) i64 {
+    return t.ns;
+}
+
+pub sync fn unix_us(t: Timestamp) i64 {
+    return t.ns / I64_NS_PER_US;
+}
+
+pub sync fn unix_ms(t: Timestamp) i64 {
+    return t.ns / I64_NS_PER_MS;
+}
+
+pub sync fn unix_secs(t: Timestamp) i64 {
+    return t.ns / I64_NS_PER_S;
+}
+
+pub sync fn timestamp_from_unix_ns(ns: i64) Timestamp {
+    return Timestamp { ns: ns };
+}
+
+pub sync fn timestamp_from_unix_ms(ms: i64) Timestamp {
+    return Timestamp { ns: ms * I64_NS_PER_MS };
+}
+
+pub sync fn timestamp_from_unix_secs(secs: i64) Timestamp {
+    return Timestamp { ns: secs * I64_NS_PER_S };
+}
+
+pub sync fn timestamp_diff_ns(later: Timestamp, earlier: Timestamp) i64 {
+    return later.ns - earlier.ns;
+}
+
+// Asynchronous sleep backed by the runtime timer wheel/heap.
+// Because this is a regular async fn, it composes directly with await.any, await.all, and spawn.
+pub fn sleep_ms(ms: u64) {
+    @__sleep_ms(ms);
+}
+
+pub fn sleep(d: Duration) {
+    var ms: u64 = d.ns / NS_PER_MS;
+    if ((ms == 0) && (d.ns > 0)) {
+        ms = 1;
+    }
+    @__sleep_ms(ms);
+}

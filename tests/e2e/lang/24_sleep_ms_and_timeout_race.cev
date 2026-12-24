@@ -1,12 +1,13 @@
 // E2E test: @sleep_ms async timer + await.all parallel sleeps + await.any timeout & immediate-winner paths.
 
+const time = import "std/time";
 fn sleep_and_ret(ms: u64, tag: i64) i64 {
-    @sleep_ms(ms);
+    time.sleep_ms(ms);
     return tag;
 }
 
 fn timeout_sentinel(ms: u64) i64 {
-    @sleep_ms(ms);
+    time.sleep_ms(ms);
     return -1;
 }
 
@@ -17,8 +18,8 @@ fn fast_compute(x: i64) i64 {
 }
 
 fn main() i32 {
-    // 1. @sleep_ms(0) fast-yield path.
-    @sleep_ms(0);
+    // 1. time.sleep_ms(0) fast-yield path.
+    time.sleep_ms(0);
 
     // 2. Concurrent sleeps via await.all.
     const res = await.all(

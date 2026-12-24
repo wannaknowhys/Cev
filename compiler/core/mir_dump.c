@@ -129,6 +129,7 @@ static const char *builtin_name(MirBuiltinKind k) {
     case MIR_BUILTIN_MODE_REQUIRE: return "@mode_require";
     case MIR_BUILTIN_SIZEOF:           return "@size";
     case MIR_BUILTIN_ATOMIC_LOAD:      return "@atomic_load";
+    case MIR_BUILTIN_READ_CYCLE_COUNTER: return "@__read_cycle_counter";
     case MIR_BUILTIN_ATOMIC_STORE:     return "@atomic_store";
     case MIR_BUILTIN_ATOMIC_FETCH_ADD: return "@atomic_fetch_add";
     case MIR_BUILTIN_ATOMIC_FETCH_SUB: return "@atomic_fetch_sub";

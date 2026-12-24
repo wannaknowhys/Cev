@@ -1,6 +1,7 @@
 // P1-2 (C2) regression: @offload direct call subtrees preserve OS thread affinity across
 // @sleep_ms, nested @offload, await.all, await.any (with slow loser), extern await fn, and std/fs.
 
+const time = import "std/time";
 const fs = import "std/fs";
 
 global var g_slow_loser_done: i32 = 0;
@@ -12,29 +13,29 @@ extern await fn cev_test_blocking_add(a: i32, b: i32) i32;
 
 
 fn child_a() i32 {
-    @sleep_ms(5);
+    time.sleep_ms(5);
     return 30;
 }
 
 fn child_b() i32 {
-    @sleep_ms(8);
+    time.sleep_ms(8);
     return 40;
 }
 
 fn fast_winner() i32 {
-    @sleep_ms(3);
+    time.sleep_ms(3);
     return 111;
 }
 
 fn slow_loser() i32 {
-    @sleep_ms(40);
+    time.sleep_ms(40);
     @atomic_store(g_slow_loser_done.&, 1);
     return 222;
 }
 
 fn nested_inner(outer_tid: u64) u64 {
     const t_in0: u64 = cev_test_thread_id();
-    @sleep_ms(5);
+    time.sleep_ms(5);
     const t_in1: u64 = cev_test_thread_id();
     if ((t_in0 != outer_tid) || (t_in1 != outer_tid)) {
         return 0;
@@ -48,7 +49,7 @@ fn offload_full_suite() i32 {
     const s1: u64 = cev_test_tls_add(10);
 
     // 1. @sleep_ms preserves OS thread + TLS
-    @sleep_ms(5);
+    time.sleep_ms(5);
     const t1: u64 = cev_test_thread_id();
     const s2: u64 = cev_test_tls_add(20);
     if ((t1 != t0) || (s1 != 10) || (s2 != 30)) {

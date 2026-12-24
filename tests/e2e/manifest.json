@@ -504,6 +504,12 @@
       ],
       "expect_rc": 0,
       "expect_stdout": "offload_suspend_affinity_ok\n"
+    },
+    {
+      "name": "50_std_time_and_cpu",
+      "file": "tests/e2e/lang/50_std_time_and_cpu.cev",
+      "expect_rc": 0,
+      "expect_stdout": "STD_TIME_CPU_OK\n"
     }
   ],
   "ir_checks": [

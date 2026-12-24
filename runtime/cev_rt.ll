@@ -1472,7 +1472,7 @@ more:
 }
 
 ; ----------------------------------------------------------------------
-; Minimal async timer (@sleep_ms) backed by rt-machine CQE delivery.
+; Minimal async timer (@__sleep_ms) backed by rt-machine CQE delivery.
 ; ----------------------------------------------------------------------
 
 define void @cev_rt_timer_fire(ptr %w_timer, ptr %frame) {

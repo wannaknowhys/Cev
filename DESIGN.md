@@ -201,7 +201,7 @@ spawn bg_task();                          // fire-and-forget 独立任务
     - **首次信号（#8 hosted 与库模式分治 + 500ms grace）**：信号处理器内仅执行异步信号安全操作（原子置 `emergency_shutdown = 1`、记录退出码、唤醒休眠 worker 及 hosted watcher；绝不在信号上下文运行 Cev 代码或获取业务锁）；**跳过排空、跳过包 `fini()`、且不执行普通 `on_exit`**（避免在非静止并发态上叠加数据竞争或二次卡死）。在 **hosted 可执行文件模式**（`install_signal_handlers = 1`）下：非忙循环场景主入口在 0–1ms 内跳过 worker/dedicated `join` 直接执行 OS 硬退（POSIX `_exit(128 + sig)` / Windows `TerminateProcess`）；若任意核心 worker（含 `worker 0` 主线程）或外部 C 调用陷入纯 CPU 忙循环/长阻塞，hosted 专用 watcher 在 `emergency_grace_ms`（零值默认 **500ms**；显式传入 `CEV_EMERGENCY_GRACE_IMMEDIATE = UINT32_MAX` 时跳过等待立即硬退）到期后直接执行 OS 硬退，保证首次 `SIGTERM`/`SIGINT` 必在 grace 内终止。正常无信号退出时 watcher 线程随管道关闭确定性 `join` 回收，零残留线程。在 **库/嵌入模式**（`install_signal_handlers = 0`，零值安全默认）下，运行时不装全局信号处理器、不建 watcher、不调 `_exit`/`TerminateProcess`，退出时始终安全 `join` 全部 worker 避免宿主进程 UAF。
     - **二次信号立即强退（采用第二次信号的退出码）**：grace 期间若再次收到强制信号（如先 `SIGTERM` 后 `SIGINT`），信号处理器立即硬退出（POSIX `_exit(128 + sig2)` / Windows `TerminateProcess`），不再等待 grace 到期，并以**第二次信号的退出码**作为进程最终退出码（反映用户最后意图，例如二次 `SIGINT` 返回 `130`）。
 - **重申无取消语义（§9）**：全语言不提供 task cancellation 原语（`await.any` 输家与超时后台任务均不被取消，而是自然跑完由自持有 `any-frame` 静默吸收）；唯一能主动“停下来”的机制只有 `stop` 一个 `stream`（向 source 注入 EOF completion）。
-- **临时定时器内建 `@sleep_ms(ms: u64)`**：当前作为最小异步定时原语挂在编译器内建（由 `CevRt` 懒启动实例级定时器最小堆线程驱动，经 CQE 唤醒调用者 frame；禁用于 `sync fn`），**将来随模块系统与标准库落地后迁移至 `std`** 并从编译器内建移除。
+- **异步定时器（`std/time` + 内部原语 `@__sleep_ms`）**：对外由 `std/time` 提供普通异步函数 `sleep_ms(ms: u64)` 与 `sleep(d: Duration)`（可直接参与 `await.any` / `await.all` / `spawn`），底层封装编译器内部原语 `@__sleep_ms(ms: u64)`（由 `CevRt` 懒启动实例级定时器最小堆线程驱动，经 CQE 唤醒调用者 frame；禁用于 `sync fn` 与 `@mode_require(offload)`）。所有双下划线前缀内建（`@__sleep_ms`、`@__io_submit`、`@__read_cycle_counter` 等）均属 `std` 内部实现细节，不保证对外稳定。
 
 ### any-frame（2026-10-07 用户拍板，2026-10-08 细化 any/all 语义）
 
@@ -211,7 +211,7 @@ spawn bg_task();                          // fire-and-forget 独立任务
 - 满足条件后，any-frame 自行退出。
 - **`await.any` 语义（2026-12-22 修订：统一为“首个完成胜出”）**：
   第一个完成的子任务即刻使 any-frame 以该结果完成（无论普通值 `T` 还是 `T ! E` 均原样交付，
-  不暗中吞掉错误、也不由编译器隐式发明 `AggregateError` 类型；例如 `await.any(io(), @sleep_ms(100))`
+  不暗中吞掉错误、也不由编译器隐式发明 `AggregateError` 类型；例如 `await.any(io(), time.sleep_ms(100))`
   遇到 IO 错误可立即返回而不必白等超时）；胜出后的“输家”继续 detach 跑完，其迟到 completion（含错误）
   静默丢弃。若未来业务需要“首个 `.Ok` 胜出”策略，可通过显式 `await.any_ok`（返回 `T ! E` 或定长
   `T ! [N] E`）或语言层可重入 collector frame 实现，不在 `await.any` 里混装隐式聚合语义。
@@ -918,6 +918,20 @@ CQE { result, userdata/frame }
       3. **段对齐页头（Segment Alignment）**：向 OS 申请固定边界对齐的大段（如 64 KiB / 2 MiB），`free(ptr)` 通过位掩码 O(1) 定位段/页头，无需全局哈希表。
     - 与 `runtime/` 现有 worker-local slab 保持同一心智模型，后续可进一步探索按 Cev worker 槽位分片。
 - **排期定位**：Slice `[]T` v1 已落地；`std/fs` 第一刀（§11.4）使用切片签名且不强依赖堆分配器，与 `std/mem` Allocator 解耦，可按需先后推进；随后 Allocator 与泛型共同解锁 `Vec` / `Map` 等标准容器，引用计数 + 弱引用（服务于 mailbox / 自持有异步结构）留待其后在 `std` 层补齐。
+
+---
+
+### 11.6 时间、硬件计数器与日期库切分（`std/time` / `std/cpu` / 预留 `std/date`）（2026-12-24 拍板）
+
+- **`std/time`（可移植 OS 时钟 + 异步定时，零时区 / 零日历）**：
+  - `Duration`（非负纳秒间隔 + 单位换算与饱和加减）；
+  - `Instant`（单调时钟，`now()` / `elapsed()` / `duration_since()` / `monotonic_ns()`，由 `CLOCK_MONOTONIC` / `QueryPerformanceCounter` 支撑，防 NTP 跳变，与墙钟类型严格隔离）；
+  - `Timestamp`（UTC Unix 纪元纳秒时间戳，`unix_now()` / `unix_secs()` / `unix_ms()` / `unix_us()` / `unix_ns()`，由 `CLOCK_REALTIME` / `GetSystemTimePreciseAsFileTime` 支撑，不引入任何日历或时区表）；
+  - `sleep_ms(ms: u64)` 与 `sleep(d: Duration)`（封装 `@__sleep_ms`，可与 `await.any` / `await.all` / `spawn` 直接组合）。
+- **`std/cpu`（底层硬件原语，托管与 `--freestanding` 均可用）**：
+  - `ticks() u64`：封装内部内建 `@__read_cycle_counter()`，在 codegen 层直接内联发射 LLVM `@llvm.readcyclecounter()`（x86-64 `rdtsc`、AArch64 `cntvct_el0` 等），零跨 TU 调用开销；明确归属 `std/cpu` 而非 `std/time`（返回值非纳秒、非严格核心周期且无序列化屏障；待未来语言补齐内联汇编后可在 `std/cpu` 内部扩展序列化版本而不改变对外包边界）。不向用户语言表面暴露通用 `@llvm.*` 透传。
+- **预留 `std/date`（暂未实现）**：未来按需提供纯 UTC 公历编解码（`Timestamp <-> (year, month, day, hour, min, sec)` 与 RFC 3339），零时区数据库。
+- **永久不进 `std`**：IANA 时区数据库（TZDB）、夏令时规则与本地化日期格式一律留给第三方包，避免标准库发布周期与各国时区政策变更耦合。
 
 ---
 

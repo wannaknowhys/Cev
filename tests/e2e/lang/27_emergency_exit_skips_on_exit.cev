@@ -2,14 +2,15 @@
 // unwinds the runtime immediately without draining pending tasks, skips
 // sync fn on_exit, and exits with 143.
 
+const time = import "std/time";
 fn bg_sleeper() {
-    @sleep_ms(10000);
+    time.sleep_ms(10000);
 }
 
 fn main() i32 {
     spawn bg_sleeper();
     @println("READY");
-    @sleep_ms(10000);
+    time.sleep_ms(10000);
     return 0;
 }
 

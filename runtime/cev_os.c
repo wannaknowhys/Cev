@@ -780,6 +780,40 @@ static uint64_t cev_os_now_ticks(void) {
 #endif
 }
 
+uint64_t cev_os_monotonic_ns(void) {
+#if defined(_WIN32)
+    LARGE_INTEGER c;
+    LARGE_INTEGER f;
+    QueryPerformanceCounter(&c);
+    QueryPerformanceFrequency(&f);
+    uint64_t q = (uint64_t)c.QuadPart;
+    uint64_t freq = (uint64_t)f.QuadPart;
+    if (freq == 0u) return 0u;
+    uint64_t sec = q / freq;
+    uint64_t rem = q % freq;
+    return sec * 1000000000ULL + (rem * 1000000000ULL) / freq;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#endif
+}
+
+int64_t cev_os_unix_ns(void) {
+#if defined(_WIN32)
+    FILETIME ft;
+    GetSystemTimePreciseAsFileTime(&ft);
+    uint64_t ticks_100ns = ((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime;
+    /* 1601-01-01 to 1970-01-01 in 100ns intervals. */
+    const uint64_t win_to_unix_100ns = 116444736000000000ULL;
+    return (int64_t)(ticks_100ns - win_to_unix_100ns) * 100LL;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+#endif
+}
+
 static uint64_t cev_os_us_to_ticks(uint32_t us) {
 #if defined(_WIN32)
     LARGE_INTEGER f;

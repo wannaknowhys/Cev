@@ -1,6 +1,6 @@
-// EXPECT-ERROR: cannot call '@sleep_ms' inside 'sync fn'
+// EXPECT-ERROR: cannot call '@__sleep_ms' inside 'sync fn'
 sync fn bad() void {
-    @sleep_ms(10);
+    @__sleep_ms(10);
 }
 
 fn main() i32 {
