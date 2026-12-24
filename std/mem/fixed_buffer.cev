@@ -1,26 +1,39 @@
 // std/mem: FixedBufferAllocator (zero OS dependencies, freestanding-safe).
 // Concurrency: NOT concurrency-safe (single-owner; safe to migrate across workers with a single async frame).
+//
+// Notes:
+// - Tail free() rewinds end_index to the block's aligned offset; preceding
+//   alignment padding is not reclaimed until reset().
+// - Double-free and foreign pointers are contract UB. In Debug/ReleaseSafe,
+//   fba_free() performs a lightweight guard trapping on foreign pointers,
+//   frees past end_index (tail double-free / free-after-reset), and immediate
+//   adjacent double-frees via `last_freed_ptr`. This guard CANNOT distinguish
+//   ABA same-address reuse (alloc p -> free p -> alloc q at same addr -> free p);
+//   callers must not rely on it as a complete safety net.
 
 pub struct FixedBufferAllocator {
     buf: [] u8,
     end_index: usize,
+    last_freed_ptr: usize,
 }
 
 pub sync fn fixed_buffer_init(buf: [] u8) FixedBufferAllocator {
     return FixedBufferAllocator {
         buf: buf,
         end_index: 0,
+        last_freed_ptr: 0,
     };
 }
 
 pub sync fn fixed_buffer_reset(self: .* FixedBufferAllocator) {
     self.*.end_index = 0;
+    self.*.last_freed_ptr = 0;
 }
 
 sync fn fba_alloc(ctx: .* void, len: usize, align: usize) [] u8 ! AllocError {
     const self: .* FixedBufferAllocator = ctx.@cast(.* FixedBufferAllocator);
     if (len == 0) {
-        return .Ok(self.*.buf[self.*.end_index..self.*.end_index]);
+        return .Ok(dangling_empty_slice(align));
     }
     const base_addr: usize = self.*.buf.ptr.@cast(usize);
     const cur_addr: usize = base_addr +% self.*.end_index;
@@ -31,6 +44,7 @@ sync fn fba_alloc(ctx: .* void, len: usize, align: usize) [] u8 ! AllocError {
     }
     const new_end: usize = offset + len;
     self.*.end_index = new_end;
+    self.*.last_freed_ptr = 0;
     return .Ok(self.*.buf[offset..new_end]);
 }
 
@@ -52,6 +66,7 @@ sync fn fba_resize(ctx: .* void, buf: [] u8, _align: usize, new_len: usize) bool
         return false;
     }
     self.*.end_index = offset + new_len;
+    self.*.last_freed_ptr = 0;
     return true;
 }
 
@@ -63,9 +78,19 @@ sync fn fba_free(ctx: .* void, buf: [] u8, _align: usize) {
     const base_addr: usize = self.*.buf.ptr.@cast(usize);
     const ptr_addr: usize = buf.ptr.@cast(usize);
     if (ptr_addr < base_addr) {
+        safe_mode_trap();
         return;
     }
     const offset: usize = ptr_addr - base_addr;
+    if ((offset > self.*.end_index) || (buf.len > (self.*.end_index - offset))) {
+        safe_mode_trap();
+        return;
+    }
+    if (ptr_addr == self.*.last_freed_ptr) {
+        safe_mode_trap();
+        return;
+    }
+    self.*.last_freed_ptr = ptr_addr;
     if ((offset + buf.len) == self.*.end_index) {
         self.*.end_index = offset;
     }

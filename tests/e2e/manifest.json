@@ -460,6 +460,27 @@
       ],
       "expect_rc": 0,
       "expect_stdout": "escape_positive_ok\n"
+    },
+    {
+      "name": "47_std_mem_contracts",
+      "file": "tests/e2e/lang/47_std_mem_contracts.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "std_mem_contracts_ok\n"
+    },
+    {
+      "name": "48_std_mem_fba_double_free_trap",
+      "file": "tests/e2e/lang/48_std_mem_fba_double_free_trap.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe"
+      ],
+      "expect_nonzero": true,
+      "expect_stderr_sub": "integer overflow"
     }
   ],
   "ir_checks": [

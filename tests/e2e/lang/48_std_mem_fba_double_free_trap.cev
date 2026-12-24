@@ -1,0 +1,18 @@
+// Language guarantee: FixedBufferAllocator adjacent double-free traps in
+// Debug/ReleaseSafe via lightweight safe-mode guard (contract UB).
+const mem = import "std/mem";
+
+global var g_buf: [256] u8;
+
+fn main() i32 {
+    var fba: mem.FixedBufferAllocator = mem.fixed_buffer_init(g_buf[0..256]);
+    const fa: mem.Allocator = mem.fixed_buffer_allocator(fba.&);
+    switch (mem.alloc(fa, 16, 8)) {
+        case .Ok(p): {
+            mem.free(fa, p, 8);
+            mem.free(fa, p, 8);
+        }
+        else: { return 1; }
+    }
+    return 0;
+}

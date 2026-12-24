@@ -72,8 +72,7 @@ pub sync fn arena_reset(self: .* ArenaAllocator) {
 sync fn arena_alloc(ctx: .* void, len: usize, align: usize) [] u8 ! AllocError {
     const self: .* ArenaAllocator = ctx.@cast(.* ArenaAllocator);
     if (len == 0) {
-        const empty_slice: [] u8 = [];
-        return .Ok(empty_slice);
+        return .Ok(dangling_empty_slice(align));
     }
     const hdr_size: usize = (null.@cast(.* ArenaChunk)).*.@size;
 
@@ -118,7 +117,17 @@ sync fn arena_alloc(ctx: .* void, len: usize, align: usize) [] u8 ! AllocError {
         req_size = needed;
     }
 
-    const mem: [] u8 = alloc(self.*.child, req_size, chunk_align)!;
+    // Fall back to exact `needed` size if geometric growth/min_chunk_size OOMs.
+    var mem_res: [] u8 ! AllocError = alloc(self.*.child, req_size, chunk_align);
+    switch (mem_res) {
+        case .Ok(_): {}
+        else: {
+            if (req_size > needed) {
+                mem_res = alloc(self.*.child, needed, chunk_align);
+            }
+        }
+    }
+    const mem: [] u8 = mem_res!;
     const chunk: .* ArenaChunk = mem.ptr.@cast(.* ArenaChunk);
     chunk.*.prev = self.*.current;
     chunk.*.chunk_len = mem.len;

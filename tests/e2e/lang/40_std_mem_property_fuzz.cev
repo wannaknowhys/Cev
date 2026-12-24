@@ -148,9 +148,9 @@ sync fn fuzz_allocator(a: mem.Allocator, seed: u64, steps: usize, max_req: usize
                 case .Ok(buf): {
                     if (expect_bad_align) { return 11; }
                     if (buf.len != req_len) { return 12; }
+                    const p: usize = buf.ptr.@cast(usize);
+                    if ((p == 0) || ((p & (al - 1)) != 0)) { return 13; }
                     if (req_len > 0) {
-                        const p: usize = buf.ptr.@cast(usize);
-                        if ((p & (al - 1)) != 0) { return 13; }
                         if (check_disjoint_and_intact(slot, p, buf.len) != 0) {
                             return 14;
                         }

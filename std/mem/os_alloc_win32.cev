@@ -13,8 +13,7 @@ extern sync fn cev_mi_free(ptr: .* void, len: usize, align: usize);
 
 sync fn page_alloc_fn(_ctx: .* void, len: usize, align: usize) [] u8 ! AllocError {
     if (len == 0) {
-        const empty_slice: [] u8 = [];
-        return .Ok(empty_slice);
+        return .Ok(dangling_empty_slice(align));
     }
     const raw: .* void = cev_os_page_alloc_aligned(len, align);
     if (raw == null) {
@@ -53,8 +52,7 @@ pub sync fn page_allocator() Allocator {
 
 sync fn mi_alloc_fn(_ctx: .* void, len: usize, align: usize) [] u8 ! AllocError {
     if (len == 0) {
-        const empty_slice: [] u8 = [];
-        return .Ok(empty_slice);
+        return .Ok(dangling_empty_slice(align));
     }
     const raw: .* void = cev_mi_alloc(len, align);
     if (raw == null) {

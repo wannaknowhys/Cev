@@ -2,16 +2,45 @@
 // Design inspired by Zig's std.mem.Allocator (fat handle: ctx + vtable).
 //
 // Contracts:
-// 1. Concurrency: Allocator does NOT guarantee concurrency safety by default.
-//    - FixedBufferAllocator / ArenaAllocator: NOT concurrency-safe (must not be
-//      called concurrently by multiple tasks without external synchronization),
-//      but contain no OS TLS and MAY migrate across workers with a single async
-//      frame (guaranteed happens-before per DESIGN.md 14.1).
-//    - PageAllocator / MiAllocator: concurrency-safe (thread-safe).
-// 2. resize(): Strictly IN-PLACE ONLY. Never relocates memory and never
-//    invalidates existing pointers. Returns true if resized in place, false if
-//    the caller must fall back to alloc() + copy() + free().
-// 3. Alignment arithmetic:
+// 1. Concurrency & vtable:
+//    - All vtable operations are `sync fn` (allocators never suspend; hosted
+//      OS allocators may perform blocking OS calls).
+//    - Allocator does NOT guarantee concurrency safety by default:
+//      - FixedBufferAllocator / ArenaAllocator: NOT concurrency-safe (must not
+//        be called concurrently without external synchronization), contain no
+//        OS TLS, and MAY migrate across workers with a single async frame
+//        (happens-before per DESIGN.md 14.1).
+//      - PageAllocator / MiAllocator: concurrency-safe (thread-safe; callable
+//        from any worker, offload, or C thread).
+// 2. Zero-length allocations (len == 0):
+//    - alloc(a, 0, align) validates `align` (power of two) and returns an
+//      aligned non-null dangling slice (ptr == align, len == 0; never
+//      dereferenceable).
+//    - free(a, buf, align) with buf.len == 0 is a no-op (after validating align).
+//    - resize(a, buf, align, new_len) with buf.len == 0 returns (new_len == 0).
+// 3. Non-zero allocations (len > 0):
+//    - Returned ptr satisfies (ptr & (align - 1)) == 0.
+//    - Memory contents are uninitialized (not zeroed); call zero() if needed.
+//    - On .OutOfMemory or .InvalidAlign, allocator state is unchanged.
+// 4. resize(a, buf, align, new_len):
+//    - Strictly IN-PLACE ONLY. Never relocates memory and never invalidates
+//      existing pointers.
+//    - Returns true: caller's active slice becomes buf.ptr[0..new_len]; all
+//      subsequent resize()/free() calls MUST pass new_len. If new_len == 0,
+//      the block is shrunk to empty (freeing the resulting 0-len slice is a
+//      no-op; freeing the old non-empty buf is UB). Bump allocators (FBA/Arena)
+//      may return true when shrinking a non-tail block without reclaiming space.
+//    - Returns false: original buf and its contents remain unchanged; caller
+//      must fall back to alloc() + copy() + free().
+// 5. free(a, buf, align):
+//    - `buf` MUST be a live slice returned by the same allocator (or adjusted
+//      by a successful resize) with the exact `align` passed to alloc().
+//    - Passing an invalid align, foreign pointer, mismatched len/align, or
+//      double-freeing is contract UB. Invalid align traps in Debug/ReleaseSafe.
+// 6. ctx lifetime & non-copyability:
+//    - Allocator borrows `ctx`; `ctx` must outlive all uses of the handle.
+//    - Value-copying stateful allocators (FBA/Arena) and double-deiniting is UB.
+// 7. Alignment arithmetic:
 //    - align_forward() uses checked '+' (traps on overflow in Debug/ReleaseSafe).
 //    - align_forward_checked() returns usize ! AllocError (.InvalidAlign / .OutOfMemory).
 
@@ -33,6 +62,19 @@ pub struct Allocator {
 
 pub sync fn is_power_of_two(n: usize) bool {
     return (n != 0) && ((n & (n - 1)) == 0);
+}
+
+sync fn dangling_empty_slice(align: usize) [] u8 {
+    const p: .* u8 = align.@cast(.* u8);
+    return p[0..0];
+}
+
+sync fn safe_mode_trap() {
+    // Traps via checked unsigned subtraction in Debug/ReleaseSafe;
+    // wrapping/elided in ReleaseFast/ReleaseSmall.
+    var z: usize = 0;
+    const t: usize = z - 1;
+    _ = t;
 }
 
 pub sync fn align_forward(addr: usize, align: usize) usize {
@@ -61,6 +103,9 @@ pub sync fn alloc(a: Allocator, len: usize, align: usize) [] u8 ! AllocError {
     if (@not(is_power_of_two(align))) {
         return .InvalidAlign;
     }
+    if (len == 0) {
+        return .Ok(dangling_empty_slice(align));
+    }
     return a.vtable.*.alloc(a.ctx, len, align);
 }
 
@@ -72,11 +117,18 @@ pub sync fn resize(a: Allocator, buf: [] u8, align: usize, new_len: usize) bool 
     if (@not(is_power_of_two(align))) {
         return false;
     }
+    if (buf.len == 0) {
+        return new_len == 0;
+    }
     return a.vtable.*.resize(a.ctx, buf, align, new_len);
 }
 
 pub sync fn free(a: Allocator, buf: [] u8, align: usize) {
     if (@not(is_power_of_two(align))) {
+        safe_mode_trap();
+        return;
+    }
+    if (buf.len == 0) {
         return;
     }
     a.vtable.*.free(a.ctx, buf, align);

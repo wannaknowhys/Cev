@@ -1,0 +1,127 @@
+// Language guarantee: std/mem Allocator contracts (P1-7):
+// 1. Arena falls back to exact `needed` size when geometric doubling or
+//    min_chunk_size exceeds remaining child capacity (no false OOM).
+// 2. Zero-length alloc(a, 0, align) returns an aligned non-null dangling slice
+//    (ptr != 0, ptr % align == 0, len == 0) across FBA, Arena, Page, and Mi;
+//    free() is a no-op and resize(..., 0) returns true while resize(..., 1) is false.
+// 3. FBA tail free + immediate same-address re-alloc + free works cleanly.
+const mem = import "std/mem";
+
+global var g_st: [16384] u8;
+global var g_small: [512] u8;
+
+sync fn check_zero_len_contract(a: mem.Allocator, al: usize) i32 {
+    const res: [] u8 ! mem.AllocError = mem.alloc(a, 0, al);
+    switch (res) {
+        case .Ok(z): {
+            const p: usize = z.ptr.@cast(usize);
+            if (z.len != 0) { return 1; }
+            if (p == 0) { return 2; }
+            if ((p & (al - 1)) != 0) { return 3; }
+            if (@not(mem.resize(a, z, al, 0))) { return 4; }
+            if (mem.resize(a, z, al, 1)) { return 5; }
+            mem.free(a, z, al);
+        }
+        else: { return 6; }
+    }
+    return 0;
+}
+
+fn test_arena_fallback_no_false_oom() i32 {
+    // Repro: FBA(8192) child, Arena(min=4096): alloc(100) uses 4096,
+    // next alloc(4000) tries doubled=8192 -> OOM, must fall back to needed (~4024).
+    var fba: mem.FixedBufferAllocator = mem.fixed_buffer_init(g_st[0..8192]);
+    var ar: mem.ArenaAllocator = mem.arena_init(mem.fixed_buffer_allocator(fba.&));
+    const aa: mem.Allocator = mem.arena_allocator(ar.&);
+
+    switch (mem.alloc(aa, 100, 1)) {
+        case .Ok(b1): {
+            b1[0] = 17;
+            b1[99] = 34;
+        }
+        else: { return 10; }
+    }
+    switch (mem.alloc(aa, 4000, 1)) {
+        case .Ok(b2): {
+            if (b2.len != 4000) { return 11; }
+            b2[0] = 51;
+            b2[3999] = 68;
+        }
+        else: { return 12; }
+    }
+    // Genuine OOM must still return .OutOfMemory and leave arena intact
+    switch (mem.alloc(aa, 4096, 1)) {
+        case .OutOfMemory: {}
+        else: { return 13; }
+    }
+    mem.arena_deinit(ar.&);
+
+    // Also test first chunk when min_chunk_size (4096) > child capacity (512)
+    var fba_tiny: mem.FixedBufferAllocator = mem.fixed_buffer_init(g_small[0..512]);
+    var ar_tiny: mem.ArenaAllocator = mem.arena_init(mem.fixed_buffer_allocator(fba_tiny.&));
+    const aa_tiny: mem.Allocator = mem.arena_allocator(ar_tiny.&);
+    switch (mem.alloc(aa_tiny, 128, 16)) {
+        case .Ok(b3): {
+            if (b3.len != 128) { return 14; }
+            if (((b3.ptr.@cast(usize)) & 15) != 0) { return 15; }
+            b3[127] = 99;
+        }
+        else: { return 16; }
+    }
+    mem.arena_deinit(ar_tiny.&);
+    return 0;
+}
+
+fn test_zero_len_and_fba_reuse() i32 {
+    var fba: mem.FixedBufferAllocator = mem.fixed_buffer_init(g_small[0..512]);
+    const fa: mem.Allocator = mem.fixed_buffer_allocator(fba.&);
+
+    // Misalign end_index by 1 byte first, then check zero-len align=64
+    switch (mem.alloc(fa, 1, 1)) {
+        case .Ok(_): {}
+        else: { return 20; }
+    }
+    if (check_zero_len_contract(fa, 64) != 0) { return 21; }
+    if (check_zero_len_contract(fa, 1) != 0) { return 22; }
+
+    // Arena zero-len align=64
+    var fba2: mem.FixedBufferAllocator = mem.fixed_buffer_init(g_st[0..8192]);
+    var ar: mem.ArenaAllocator = mem.arena_init(mem.fixed_buffer_allocator(fba2.&));
+    const aa: mem.Allocator = mem.arena_allocator(ar.&);
+    if (check_zero_len_contract(aa, 64) != 0) { return 23; }
+    mem.arena_deinit(ar.&);
+
+    // Hosted PageAllocator & MiAllocator zero-len align=64 & 4096
+    const pa: mem.Allocator = mem.page_allocator();
+    if (check_zero_len_contract(pa, 64) != 0) { return 24; }
+    if (check_zero_len_contract(pa, 4096) != 0) { return 25; }
+    const ma: mem.Allocator = mem.mi_allocator();
+    if (check_zero_len_contract(ma, 64) != 0) { return 26; }
+
+    // FBA tail free + immediate same-address re-alloc + free must succeed
+    switch (mem.alloc(fa, 16, 8)) {
+        case .Ok(p): {
+            mem.free(fa, p, 8);
+            switch (mem.alloc(fa, 16, 8)) {
+                case .Ok(q): {
+                    if (q.ptr != p.ptr) { return 27; }
+                    q[0] = 77;
+                    mem.free(fa, q, 8);
+                }
+                else: { return 28; }
+            }
+        }
+        else: { return 29; }
+    }
+
+    return 0;
+}
+
+fn main() i32 {
+    const r1: i32 = test_arena_fallback_no_false_oom();
+    if (r1 != 0) { return r1; }
+    const r2: i32 = test_zero_len_and_fba_reuse();
+    if (r2 != 0) { return r2; }
+    @println("std_mem_contracts_ok");
+    return 0;
+}
