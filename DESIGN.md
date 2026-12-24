@@ -837,7 +837,7 @@ CQE { result, userdata/frame }
 - 限定：Q2 若纳入 freestanding/bare-metal，zig 的 hosted 假设
   （libc、默认 linker script）反而碍事，彼时切 raw LLVM + 自写 linker script——
   窄接口现在就把这条路留好了。
-- **早期 C 转译后端已退役（2026-12-22 拍板）：文本 LLVM IR 为唯一编译器后端**。v0 阶段的 C 转译后端仅用于早期语法闭环验证；由于运行时核心（`runtime/cev_rt.ll`）原生依赖 `preserve_nonecc` / `musttail` LLVM IR，C 后端既无法提供无 LLVM 退路，也不再跟进异步并发与原子原语，故正式移除（`codegen_c.{h,c}`、`--backend` / `--emit-c` / `--keep-c` 及 driver C 路径），不再维护双后端。
+- **早期 C 转译后端已退役（2026-12-22 拍板）：文本 LLVM IR 为唯一编译器后端**。v0 阶段的 C 转译后端仅用于早期语法闭环验证；由于运行时核心（`runtime/cev_rt.ll`）原生依赖 `preserve_nonecc` / `musttail` LLVM IR，C 后端既无法提供无 LLVM 退路，也不再跟进异步并发与原子原语，故正式移除（`codegen_c.{h,c}`、`--backend` / `--emit-c` / `--keep-c` 及 driver C 路径），不再维护双后端。工具链硬下限为 **LLVM/Clang 19+**（`preserve_nonecc` 自 LLVM 19.1 首次发布，配合 opaque `ptr` 与 `musttail`）；所有手写及生成的 LLVM IR 函数须将静态 `alloca` 统一置顶于 `entry:` 块（避免非 `entry` 动态栈分配在调度循环或 `preserve_nonecc` 跨界调用中触发后端缺陷，包括 LLVM 19 x86-64 base pointer `%rbx` 未保存问题）。
 
 - **匿名成员提升（2026-10-15 用户拍板，方案 b）**：外部（FFI 镜像的）C 类型
   做 C11 式匿名成员提升，方便写 binding；提升隔离在 FFI 边界，

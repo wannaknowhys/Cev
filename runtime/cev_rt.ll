@@ -359,12 +359,12 @@ call_new:
 
 define preserve_nonecc void @cev_sq_schedule_frame(ptr %w, ptr %frame) {
 entry:
+  %sqe = alloca %CevSqe, align 8
   %rt_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 0
   %rt = load ptr, ptr %rt_p, align 8
   %sp_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 10
   call void @cev_stat_inc(ptr %sp_p)
 
-  %sqe = alloca %CevSqe, align 8
   %op_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 0
   store i16 2, ptr %op_p, align 8
   %fl_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 1
@@ -589,13 +589,13 @@ preempt:
 
 define preserve_nonecc void @cev_deliver_cqe(ptr %w, ptr %parent, i32 %tag, i16 %slot, i64 %p0, i64 %p1) {
 entry:
+  %cqe = alloca %CevCqe, align 8
   %has_p = icmp ne ptr %parent, null
   br i1 %has_p, label %build, label %done
 
 build:
   %rt_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 0
   %rt = load ptr, ptr %rt_p, align 8
-  %cqe = alloca %CevCqe, align 8
   %c_ud_p = getelementptr inbounds %CevCqe, ptr %cqe, i32 0, i32 0
   %parent_i = ptrtoint ptr %parent to i64
   store i64 %parent_i, ptr %c_ud_p, align 8
@@ -661,6 +661,7 @@ done:
 
 define preserve_nonecc void @cev_frame_complete(ptr %w, ptr %frame, i32 %tag, i64 %p0, i64 %p1) {
 entry:
+  %cqe = alloca %CevCqe, align 8
   %rt_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 0
   %rt = load ptr, ptr %rt_p, align 8
 
@@ -677,7 +678,6 @@ entry:
   %cp_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 11
   call void @cev_stat_inc(ptr %cp_p)
 
-  %cqe = alloca %CevCqe, align 8
   %c_ud_p = getelementptr inbounds %CevCqe, ptr %cqe, i32 0, i32 0
   %parent_i = ptrtoint ptr %parent to i64
   store i64 %parent_i, ptr %c_ud_p, align 8
@@ -787,6 +787,7 @@ done:
 
 define preserve_nonecc void @cev_fast_call_sqe(ptr %w, ptr %unused) {
 entry:
+  %sqe_copy = alloca %CevSqe, align 8
   %expired = call preserve_nonecc i1 @cev_check_slice_expired(ptr %w)
   br i1 %expired, label %preempt, label %fast_hop
 
@@ -809,7 +810,6 @@ preempt:
   call void @cev_stat_inc(ptr %pr_p)
 
   %sqe_src = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 13
-  %sqe_copy = alloca %CevSqe, align 8
   call void @llvm.memcpy.p0.p0.i64(ptr align 8 %sqe_copy, ptr align 8 %sqe_src, i64 64, i1 false)
   call preserve_nonecc void @cev_sq_submit_new(ptr %w, ptr %sqe_copy)
   musttail call preserve_nonecc void @cev_worker_next(ptr %w, ptr null)
@@ -925,6 +925,8 @@ preempt:
 
 define preserve_nonecc void @cev_worker_next(ptr %w, ptr %unused) {
 entry:
+  %sqe_buf = alloca %CevSqe, align 8
+  %cqe_buf = alloca %CevCqe, align 8
   %wn_ded_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 5
   %wn_ded = load i32, ptr %wn_ded_p, align 4
   %wn_is_ded = icmp ne i32 %wn_ded, 0
@@ -954,8 +956,6 @@ core_entry:
 check_budget:
   %sq_ring = getelementptr inbounds %CevRt, ptr %rt, i32 0, i32 0
   %cq_ring = getelementptr inbounds %CevRt, ptr %rt, i32 0, i32 1
-  %sqe_buf = alloca %CevSqe, align 8
-  %cqe_buf = alloca %CevCqe, align 8
 
   %bud_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 2
   %bud = load i32, ptr %bud_p, align 4
@@ -1177,6 +1177,7 @@ entry:
 
 define void @cev_rt_dedicated_complete_thunk(ptr %w, ptr %parent, i32 %tag, i64 %p0, i64 %p1) {
 entry:
+  %cqe = alloca %CevCqe, align 8
   %rt_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 0
   %rt = load ptr, ptr %rt_p, align 8
   %cp_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 11
@@ -1186,7 +1187,6 @@ entry:
   br i1 %has_parent, label %deliver, label %dec_active
 
 deliver:
-  %cqe = alloca %CevCqe, align 8
   %c_ud_p = getelementptr inbounds %CevCqe, ptr %cqe, i32 0, i32 0
   %parent_i = ptrtoint ptr %parent to i64
   store i64 %parent_i, ptr %c_ud_p, align 8

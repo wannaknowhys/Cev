@@ -16,12 +16,13 @@ Because of stage 2, **Clang/LLVM is a runtime dependency of `cevc`, not only a b
 ## Prerequisites
 
 - **CMake >= 3.16** (with a C11 compiler and generator such as Ninja, Make, or MSVC)
-- **Clang/LLVM >= 19** in `PATH` (required at runtime by `cevc` for `preserve_nonecc` and `musttail` lowering)
+- **Clang/LLVM >= 19** in `PATH` (hard minimum: `preserve_nonecc` first shipped in LLVM 19.1, alongside opaque `ptr` and `musttail` lowering)
 - **Python 3** in `PATH` (only required to run the test suites)
 
 Verified toolchains:
 - **Windows**: Clang 22.1.8 (`x86_64-pc-windows-msvc`), CMake 4.2.1, Python 3.12
-- **Linux**: Alpine Linux (musl, kernel 7.3), Clang 23.1.8, Python 3
+- **Linux (musl)**: Alpine Linux (kernel 7.3, `io_uring`), GCC + Clang 23.1.8, Python 3
+- **Linux (glibc)**: Debian 12 (glibc 2.36, kernel 6.12, `io_uring`), GCC 12.2 + Clang 19.1.7 / 22.1.8, Python 3
 
 ## Build
 
