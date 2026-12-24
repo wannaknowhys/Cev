@@ -48,6 +48,8 @@ ALLOWED_TOP_KEYS = {"opt_modes", "compilers", "targets"}
 ALLOWED_COMPILER_KEYS = {"name", "driver", "generator", "cc", "flags", "baseline", "run_e2e"}
 ALLOWED_TARGET_KEYS = {"name", "ssh", "remote_dir", "python"}
 ALLOWED_DRIVERS = {"cmake", "direct"}
+ALLOWED_OPT_MODES = {"Debug", "ReleaseSafe", "ReleaseFast", "ReleaseSmall"}
+SYNC_CLEAN_DIRS = ["compiler", "examples", "runtime", "std", "tests"]
 
 SYNC_PATHS = [
     "CMakeLists.txt",
@@ -128,6 +130,11 @@ def validate_config(data: Any, path: Path) -> dict[str, Any]:
     opt_modes = data.get("opt_modes")
     if not isinstance(opt_modes, list) or not opt_modes or not all(isinstance(m, str) and m for m in opt_modes):
         raise SystemExit(f"error: {path}: 'opt_modes' must be a non-empty list of strings")
+    unknown_modes = [m for m in opt_modes if m not in ALLOWED_OPT_MODES]
+    if unknown_modes:
+        raise SystemExit(f"error: {path}: unknown opt_modes {unknown_modes}; allowed: {sorted(ALLOWED_OPT_MODES)}")
+    if len(set(opt_modes)) != len(opt_modes):
+        raise SystemExit(f"error: {path}: duplicate entries in 'opt_modes': {opt_modes}")
 
     compilers = data.get("compilers")
     if not isinstance(compilers, list) or not compilers:
@@ -485,7 +492,7 @@ def run_remote_target(target: dict[str, Any], tar_bytes: bytes, ir_only: bool) -
     sync_err = ""
     for _ in range(4):
         p = subprocess.run(
-            ["ssh", "-o", "ConnectTimeout=10", ssh_host, f"mkdir -p {remote_dir} && tar -xzf - -C {remote_dir}"],
+            ["ssh", "-o", "ConnectTimeout=10", ssh_host, f"mkdir -p {remote_dir} && cd {remote_dir} && rm -rf {' '.join(SYNC_CLEAN_DIRS)} && tar -xzf - -C ."],
             input=tar_bytes,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
