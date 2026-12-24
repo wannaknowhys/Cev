@@ -65,32 +65,101 @@ jobs:
     name: Publish GitHub Release
     needs: build
     runs-on: ubuntu-24.04
+    env:
+      TAG_NAME: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v5
 
       - name: Download staged binaries
         uses: actions/download-artifact@v7
         with:
-          path: dist
+          path: staged
           merge-multiple: true
+
+      - name: Package self-contained release bundles
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist stage
+
+          pack_target() {
+            local target="$1"
+            local src_bin="$2"
+            local dst_bin="$3"
+            local fmt="$4"
+            local pkg_dir="cevc-${TAG_NAME}-${target}"
+            local stage_root="stage/${pkg_dir}"
+
+            rm -rf "$stage_root"
+            mkdir -p "$stage_root"
+            cp "$src_bin" "${stage_root}/${dst_bin}"
+            if [ "$fmt" = "tar.gz" ]; then
+              chmod 0755 "${stage_root}/${dst_bin}"
+            fi
+            cp -r runtime std examples "$stage_root/"
+            rm -f "${stage_root}/std/.gitkeep"
+
+            if [ "$fmt" = "tar.gz" ]; then
+              tar -C stage -czf "dist/${pkg_dir}.tar.gz" "$pkg_dir"
+            else
+              (cd stage && zip -qr "../dist/${pkg_dir}.zip" "$pkg_dir")
+            fi
+          }
+
+          pack_target "macos-arm64"    "staged/cevc-macos-arm64"        "cevc"     "tar.gz"
+          pack_target "linux-x86_64"   "staged/cevc-linux-x86_64"       "cevc"     "tar.gz"
+          pack_target "windows-x86_64" "staged/cevc-windows-x86_64.exe" "cevc.exe" "zip"
+          ls -lh dist/
+
+      - name: Smoke-check unpacked Linux bundle in /tmp
+        shell: bash
+        run: |
+          set -euo pipefail
+          TMP_CHECK="$(mktemp -d)"
+          trap 'rm -rf "$TMP_CHECK"' EXIT
+          tar -xzf "dist/cevc-${TAG_NAME}-linux-x86_64.tar.gz" -C "$TMP_CHECK"
+          BUNDLE="${TMP_CHECK}/cevc-${TAG_NAME}-linux-x86_64"
+          "${BUNDLE}/cevc" --version
+          (cd "$TMP_CHECK" && "${BUNDLE}/cevc" --emit-ll "${BUNDLE}/examples/arena.cev" -o "${TMP_CHECK}/arena.ll")
+          test -s "${TMP_CHECK}/arena.ll"
+          test -f "${BUNDLE}/runtime/cev_rt.h"
 
       - name: Generate SHA256SUMS
         shell: bash
         run: |
           set -euo pipefail
           cd dist
-          sha256sum cevc-* > SHA256SUMS.txt
+          sha256sum \
+            "cevc-${TAG_NAME}-macos-arm64.tar.gz" \
+            "cevc-${TAG_NAME}-linux-x86_64.tar.gz" \
+            "cevc-${TAG_NAME}-windows-x86_64.zip" \
+            > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ inputs.tag || github.ref_name }}
         shell: bash
         run: |
           set -euo pipefail
+          cat <<'EOF' > /tmp/release_notes.md
+          ### Prerequisites
+          - **LLVM / Clang >= 19** (`clang` + `lld`) or `zig cc` on `PATH` (required to lower emitted LLVM IR and link the runtime).
+          - **macOS**: Xcode Command Line Tools (`xcode-select --install`) and Homebrew LLVM (`brew install llvm`).
+
+          ### Quick Start
+          Unpack the archive for your platform (`cevc`, `runtime/`, `std/`, and `examples/` are included side-by-side) and run:
+          ```sh
+          ./cevc examples/hello.cev -o hello && ./hello
+          ./cevc examples/arena.cev -o arena && ./arena
+          ```
+          EOF
+
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" dist/* --clobber
           else
-            gh release create "$TAG_NAME" dist/*               --title "$TAG_NAME"               --generate-notes
+            gh release create "$TAG_NAME" dist/* \
+              --title "$TAG_NAME" \
+              --notes-file /tmp/release_notes.md \
+              --generate-notes
           fi
