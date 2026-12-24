@@ -481,6 +481,29 @@
       ],
       "expect_nonzero": true,
       "expect_stderr_sub": "integer overflow"
+    },
+    {
+      "name": "49_offload_suspend_affinity",
+      "file": "tests/e2e/lang/49_offload_suspend_affinity.cev",
+      "extra_args": [
+        "--link-libc",
+        "--c-src",
+        "@repo/tests/e2e/lang/14_ffi_helpers.c"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "offload_suspend_affinity_ok\n"
+    },
+    {
+      "name": "49_offload_suspend_affinity_io_offload",
+      "file": "tests/e2e/lang/49_offload_suspend_affinity.cev",
+      "extra_args": [
+        "--io=offload",
+        "--link-libc",
+        "--c-src",
+        "@repo/tests/e2e/lang/14_ffi_helpers.c"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "offload_suspend_affinity_ok\n"
     }
   ],
   "ir_checks": [

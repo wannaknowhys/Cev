@@ -23,6 +23,28 @@ extern uint64_t test_get_stress_fn(void);
 extern uint64_t test_get_fast_fib_fn(void);
 extern uint64_t test_get_yield_loop_fn(void);
 extern uint64_t test_get_offload_mix_fn(void);
+extern uint64_t test_get_offload_sleep_loop_fn(void);
+
+uint64_t test_current_tid(void) {
+#if defined(_WIN32)
+    return (uint64_t)GetCurrentThreadId();
+#else
+    return (uint64_t)(uintptr_t)pthread_self();
+#endif
+}
+
+static double test_now_ms(void) {
+#if defined(_WIN32)
+    LARGE_INTEGER freq, cnt;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&cnt);
+    return (double)cnt.QuadPart * 1000.0 / (double)freq.QuadPart;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+#endif
+}
 extern uint64_t test_get_reentrant_driver_fn(void);
 
 void test_blk_thunk_cb(CevWorker *w_ded, void *args_ptr, CevCqe *out_cqe) {
@@ -781,6 +803,125 @@ static int case_embedded_concurrent_and_signal_isolation(void) {
     return 0;
 }
 
+
+typedef struct DedShutdownArg {
+    CevRt *rt;
+} DedShutdownArg;
+
+#if defined(_WIN32)
+static DWORD WINAPI ded_shutdown_thread_proc(LPVOID p) {
+    DedShutdownArg *a = (DedShutdownArg *)p;
+    Sleep(25u);
+    cev_rt_request_emergency_shutdown(a->rt, 143);
+    cev_os_wake_all(a->rt);
+    return 0u;
+}
+#else
+static void *ded_shutdown_thread_proc(void *p) {
+    DedShutdownArg *a = (DedShutdownArg *)p;
+    struct timespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = 25000000L;
+    nanosleep(&ts, NULL);
+    cev_rt_request_emergency_shutdown(a->rt, 143);
+    cev_os_wake_all(a->rt);
+    return NULL;
+}
+#endif
+
+static int case_offload_suspend_affinity_and_1000_stress(void) {
+    /* Subtest A: max_blocking=1, 1000 consecutive @offload + 1ms timer suspensions. */
+    CevRt rt;
+    CevRtConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.num_workers = 2u;
+    cfg.sq_capacity = 64u;
+    cfg.cq_capacity = 128u;
+    cfg.max_blocking_threads = 1u;
+    if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
+        return fail_msg("offload_affinity_stress: init failed");
+    }
+
+    double t0 = test_now_ms();
+    CevSqe sqe = make_call_sqe(
+        test_get_offload_sleep_loop_fn(), (uint16_t)CEV_SQE_F_ROOT, 0u, 1000u, 1u, 0u, 0u);
+    CevCqe cqe;
+    memset(&cqe, 0, sizeof(cqe));
+    if (cev_rt_submit(&rt, &sqe) != CEV_RT_OK || cev_rt_run(&rt, &cqe) != CEV_RT_OK) {
+        cev_rt_destroy(&rt);
+        return fail_msg("offload_affinity_stress: run failed");
+    }
+    double elapsed_ms = test_now_ms() - t0;
+
+    CevRtStats st;
+    cev_rt_get_stats(&rt, &st);
+    cev_rt_destroy(&rt);
+
+    if (cqe.payload[0] == 0u || cqe.payload[1] != 0u) {
+        fprintf(stderr, "offload_affinity_stress: tid=%llu mismatches=%llu\n",
+                (unsigned long long)cqe.payload[0], (unsigned long long)cqe.payload[1]);
+        return 1;
+    }
+    if (st.offload_jobs_executed != 1000u) {
+        fprintf(stderr, "offload_affinity_stress: expected 1000 offload jobs, got %llu\n",
+                (unsigned long long)st.offload_jobs_executed);
+        return 1;
+    }
+
+    /* Subtest B: emergency shutdown wakes dedicated thread parked in cev_os_ded_wait. */
+    CevRt rt2;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.num_workers = 2u;
+    cfg.sq_capacity = 32u;
+    cfg.cq_capacity = 64u;
+    cfg.max_blocking_threads = 1u;
+    if (cev_rt_init(&rt2, &cfg) != CEV_RT_OK) {
+        return fail_msg("offload_affinity_stress: init2 failed");
+    }
+    CevSqe sqe2 = make_call_sqe(
+        test_get_offload_sleep_loop_fn(), (uint16_t)CEV_SQE_F_ROOT, 0u, 1u, 60000u, 0u, 0u);
+    if (cev_rt_submit(&rt2, &sqe2) != CEV_RT_OK) {
+        cev_rt_destroy(&rt2);
+        return fail_msg("offload_affinity_stress: submit2 failed");
+    }
+
+    DedShutdownArg sarg;
+    sarg.rt = &rt2;
+    double ts0 = test_now_ms();
+#if defined(_WIN32)
+    HANDLE sh = CreateThread(NULL, 0, ded_shutdown_thread_proc, &sarg, 0, NULL);
+    if (sh == NULL) {
+        cev_rt_destroy(&rt2);
+        return fail_msg("offload_affinity_stress: CreateThread failed");
+    }
+    CevCqe cqe2;
+    (void)cev_rt_run(&rt2, &cqe2);
+    WaitForSingleObject(sh, INFINITE);
+    CloseHandle(sh);
+#else
+    pthread_t st_thr;
+    if (pthread_create(&st_thr, NULL, ded_shutdown_thread_proc, &sarg) != 0) {
+        cev_rt_destroy(&rt2);
+        return fail_msg("offload_affinity_stress: pthread_create failed");
+    }
+    CevCqe cqe2;
+    (void)cev_rt_run(&rt2, &cqe2);
+    pthread_join(st_thr, NULL);
+#endif
+    int em_code = cev_rt_emergency_exit_code(&rt2);
+    cev_rt_destroy(&rt2);
+    double sd_ms = test_now_ms() - ts0;
+    if (em_code != 143 || sd_ms > 2000.0) {
+        fprintf(stderr, "offload_affinity_stress: emergency wake failed code=%d sd_ms=%.1f\n",
+                em_code, sd_ms);
+        return 1;
+    }
+
+    printf("[PASS] offload_suspend_affinity_and_1000_stress (1000x_max_blk1=%.1fms mismatches=0 sd_wake=%.1fms)\n",
+           elapsed_ms, sd_ms);
+    return 0;
+}
+
 int main(void) {
     int fails = 0;
     fails += case_single_worker_fact();
@@ -795,11 +936,12 @@ int main(void) {
     fails += case_reentrant_mailbox_fanin_all();
     fails += case_reentrant_any_early_return_and_loser_drain();
     fails += case_embedded_concurrent_and_signal_isolation();
+    fails += case_offload_suspend_affinity_and_1000_stress();
 
     if (fails != 0) {
         fprintf(stderr, "\nSummary: %d runtime test case(s) failed\n", fails);
         return 1;
     }
-    printf("\nSummary: 12/12 runtime tests passed\n");
+    printf("\nSummary: 13/13 runtime tests passed\n");
     return 0;
 }

@@ -62,7 +62,8 @@ enum CevFrameFlags {
     CEV_FRM_F_DETACHED = 0x02u,
     CEV_FRM_F_REENTRANT = 0x04u,
     CEV_FRM_F_ANY = 0x08u,
-    CEV_FRM_F_COUNTED = 0x10u
+    CEV_FRM_F_COUNTED = 0x10u,
+    CEV_FRM_F_DEDICATED = 0x20u
 };
 
 /* 64-byte Submission Queue Entry (one cache line). */
@@ -293,6 +294,9 @@ int32_t cev_os_check_timeslice(CevWorker *w);
 /* Optional rt-machine offload hooks (required only when @offload is used) (ccc). */
 void cev_os_offload_sqe(CevWorker *w);
 void cev_os_timer_arm(CevWorker *w, void *frame, uint64_t ms);
+void cev_os_ded_arm(CevWorker *w, void *frame);
+void cev_os_ded_deliver(CevRt *rt, void *parent, const CevCqe *cqe);
+void *cev_os_ded_wait(CevWorker *w);
 
 /* Async IO opcodes and request descriptor (DESIGN.md section 11.4). */
 typedef enum CevIoOp {

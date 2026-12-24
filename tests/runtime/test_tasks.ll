@@ -17,7 +17,9 @@ declare preserve_nonecc void @cev_deliver_cqe(ptr, ptr, i32, i16, i64, i64)
 declare preserve_nonecc ptr @cev_frame_alloc(ptr, i64)
 declare void @cev_os_offload_sqe(ptr)
 declare void @cev_os_offload_thunk(ptr, ptr, ptr, ptr)
+declare void @cev_os_timer_arm(ptr, ptr, i64)
 declare void @test_blk_thunk_cb(ptr, ptr, ptr)
+declare i64 @test_current_tid()
 
 ; ---------------------------------------------------------------------------
 ; Helper getters returning task function addresses as i64 for ISO C11 tests
@@ -50,6 +52,11 @@ define i64 @test_get_yield_loop_fn() {
 
 define i64 @test_get_offload_mix_fn() {
   %a = ptrtoint ptr @task_offload_mix_step to i64
+  ret i64 %a
+}
+
+define i64 @test_get_offload_sleep_loop_fn() {
+  %a = ptrtoint ptr @task_offload_sleep_loop_step to i64
   ret i64 %a
 }
 
@@ -757,4 +764,137 @@ define i64 @test_get_reentrant_driver_fn() {
 entry:
   %a = ptrtoint ptr @task_reentrant_driver_step to i64
   ret i64 %a
+}
+
+; ---------------------------------------------------------------------------
+; C2 (P1-2): @offload single-slot mailbox affinity + 1000x stress + shutdown
+; ---------------------------------------------------------------------------
+
+; Dedicated offload leaf task:
+;   frame+64: sleep_ms (i64)
+;   frame+72: tid_before (i64)
+; Returns p0 = tid_before, p1 = tid_after via cev_fast_ret_cqe.
+define preserve_nonecc void @task_offload_sleep_step(ptr %w, ptr %frame) {
+entry:
+  %ip_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 3
+  %ip = load i32, ptr %ip_p, align 8
+  %is0 = icmp eq i32 %ip, 0
+  br i1 %is0, label %s0, label %s1
+
+s0:
+  %tid0 = call i64 @test_current_tid()
+  %t0_p = getelementptr inbounds i8, ptr %frame, i64 72
+  store i64 %tid0, ptr %t0_p, align 8
+  %ms_p = getelementptr inbounds i8, ptr %frame, i64 64
+  %ms = load i64, ptr %ms_p, align 8
+  store i32 1, ptr %ip_p, align 8
+  call void @cev_os_timer_arm(ptr %w, ptr %frame, i64 %ms)
+  musttail call preserve_nonecc void @cev_worker_next(ptr %w, ptr null)
+  ret void
+
+s1:
+  %t0_p1 = getelementptr inbounds i8, ptr %frame, i64 72
+  %tid0_v = load i64, ptr %t0_p1, align 8
+  %tid1 = call i64 @test_current_tid()
+  %cqe_d = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 14
+  %dt_p = getelementptr inbounds %CevCqe, ptr %cqe_d, i32 0, i32 1
+  store i32 0, ptr %dt_p, align 8
+  %dp0_p = getelementptr inbounds %CevCqe, ptr %cqe_d, i32 0, i32 4, i32 0
+  store i64 %tid0_v, ptr %dp0_p, align 8
+  %dp1_p = getelementptr inbounds %CevCqe, ptr %cqe_d, i32 0, i32 4, i32 1
+  store i64 %tid1, ptr %dp1_p, align 8
+  musttail call preserve_nonecc void @cev_fast_ret_cqe(ptr %w, ptr %frame)
+  ret void
+}
+
+; Core-worker driver task:
+;   frame+64: remaining iterations (i64)
+;   frame+72: sleep_ms per iteration (i64)
+;   frame+80: first_tid (i64, initialized to 0)
+;   frame+88: mismatch_count (i64, initialized to 0)
+; Returns p0 = first_tid, p1 = mismatch_count.
+define preserve_nonecc void @task_offload_sleep_loop_step(ptr %w, ptr %frame) {
+entry:
+  %ip_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 3
+  %ip = load i32, ptr %ip_p, align 8
+  %is0 = icmp eq i32 %ip, 0
+  br i1 %is0, label %s0, label %s1
+
+s0:
+  %ft_p0 = getelementptr inbounds i8, ptr %frame, i64 80
+  store i64 0, ptr %ft_p0, align 8
+  %mm_p0 = getelementptr inbounds i8, ptr %frame, i64 88
+  store i64 0, ptr %mm_p0, align 8
+  br label %dispatch
+
+s1:
+  %in0_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 7, i32 4, i32 0
+  %in1_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 7, i32 4, i32 1
+  %t0 = load i64, ptr %in0_p, align 8
+  %t1 = load i64, ptr %in1_p, align 8
+  %same_in_call = icmp eq i64 %t0, %t1
+  %nonzero = icmp ne i64 %t0, 0
+  %ok_call = and i1 %same_in_call, %nonzero
+
+  %ft_p = getelementptr inbounds i8, ptr %frame, i64 80
+  %ft = load i64, ptr %ft_p, align 8
+  %ft_unset = icmp eq i64 %ft, 0
+  %ft_new = select i1 %ft_unset, i64 %t0, i64 %ft
+  store i64 %ft_new, ptr %ft_p, align 8
+  %same_pool = icmp eq i64 %t0, %ft_new
+  %all_ok = and i1 %ok_call, %same_pool
+
+  %mm_p = getelementptr inbounds i8, ptr %frame, i64 88
+  %mm = load i64, ptr %mm_p, align 8
+  %mm_inc = add i64 %mm, 1
+  %mm_next = select i1 %all_ok, i64 %mm, i64 %mm_inc
+  store i64 %mm_next, ptr %mm_p, align 8
+
+  %rem_p1 = getelementptr inbounds i8, ptr %frame, i64 64
+  %rem1 = load i64, ptr %rem_p1, align 8
+  %rem_dec = sub i64 %rem1, 1
+  store i64 %rem_dec, ptr %rem_p1, align 8
+  br label %dispatch
+
+dispatch:
+  %rem_p = getelementptr inbounds i8, ptr %frame, i64 64
+  %rem = load i64, ptr %rem_p, align 8
+  %done = icmp sle i64 %rem, 0
+  br i1 %done, label %finish, label %submit_next
+
+submit_next:
+  %ms_p = getelementptr inbounds i8, ptr %frame, i64 72
+  %ms = load i64, ptr %ms_p, align 8
+  %sqe = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 13
+  %op_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 0
+  store i16 1, ptr %op_p, align 8
+  %fl_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 1
+  store i16 0, ptr %fl_p, align 2
+  %sl_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 2
+  store i16 0, ptr %sl_p, align 4
+  %kd_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 3
+  store i16 0, ptr %kd_p, align 2
+  %tg_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 4
+  %fn_i = ptrtoint ptr @task_offload_sleep_step to i64
+  store i64 %fn_i, ptr %tg_p, align 8
+  %ud_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 5
+  %f_i = ptrtoint ptr %frame to i64
+  store i64 %f_i, ptr %ud_p, align 8
+  %ax_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 6
+  store i64 128, ptr %ax_p, align 8
+  %a0_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 7, i32 0
+  store i64 %ms, ptr %a0_p, align 8
+  store i32 1, ptr %ip_p, align 8
+  call void @cev_os_offload_sqe(ptr %w)
+  musttail call preserve_nonecc void @cev_worker_next(ptr %w, ptr null)
+  ret void
+
+finish:
+  %ft_fin_p = getelementptr inbounds i8, ptr %frame, i64 80
+  %ft_fin = load i64, ptr %ft_fin_p, align 8
+  %mm_fin_p = getelementptr inbounds i8, ptr %frame, i64 88
+  %mm_fin = load i64, ptr %mm_fin_p, align 8
+  call preserve_nonecc void @cev_frame_complete(ptr %w, ptr %frame, i32 0, i64 %ft_fin, i64 %mm_fin)
+  musttail call preserve_nonecc void @cev_worker_next(ptr %w, ptr null)
+  ret void
 }

@@ -62,6 +62,9 @@ declare void @cev_os_wake_all(ptr)
 declare void @cev_os_timer_arm(ptr, ptr, i64)
 declare void @cev_os_worker_park(ptr)
 declare i32 @cev_os_check_timeslice(ptr)
+declare void @cev_os_ded_arm(ptr, ptr)
+declare void @cev_os_ded_deliver(ptr, ptr, ptr)
+declare ptr @cev_os_ded_wait(ptr)
 
 ; ---------------------------------------------------------------------------
 ; 1-cycle amortized timeslice check
@@ -611,10 +614,19 @@ build:
   %pfl = load i8, ptr %pfl_p, align 1
   %is_re_b = and i8 %pfl, 4
   %is_re = icmp ne i8 %is_re_b, 0
-  br i1 %is_re, label %post_reentrant, label %push_cq
+  br i1 %is_re, label %post_reentrant, label %check_ded_parent
 
 post_reentrant:
   call preserve_nonecc void @cev_reentrant_post(ptr %w, ptr %parent, ptr %cqe)
+  ret void
+
+check_ded_parent:
+  %is_ded_b = and i8 %pfl, 32
+  %is_ded_p = icmp ne i8 %is_ded_b, 0
+  br i1 %is_ded_p, label %deliver_ded, label %push_cq
+
+deliver_ded:
+  call void @cev_os_ded_deliver(ptr %rt, ptr %parent, ptr %cqe)
   ret void
 
 push_cq:
@@ -713,10 +725,19 @@ complete_child:
   %pfl = load i8, ptr %pfl_p, align 1
   %is_re_b = and i8 %pfl, 4
   %is_re = icmp ne i8 %is_re_b, 0
-  br i1 %is_re, label %complete_reentrant, label %complete_child_cq
+  br i1 %is_re, label %complete_reentrant, label %complete_check_ded
 
 complete_reentrant:
   call preserve_nonecc void @cev_reentrant_post(ptr %w, ptr %parent, ptr %cqe)
+  br label %finish_active
+
+complete_check_ded:
+  %is_ded_b = and i8 %pfl, 32
+  %is_ded_p = icmp ne i8 %is_ded_b, 0
+  br i1 %is_ded_p, label %complete_ded, label %complete_child_cq
+
+complete_ded:
+  call void @cev_os_ded_deliver(ptr %rt, ptr %parent, ptr %cqe)
   br label %finish_active
 
 complete_child_cq:
@@ -904,6 +925,25 @@ preempt:
 
 define preserve_nonecc void @cev_worker_next(ptr %w, ptr %unused) {
 entry:
+  %wn_ded_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 5
+  %wn_ded = load i32, ptr %wn_ded_p, align 4
+  %wn_is_ded = icmp ne i32 %wn_ded, 0
+  br i1 %wn_is_ded, label %ded_wait, label %core_entry
+
+ded_wait:
+  %ded_frame = call ptr @cev_os_ded_wait(ptr %w)
+  %ded_has = icmp ne ptr %ded_frame, null
+  br i1 %ded_has, label %ded_resume, label %exit
+
+ded_resume:
+  %st_ded_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 9
+  call void @cev_stat_inc(ptr %st_ded_p)
+  %fn_ded_p = getelementptr inbounds %CevFrameHdr, ptr %ded_frame, i32 0, i32 0
+  %fn_ded = load ptr, ptr %fn_ded_p, align 8
+  musttail call preserve_nonecc void %fn_ded(ptr %w, ptr %ded_frame)
+  ret void
+
+core_entry:
   %rt_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 0
   %rt = load ptr, ptr %rt_p, align 8
   %sd_p = getelementptr inbounds %CevRt, ptr %rt, i32 0, i32 4
@@ -1161,6 +1201,17 @@ deliver:
   %c_p1 = getelementptr inbounds %CevCqe, ptr %cqe, i32 0, i32 4, i32 1
   store i64 %p1, ptr %c_p1, align 8
 
+  %dt_pfl_p = getelementptr inbounds %CevFrameHdr, ptr %parent, i32 0, i32 5
+  %dt_pfl = load i8, ptr %dt_pfl_p, align 1
+  %dt_ded_b = and i8 %dt_pfl, 32
+  %dt_is_ded = icmp ne i8 %dt_ded_b, 0
+  br i1 %dt_is_ded, label %deliver_ded, label %deliver_cq
+
+deliver_ded:
+  call void @cev_os_ded_deliver(ptr %rt, ptr %parent, ptr %cqe)
+  br label %dec_active
+
+deliver_cq:
   %cq_ring = getelementptr inbounds %CevRt, ptr %rt, i32 0, i32 1
   %pushed = call preserve_nonecc i1 @cev_ring_try_push(ptr %cq_ring, ptr %cqe, i64 32)
   br i1 %pushed, label %maybe_wake, label %overflow
@@ -1246,6 +1297,18 @@ entry:
   %rt = load ptr, ptr %rt_p, align 8
   %act_p = getelementptr inbounds %CevRt, ptr %rt, i32 0, i32 2
   %old = atomicrmw add ptr %act_p, i64 1 seq_cst, align 8
+  %aa_ded_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 5
+  %aa_ded = load i32, ptr %aa_ded_p, align 4
+  %aa_is_ded = icmp ne i32 %aa_ded, 0
+  %aa_has_p = icmp ne ptr %parent, null
+  %aa_arm = and i1 %aa_is_ded, %aa_has_p
+  br i1 %aa_arm, label %arm_ded, label %ret_af
+
+arm_ded:
+  call void @cev_os_ded_arm(ptr %w, ptr %parent)
+  br label %ret_af
+
+ret_af:
   ret ptr %af
 }
 
@@ -1331,6 +1394,18 @@ entry:
   %rt = load ptr, ptr %rt_p, align 8
   %act_p = getelementptr inbounds %CevRt, ptr %rt, i32 0, i32 2
   %old = atomicrmw add ptr %act_p, i64 1 seq_cst, align 8
+  %an_ded_p = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 5
+  %an_ded = load i32, ptr %an_ded_p, align 4
+  %an_is_ded = icmp ne i32 %an_ded, 0
+  %an_has_p = icmp ne ptr %parent, null
+  %an_arm = and i1 %an_is_ded, %an_has_p
+  br i1 %an_arm, label %arm_ded, label %ret_af
+
+arm_ded:
+  call void @cev_os_ded_arm(ptr %w, ptr %parent)
+  br label %ret_af
+
+ret_af:
   ret ptr %af
 }
 
