@@ -114,3 +114,53 @@ jobs:
         run: |
           set -euo pipefail
           ./build.sh test
+
+  linux-alpine-musl-static:
+    name: Linux Alpine (floating latest, LLVM/Clang + musl static)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build static musl cevc and run out-of-repo smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD:/src" -w /src alpine:latest sh -eu -c '
+            apk add --no-cache clang lld compiler-rt gcc cmake samurai musl-dev >/dev/null
+            echo "Alpine: $(cat /etc/alpine-release)"
+            clang --version | head -n 1
+            apk info -e musl
+            CC=clang cmake -G Ninja -S compiler -B build \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_EXE_LINKER_FLAGS="-static -s -fuse-ld=lld --rtlib=compiler-rt --unwindlib=none"
+            cmake --build build
+          '
+          file build/cevc
+          file build/cevc | grep -Eq "statically linked|static-pie linked"
+          ls -lh build/cevc
+          python3 tests/run_syntax_tests.py build/cevc
+          python3 tests/run_sema_tests.py build/cevc
+          python3 tests/run_ir_lint.py build/cevc
+
+          TMP_BUNDLE="$(mktemp -d)"
+          trap 'rm -rf "$TMP_BUNDLE"' EXIT
+          mkdir -p "${TMP_BUNDLE}/pkg"
+          cp build/cevc "${TMP_BUNDLE}/pkg/cevc"
+          chmod 0755 "${TMP_BUNDLE}/pkg/cevc"
+          cp -r runtime std examples "${TMP_BUNDLE}/pkg/"
+          docker run --rm -v "$TMP_BUNDLE:/work" -w /work alpine:latest sh -eu -c '
+            apk add --no-cache clang lld musl-dev >/dev/null
+            /work/pkg/cevc --version
+            /work/pkg/cevc /work/pkg/examples/hello.cev -o /work/hello
+            HELLO_OUT="$(/work/hello)"
+            echo "$HELLO_OUT"
+            test "$HELLO_OUT" = "Hello, Cev!"
+            /work/pkg/cevc /work/pkg/examples/arena.cev -o /work/arena
+            set +e
+            ARENA_OUT="$(/work/arena)"
+            ARENA_RC=$?
+            set -e
+            echo "$ARENA_OUT (rc=$ARENA_RC)"
+            test "$ARENA_OUT" = "5050"
+            test "$ARENA_RC" -eq 42
+          '

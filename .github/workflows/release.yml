@@ -71,6 +71,9 @@ jobs:
           cmake --build build --config Release
           mkdir -p dist
           cp "${{ matrix.bin_rel }}" "dist/${{ matrix.asset_name }}"
+          if [ "${{ matrix.os }}" = "macos-15" ]; then
+            strip -x "dist/${{ matrix.asset_name }}"
+          fi
           ls -lh "dist/${{ matrix.asset_name }}"
 
       - name: Smoke test frontend (syntax + sema + IR lint)
@@ -169,7 +172,9 @@ jobs:
             echo "$ARENA_OUT (rc=$ARENA_RC)"
             test "$ARENA_OUT" = "5050"
             test "$ARENA_RC" -eq 42
+            printf '%s | %s | %s\n' "Alpine $(cat /etc/alpine-release)" "$(clang --version | head -n 1)" "$(apk info -e musl)" > /work/linux_toolchain.txt
           '
+          cp "${TMP_CHECK}/linux_toolchain.txt" /tmp/linux_toolchain.txt
 
       - name: Generate SHA256SUMS
         shell: bash
@@ -197,6 +202,13 @@ jobs:
           ./cevc examples/arena.cev -o arena && ./arena
           ```
           EOF
+          if [ -s /tmp/linux_toolchain.txt ]; then
+            {
+              echo ""
+              echo "### Linux Static Bundle Toolchain"
+              echo "- \`$(cat /tmp/linux_toolchain.txt)\`"
+            } >> /tmp/release_notes.md
+          fi
 
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" dist/* --clobber
