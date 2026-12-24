@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -143,8 +144,72 @@ def find_llvm_nm(cc_path: str | None) -> str:
     return "llvm-nm"
 
 
-def run_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+DEFAULT_CASE_TIMEOUT_SEC = 30.0
+
+
+@dataclass
+class CmdResult:
+    returncode: int
+    stdout: str
+    stderr: str
+    timed_out: bool = False
+
+
+def _kill_process_tree(proc: subprocess.Popen[Any]) -> None:
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5.0,
+            )
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def run_cmd(cmd: list[str], timeout_sec: float | None = DEFAULT_CASE_TIMEOUT_SEC) -> CmdResult:
+    popen_kwargs: dict[str, Any] = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
+    try:
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+    except OSError as exc:
+        return CmdResult(127, "", f"failed to launch {cmd[0]!r}: {exc}", False)
+    try:
+        out_b, err_b = proc.communicate(timeout=timeout_sec)
+        return CmdResult(
+            proc.returncode if proc.returncode is not None else 1,
+            out_b.decode("utf-8", errors="replace").replace("\r\n", "\n"),
+            err_b.decode("utf-8", errors="replace").replace("\r\n", "\n"),
+            False,
+        )
+    except subprocess.TimeoutExpired:
+        _kill_process_tree(proc)
+        try:
+            out_b, err_b = proc.communicate(timeout=5.0)
+        except Exception:
+            out_b, err_b = b"", b""
+        err_text = err_b.decode("utf-8", errors="replace").replace("\r\n", "\n")
+        note = f"timed out after {timeout_sec:.1f}s" if timeout_sec is not None else "timed out"
+        err_text = f"{err_text.rstrip()}\n{note}" if err_text.strip() else note
+        return CmdResult(
+            124,
+            out_b.decode("utf-8", errors="replace").replace("\r\n", "\n"),
+            err_text,
+            True,
+        )
 
 
 _IO_URING_PROBE_CACHE: tuple[bool, str] | None = None
@@ -214,6 +279,7 @@ def run_compile_and_exec_cases(
     out_dir: Path,
     exe_ext: str,
     raw_cases: list[dict[str, Any]],
+    case_timeout_sec: float = DEFAULT_CASE_TIMEOUT_SEC,
 ) -> tuple[int, int]:
     cases = expand_run_cases(raw_cases)
     failures = 0
@@ -228,7 +294,12 @@ def run_compile_and_exec_cases(
         if cc_path:
             cmd += ["--cc", cc_path]
 
-        comp = run_cmd(cmd)
+        timeout_s = float(c.get("timeout_sec", case_timeout_sec))
+        comp = run_cmd(cmd, timeout_sec=timeout_s)
+        if comp.timed_out:
+            print(f"[FAIL] compile {label} [TIMEOUT after {timeout_s:.1f}s]")
+            failures += 1
+            continue
         if comp.returncode != 0:
             print(f"[FAIL] compile {label} (rc={comp.returncode})")
             if comp.stderr:
@@ -236,7 +307,11 @@ def run_compile_and_exec_cases(
             failures += 1
             continue
 
-        run = run_cmd([str(exe_file)])
+        run = run_cmd([str(exe_file)], timeout_sec=timeout_s)
+        if run.timed_out:
+            print(f"[FAIL] runtime {label} [TIMEOUT after {timeout_s:.1f}s]")
+            failures += 1
+            continue
         stdout_norm = run.stdout.replace("\r\n", "\n")
 
         if c.get("expect_nonzero"):
@@ -295,7 +370,7 @@ def run_ir_checks(
     repo_root: Path,
     checks: list[dict[str, Any]],
 ) -> tuple[int, int]:
-    ir_cache: dict[tuple[str, tuple[str, ...]], subprocess.CompletedProcess[str]] = {}
+    ir_cache: dict[tuple[str, tuple[str, ...]], CmdResult] = {}
     failures = 0
 
     for chk in checks:
@@ -537,14 +612,14 @@ def run_emergency_signal_check(
             ready_timeout = float(cfg.get("ready_timeout_sec", 3.0))
             reader.join(timeout=ready_timeout)
             if reader.is_alive():
-                proc.kill()
+                _kill_process_tree(proc)
                 proc.communicate(timeout=2.0)
                 print(f"[FAIL] {case_name} (did not emit ready line within {ready_timeout}s)")
                 failures += 1
                 continue
             ready = ready_box[0].strip() if ready_box else ""
             if ready != cfg["ready_line"]:
-                proc.kill()
+                _kill_process_tree(proc)
                 proc.communicate(timeout=2.0)
                 print(f"[FAIL] {case_name} (expected ready line {cfg['ready_line']!r}, got {ready!r})")
                 failures += 1
@@ -557,13 +632,13 @@ def run_emergency_signal_check(
             rem_out, rem_err = proc.communicate(timeout=max_sec)
             elapsed = time.monotonic() - t0
         except subprocess.TimeoutExpired:
-            proc.kill()
+            _kill_process_tree(proc)
             proc.communicate(timeout=2.0)
             print(f"[FAIL] {case_name} (did not unwind within {cfg['max_shutdown_sec']}s)")
             failures += 1
             continue
         except OSError as exc:
-            proc.kill()
+            _kill_process_tree(proc)
             proc.communicate(timeout=2.0)
             print(f"[FAIL] {case_name} (signal delivery error: {exc})")
             failures += 1
@@ -584,12 +659,40 @@ def run_emergency_signal_check(
 
 
 def main() -> int:
-    if len(sys.argv) < 2 or len(sys.argv) > 3:
-        print("Usage: run_e2e_tests.py <path-to-cevc> [cc-path]", file=sys.stderr)
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(line_buffering=True)
+        except Exception:
+            pass
+
+    args = sys.argv[1:]
+    case_timeout_sec = DEFAULT_CASE_TIMEOUT_SEC
+    positional: list[str] = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--timeout":
+            if i + 1 >= len(args):
+                print("Usage: run_e2e_tests.py <path-to-cevc> [cc-path] [--timeout <sec>]", file=sys.stderr)
+                return 2
+            try:
+                case_timeout_sec = float(args[i + 1])
+            except ValueError:
+                print(f"Invalid --timeout value: {args[i + 1]!r}", file=sys.stderr)
+                return 2
+            if case_timeout_sec <= 0:
+                print("--timeout must be > 0", file=sys.stderr)
+                return 2
+            i += 2
+        else:
+            positional.append(args[i])
+            i += 1
+
+    if len(positional) < 1 or len(positional) > 2:
+        print("Usage: run_e2e_tests.py <path-to-cevc> [cc-path] [--timeout <sec>]", file=sys.stderr)
         return 2
 
-    cevc_path = Path(sys.argv[1]).resolve()
-    cc_path = detect_cc_path(sys.argv[2] if len(sys.argv) == 3 else None)
+    cevc_path = Path(positional[0]).resolve()
+    cc_path = detect_cc_path(positional[1] if len(positional) == 2 else None)
     if not cevc_path.is_file():
         print(f"cevc executable not found: {cevc_path}", file=sys.stderr)
         return 2
@@ -602,7 +705,9 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     exe_ext = ".exe" if os.name == "nt" else ""
 
-    n1, f1 = run_compile_and_exec_cases(cevc_path, cc_path, repo_root, out_dir, exe_ext, manifest["run_cases"])
+    n1, f1 = run_compile_and_exec_cases(
+        cevc_path, cc_path, repo_root, out_dir, exe_ext, manifest["run_cases"], case_timeout_sec
+    )
     n2, f2 = run_ir_checks(cevc_path, repo_root, manifest["ir_checks"])
     n3, f3 = run_freestanding_checks(cevc_path, cc_path, repo_root, out_dir, exe_ext, manifest["freestanding"])
     n4, f4 = (0, 0)

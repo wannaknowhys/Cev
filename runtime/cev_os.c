@@ -440,15 +440,6 @@ typedef struct CevOsState {
     uint64_t io_iocp_ops;
     uint64_t io_offload_ops;
 
-#if !defined(_WIN32)
-    /* Zero-poll POSIX worker park wake fd (Linux eventfd / POSIX self-pipe). */
-#if defined(__linux__)
-    int park_efd;
-#else
-    int park_pipe[2];
-#endif
-#endif
-
 #if defined(_WIN32)
     /* Windows native IOCP state (lazily spawns poller thread on first IO). */
     HANDLE iocp_handle;
@@ -947,61 +938,19 @@ void cev_os_oversize_free(CevWorker *w, void *frame) {
     cev_aligned_free(frame);
 }
 
-#if !defined(_WIN32)
-/* Async-signal-safe wakeup for POSIX worker park (eventfd on Linux, self-pipe elsewhere). */
-static void cev_posix_park_signal(CevOsState *os) {
-#if defined(__linux__)
-    if (os->park_efd >= 0) {
-        uint64_t one = 1u;
-        ssize_t r = write(os->park_efd, &one, sizeof(one));
-        (void)r;
-    }
-#else
-    if (os->park_pipe[1] >= 0) {
-        uint8_t b = 1u;
-        ssize_t r = write(os->park_pipe[1], &b, 1u);
-        (void)r;
-    }
-#endif
-}
-
-static void cev_posix_park_drain(CevOsState *os) {
-#if defined(__linux__)
-    if (os->park_efd >= 0) {
-        uint64_t val = 0u;
-        ssize_t r = read(os->park_efd, &val, sizeof(val));
-        (void)r;
-    }
-#else
-    if (os->park_pipe[0] >= 0) {
-        uint8_t buf[32];
-        while (read(os->park_pipe[0], buf, sizeof(buf)) > 0) {}
-    }
-#endif
-}
-#endif
-
 void cev_os_wake_one(CevRt *rt) {
     CevOsState *os = (CevOsState *)rt->os_state;
-#if defined(_WIN32)
     /* Lock/unlock fence ensures a parking worker cannot miss this wakeup. */
     cev_mutex_lock(&os->park_lock);
     cev_mutex_unlock(&os->park_lock);
     cev_cond_signal(&os->park_cv);
-#else
-    cev_posix_park_signal(os);
-#endif
 }
 
 void cev_os_wake_all(CevRt *rt) {
     CevOsState *os = (CevOsState *)rt->os_state;
-#if defined(_WIN32)
     cev_mutex_lock(&os->park_lock);
     cev_mutex_unlock(&os->park_lock);
     cev_cond_broadcast(&os->park_cv);
-#else
-    cev_posix_park_signal(os);
-#endif
 }
 
 void cev_os_overflow_push(CevRt *rt, void *frame) {
@@ -1052,7 +1001,6 @@ void cev_os_worker_park(CevWorker *w) {
     CevRt *rt = w->rt;
     CevOsState *os = (CevOsState *)rt->os_state;
 
-#if defined(_WIN32)
     cev_mutex_lock(&os->park_lock);
     atomic_fetch_add_explicit((_Atomic int32_t *)&rt->parked_workers, 1, memory_order_seq_cst);
 
@@ -1066,33 +1014,6 @@ void cev_os_worker_park(CevWorker *w) {
 
     atomic_fetch_sub_explicit((_Atomic int32_t *)&rt->parked_workers, 1, memory_order_seq_cst);
     cev_mutex_unlock(&os->park_lock);
-#else
-    atomic_fetch_add_explicit((_Atomic int32_t *)&rt->parked_workers, 1, memory_order_seq_cst);
-
-    if (atomic_load_explicit((_Atomic int32_t *)&rt->shutdown, memory_order_seq_cst) == 0 &&
-        atomic_load_explicit((_Atomic int64_t *)&rt->active_tasks, memory_order_seq_cst) > 0 &&
-        atomic_load_explicit((_Atomic int32_t *)&rt->overflow_count, memory_order_acquire) == 0 &&
-        !cev_ring_has_readable(&rt->cq) &&
-        !cev_ring_has_readable(&rt->sq)) {
-        struct pollfd pfd;
-#if defined(__linux__)
-        pfd.fd = os->park_efd;
-#else
-        pfd.fd = os->park_pipe[0];
-#endif
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-        if (pfd.fd >= 0) {
-            (void)poll(&pfd, 1, -1);
-            if (atomic_load_explicit((_Atomic int32_t *)&rt->shutdown, memory_order_seq_cst) == 0 &&
-                atomic_load_explicit((_Atomic int64_t *)&rt->active_tasks, memory_order_seq_cst) > 0) {
-                cev_posix_park_drain(os);
-            }
-        }
-    }
-
-    atomic_fetch_sub_explicit((_Atomic int32_t *)&rt->parked_workers, 1, memory_order_seq_cst);
-#endif
 
     w->slice_budget = CEV_SLICE_BUDGET_DEFAULT;
     w->deadline_ticks = cev_os_now_ticks() + rt->slice_ticks;
@@ -2467,20 +2388,6 @@ int cev_rt_init(CevRt *rt, const CevRtConfig *cfg) {
     os->sig_watcher_started = 0;
 #endif
     os->io_engine_active = (uint32_t)CEV_IO_ACTIVE_OFFLOAD;
-#if !defined(_WIN32)
-#if defined(__linux__)
-    os->park_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-#else
-    os->park_pipe[0] = -1;
-    os->park_pipe[1] = -1;
-    if (pipe(os->park_pipe) == 0) {
-        (void)fcntl(os->park_pipe[0], F_SETFL, O_NONBLOCK);
-        (void)fcntl(os->park_pipe[1], F_SETFL, O_NONBLOCK);
-        (void)fcntl(os->park_pipe[0], F_SETFD, FD_CLOEXEC);
-        (void)fcntl(os->park_pipe[1], F_SETFD, FD_CLOEXEC);
-    }
-#endif
-#endif
 #if defined(_WIN32)
     os->iocp_handle = NULL;
 #if CEV_IO_ENGINE == CEV_IO_ENGINE_IOCP
@@ -2717,6 +2624,8 @@ static void *cev_posix_sig_watcher_proc(void *arg) {
     if (os->emergency_grace_ms == CEV_EMERGENCY_GRACE_IMMEDIATE) {
         _exit(exit_code);
     }
+    /* Wake all parked workers outside the async-signal handler context. */
+    cev_os_wake_all(rt);
     uint64_t start_ns = cev_os_now_ticks();
     uint64_t grace_ns = (uint64_t)os->emergency_grace_ms * 1000000ull;
     for (;;) {
@@ -2759,9 +2668,6 @@ static void cev_posix_signal_handler(int sig) {
     CevRt *rt = atomic_load_explicit(&g_active_rt, memory_order_acquire);
     if (rt != NULL) {
         cev_rt_request_emergency_shutdown(rt, code);
-        if (rt->os_state != NULL) {
-            cev_posix_park_signal((CevOsState *)rt->os_state);
-        }
     }
     int wfd = atomic_load_explicit(&g_sig_wake_fd, memory_order_acquire);
     if (wfd >= 0) {
@@ -2974,17 +2880,6 @@ void cev_rt_destroy(CevRt *rt) {
     if (os->uring_fd >= 0 || os->uring_poller_started != 0) {
         cev_io_uring_destroy(os);
     }
-#endif
-#if !defined(_WIN32)
-#if defined(__linux__)
-    if (os->park_efd >= 0) {
-        close(os->park_efd);
-        os->park_efd = -1;
-    }
-#else
-    if (os->park_pipe[0] >= 0) { close(os->park_pipe[0]); os->park_pipe[0] = -1; }
-    if (os->park_pipe[1] >= 0) { close(os->park_pipe[1]); os->park_pipe[1] = -1; }
-#endif
 #endif
 
     /* Shut down and join the lazily spawned async timer thread first. */
