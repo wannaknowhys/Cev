@@ -8,8 +8,8 @@ sync fn warmup_noop() i32 {
 }
 
 sync fn blocking_waiter() i32 {
-    var spins: i32 = 0;
-    while ((@atomic_load(g_go.&) == 0) && (spins < 50000000)) {
+    var spins: i64 = 0;
+    while ((@atomic_load(g_go.&) == 0) && (spins < 1000000000)) {
         spins += 1;
     }
     return @atomic_load(g_go.&);

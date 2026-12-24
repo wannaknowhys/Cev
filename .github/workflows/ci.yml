@@ -19,7 +19,7 @@ jobs:
       matrix:
         llvm_major: [19, 20, 21, 22]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install GCC, CMake, and LLVM ${{ matrix.llvm_major }}
         shell: bash
@@ -82,7 +82,7 @@ jobs:
     name: Windows (MSVC + LLVM)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Verify toolchain
         shell: pwsh
@@ -99,7 +99,7 @@ jobs:
     name: macOS arm64 (Homebrew LLVM)
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Homebrew LLVM
         shell: bash

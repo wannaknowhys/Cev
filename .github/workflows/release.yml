@@ -32,7 +32,7 @@ jobs:
             asset_name: cevc-windows-x86_64.exe
             bin_rel: build/Release/cevc.exe
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Build cevc (Release)
         shell: bash
@@ -55,7 +55,7 @@ jobs:
           "$PY" tests/run_ir_lint.py "dist/${{ matrix.asset_name }}"
 
       - name: Stage binary for release job (1-day retention)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.asset_name }}
           path: dist/${{ matrix.asset_name }}
@@ -66,10 +66,10 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Download staged binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           path: dist
           merge-multiple: true
