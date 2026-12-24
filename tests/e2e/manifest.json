@@ -748,6 +748,52 @@
         "@cev_rt_",
         "@cev_os_"
       ]
+    },
+    {
+      "name": "IR memory order: atomic builtins emit DESIGN 13.2 default orderings across all types",
+      "file": "tests/e2e/lang/25_global_atomics_and_escape.cev",
+      "not_contains": [
+        "monotonic",
+        "unordered",
+        "seq_cst"
+      ],
+      "line_rules": [
+        {
+          "select_regex": "\\bload atomic\\b",
+          "require_regex": "load atomic (i8|i32|i64|ptr), ptr %[^ ]+ acquire, align (1|4|8)$",
+          "min_matches": 6
+        },
+        {
+          "select_regex": "\\bstore atomic\\b",
+          "require_regex": "store atomic (i8|i32|i64|ptr) .+, ptr %[^ ]+ release, align (1|4|8)$",
+          "min_matches": 1
+        },
+        {
+          "select_regex": "\\batomicrmw (add|sub)\\b",
+          "require_regex": "atomicrmw (add|sub) ptr %[^ ]+, (i32|i64) .+ acq_rel, align (4|8)$",
+          "min_matches": 4
+        },
+        {
+          "select_regex": "\\batomicrmw xchg\\b",
+          "require_regex": "atomicrmw xchg ptr %[^ ]+, (i8|i32|i64) .+ acq_rel, align (1|4|8)$",
+          "min_matches": 3
+        },
+        {
+          "select_regex": "\\bcmpxchg\\b",
+          "require_regex": "cmpxchg ptr %[^ ]+, (i8|i32|i64) .+, (i8|i32|i64) .+ acq_rel acquire, align (1|4|8)$",
+          "min_matches": 4
+        }
+      ],
+      "contains": [
+        "load atomic i32, ptr ",
+        "load atomic i8, ptr ",
+        "load atomic ptr, ptr ",
+        "load atomic i64, ptr ",
+        "atomicrmw add ptr ",
+        "atomicrmw sub ptr ",
+        "atomicrmw xchg ptr ",
+        "cmpxchg ptr "
+      ]
     }
   ],
   "freestanding": {

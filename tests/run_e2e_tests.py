@@ -423,6 +423,19 @@ def run_ir_checks(
                 if any(s in matched for s in lc.get("not_contains", [])):
                     ok = False
                     break
+        if ok and "line_rules" in chk:
+            lines = scope.splitlines()
+            for rule in chk["line_rules"]:
+                sel = re.compile(rule["select_regex"])
+                req = re.compile(rule["require_regex"])
+                min_matches = int(rule.get("min_matches", 1))
+                matched_lines = [ln for ln in lines if sel.search(ln)]
+                if len(matched_lines) < min_matches:
+                    ok = False
+                    break
+                if any(not req.search(ln) for ln in matched_lines):
+                    ok = False
+                    break
 
         if ok:
             print(f"[PASS] {chk['name']}")
