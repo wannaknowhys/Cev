@@ -713,6 +713,7 @@ static bool is_builtin_type_name(CevStr n) {
 }
 
 static bool checked_add_u64(uint64_t a, uint64_t b, uint64_t *out) {
+    if (a > (uint64_t)INT64_MAX || b > (uint64_t)INT64_MAX) return false;
     if (a > (uint64_t)INT64_MAX - b) return false;
     *out = a + b;
     return true;
