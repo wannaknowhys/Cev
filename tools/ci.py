@@ -201,6 +201,8 @@ def validate_config(data: Any, path: Path) -> dict[str, Any]:
         for req in ("name", "ssh", "remote_dir"):
             if not isinstance(tgt.get(req), str) or not tgt[req].strip():
                 raise SystemExit(f"error: {path}: targets[{idx}].{req} must be a non-empty string")
+        if tgt["remote_dir"].strip() in {"/", ".", "~"}:
+            raise SystemExit(f"error: {path}: targets[{idx}].remote_dir must not be '/', '.' or '~' (remote sync deletes synced dirs under it)")
         if "python" in tgt and (not isinstance(tgt["python"], str) or not tgt["python"].strip()):
             raise SystemExit(f"error: {path}: targets[{idx}].python must be a non-empty string")
         if tgt["name"] in seen_targets:
