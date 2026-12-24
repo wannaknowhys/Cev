@@ -345,12 +345,17 @@ static bool check_runtime_abi_version(const char *rt_dir) {
         p += slen;
         if (*p != ' ' && *p != '\t') continue;
         while (*p == ' ' || *p == '\t') p++;
+        if (*p < '0' || *p > '9') continue;
         char *end = NULL;
         unsigned long v = strtoul(p, &end, 10);
         if (end != p) {
-            parsed_ver = v;
-            found = true;
-            break;
+            if (*end == 'u' || *end == 'U') end++;
+            if (*end == '\0' || *end == ' ' || *end == '\t' ||
+                *end == '\r' || *end == '\n' || *end == '/') {
+                parsed_ver = v;
+                found = true;
+                break;
+            }
         }
     }
     fclose(fp);
@@ -418,9 +423,9 @@ static void diagnose_llvm_capability_on_failure(const char *cc,
     remove(probe_obj);
     if (!supported) {
         fprintf(stderr,
-                "cevc: backend compiler '%s' does not support LLVM %u+ IR features required by Cev (preserve_nonecc + opaque ptr)\n"
-                "cevc: install LLVM/Clang %u+ (on macOS: 'brew install llvm' and pass --cc)\n",
-                cc, (unsigned)CEV_LLVM_MIN_MAJOR, (unsigned)CEV_LLVM_MIN_MAJOR);
+                "cevc: backend compiler '%s' failed the minimal LLVM %u+ IR probe (preserve_nonecc + opaque ptr)\n"
+                "cevc: verify '%s' is usable and provides LLVM/Clang %u+ (on macOS: 'brew install llvm' and pass --cc)\n",
+                cc, (unsigned)CEV_LLVM_MIN_MAJOR, cc, (unsigned)CEV_LLVM_MIN_MAJOR);
     }
 }
 

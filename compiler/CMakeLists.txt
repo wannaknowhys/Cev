@@ -27,6 +27,15 @@ target_include_directories(cev_core
         ${CMAKE_CURRENT_SOURCE_DIR}/core
 )
 
+set(CEV_VERSION_STR "" CACHE STRING "Override compiler version string (default: 0.1.0-dev)")
+set(CEV_GIT_SHA "" CACHE STRING "Optional short git SHA embedded in cevc --version")
+if(NOT CEV_VERSION_STR STREQUAL "")
+    target_compile_definitions(cev_core PUBLIC "CEV_VERSION_STR=\"${CEV_VERSION_STR}\"")
+endif()
+if(NOT CEV_GIT_SHA STREQUAL "")
+    target_compile_definitions(cev_core PUBLIC "CEV_GIT_SHA=\"${CEV_GIT_SHA}\"")
+endif()
+
 add_executable(cevc
     cli/driver.c
     cli/pkg_loader.c

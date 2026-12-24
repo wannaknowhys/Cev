@@ -813,7 +813,7 @@ def run_versioning_checks(cevc_path: Path, cc_path: str | None, repo_root: Path,
         str(sample_src),
         "-o", str(out_dir / "fake_cc_out.o"),
     ])
-    if p_probe.returncode != 0 and "does not support LLVM 19+ IR features" in p_probe.stderr:
+    if p_probe.returncode != 0 and "failed the minimal LLVM 19+ IR probe" in p_probe.stderr:
         print("[PASS] version_llvm_capability_probe")
     else:
         print(f"[FAIL] version_llvm_capability_probe (rc={p_probe.returncode}, stderr={p_probe.stderr.strip()!r})")

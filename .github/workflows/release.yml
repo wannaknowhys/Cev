@@ -18,6 +18,8 @@ jobs:
   build:
     name: Build cevc (${{ matrix.asset_name }})
     runs-on: ${{ matrix.os }}
+    env:
+      TAG_NAME: ${{ inputs.tag || github.ref_name }}
     strategy:
       fail-fast: false
       matrix:
@@ -36,18 +38,20 @@ jobs:
             musl_static: false
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Build cevc (Release, LLVM/Clang + musl static)
         if: matrix.musl_static
         shell: bash
         run: |
           set -euo pipefail
-          docker run --rm -v "$PWD:/src" -w /src alpine:latest sh -eu -c '
+          REL_VER="${TAG_NAME#v}"
+          GIT_SHA="$(git rev-parse --short HEAD)"
+          docker run --rm -e REL_VER="$REL_VER" -e GIT_SHA="$GIT_SHA" -v "$PWD:/src" -w /src alpine:latest sh -eu -c '
             apk add --no-cache clang lld compiler-rt gcc cmake samurai musl-dev
             clang --version | head -n 1
-            CC=clang cmake -G Ninja -S compiler -B build \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DCMAKE_EXE_LINKER_FLAGS="-static -fuse-ld=lld --rtlib=compiler-rt --unwindlib=none"
+            CC=clang cmake -G Ninja -S compiler -B build               -DCMAKE_BUILD_TYPE=Release               -DCEV_VERSION_STR="$REL_VER"               -DCEV_GIT_SHA="$GIT_SHA"               -DCMAKE_EXE_LINKER_FLAGS="-static -s -fuse-ld=lld --rtlib=compiler-rt --unwindlib=none"
             cmake --build build
           '
           mkdir -p dist
@@ -61,7 +65,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cmake -S compiler -B build -DCMAKE_BUILD_TYPE=Release
+          REL_VER="${TAG_NAME#v}"
+          GIT_SHA="$(git rev-parse --short HEAD)"
+          cmake -S compiler -B build             -DCMAKE_BUILD_TYPE=Release             -DCEV_VERSION_STR="$REL_VER"             -DCEV_GIT_SHA="$GIT_SHA"
           cmake --build build --config Release
           mkdir -p dist
           cp "${{ matrix.bin_rel }}" "dist/${{ matrix.asset_name }}"
@@ -92,6 +98,8 @@ jobs:
       TAG_NAME: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Download staged binaries
         uses: actions/download-artifact@v7
@@ -134,29 +142,41 @@ jobs:
           pack_target "windows-x86_64" "staged/cevc-windows-x86_64.exe" "cevc.exe" "zip"
           ls -lh dist/
 
-      - name: Smoke-check unpacked Linux bundle in /tmp
+      - name: Smoke-check unpacked Linux bundle (version + out-of-repo compile & run)
         shell: bash
         run: |
           set -euo pipefail
+          REL_VER="${TAG_NAME#v}"
+          GIT_SHA="$(git rev-parse --short HEAD)"
           TMP_CHECK="$(mktemp -d)"
           trap 'rm -rf "$TMP_CHECK"' EXIT
           tar -xzf "dist/cevc-${TAG_NAME}-linux-x86_64.tar.gz" -C "$TMP_CHECK"
           BUNDLE="${TMP_CHECK}/cevc-${TAG_NAME}-linux-x86_64"
-          "${BUNDLE}/cevc" --version
-          (cd "$TMP_CHECK" && "${BUNDLE}/cevc" --emit-ll "${BUNDLE}/examples/arena.cev" -o "${TMP_CHECK}/arena.ll")
-          test -s "${TMP_CHECK}/arena.ll"
-          test -f "${BUNDLE}/runtime/cev_rt.h"
+          VER_OUT="$("${BUNDLE}/cevc" --version)"
+          echo "$VER_OUT"
+          echo "$VER_OUT" | grep -q "cevc ${REL_VER}+${GIT_SHA} ("
+          docker run --rm -e PKG="cevc-${TAG_NAME}-linux-x86_64" -v "$TMP_CHECK:/work" -w /work alpine:latest sh -eu -c '
+            apk add --no-cache clang lld musl-dev >/dev/null
+            "/work/${PKG}/cevc" "/work/${PKG}/examples/hello.cev" -o /work/hello
+            HELLO_OUT="$(/work/hello)"
+            echo "$HELLO_OUT"
+            test "$HELLO_OUT" = "Hello, Cev!"
+            "/work/${PKG}/cevc" "/work/${PKG}/examples/arena.cev" -o /work/arena
+            set +e
+            ARENA_OUT="$(/work/arena)"
+            ARENA_RC=$?
+            set -e
+            echo "$ARENA_OUT (rc=$ARENA_RC)"
+            test "$ARENA_OUT" = "5050"
+            test "$ARENA_RC" -eq 42
+          '
 
       - name: Generate SHA256SUMS
         shell: bash
         run: |
           set -euo pipefail
           cd dist
-          sha256sum \
-            "cevc-${TAG_NAME}-macos-arm64.tar.gz" \
-            "cevc-${TAG_NAME}-linux-x86_64.tar.gz" \
-            "cevc-${TAG_NAME}-windows-x86_64.zip" \
-            > SHA256SUMS.txt
+          sha256sum             "cevc-${TAG_NAME}-macos-arm64.tar.gz"             "cevc-${TAG_NAME}-linux-x86_64.tar.gz"             "cevc-${TAG_NAME}-windows-x86_64.zip"             > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create or update GitHub Release
@@ -181,8 +201,5 @@ jobs:
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" dist/* --clobber
           else
-            gh release create "$TAG_NAME" dist/* \
-              --title "$TAG_NAME" \
-              --notes-file /tmp/release_notes.md \
-              --generate-notes
+            gh release create "$TAG_NAME" dist/*               --title "$TAG_NAME"               --notes-file /tmp/release_notes.md               --generate-notes
           fi
