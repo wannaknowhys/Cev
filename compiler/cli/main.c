@@ -3,6 +3,7 @@
 #endif
 
 #include "cev_core.h"
+#include "cev_version.h"
 #include "driver.h"
 #include "pkg_loader.h"
 
@@ -250,7 +251,8 @@ static void print_usage(FILE *out) {
             "  cevc --emit-ll <file.cev|pkg_dir> [-O <mode>] [--freestanding | --runtime=...] [-o <out.ll>]\n"
             "  cevc --dump-ast <file.cev|pkg_dir>\n"
             "  cevc --dump-mir <file.cev|pkg_dir>\n"
-            "  cevc --dump-tokens <file.cev|pkg_dir>\n");
+            "  cevc --dump-tokens <file.cev|pkg_dir>\n"
+            "  cevc --version | -V\n");
 }
 
 int main(int argc, char **argv) {
@@ -273,6 +275,18 @@ int main(int argc, char **argv) {
     bool link_libc = false;
 
     for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "-V") == 0) {
+            if (CEV_GIT_SHA[0] != '\0') {
+                printf("cevc %s+%s (rt-abi %u, llvm-min %u)\n",
+                       CEV_VERSION_STR, CEV_GIT_SHA,
+                       (unsigned)CEV_RT_ABI_VERSION, (unsigned)CEV_LLVM_MIN_MAJOR);
+            } else {
+                printf("cevc %s (rt-abi %u, llvm-min %u)\n",
+                       CEV_VERSION_STR,
+                       (unsigned)CEV_RT_ABI_VERSION, (unsigned)CEV_LLVM_MIN_MAJOR);
+            }
+            return 0;
+        }
         if (strcmp(argv[i], "--dump-ast") == 0) {
             mode = MODE_DUMP_AST;
         } else if (strcmp(argv[i], "--dump-mir") == 0) {

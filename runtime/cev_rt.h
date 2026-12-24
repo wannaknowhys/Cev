@@ -7,6 +7,9 @@
 extern "C" {
 #endif
 
+/* Runtime ABI version checked by cevc driver before compiling/linking. */
+#define CEV_RT_ABI_VERSION 1u
+
 /* Size-class pool covers 64, 128, 256, 512, 1024, and 2048 byte frames. */
 #define CEV_SLAB_CLASSES 6u
 #define CEV_SLAB_OVERSIZE 0xFFu

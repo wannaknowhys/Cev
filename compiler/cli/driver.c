@@ -12,6 +12,7 @@
 #include <unistd.h>
 #endif
 
+#include "cev_version.h"
 #include "driver.h"
 
 #include <stdio.h>
@@ -311,6 +312,118 @@ static const char *opt_mode_cc_flag(CevOptMode mode) {
     return "-O0";
 }
 
+static bool check_runtime_abi_version(const char *rt_dir) {
+    char hdr_path[1088];
+    int n = snprintf(hdr_path, sizeof(hdr_path), "%s/cev_rt.h", rt_dir);
+    if (n < 0 || (size_t)n >= sizeof(hdr_path)) {
+        fprintf(stderr, "cevc: runtime header path too long\n");
+        return false;
+    }
+    FILE *fp = fopen(hdr_path, "rb");
+    if (fp == NULL) {
+        fprintf(stderr,
+                "cevc: failed to open '%s' for runtime ABI handshake (expected ABI v%u)\n",
+                hdr_path, (unsigned)CEV_RT_ABI_VERSION);
+        return false;
+    }
+    char line[512];
+    bool found = false;
+    unsigned long parsed_ver = 0ul;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        const char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p != '#') continue;
+        p++;
+        while (*p == ' ' || *p == '\t') p++;
+        if (strncmp(p, "define", 6u) != 0) continue;
+        p += 6u;
+        if (*p != ' ' && *p != '\t') continue;
+        while (*p == ' ' || *p == '\t') p++;
+        static const char k_sym[] = "CEV_RT_ABI_VERSION";
+        size_t slen = sizeof(k_sym) - 1u;
+        if (strncmp(p, k_sym, slen) != 0) continue;
+        p += slen;
+        if (*p != ' ' && *p != '\t') continue;
+        while (*p == ' ' || *p == '\t') p++;
+        char *end = NULL;
+        unsigned long v = strtoul(p, &end, 10);
+        if (end != p) {
+            parsed_ver = v;
+            found = true;
+            break;
+        }
+    }
+    fclose(fp);
+    if (!found) {
+        fprintf(stderr,
+                "cevc: runtime ABI version marker 'CEV_RT_ABI_VERSION' not found in '%s' (expected ABI v%u)\n",
+                hdr_path, (unsigned)CEV_RT_ABI_VERSION);
+        return false;
+    }
+    if (parsed_ver != (unsigned long)CEV_RT_ABI_VERSION) {
+        fprintf(stderr,
+                "cevc: runtime ABI mismatch: cevc %s expects runtime ABI v%u, but '%s' provides ABI v%lu\n",
+                CEV_VERSION_STR, (unsigned)CEV_RT_ABI_VERSION, hdr_path, parsed_ver);
+        return false;
+    }
+    return true;
+}
+
+/* On-failure capability probe: zero overhead on the happy path, no version-string guessing. */
+static void diagnose_llvm_capability_on_failure(const char *cc,
+                                                const char *target_triple,
+                                                const char *tmp_base) {
+    if (cc == NULL || tmp_base == NULL) return;
+    char probe_ll[1120];
+    char probe_obj[1120];
+    int n1 = snprintf(probe_ll, sizeof(probe_ll), "%s.cev_probe.ll", tmp_base);
+    int n2 = snprintf(probe_obj, sizeof(probe_obj), "%s.cev_probe.o", tmp_base);
+    if (n1 < 0 || (size_t)n1 >= sizeof(probe_ll) ||
+        n2 < 0 || (size_t)n2 >= sizeof(probe_obj)) {
+        return;
+    }
+    FILE *fp = fopen(probe_ll, "wb");
+    if (fp == NULL) return;
+    static const char k_probe_ir[] =
+        "define preserve_nonecc void @__cev_llvm_probe(ptr %p) {\n"
+        "entry:\n"
+        "  ret void\n"
+        "}\n";
+    bool wrote = fwrite(k_probe_ir, 1u, sizeof(k_probe_ir) - 1u, fp) == sizeof(k_probe_ir) - 1u;
+    fclose(fp);
+    if (!wrote) {
+        remove(probe_ll);
+        return;
+    }
+
+    char inner[4096];
+    size_t pos = 0u;
+    inner[0] = '\0';
+    append_arg(inner, sizeof(inner), &pos, cc, true);
+    if (target_triple != NULL && target_triple[0] != '\0') {
+        append_raw(inner, sizeof(inner), &pos, " --target=");
+        append_arg(inner, sizeof(inner), &pos, target_triple, false);
+    }
+    append_raw(inner, sizeof(inner), &pos, " -c -Wno-override-module ");
+    append_arg(inner, sizeof(inner), &pos, probe_ll, false);
+    append_raw(inner, sizeof(inner), &pos, " -o ");
+    append_arg(inner, sizeof(inner), &pos, probe_obj, false);
+#ifdef _WIN32
+    append_raw(inner, sizeof(inner), &pos, " >nul 2>nul");
+#else
+    append_raw(inner, sizeof(inner), &pos, " >/dev/null 2>&1");
+#endif
+    bool supported = (pos < sizeof(inner)) && run_cmd_line(inner);
+    remove(probe_ll);
+    remove(probe_obj);
+    if (!supported) {
+        fprintf(stderr,
+                "cevc: backend compiler '%s' does not support LLVM %u+ IR features required by Cev (preserve_nonecc + opaque ptr)\n"
+                "cevc: install LLVM/Clang %u+ (on macOS: 'brew install llvm' and pass --cc)\n",
+                cc, (unsigned)CEV_LLVM_MIN_MAJOR, (unsigned)CEV_LLVM_MIN_MAJOR);
+    }
+}
+
 static bool compile_ll_obj(const char *cc,
                            const char *target_triple,
                            const char *ll_path,
@@ -334,7 +447,11 @@ static bool compile_ll_obj(const char *cc,
         fprintf(stderr, "cevc: compiler command line too long\n");
         return false;
     }
-    return run_cmd_line(inner);
+    if (!run_cmd_line(inner)) {
+        diagnose_llvm_capability_on_failure(cc, target_triple, obj_path);
+        return false;
+    }
+    return true;
 }
 
 static const char *rt_opt_cc_flag(CevOptMode opt_mode) {
@@ -543,6 +660,9 @@ bool cev_driver_compile_ll(const char *ll_path,
 
     char rt_dir[1024];
     if (!resolve_runtime_dir(runtime_dir_override, argv0, rt_dir, sizeof(rt_dir))) {
+        return false;
+    }
+    if (!check_runtime_abi_version(rt_dir)) {
         return false;
     }
 
@@ -779,5 +899,9 @@ bool cev_driver_compile_ll_obj(const char *ll_path,
         fprintf(stderr, "cevc: compiler command line too long\n");
         return false;
     }
-    return run_cmd_line(inner);
+    if (!run_cmd_line(inner)) {
+        diagnose_llvm_capability_on_failure(cc, target_triple, obj_path);
+        return false;
+    }
+    return true;
 }
