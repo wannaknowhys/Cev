@@ -1,0 +1,96 @@
+name: Release Binaries
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build cevc (${{ matrix.asset_name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            asset_name: cevc-macos-arm64
+            bin_rel: build/cevc
+          - os: ubuntu-24.04
+            asset_name: cevc-linux-x86_64
+            bin_rel: build/cevc
+          - os: windows-latest
+            asset_name: cevc-windows-x86_64.exe
+            bin_rel: build/Release/cevc.exe
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build cevc (Release)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S compiler -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release
+          mkdir -p dist
+          cp "${{ matrix.bin_rel }}" "dist/${{ matrix.asset_name }}"
+          ls -lh "dist/${{ matrix.asset_name }}"
+
+      - name: Smoke test frontend (syntax + sema + IR lint)
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=python3
+          command -v python3 >/dev/null 2>&1 || PY=python
+          "$PY" tests/run_syntax_tests.py "dist/${{ matrix.asset_name }}"
+          "$PY" tests/run_sema_tests.py "dist/${{ matrix.asset_name }}"
+          "$PY" tests/run_ir_lint.py "dist/${{ matrix.asset_name }}"
+
+      - name: Stage binary for release job (1-day retention)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset_name }}
+          path: dist/${{ matrix.asset_name }}
+          retention-days: 1
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download staged binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum cevc-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" dist/* --clobber
+          else
+            gh release create "$TAG_NAME" dist/*               --title "$TAG_NAME"               --generate-notes
+          fi

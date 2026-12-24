@@ -123,6 +123,7 @@ if not defined PY (
 pushd "%ROOT_DIR%"
 %PY% tests\run_syntax_tests.py "%CEVC_BIN%" || (popd & exit /b 1)
 %PY% tests\run_sema_tests.py "%CEVC_BIN%" || (popd & exit /b 1)
+%PY% tests\run_ir_lint.py "%CEVC_BIN%" || (popd & exit /b 1)
 %PY% tests\run_runtime_tests.py || (popd & exit /b 1)
 %PY% tests\run_e2e_tests.py "%CEVC_BIN%" || (popd & exit /b 1)
 popd

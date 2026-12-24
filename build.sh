@@ -127,5 +127,6 @@ PY=$(find_python)
 cd "$ROOT_DIR"
 "$PY" tests/run_syntax_tests.py "$CEVC_BIN"
 "$PY" tests/run_sema_tests.py "$CEVC_BIN"
+"$PY" tests/run_ir_lint.py "$CEVC_BIN"
 "$PY" tests/run_runtime_tests.py
 "$PY" tests/run_e2e_tests.py "$CEVC_BIN"

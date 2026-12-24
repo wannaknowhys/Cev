@@ -66,6 +66,7 @@ define i64 @test_get_offload_sleep_loop_fn() {
 
 define preserve_nonecc void @task_fact_step(ptr %w, ptr %frame) {
 entry:
+  %sqe = alloca %CevSqe, align 8
   %ip_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 3
   %ip = load i32, ptr %ip_p, align 8
   %is_init = icmp eq i32 %ip, 0
@@ -84,7 +85,6 @@ finish_base:
 
 spawn_child:
   store i32 1, ptr %ip_p, align 8
-  %sqe = alloca %CevSqe, align 8
   %op_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 0
   store i16 1, ptr %op_p, align 8
   %fl_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 1
@@ -157,6 +157,7 @@ err_case:
 
 define preserve_nonecc void @task_await_dual_step(ptr %w, ptr %frame) {
 entry:
+  %sqe = alloca %CevSqe, align 8
   %ip_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 3
   %ip = load i32, ptr %ip_p, align 8
   %is_init = icmp eq i32 %ip, 0
@@ -171,7 +172,6 @@ state0:
   %v1_p = getelementptr inbounds i8, ptr %frame, i64 80
   %v1 = load i64, ptr %v1_p, align 8
 
-  %sqe = alloca %CevSqe, align 8
   %op_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 0
   store i16 1, ptr %op_p, align 8
   %fl_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 1
@@ -229,6 +229,7 @@ forward:
 
 define preserve_nonecc void @task_stress_pingpong_step(ptr %w, ptr %frame) {
 entry:
+  %sqe = alloca %CevSqe, align 8
   %ip_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 3
   %ip = load i32, ptr %ip_p, align 8
   %is_init = icmp eq i32 %ip, 0
@@ -255,7 +256,6 @@ done_leaf:
 
 spawn_next:
   store i32 1, ptr %ip_p, align 8
-  %sqe = alloca %CevSqe, align 8
   %op_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 0
   store i16 1, ptr %op_p, align 8
   %fl_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 1
@@ -655,6 +655,7 @@ keep_alive:
 
 define preserve_nonecc void @task_reentrant_driver_step(ptr %w, ptr %frame) {
 entry:
+  %sqe = alloca %CevSqe, align 8
   %ip_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 3
   %ip = load i32, ptr %ip_p, align 8
   %is0 = icmp eq i32 %ip, 0
@@ -710,7 +711,6 @@ s0:
   %act_p = getelementptr inbounds i8, ptr %rt, i64 256
   %act_ign = atomicrmw add ptr %act_p, i64 1 seq_cst, align 8
 
-  %sqe = alloca %CevSqe, align 8
   %op_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 0
   %fl_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 1
   %sl_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 2

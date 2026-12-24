@@ -33,6 +33,7 @@
       "run_e2e": false
     }
   ],
+  "llvm_backends": [],
   "targets": [
     {
       "name": "example-linux",

@@ -49,8 +49,9 @@ DEFAULT_CONFIG = ROOT_DIR / "tools" / "ci-local" / "ci.json"
 EXAMPLE_CONFIG = ROOT_DIR / "tools" / "ci.example.json"
 LOCK_FILE = ROOT_DIR / "temp" / "ci.lock"
 
-ALLOWED_TOP_KEYS = {"opt_modes", "compilers", "targets", "timeouts"}
+ALLOWED_TOP_KEYS = {"opt_modes", "compilers", "llvm_backends", "targets", "timeouts"}
 ALLOWED_COMPILER_KEYS = {"name", "driver", "generator", "cc", "flags", "baseline", "run_e2e"}
+ALLOWED_LLVM_BACKEND_KEYS = {"name", "cc"}
 ALLOWED_TARGET_KEYS = {"name", "ssh", "remote_dir", "python"}
 ALLOWED_TIMEOUT_KEYS = {"build_s", "stage1_s", "suite_s", "remote_s"}
 ALLOWED_DRIVERS = {"cmake", "direct"}
@@ -395,6 +396,24 @@ def validate_config(data: Any, path: Path) -> dict[str, Any]:
     if e2e_count < 1:
         raise SystemExit(f"error: {path}: at least 1 compiler must have 'run_e2e': true")
 
+    llvm_backends = data.get("llvm_backends", [])
+    if not isinstance(llvm_backends, list):
+        raise SystemExit(f"error: {path}: 'llvm_backends' must be a list")
+    seen_backends: set[str] = set()
+    for idx, be in enumerate(llvm_backends):
+        if not isinstance(be, dict):
+            raise SystemExit(f"error: {path}: llvm_backends[{idx}] must be an object")
+        unknown_b = set(be.keys()) - ALLOWED_LLVM_BACKEND_KEYS
+        if unknown_b:
+            raise SystemExit(f"error: {path}: llvm_backends[{idx}] unknown key(s): {sorted(unknown_b)}")
+        for req in ("name", "cc"):
+            if not isinstance(be.get(req), str) or not be[req].strip():
+                raise SystemExit(f"error: {path}: llvm_backends[{idx}].{req} must be a non-empty string")
+        if be["name"] in seen_backends:
+            raise SystemExit(f"error: {path}: duplicate llvm_backend name '{be['name']}'")
+        seen_backends.add(be["name"])
+    data["llvm_backends"] = llvm_backends
+
     targets = data.get("targets", [])
     if not isinstance(targets, list):
         raise SystemExit(f"error: {path}: 'targets' must be a list")
@@ -435,7 +454,11 @@ def load_config(config_path: Path | None) -> tuple[dict[str, Any], str]:
     return validate_config(raw, path), str(path)
 
 
-def preflight_executables(compilers: list[dict[str, Any]], targets: list[dict[str, Any]]) -> list[str]:
+def preflight_executables(
+    compilers: list[dict[str, Any]],
+    targets: list[dict[str, Any]],
+    llvm_backends: list[dict[str, Any]] | None = None,
+) -> list[str]:
     """Check all required executables up front before building anything."""
     missing: list[str] = []
     seen: set[str] = set()
@@ -458,6 +481,9 @@ def preflight_executables(compilers: list[dict[str, Any]], targets: list[dict[st
                 check_exe(spec["cc"], f"compiler '{name}' [cc]")
         else:
             check_exe(spec["cc"], f"compiler '{name}' [direct]")
+
+    for be in (llvm_backends or []):
+        check_exe(be["cc"], f"llvm_backend '{be['name']}'")
 
     if targets:
         check_exe("ssh", "remote targets[]")
@@ -683,14 +709,50 @@ def run_stage1_diff(
     return summary
 
 
-def run_stage2_suites(cevc_bin: Path, suite_timeout_s: float) -> list[SuiteResult]:
+def run_ir_lint(cevc_bin: Path, timeout_s: float) -> SuiteResult:
     py = sys.executable
-    suites = [
+    t0 = time.monotonic()
+    r = run_cmd([py, "tests/run_ir_lint.py", str(cevc_bin)], cwd=ROOT_DIR, timeout_s=timeout_s)
+    out = (r.stdout + ("\n" + r.stderr if r.stderr else "")).strip()
+    summary_line = ""
+    if r.timed_out:
+        summary_line = f"[TIMEOUT] exceeded {timeout_s}s"
+    else:
+        for line in reversed(out.splitlines()):
+            if "Summary:" in line:
+                summary_line = line.strip()
+                break
+        if not summary_line:
+            summary_line = f"rc={r.returncode}"
+    return SuiteResult(
+        name="ir_lint",
+        ok=(r.returncode == 0 and not r.timed_out),
+        summary_line=summary_line,
+        elapsed_s=time.monotonic() - t0,
+        output=out if (r.returncode != 0 or r.timed_out) else "",
+        timed_out=r.timed_out,
+    )
+
+
+def run_stage2_suites(
+    cevc_bin: Path,
+    suite_timeout_s: float,
+    llvm_backends: list[dict[str, Any]] | None = None,
+) -> list[SuiteResult]:
+    py = sys.executable
+    suites: list[tuple[str, list[str]]] = [
         ("syntax", [py, "tests/run_syntax_tests.py", str(cevc_bin)]),
         ("sema", [py, "tests/run_sema_tests.py", str(cevc_bin)]),
-        ("runtime", [py, "tests/run_runtime_tests.py"]),
-        ("e2e", [py, "tests/run_e2e_tests.py", str(cevc_bin)]),
     ]
+    if llvm_backends:
+        for be in llvm_backends:
+            bname = be["name"]
+            bcc = be["cc"]
+            suites.append((f"runtime[{bname}]", [py, "tests/run_runtime_tests.py", bcc]))
+            suites.append((f"e2e[{bname}]", [py, "tests/run_e2e_tests.py", str(cevc_bin), bcc]))
+    else:
+        suites.append(("runtime", [py, "tests/run_runtime_tests.py"]))
+        suites.append(("e2e", [py, "tests/run_e2e_tests.py", str(cevc_bin)]))
     results: list[SuiteResult] = []
     for name, cmd in suites:
         t0 = time.monotonic()
@@ -826,6 +888,13 @@ def run_local(cfg: dict[str, Any], cfg_src: str, ir_only: bool, jobs: int) -> tu
     ref_br = built_by_name[ref_spec["name"]]
     other_brs = [built_by_name[s["name"]] for s in compilers if not s["baseline"]]
 
+    lint_res = run_ir_lint(ref_br.bin_path, timeouts["suite_s"])
+    lint_st = "TIMEOUT" if lint_res.timed_out else ("PASS" if lint_res.ok else "FAIL")
+    lines.append(f"  [IR LINT {lint_st}] {lint_res.summary_line} ({lint_res.elapsed_s:.1f}s)")
+    if not lint_res.ok:
+        all_ok = False
+        lines.append(lint_res.output[-1200:])
+
     s1 = run_stage1_diff(ref_br, other_brs, cfg["opt_modes"], jobs, timeouts["stage1_s"])
     if other_brs:
         other_names = ",".join(b.name for b in other_brs)
@@ -848,9 +917,9 @@ def run_local(cfg: dict[str, Any], cfg_src: str, ir_only: bool, jobs: int) -> tu
                 continue
             br = built_by_name[spec["name"]]
             lines.append(f"  [STAGE2] running full suites with cevc({br.name})")
-            for sr in run_stage2_suites(br.bin_path, timeouts["suite_s"]):
+            for sr in run_stage2_suites(br.bin_path, timeouts["suite_s"], cfg.get("llvm_backends")):
                 st = "TIMEOUT" if sr.timed_out else ("PASS" if sr.ok else "FAIL")
-                lines.append(f"    [{st}] {sr.name:8s} {sr.summary_line} ({sr.elapsed_s:.1f}s)")
+                lines.append(f"    [{st}] {sr.name:18s} {sr.summary_line} ({sr.elapsed_s:.1f}s)")
                 if not sr.ok:
                     all_ok = False
                     lines.append(sr.output[-1200:])
@@ -873,7 +942,7 @@ def main() -> int:
     cfg, cfg_src = load_config(args.config)
     targets = [] if args.local_only else list(cfg.get("targets", []))
 
-    missing = preflight_executables(cfg["compilers"], targets)
+    missing = preflight_executables(cfg["compilers"], targets, cfg.get("llvm_backends"))
     if missing:
         print("error: preflight check failed — missing required executable(s) in PATH:", file=sys.stderr)
         for item in missing:
