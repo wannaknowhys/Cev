@@ -248,7 +248,7 @@ _Static_assert(offsetof(CevRt, os_state) == 288, "CevRt.os_state offset");
 _Static_assert(offsetof(CevRt, root_done) == 296, "CevRt.root_done offset");
 _Static_assert(offsetof(CevRt, slice_ticks) == 304, "CevRt.slice_ticks offset");
 _Static_assert(offsetof(CevRt, root_cqe) == 320, "CevRt.root_cqe offset");
-_Static_assert(sizeof(CevRtConfig) == 28, "CevRtConfig must be 28 bytes");
+_Static_assert(sizeof(CevRtConfig) == 36, "CevRtConfig must be 36 bytes");
 
 /*
  * Runtime statistics toggle.
@@ -424,6 +424,15 @@ typedef struct CevOsState {
 
     /* Non-zero emergency signal exit code (0 = normal shutdown). */
     int32_t emergency_exit_code;
+
+    /* Orthogonal process-ownership & emergency grace configuration. */
+    uint32_t install_signal_handlers;
+    uint32_t emergency_grace_ms;
+#if !defined(_WIN32)
+    int sig_pipe[2];
+    CevThread sig_watcher_thread;
+    int sig_watcher_started;
+#endif
 
     /* IO engine observability (DESIGN.md section 11.4). */
     uint32_t io_engine_active;
@@ -2444,6 +2453,19 @@ int cev_rt_init(CevRt *rt, const CevRtConfig *cfg) {
     cev_mutex_init(&os->blk_lock);
     cev_cond_init(&os->blk_cv);
     os->max_blocking = max_blk;
+    os->install_signal_handlers = (cfg != NULL && cfg->install_signal_handlers != 0u) ? 1u : 0u;
+    if (cfg != NULL && cfg->emergency_grace_ms == CEV_EMERGENCY_GRACE_IMMEDIATE) {
+        os->emergency_grace_ms = CEV_EMERGENCY_GRACE_IMMEDIATE;
+    } else if (cfg != NULL && cfg->emergency_grace_ms != 0u) {
+        os->emergency_grace_ms = cfg->emergency_grace_ms;
+    } else {
+        os->emergency_grace_ms = CEV_EMERGENCY_GRACE_DEFAULT_MS;
+    }
+#if !defined(_WIN32)
+    os->sig_pipe[0] = -1;
+    os->sig_pipe[1] = -1;
+    os->sig_watcher_started = 0;
+#endif
     os->io_engine_active = (uint32_t)CEV_IO_ACTIVE_OFFLOAD;
 #if !defined(_WIN32)
 #if defined(__linux__)
@@ -2589,6 +2611,7 @@ int cev_rt_submit(CevRt *rt, const CevSqe *sqe) {
  */
 static _Atomic(CevRt *) g_active_rt = NULL;
 static _Atomic int32_t g_emergency_stage = 0;
+static _Atomic uint32_t g_emergency_grace_ms = CEV_EMERGENCY_GRACE_DEFAULT_MS;
 
 void cev_rt_request_emergency_shutdown(CevRt *rt, int exit_code) {
     if (rt == NULL || rt->os_state == NULL) {
@@ -2633,6 +2656,12 @@ static BOOL WINAPI cev_console_ctrl_handler(DWORD ctrl_type) {
     }
     int32_t prev = atomic_fetch_add_explicit(&g_emergency_stage, 1, memory_order_seq_cst);
     if (prev >= 1) {
+        /* Second signal during grace: immediate hard exit with second signal's code. */
+        TerminateProcess(GetCurrentProcess(), (UINT)code);
+        return TRUE;
+    }
+    uint32_t grace = atomic_load_explicit(&g_emergency_grace_ms, memory_order_acquire);
+    if (grace == CEV_EMERGENCY_GRACE_IMMEDIATE) {
         TerminateProcess(GetCurrentProcess(), (UINT)code);
         return TRUE;
     }
@@ -2641,11 +2670,16 @@ static BOOL WINAPI cev_console_ctrl_handler(DWORD ctrl_type) {
         cev_rt_request_emergency_shutdown(rt, code);
         cev_os_wake_all(rt);
     }
+    /* Console control handler runs on an OS-spawned thread; hard-exit after grace if workers hang. */
+    Sleep(grace);
+    TerminateProcess(GetCurrentProcess(), (UINT)code);
     return TRUE;
 }
 
 static void cev_signal_handlers_install(CevRt *rt) {
+    CevOsState *os = (CevOsState *)rt->os_state;
     atomic_store_explicit(&g_emergency_stage, 0, memory_order_seq_cst);
+    atomic_store_explicit(&g_emergency_grace_ms, os->emergency_grace_ms, memory_order_release);
     atomic_store_explicit(&g_active_rt, rt, memory_order_release);
     SetConsoleCtrlHandler(cev_console_ctrl_handler, TRUE);
 }
@@ -2662,11 +2696,64 @@ static struct sigaction g_prev_sigint;
 static struct sigaction g_prev_sigterm;
 static int g_sigint_installed = 0;
 static int g_sigterm_installed = 0;
+static _Atomic int g_sig_wake_fd = -1;
+
+static void *cev_posix_sig_watcher_proc(void *arg) {
+    CevRt *rt = (CevRt *)arg;
+    CevOsState *os = (CevOsState *)rt->os_state;
+    uint8_t sig_byte = 0u;
+    for (;;) {
+        ssize_t r = read(os->sig_pipe[0], &sig_byte, 1u);
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        if (r <= 0 || sig_byte == 0u) {
+            /* Clean normal-exit shutdown signal from cev_signal_handlers_uninstall. */
+            return NULL;
+        }
+        break;
+    }
+    int exit_code = (int)sig_byte;
+    if (os->emergency_grace_ms == CEV_EMERGENCY_GRACE_IMMEDIATE) {
+        _exit(exit_code);
+    }
+    uint64_t start_ns = cev_os_now_ticks();
+    uint64_t grace_ns = (uint64_t)os->emergency_grace_ms * 1000000ull;
+    for (;;) {
+        uint64_t now_ns = cev_os_now_ticks();
+        uint64_t elapsed = (now_ns >= start_ns) ? (now_ns - start_ns) : 0ull;
+        if (elapsed >= grace_ns) {
+            _exit(exit_code);
+        }
+        uint64_t rem_ms = (grace_ns - elapsed + 999999ull) / 1000000ull;
+        if (rem_ms > 1000ull) {
+            rem_ms = 1000ull;
+        }
+        struct pollfd pfd;
+        pfd.fd = os->sig_pipe[0];
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, (int)rem_ms);
+        if (pr > 0) {
+            uint8_t next_b = 0u;
+            ssize_t r2 = read(os->sig_pipe[0], &next_b, 1u);
+            if (r2 <= 0 || next_b == 0u) {
+                return NULL;
+            }
+            _exit((int)next_b);
+        }
+    }
+}
 
 static void cev_posix_signal_handler(int sig) {
     int code = 128 + sig;
     int32_t prev = atomic_fetch_add_explicit(&g_emergency_stage, 1, memory_order_seq_cst);
     if (prev >= 1) {
+        /* Second signal during grace: immediate hard exit with second signal's code. */
+        _exit(code);
+    }
+    uint32_t grace = atomic_load_explicit(&g_emergency_grace_ms, memory_order_acquire);
+    if (grace == CEV_EMERGENCY_GRACE_IMMEDIATE) {
         _exit(code);
     }
     CevRt *rt = atomic_load_explicit(&g_active_rt, memory_order_acquire);
@@ -2676,10 +2763,35 @@ static void cev_posix_signal_handler(int sig) {
             cev_posix_park_signal((CevOsState *)rt->os_state);
         }
     }
+    int wfd = atomic_load_explicit(&g_sig_wake_fd, memory_order_acquire);
+    if (wfd >= 0) {
+        uint8_t b = (uint8_t)(code & 0xFF);
+        ssize_t r = write(wfd, &b, 1u);
+        (void)r;
+    }
 }
 
 static void cev_signal_handlers_install(CevRt *rt) {
+    CevOsState *os = (CevOsState *)rt->os_state;
+    os->sig_pipe[0] = -1;
+    os->sig_pipe[1] = -1;
+    os->sig_watcher_started = 0;
+    if (pipe(os->sig_pipe) == 0) {
+        (void)fcntl(os->sig_pipe[0], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(os->sig_pipe[1], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(os->sig_pipe[1], F_SETFL, O_NONBLOCK);
+        if (cev_thread_spawn(&os->sig_watcher_thread, cev_posix_sig_watcher_proc, rt, 256u * 1024u)) {
+            os->sig_watcher_started = 1;
+        } else {
+            close(os->sig_pipe[0]);
+            close(os->sig_pipe[1]);
+            os->sig_pipe[0] = -1;
+            os->sig_pipe[1] = -1;
+        }
+    }
     atomic_store_explicit(&g_emergency_stage, 0, memory_order_seq_cst);
+    atomic_store_explicit(&g_emergency_grace_ms, os->emergency_grace_ms, memory_order_release);
+    atomic_store_explicit(&g_sig_wake_fd, os->sig_pipe[1], memory_order_release);
     atomic_store_explicit(&g_active_rt, rt, memory_order_release);
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -2692,6 +2804,7 @@ static void cev_signal_handlers_install(CevRt *rt) {
 }
 
 static void cev_signal_handlers_uninstall(CevRt *rt) {
+    CevOsState *os = (CevOsState *)rt->os_state;
     CevRt *expected = rt;
     if (atomic_compare_exchange_strong_explicit(
             &g_active_rt, &expected, NULL, memory_order_acq_rel, memory_order_relaxed)) {
@@ -2703,6 +2816,24 @@ static void cev_signal_handlers_uninstall(CevRt *rt) {
             sigaction(SIGTERM, &g_prev_sigterm, NULL);
             g_sigterm_installed = 0;
         }
+        atomic_store_explicit(&g_sig_wake_fd, -1, memory_order_release);
+    }
+    if (os->sig_watcher_started) {
+        if (os->sig_pipe[1] >= 0) {
+            uint8_t stop = 0u;
+            ssize_t r = write(os->sig_pipe[1], &stop, 1u);
+            (void)r;
+        }
+        cev_thread_join(os->sig_watcher_thread);
+        os->sig_watcher_started = 0;
+    }
+    if (os->sig_pipe[0] >= 0) {
+        close(os->sig_pipe[0]);
+        os->sig_pipe[0] = -1;
+    }
+    if (os->sig_pipe[1] >= 0) {
+        close(os->sig_pipe[1]);
+        os->sig_pipe[1] = -1;
     }
 }
 #endif
@@ -2722,7 +2853,9 @@ int cev_rt_run(CevRt *rt, CevCqe *out_root_cqe) {
         return CEV_RT_OK;
     }
 
-    cev_signal_handlers_install(rt);
+    if (os->install_signal_handlers != 0u) {
+        cev_signal_handlers_install(rt);
+    }
 
     uint64_t now = cev_os_now_ticks();
     for (uint32_t i = 0u; i < rt->num_workers; ++i) {
@@ -2738,7 +2871,9 @@ int cev_rt_run(CevRt *rt, CevCqe *out_root_cqe) {
             for (uint32_t j = 0u; j < spawned; ++j) {
                 cev_thread_join(os->threads[j + 1u]);
             }
-            cev_signal_handlers_uninstall(rt);
+            if (os->install_signal_handlers != 0u) {
+                cev_signal_handlers_uninstall(rt);
+            }
             return CEV_RT_ERR_THREAD;
         }
         spawned += 1u;
@@ -2751,10 +2886,17 @@ int cev_rt_run(CevRt *rt, CevCqe *out_root_cqe) {
     cev_tls_set_worker(NULL);
 
     cev_os_wake_all(rt);
+    if (os->install_signal_handlers != 0u && cev_rt_emergency_exit_code(rt) != 0) {
+        /* Hosted owns-main emergency exit: skip joining worker threads so busy-looping
+         * core workers cannot block OS hard exit in hosted main. */
+        return CEV_RT_OK;
+    }
     for (uint32_t i = 1u; i < rt->num_workers; ++i) {
         cev_thread_join(os->threads[i]);
     }
-    cev_signal_handlers_uninstall(rt);
+    if (os->install_signal_handlers != 0u) {
+        cev_signal_handlers_uninstall(rt);
+    }
 
     if (out_root_cqe != NULL &&
         atomic_load_explicit((_Atomic uint64_t *)&rt->root_done, memory_order_acquire) != 0u) {

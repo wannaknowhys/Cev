@@ -1,6 +1,17 @@
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "cev_rt.h"
 
 #include <stdatomic.h>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <pthread.h>
+#include <signal.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,7 +60,7 @@ static int case_single_worker_fact(void) {
 
     for (size_t i = 0; i < 5u; ++i) {
         CevRt rt;
-        CevRtConfig cfg = {1u, 64u, 128u, 0u, 0u, 0u, 0u};
+        CevRtConfig cfg = {1u, 64u, 128u, 0u, 0u, 0u, 0u, 0u, 0u};
         if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
             return fail_msg("single_worker_fact: init failed");
         }
@@ -95,7 +106,7 @@ static int case_single_worker_fact(void) {
 static int case_multi_worker_fact_and_spawns(void) {
     const uint64_t fact_fn = test_get_fact_fn();
     CevRt rt;
-    CevRtConfig cfg = {4u, 64u, 128u, 0u, 0u, 0u, 0u};
+    CevRtConfig cfg = {4u, 64u, 128u, 0u, 0u, 0u, 0u, 0u, 0u};
     if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
         return fail_msg("multi_worker_fact: init failed");
     }
@@ -150,7 +161,7 @@ static int case_cqe32_dual_u64_and_error_tag(void) {
     /* Happy path: tag = 0 + full 128-bit payload. */
     {
         CevRt rt;
-        CevRtConfig cfg = {4u, 32u, 64u, 0u, 0u, 0u, 0u};
+        CevRtConfig cfg = {4u, 32u, 64u, 0u, 0u, 0u, 0u, 0u, 0u};
         if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
             return fail_msg("cqe32 ok: init failed");
         }
@@ -179,7 +190,7 @@ static int case_cqe32_dual_u64_and_error_tag(void) {
     /* Error path: nonzero tag (404) + dual-u64 error context payload. */
     {
         CevRt rt;
-        CevRtConfig cfg = {4u, 32u, 64u, 0u, 0u, 0u, 0u};
+        CevRtConfig cfg = {4u, 32u, 64u, 0u, 0u, 0u, 0u, 0u, 0u};
         if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
             return fail_msg("cqe32 err: init failed");
         }
@@ -221,7 +232,7 @@ static int case_saturation_overflow_stress(void) {
 
     _Atomic uint64_t acc = 0u;
     CevRt rt;
-    CevRtConfig cfg = {4u, 16u, 32u, 0u, 0u, 0u, 0u};
+    CevRtConfig cfg = {4u, 16u, 32u, 0u, 0u, 0u, 0u, 0u, 0u};
     if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
         return fail_msg("stress: init failed");
     }
@@ -277,8 +288,8 @@ static int case_saturation_overflow_stress(void) {
 static int case_multi_instance_isolation(void) {
     const uint64_t fact_fn = test_get_fact_fn();
     CevRt rt1, rt2;
-    CevRtConfig cfg1 = {2u, 32u, 64u, 0u, 0u, 0u, 0u};
-    CevRtConfig cfg2 = {3u, 32u, 64u, 0u, 0u, 0u, 0u};
+    CevRtConfig cfg1 = {2u, 32u, 64u, 0u, 0u, 0u, 0u, 0u, 0u};
+    CevRtConfig cfg2 = {3u, 32u, 64u, 0u, 0u, 0u, 0u, 0u, 0u};
 
     if (cev_rt_init(&rt1, &cfg1) != CEV_RT_OK || cev_rt_init(&rt2, &cfg2) != CEV_RT_OK) {
         cev_rt_destroy(&rt1);
@@ -327,7 +338,7 @@ static int case_multi_instance_isolation(void) {
 static int case_fast_path_scratch_fib(void) {
     const uint64_t fib_fn = test_get_fast_fib_fn();
     CevRt rt;
-    CevRtConfig cfg = {1u, 64u, 128u, 100000u, 0u, 0u, 0u};
+    CevRtConfig cfg = {1u, 64u, 128u, 100000u, 0u, 0u, 0u, 0u, 0u};
     if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
         return fail_msg("fast_fib: init failed");
     }
@@ -370,7 +381,7 @@ static int case_fast_path_scratch_fib(void) {
 static int case_timeslice_preemption_fast_fib(void) {
     const uint64_t fib_fn = test_get_fast_fib_fn();
     CevRt rt;
-    CevRtConfig cfg = {4u, 64u, 128u, 1u, 0u, 0u, 0u};
+    CevRtConfig cfg = {4u, 64u, 128u, 1u, 0u, 0u, 0u, 0u, 0u};
     if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
         return fail_msg("preempt_fib: init failed");
     }
@@ -427,7 +438,7 @@ static int case_fast_yield_cooperative_loop(void) {
 
     _Atomic uint64_t acc = 0u;
     CevRt rt;
-    CevRtConfig cfg = {4u, 64u, 128u, 20u, 0u, 0u, 0u};
+    CevRtConfig cfg = {4u, 64u, 128u, 20u, 0u, 0u, 0u, 0u, 0u};
     if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
         return fail_msg("fast_yield: init failed");
     }
@@ -483,7 +494,7 @@ static int case_lazy_blocking_pool_sqe_and_thunk(void) {
 
     _Atomic uint64_t acc = 0u;
     CevRt rt;
-    CevRtConfig cfg = {4u, 64u, 128u, 0u, 2u, 2u * 1024u * 1024u, 2u * 1024u * 1024u};
+    CevRtConfig cfg = {4u, 64u, 128u, 0u, 2u, 2u * 1024u * 1024u, 2u * 1024u * 1024u, 0u, 0u};
     if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
         return fail_msg("lazy_blocking_pool: init failed");
     }
@@ -649,6 +660,127 @@ static int case_reentrant_any_early_return_and_loser_drain(void) {
     return 0;
 }
 
+typedef struct DualEmbArg {
+    uint64_t fact_n;
+    uint64_t expect_val;
+    int ok;
+} DualEmbArg;
+
+#if defined(_WIN32)
+static DWORD WINAPI dual_embedded_thread_proc(LPVOID raw) {
+#else
+static void *dual_embedded_thread_proc(void *raw) {
+#endif
+    DualEmbArg *a = (DualEmbArg *)raw;
+    a->ok = 0;
+    CevRt rt;
+    CevRtConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.num_workers = 2u;
+    cfg.sq_capacity = 32u;
+    cfg.cq_capacity = 64u;
+    /* install_signal_handlers == 0: embedded/library mode */
+    if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
+#if defined(_WIN32)
+        return 1;
+#else
+        return NULL;
+#endif
+    }
+    CevSqe sqe = make_call_sqe(test_get_fact_fn(), (uint16_t)CEV_SQE_F_ROOT, 0u, a->fact_n, 0u, 0u, 0u);
+    CevCqe cqe;
+    memset(&cqe, 0, sizeof(cqe));
+    if (cev_rt_submit(&rt, &sqe) == CEV_RT_OK && cev_rt_run(&rt, &cqe) == CEV_RT_OK &&
+        cqe.tag == 0u && cqe.payload[0] == a->expect_val) {
+        a->ok = 1;
+    }
+    cev_rt_destroy(&rt);
+#if defined(_WIN32)
+    return 0;
+#else
+    return NULL;
+#endif
+}
+
+#if !defined(_WIN32)
+static void host_sentinel_sigterm_handler(int sig) {
+    (void)sig;
+}
+#endif
+
+static int case_embedded_concurrent_and_signal_isolation(void) {
+#if !defined(_WIN32)
+    struct sigaction host_sa, prev_sa, after_sa;
+    memset(&host_sa, 0, sizeof(host_sa));
+    host_sa.sa_handler = host_sentinel_sigterm_handler;
+    sigemptyset(&host_sa.sa_mask);
+    if (sigaction(SIGTERM, &host_sa, &prev_sa) != 0) {
+        return fail_msg("embedded_concurrent: sigaction install failed");
+    }
+#endif
+
+    DualEmbArg a1 = {10u, 3628800u, 0};
+    DualEmbArg a2 = {11u, 39916800u, 0};
+
+#if defined(_WIN32)
+    HANDLE t1 = CreateThread(NULL, 0, dual_embedded_thread_proc, &a1, 0, NULL);
+    HANDLE t2 = CreateThread(NULL, 0, dual_embedded_thread_proc, &a2, 0, NULL);
+    if (t1 == NULL || t2 == NULL) {
+        if (t1) CloseHandle(t1);
+        if (t2) CloseHandle(t2);
+        return fail_msg("embedded_concurrent: CreateThread failed");
+    }
+    WaitForSingleObject(t1, INFINITE);
+    WaitForSingleObject(t2, INFINITE);
+    CloseHandle(t1);
+    CloseHandle(t2);
+#else
+    pthread_t t1, t2;
+    if (pthread_create(&t1, NULL, dual_embedded_thread_proc, &a1) != 0 ||
+        pthread_create(&t2, NULL, dual_embedded_thread_proc, &a2) != 0) {
+        sigaction(SIGTERM, &prev_sa, NULL);
+        return fail_msg("embedded_concurrent: pthread_create failed");
+    }
+    pthread_join(t1, NULL);
+    pthread_join(t2, NULL);
+
+    memset(&after_sa, 0, sizeof(after_sa));
+    int got_after = (sigaction(SIGTERM, NULL, &after_sa) == 0);
+    sigaction(SIGTERM, &prev_sa, NULL);
+    if (!got_after || after_sa.sa_handler != host_sentinel_sigterm_handler) {
+        return fail_msg("embedded_concurrent: host SIGTERM handler was overwritten");
+    }
+#endif
+
+    if (!a1.ok || !a2.ok) {
+        return fail_msg("embedded_concurrent: concurrent embedded instances failed");
+    }
+
+    /* Also exercise hosted install_signal_handlers=1 normal exit (watcher clean join). */
+    CevRt hrt;
+    CevRtConfig hcfg;
+    memset(&hcfg, 0, sizeof(hcfg));
+    hcfg.num_workers = 2u;
+    hcfg.sq_capacity = 32u;
+    hcfg.cq_capacity = 64u;
+    hcfg.install_signal_handlers = 1u;
+    if (cev_rt_init(&hrt, &hcfg) != CEV_RT_OK) {
+        return fail_msg("embedded_concurrent: hosted init failed");
+    }
+    CevSqe hsqe = make_call_sqe(test_get_fact_fn(), (uint16_t)CEV_SQE_F_ROOT, 0u, 7u, 0u, 0u, 0u);
+    CevCqe hcqe;
+    memset(&hcqe, 0, sizeof(hcqe));
+    if (cev_rt_submit(&hrt, &hsqe) != CEV_RT_OK || cev_rt_run(&hrt, &hcqe) != CEV_RT_OK ||
+        cev_rt_emergency_exit_code(&hrt) != 0 || hcqe.payload[0] != 5040u) {
+        cev_rt_destroy(&hrt);
+        return fail_msg("embedded_concurrent: hosted normal exit failed");
+    }
+    cev_rt_destroy(&hrt);
+
+    printf("[PASS] embedded_concurrent_and_signal_isolation (dual_ok=1 host_handler_intact=1 hosted_watcher_clean=1)\n");
+    return 0;
+}
+
 int main(void) {
     int fails = 0;
     fails += case_single_worker_fact();
@@ -662,11 +794,12 @@ int main(void) {
     fails += case_lazy_blocking_pool_sqe_and_thunk();
     fails += case_reentrant_mailbox_fanin_all();
     fails += case_reentrant_any_early_return_and_loser_drain();
+    fails += case_embedded_concurrent_and_signal_isolation();
 
     if (fails != 0) {
         fprintf(stderr, "\nSummary: %d runtime test case(s) failed\n", fails);
         return 1;
     }
-    printf("\nSummary: 11/11 runtime tests passed\n");
+    printf("\nSummary: 12/12 runtime tests passed\n");
     return 0;
 }
