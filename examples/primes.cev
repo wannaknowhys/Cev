@@ -1,0 +1,31 @@
+// Demo: parallel prime counting via await.all over 4 ranges.
+// Deterministic: pi(100000) = 9592.
+fn is_prime(n: i64) bool {
+    if (n < 2) { return false; }
+    var d: i64 = 2;
+    while (d * d <= n) {
+        if (n % d == 0) { return false; }
+        d = d + 1;
+    }
+    return true;
+}
+fn count_range(lo: i64, hi: i64) i64 {
+    var c: i64 = 0;
+    var n: i64 = lo;
+    while (n < hi) {
+        if (is_prime(n)) { c = c + 1; }
+        n = n + 1;
+    }
+    return c;
+}
+fn main() i32 {
+    const parts = await.all(
+        count_range(0, 25000),
+        count_range(25000, 50000),
+        count_range(50000, 75000),
+        count_range(75000, 100000));
+    const total: i64 = parts[0] + parts[1] + parts[2] + parts[3];
+    @println(total);
+    if (total == 9592) { return 42; }
+    return 1;
+}
