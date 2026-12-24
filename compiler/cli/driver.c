@@ -613,6 +613,96 @@ static bool compile_c_obj(const char *cc,
     return run_cmd_line(inner);
 }
 
+#if defined(__linux__)
+static bool linux_env_disabled(const char *name) {
+    const char *v = getenv(name);
+    return v != NULL && (strcmp(v, "0") == 0 || strcmp(v, "off") == 0 || strcmp(v, "OFF") == 0 ||
+                         strcmp(v, "false") == 0 || strcmp(v, "FALSE") == 0);
+}
+
+static bool linux_is_zig_cc(const char *cc) {
+    if (cc == NULL) return false;
+    const char *tok_start = NULL;
+    const char *tok_end = NULL;
+    const char *rest = next_cc_token(cc, &tok_start, &tok_end);
+    const char *base = tok_start;
+    for (const char *q = tok_start; q < tok_end; q++) {
+        if (*q == '/') base = q + 1;
+    }
+    if ((size_t)(tok_end - base) == 3u && memcmp(base, "zig", 3u) == 0) {
+        const char *ns = NULL;
+        const char *ne = NULL;
+        (void)next_cc_token(rest, &ns, &ne);
+        if ((size_t)(ne - ns) == 2u && ns[0] == 'c' && ns[1] == 'c') {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool linux_has_lld(const char *cc) {
+    if (cc != NULL) {
+        const char *tok_start = NULL;
+        const char *tok_end = NULL;
+        (void)next_cc_token(cc, &tok_start, &tok_end);
+        const char *slash = NULL;
+        for (const char *q = tok_start; q < tok_end; q++) {
+            if (*q == '/') slash = q;
+        }
+        if (slash != NULL) {
+            size_t dir_len = (size_t)(slash - tok_start);
+            char cand[1024];
+            if (dir_len + 8u < sizeof(cand)) {
+                memcpy(cand, tok_start, dir_len);
+                memcpy(cand + dir_len, "/ld.lld", 8u);
+                if (access(cand, X_OK) == 0) {
+                    return true;
+                }
+            }
+        }
+    }
+    return system("command -v ld.lld >/dev/null 2>&1") == 0;
+}
+
+static bool linux_has_compiler_rt(const char *cc) {
+    if (cc == NULL) return false;
+    char cmd[512];
+    int n = snprintf(cmd, sizeof(cmd), "%s --rtlib=compiler-rt --print-libgcc-file-name 2>/dev/null", cc);
+    if (n < 0 || (size_t)n >= sizeof(cmd)) {
+        return false;
+    }
+    FILE *fp = popen(cmd, "r");
+    if (fp == NULL) {
+        return false;
+    }
+    char path[1024];
+    bool ok = false;
+    if (fgets(path, sizeof(path), fp) != NULL) {
+        size_t len = strlen(path);
+        while (len > 0u && (path[len - 1u] == '\n' || path[len - 1u] == '\r')) {
+            path[--len] = '\0';
+        }
+        if (len > 0u && strstr(path, "clang_rt") != NULL && access(path, R_OK) == 0) {
+            ok = true;
+        }
+    }
+    (void)pclose(fp);
+    return ok;
+}
+
+static void append_linux_llvm_link_flags(const char *cc, char *buf, size_t cap, size_t *pos) {
+    if (linux_is_zig_cc(cc)) {
+        return;
+    }
+    if (!linux_env_disabled("CEV_USE_LLD") && linux_has_lld(cc)) {
+        append_raw(buf, cap, pos, " -fuse-ld=lld ");
+    }
+    if (!linux_env_disabled("CEV_USE_COMPILER_RT") && linux_has_compiler_rt(cc)) {
+        append_raw(buf, cap, pos, " --rtlib=compiler-rt --unwindlib=none ");
+    }
+}
+#endif
+
 bool cev_driver_compile_ll(const char *ll_path,
                            const char *exe_path,
                            const char *cc_override,
@@ -808,6 +898,9 @@ bool cev_driver_compile_ll(const char *ll_path,
         append_raw(inner, sizeof(inner), &pos, " ");
         append_raw(inner, sizeof(inner), &pos, opt_flag);
         append_raw(inner, sizeof(inner), &pos, " ");
+#if defined(__linux__)
+        append_linux_llvm_link_flags(cc, inner, sizeof(inner), &pos);
+#endif
 #endif
         append_arg(inner, sizeof(inner), &pos, obj_prog, false);
         append_raw(inner, sizeof(inner), &pos, " ");

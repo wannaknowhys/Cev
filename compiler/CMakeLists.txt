@@ -1,4 +1,22 @@
 cmake_minimum_required(VERSION 3.16)
+
+option(CEV_USE_LLD "Prefer LLVM lld linker on Linux when building with Clang" ON)
+option(CEV_STATIC_MUSL "Build static stripped binary on Linux musl when building with Clang" ON)
+
+# On pure-LLVM musl hosts (no gcc/binutils installed), bootstrap lld + compiler-rt
+# before project(cevc C) so CMake's own compiler ABI link probe succeeds with zero external flags.
+file(GLOB _cev_musl_ld "/lib/ld-musl-*.so*")
+if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND _cev_musl_ld)
+    find_program(_cev_lld ld.lld)
+    find_program(_cev_clang clang)
+    if(_cev_lld AND _cev_clang AND NOT DEFINED ENV{CC} AND NOT CMAKE_C_COMPILER)
+        set(CMAKE_C_COMPILER "${_cev_clang}" CACHE FILEPATH "C compiler")
+    endif()
+    if(_cev_lld AND CEV_USE_LLD AND (CMAKE_C_COMPILER MATCHES "clang" OR "$ENV{CC}" MATCHES "clang"))
+        string(APPEND CMAKE_EXE_LINKER_FLAGS_INIT " -fuse-ld=lld --rtlib=compiler-rt --unwindlib=none")
+    endif()
+endif()
+
 project(cevc C)
 
 set(CMAKE_C_STANDARD 11)
@@ -55,4 +73,19 @@ if(MSVC)
 else()
     target_compile_options(cev_core PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(cevc PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "Clang")
+    find_program(_cev_linux_lld ld.lld)
+    if(CEV_STATIC_MUSL AND _cev_musl_ld AND _cev_linux_lld)
+        target_link_options(cevc PRIVATE
+            -static
+            -fuse-ld=lld
+            --rtlib=compiler-rt
+            --unwindlib=none
+            $<$<NOT:$<CONFIG:Debug>>:-s>
+        )
+    elseif(CEV_USE_LLD AND _cev_linux_lld)
+        target_link_options(cevc PRIVATE -fuse-ld=lld)
+    endif()
 endif()
