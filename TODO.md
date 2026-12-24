@@ -1,7 +1,7 @@
 # Cev TODO（放行边界与后续演进待办）
 
 > 与根目录 [`DESIGN.md`](DESIGN.md)、[`DONE.md`](DONE.md) 并列维护，记录已明确“暂时放行”的工程边界及后续排期任务；已完成并验证的条目按规范原文归档至 `DONE.md`。
-> 基线：Windows + Alpine Linux (musl) 双平台 `-Werror` 全套测试零警告通过（`36/36` syntax、`113/113` sema、`98/98` Win / `99/99` Linux e2e；扁平 `T ! E` + `CevCqe`、Slice `[]T` v1、三档显式 FFI、`sync` 内 `spawn`、子目录递归包模型、hosted 紧急 `_exit`）。
+> 基线：Windows + Alpine Linux (musl) + Debian 12 (glibc, Clang 19/22) + GitHub Actions（Linux LLVM 19–22 + Windows + macOS arm64）全套测试 `-Werror` 零警告通过（`36/36` syntax、`125/125` sema、`13/13` runtime、`126/126` Win / `127/127` Linux e2e、`234/234` IR alloca-entry lint；`std/mem`、`std/fs` `io_uring`/IOCP、hosted/embedded 信号隔离、`@offload` 挂起亲和性）。
 
 ---
 
@@ -30,10 +30,6 @@
 - [ ] **Worker 纯计算超长循环的“尊重放行”边界**（`DESIGN.md` §13.1）
   - 现状：`cev_fast_call_sqe` / `cev_fast_ret_cqe` 仅在调用/返回与 `@yield()` 边界检查时间片；函数内部无调用、无 `@yield()` 的纯算术死循环或超长循环不插编译器轮询桩。
   - 说明：按系统级语言零隐藏税原则刻意放行；长耗时 CPU 任务由调用方显式 `@offload(...)` 或函数首行 `@mode_require(offload);` 约束。仅在未来真实基准/调度需求明确时再评估可选安全模式抢占桩。
-
-- [ ] **间接异步函数指针调用固定分配 2048B Frame**（`compiler/core/codegen_ll.c:1498-1500`）
-  - 现状：经函数指针间接调用异步函数时，编译期未知具体 `%Frame_<callee>` 大小，当前统一按 Worker 池最大档 `2048B`（size-class 5）填入 `sqe.aux`。
-  - 待办：后续评估函数指针帧尺寸元数据协议及 `> 2048B` 大帧溢出回退路径。
 
 - [ ] **C FFI 聚合类型按值跨界拦截放行**（`compiler/core/sema.c` `check_c_abi_type`、`DESIGN.md` §11）
   - 现状：`extern` 边界当前拒绝按值传/返 `str`、数组、带载荷 `enum` 与 `struct`（要求显式传指针 `.* T` 与 `.ptr`/`.len`），且暂不支持 C 可变参数 `...`。
