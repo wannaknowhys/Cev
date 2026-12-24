@@ -1,5 +1,11 @@
 {
   "opt_modes": ["Debug", "ReleaseSafe", "ReleaseFast", "ReleaseSmall"],
+  "timeouts": {
+    "build_s": 600,
+    "stage1_s": 60,
+    "suite_s": 1800,
+    "remote_s": 1800
+  },
   "compilers": [
     {
       "name": "msvc",

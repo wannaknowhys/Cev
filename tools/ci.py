@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Unified local and CI verification runner for Cev.
 
-Reads machine-local compiler and remote target configuration from
+Reads machine-local compiler, timeout, and remote target configuration from
 `tools/ci-local/ci.json` (gitignored; see `tools/ci.example.json` for schema),
 or from `--config <path>`. Missing config or unknown schema keys fail loudly.
 
 Pipeline per machine:
+  0. Acquire single-instance concurrency lock (`temp/ci.lock`) and preflight
+     all required compiler/SSH executables before starting any work.
   1. Build `cevc` with every compiler in `compilers[]` (strict warnings / -Werror).
   2. Stage 1 differential check (when >= 2 compilers):
      - Emit LLVM IR across positive corpus (e2e lang/compiler/pkg, examples, std)
@@ -15,21 +17,23 @@ Pipeline per machine:
   3. Stage 2 full runtime verification (once per platform, on compilers with
      `"run_e2e": true`): run syntax, sema, runtime, and e2e test suites.
 
-When `targets[]` is non-empty and `--local-only` is not set, local and remote
-targets execute in parallel. Source sync explicitly excludes `tools/ci-local/`
-so remote machine configs are never overwritten.
+All subprocesses run with raw-bytes UTF-8 decoding (errors="replace") and
+configured timeouts that terminate the entire process tree on expiry.
 """
 
 from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import ctypes
 import difflib
 import io
 import json
 import os
 import platform
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -43,14 +47,22 @@ from typing import Any
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = ROOT_DIR / "tools" / "ci-local" / "ci.json"
 EXAMPLE_CONFIG = ROOT_DIR / "tools" / "ci.example.json"
+LOCK_FILE = ROOT_DIR / "temp" / "ci.lock"
 
-ALLOWED_TOP_KEYS = {"opt_modes", "compilers", "targets"}
+ALLOWED_TOP_KEYS = {"opt_modes", "compilers", "targets", "timeouts"}
 ALLOWED_COMPILER_KEYS = {"name", "driver", "generator", "cc", "flags", "baseline", "run_e2e"}
 ALLOWED_TARGET_KEYS = {"name", "ssh", "remote_dir", "python"}
+ALLOWED_TIMEOUT_KEYS = {"build_s", "stage1_s", "suite_s", "remote_s"}
 ALLOWED_DRIVERS = {"cmake", "direct"}
 ALLOWED_OPT_MODES = {"Debug", "ReleaseSafe", "ReleaseFast", "ReleaseSmall"}
-SYNC_CLEAN_DIRS = ["compiler", "examples", "runtime", "std", "tests"]
+DEFAULT_TIMEOUTS = {
+    "build_s": 600,
+    "stage1_s": 60,
+    "suite_s": 1800,
+    "remote_s": 1800,
+}
 
+SYNC_CLEAN_DIRS = ["compiler", "examples", "runtime", "std", "tests"]
 SYNC_PATHS = [
     "CMakeLists.txt",
     "README.md",
@@ -67,12 +79,21 @@ SYNC_PATHS = [
 
 
 @dataclass
+class CmdResult:
+    returncode: int
+    stdout: str
+    stderr: str
+    timed_out: bool = False
+
+
+@dataclass
 class BuildResult:
     name: str
     bin_path: Path | None
     ok: bool
     elapsed_s: float
     error: str = ""
+    timed_out: bool = False
 
 
 @dataclass
@@ -98,6 +119,7 @@ class SuiteResult:
     summary_line: str
     elapsed_s: float
     output: str = ""
+    timed_out: bool = False
 
 
 def is_windows() -> bool:
@@ -108,15 +130,187 @@ def exe_suffix() -> str:
     return ".exe" if is_windows() else ""
 
 
-def run_utf8(cmd: list[str], *, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        cmd,
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+def configure_stdio_utf8() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    """Terminate proc and all of its descendants across Windows and POSIX."""
+    if proc.poll() is not None:
+        return
+    if is_windows():
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+            )
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    try:
+        proc.wait(timeout=10)
+    except Exception:
+        pass
+
+
+def run_cmd(
+    cmd: list[str],
+    *,
+    cwd: Path | None = None,
+    timeout_s: float | None = None,
+    input_bytes: bytes | None = None,
+) -> CmdResult:
+    """Run a command with raw-bytes UTF-8 decoding, OSError handling, and process-tree timeout."""
+    popen_kwargs: dict[str, Any] = {
+        "cwd": cwd,
+        "stdin": subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+    }
+    if is_windows():
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    try:
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+    except OSError as exc:
+        exe = cmd[0] if cmd else "<empty>"
+        return CmdResult(
+            returncode=127,
+            stdout="",
+            stderr=f"executable not found or failed to launch: '{exe}' ({exc})",
+            timed_out=False,
+        )
+
+    try:
+        out_b, err_b = proc.communicate(input=input_bytes, timeout=timeout_s)
+        return CmdResult(
+            returncode=proc.returncode,
+            stdout=(out_b or b"").decode("utf-8", errors="replace"),
+            stderr=(err_b or b"").decode("utf-8", errors="replace"),
+            timed_out=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        kill_process_tree(proc)
+        partial_out = (exc.stdout or b"").decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else ""
+        partial_err = (exc.stderr or b"").decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else ""
+        cmd_preview = " ".join(cmd[:6]) + (" ..." if len(cmd) > 6 else "")
+        msg = f"[TIMEOUT] exceeded {timeout_s}s limit: {cmd_preview}"
+        if partial_err.strip():
+            msg += "\n" + partial_err.strip()
+        return CmdResult(
+            returncode=124,
+            stdout=partial_out,
+            stderr=msg,
+            timed_out=True,
+        )
+
+
+def is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if is_windows():
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong(0)
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    else:
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+
+class InstanceLock:
+    """Atomic O_EXCL local lock file with stale-PID takeover."""
+
+    def __init__(self, lock_path: Path) -> None:
+        self.lock_path = lock_path
+        self.acquired = False
+
+    def acquire(self) -> None:
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps({"pid": os.getpid(), "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}) + "\n"
+        for _ in range(3):
+            try:
+                fd = os.open(str(self.lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+                try:
+                    os.write(fd, payload.encode("utf-8"))
+                finally:
+                    os.close(fd)
+                self.acquired = True
+                return
+            except FileExistsError:
+                holder_pid = self._read_pid()
+                if holder_pid is not None and is_pid_alive(holder_pid):
+                    raise SystemExit(
+                        f"error: another ci.py instance is already running (pid={holder_pid}, lock={self.lock_path})"
+                    )
+                print(
+                    f"[LOCK] taking over stale lock {self.lock_path} (dead pid={holder_pid})",
+                    file=sys.stderr,
+                )
+                try:
+                    self.lock_path.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    raise SystemExit(f"error: failed to remove stale lock {self.lock_path}: {exc}") from exc
+        raise SystemExit(f"error: could not acquire lock {self.lock_path} after retries")
+
+    def _read_pid(self) -> int | None:
+        try:
+            raw = self.lock_path.read_text(encoding="utf-8", errors="replace").strip()
+            if not raw:
+                return None
+            data = json.loads(raw)
+            pid = data.get("pid")
+            return int(pid) if isinstance(pid, int) else None
+        except Exception:
+            return None
+
+    def release(self) -> None:
+        if not self.acquired:
+            return
+        self.acquired = False
+        try:
+            if self._read_pid() == os.getpid():
+                self.lock_path.unlink(missing_ok=True)
+        except Exception:
+            pass
 
 
 def validate_config(data: Any, path: Path) -> dict[str, Any]:
@@ -135,6 +329,20 @@ def validate_config(data: Any, path: Path) -> dict[str, Any]:
         raise SystemExit(f"error: {path}: unknown opt_modes {unknown_modes}; allowed: {sorted(ALLOWED_OPT_MODES)}")
     if len(set(opt_modes)) != len(opt_modes):
         raise SystemExit(f"error: {path}: duplicate entries in 'opt_modes': {opt_modes}")
+
+    timeouts = dict(DEFAULT_TIMEOUTS)
+    if "timeouts" in data:
+        raw_t = data["timeouts"]
+        if not isinstance(raw_t, dict):
+            raise SystemExit(f"error: {path}: 'timeouts' must be an object")
+        unknown_to = set(raw_t.keys()) - ALLOWED_TIMEOUT_KEYS
+        if unknown_to:
+            raise SystemExit(f"error: {path}: 'timeouts' unknown key(s): {sorted(unknown_to)}")
+        for k, v in raw_t.items():
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0:
+                raise SystemExit(f"error: {path}: timeouts.{k} must be a positive number (got {v!r})")
+            timeouts[k] = float(v)
+    data["timeouts"] = timeouts
 
     compilers = data.get("compilers")
     if not isinstance(compilers, list) or not compilers:
@@ -201,8 +409,8 @@ def validate_config(data: Any, path: Path) -> dict[str, Any]:
         for req in ("name", "ssh", "remote_dir"):
             if not isinstance(tgt.get(req), str) or not tgt[req].strip():
                 raise SystemExit(f"error: {path}: targets[{idx}].{req} must be a non-empty string")
-        if tgt["remote_dir"].strip() in {"/", ".", "~"}:
-            raise SystemExit(f"error: {path}: targets[{idx}].remote_dir must not be '/', '.' or '~' (remote sync deletes synced dirs under it)")
+        if any(c in tgt["remote_dir"] for c in " \t\n;'\"`$|&<>") or tgt["remote_dir"].rstrip("/") == "":
+            raise SystemExit(f"error: {path}: targets[{idx}].remote_dir is unsafe: {tgt['remote_dir']!r}")
         if "python" in tgt and (not isinstance(tgt["python"], str) or not tgt["python"].strip()):
             raise SystemExit(f"error: {path}: targets[{idx}].python must be a non-empty string")
         if tgt["name"] in seen_targets:
@@ -227,13 +435,43 @@ def load_config(config_path: Path | None) -> tuple[dict[str, Any], str]:
     return validate_config(raw, path), str(path)
 
 
+def preflight_executables(compilers: list[dict[str, Any]], targets: list[dict[str, Any]]) -> list[str]:
+    """Check all required executables up front before building anything."""
+    missing: list[str] = []
+    seen: set[str] = set()
+
+    def check_exe(exe: str, context: str) -> None:
+        if not exe:
+            return
+        key = f"{exe}|{context}"
+        if key in seen:
+            return
+        seen.add(key)
+        if shutil.which(exe) is None and not Path(exe).is_file():
+            missing.append(f"'{exe}' (required by {context})")
+
+    for spec in compilers:
+        name = spec["name"]
+        if spec["driver"] == "cmake":
+            check_exe("cmake", f"compiler '{name}' [cmake]")
+            if spec.get("cc"):
+                check_exe(spec["cc"], f"compiler '{name}' [cc]")
+        else:
+            check_exe(spec["cc"], f"compiler '{name}' [direct]")
+
+    if targets:
+        check_exe("ssh", "remote targets[]")
+
+    return missing
+
+
 def compiler_sources() -> list[str]:
     core = sorted((ROOT_DIR / "compiler" / "core").glob("*.c"))
     cli = sorted((ROOT_DIR / "compiler" / "cli").glob("*.c"))
     return [str(p) for p in core + cli]
 
 
-def build_compiler(spec: dict[str, Any], work_dir: Path) -> BuildResult:
+def build_compiler(spec: dict[str, Any], work_dir: Path, timeout_s: float) -> BuildResult:
     name = spec["name"]
     driver = spec["driver"]
     cc = spec.get("cc", "")
@@ -254,14 +492,15 @@ def build_compiler(spec: dict[str, Any], work_dir: Path) -> BuildResult:
             cfg_cmd += [f"-DCMAKE_C_FLAGS={' '.join(flags)}"]
         cfg_cmd += ["-DCMAKE_BUILD_TYPE=Release"]
 
-        r = run_utf8(cfg_cmd, cwd=ROOT_DIR)
+        r = run_cmd(cfg_cmd, cwd=ROOT_DIR, timeout_s=timeout_s)
         if r.returncode != 0:
-            return BuildResult(name, None, False, time.monotonic() - t0, r.stdout + r.stderr)
+            return BuildResult(name, None, False, time.monotonic() - t0, (r.stdout + "\n" + r.stderr).strip(), r.timed_out)
 
+        rem = max(1.0, timeout_s - (time.monotonic() - t0))
         bld_cmd = ["cmake", "--build", str(bdir), "--config", "Release"]
-        r2 = run_utf8(bld_cmd, cwd=ROOT_DIR)
+        r2 = run_cmd(bld_cmd, cwd=ROOT_DIR, timeout_s=rem)
         if r2.returncode != 0:
-            return BuildResult(name, None, False, time.monotonic() - t0, r2.stdout + r2.stderr)
+            return BuildResult(name, None, False, time.monotonic() - t0, (r2.stdout + "\n" + r2.stderr).strip(), r2.timed_out)
 
         candidates = [
             bdir / f"cevc{exe_suffix()}",
@@ -286,16 +525,15 @@ def build_compiler(spec: dict[str, Any], work_dir: Path) -> BuildResult:
             *compiler_sources(),
             "-o", str(out_bin),
         ]
-        r = run_utf8(cmd, cwd=ROOT_DIR)
+        r = run_cmd(cmd, cwd=ROOT_DIR, timeout_s=timeout_s)
         if r.returncode != 0:
-            return BuildResult(name, None, False, time.monotonic() - t0, r.stdout + r.stderr)
+            return BuildResult(name, None, False, time.monotonic() - t0, (r.stdout + "\n" + r.stderr).strip(), r.timed_out)
         return BuildResult(name, out_bin, True, time.monotonic() - t0)
 
     return BuildResult(name, None, False, 0.0, f"unknown build driver: {driver}")
 
 
 def collect_ir_corpus() -> list[tuple[str, list[str]]]:
-    """Return list of (relative_target, extra_cli_flags) for --emit-ll diffing."""
     items: list[tuple[str, list[str]]] = []
 
     for p in sorted((ROOT_DIR / "tests" / "e2e" / "lang").glob("*.cev")):
@@ -322,7 +560,6 @@ def collect_ir_corpus() -> list[tuple[str, list[str]]]:
 
 
 def collect_diag_corpus() -> list[tuple[str, list[str]]]:
-    """Return list of (relative_target, cli_flags) for exit-code + diag parity."""
     items: list[tuple[str, list[str]]] = []
     for p in sorted((ROOT_DIR / "tests" / "syntax" / "pass").glob("*.cev")):
         items.append((p.relative_to(ROOT_DIR).as_posix(), ["--dump-ast"]))
@@ -338,25 +575,25 @@ def norm_text(s: str) -> str:
 
 
 def run_ir_one(
-    cevc_bin: Path, target: str, extra: list[str], opt_mode: str, out_dir: Path, tag: str
-) -> tuple[int, bytes, str]:
+    cevc_bin: Path, target: str, extra: list[str], opt_mode: str, out_dir: Path, tag: str, timeout_s: float
+) -> tuple[int, bytes, str, bool]:
     ll_path = out_dir / f"{tag}.ll"
     cmd = [str(cevc_bin), "--emit-ll", *extra, "-O", opt_mode, target, "-o", str(ll_path)]
-    r = run_utf8(cmd, cwd=ROOT_DIR)
+    r = run_cmd(cmd, cwd=ROOT_DIR, timeout_s=timeout_s)
     ll_bytes = ll_path.read_bytes() if (r.returncode == 0 and ll_path.exists()) else b""
     if ll_path.exists():
         ll_path.unlink()
-    return r.returncode, ll_bytes, norm_text(r.stderr)
+    return r.returncode, ll_bytes, norm_text(r.stderr), r.timed_out
 
 
-def run_diag_one(cevc_bin: Path, target: str, flags: list[str]) -> tuple[int, str, str]:
+def run_diag_one(cevc_bin: Path, target: str, flags: list[str], timeout_s: float) -> tuple[int, str, str, bool]:
     cmd = [str(cevc_bin), *flags, target]
-    r = run_utf8(cmd, cwd=ROOT_DIR)
-    return r.returncode, norm_text(r.stdout), norm_text(r.stderr)
+    r = run_cmd(cmd, cwd=ROOT_DIR, timeout_s=timeout_s)
+    return r.returncode, norm_text(r.stdout), norm_text(r.stderr), r.timed_out
 
 
 def run_stage1_diff(
-    ref: BuildResult, others: list[BuildResult], opt_modes: list[str], jobs: int
+    ref: BuildResult, others: list[BuildResult], opt_modes: list[str], jobs: int, timeout_s: float
 ) -> Stage1Summary:
     t0 = time.monotonic()
     summary = Stage1Summary()
@@ -372,12 +609,17 @@ def run_stage1_diff(
 
         def check_ir_item(idx: int, target: str, extra: list[str], mode: str) -> tuple[int, list[DiffFailure]]:
             fails: list[DiffFailure] = []
-            ref_rc, ref_ll, ref_err = run_ir_one(ref.bin_path, target, extra, mode, tmp_path, f"r_{idx}")
+            ref_rc, ref_ll, ref_err, ref_to = run_ir_one(ref.bin_path, target, extra, mode, tmp_path, f"r_{idx}", timeout_s)
             comps = 0
             for j, oth in enumerate(others):
                 comps += 1
-                oth_rc, oth_ll, oth_err = run_ir_one(oth.bin_path, target, extra, mode, tmp_path, f"o_{idx}_{j}")
-                if ref_rc != oth_rc:
+                oth_rc, oth_ll, oth_err, oth_to = run_ir_one(oth.bin_path, target, extra, mode, tmp_path, f"o_{idx}_{j}", timeout_s)
+                if ref_to or oth_to:
+                    fails.append(DiffFailure(
+                        f"{target} [-O {mode}]", ref.name, oth.name,
+                        ref_err if ref_to else oth_err,
+                    ))
+                elif ref_rc != oth_rc:
                     fails.append(DiffFailure(
                         f"{target} [-O {mode}]", ref.name, oth.name,
                         f"exit code mismatch: {ref.name}={ref_rc} vs {oth.name}={oth_rc}",
@@ -402,12 +644,17 @@ def run_stage1_diff(
 
         def check_diag_item(target: str, flags: list[str]) -> tuple[int, list[DiffFailure]]:
             fails: list[DiffFailure] = []
-            ref_rc, ref_out, ref_err = run_diag_one(ref.bin_path, target, flags)
+            ref_rc, ref_out, ref_err, ref_to = run_diag_one(ref.bin_path, target, flags, timeout_s)
             comps = 0
             for oth in others:
                 comps += 1
-                oth_rc, oth_out, oth_err = run_diag_one(oth.bin_path, target, flags)
-                if ref_rc != oth_rc or ref_err != oth_err or (ref_rc == 0 and ref_out != oth_out):
+                oth_rc, oth_out, oth_err, oth_to = run_diag_one(oth.bin_path, target, flags, timeout_s)
+                if ref_to or oth_to:
+                    fails.append(DiffFailure(
+                        f"{target} ({' '.join(flags)})", ref.name, oth.name,
+                        ref_err if ref_to else oth_err,
+                    ))
+                elif ref_rc != oth_rc or ref_err != oth_err or (ref_rc == 0 and ref_out != oth_out):
                     fails.append(DiffFailure(
                         f"{target} ({' '.join(flags)})", ref.name, oth.name,
                         f"rc {ref_rc} vs {oth_rc}; stderr equal={ref_err == oth_err}; stdout equal={ref_out == oth_out}",
@@ -436,7 +683,7 @@ def run_stage1_diff(
     return summary
 
 
-def run_stage2_suites(cevc_bin: Path) -> list[SuiteResult]:
+def run_stage2_suites(cevc_bin: Path, suite_timeout_s: float) -> list[SuiteResult]:
     py = sys.executable
     suites = [
         ("syntax", [py, "tests/run_syntax_tests.py", str(cevc_bin)]),
@@ -447,21 +694,25 @@ def run_stage2_suites(cevc_bin: Path) -> list[SuiteResult]:
     results: list[SuiteResult] = []
     for name, cmd in suites:
         t0 = time.monotonic()
-        r = run_utf8(cmd, cwd=ROOT_DIR)
-        out = r.stdout + r.stderr
+        r = run_cmd(cmd, cwd=ROOT_DIR, timeout_s=suite_timeout_s)
+        out = (r.stdout + ("\n" + r.stderr if r.stderr else "")).strip()
         summary_line = ""
-        for line in reversed(out.splitlines()):
-            if "Summary:" in line:
-                summary_line = line.strip()
-                break
-        if not summary_line:
-            summary_line = f"rc={r.returncode}"
+        if r.timed_out:
+            summary_line = f"[TIMEOUT] exceeded {suite_timeout_s}s"
+        else:
+            for line in reversed(out.splitlines()):
+                if "Summary:" in line:
+                    summary_line = line.strip()
+                    break
+            if not summary_line:
+                summary_line = f"rc={r.returncode}"
         results.append(SuiteResult(
             name=name,
-            ok=(r.returncode == 0),
+            ok=(r.returncode == 0 and not r.timed_out),
             summary_line=summary_line,
             elapsed_s=time.monotonic() - t0,
-            output=out if r.returncode != 0 else "",
+            output=out if (r.returncode != 0 or r.timed_out) else "",
+            timed_out=r.timed_out,
         ))
     return results
 
@@ -484,33 +735,59 @@ def build_sync_tar() -> bytes:
     return buf.getvalue()
 
 
-def run_remote_target(target: dict[str, Any], tar_bytes: bytes, ir_only: bool) -> tuple[str, bool, str, float]:
+def run_remote_target(
+    target: dict[str, Any], tar_bytes: bytes, ir_only: bool, remote_timeout_s: float
+) -> tuple[str, bool, str, float]:
     name = target["name"]
     ssh_host = target["ssh"]
     remote_dir = target["remote_dir"]
     py = target.get("python", "python3")
     t0 = time.monotonic()
 
-    sync_err = ""
-    for _ in range(4):
-        p = subprocess.run(
-            ["ssh", "-o", "ConnectTimeout=10", ssh_host, f"mkdir -p {remote_dir} && cd {remote_dir} && rm -rf {' '.join(SYNC_CLEAN_DIRS)} && tar -xzf - -C ."],
-            input=tar_bytes,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
-        if p.returncode == 0:
-            break
-        sync_err = p.stdout.decode("utf-8", errors="replace").strip()
-        time.sleep(2)
-    else:
-        return name, False, f"SSH sync failed after 4 attempts: {sync_err}", time.monotonic() - t0
-
     flags = "--local-only" + (" --ir-only" if ir_only else "")
-    remote_cmd = f"cd {remote_dir} && {py} tools/ci.py {flags}"
-    p2 = run_utf8(["ssh", "-o", "ConnectTimeout=10", ssh_host, remote_cmd])
-    out = (p2.stdout + ("\n" + p2.stderr if p2.stderr else "")).strip()
-    return name, (p2.returncode == 0), out, time.monotonic() - t0
+    q_dir = shlex.quote(remote_dir)
+    q_py = shlex.quote(py)
+    clean_dirs = " ".join(SYNC_CLEAN_DIRS)
+    # Single atomic locked remote session: acquire flock -n first, then clean + extract + run ci.py.
+    # If flock fails, exit 99 immediately so caller reports [REMOTE BUSY] without touching files.
+    inner_script = (
+        f"mkdir -p {q_dir}/temp && "
+        f"cd {q_dir} && "
+        f"rm -rf {clean_dirs} && "
+        f"tar -xzf - -C . && "
+        f"{q_py} tools/ci.py {flags}"
+    )
+    # Use FD-based flock for BusyBox and util-linux portability (BusyBox flock lacks -E).
+    remote_cmd = (
+        f"mkdir -p {q_dir}/temp && "
+        f"{{ flock -n 9 || exit 99; sh -c {shlex.quote(inner_script)}; }} "
+        f"9>{q_dir}/temp/ci.remote.lock"
+    )
+
+    ssh_cmd = ["ssh", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", ssh_host, remote_cmd]
+    last_res: CmdResult | None = None
+    for attempt in range(4):
+        rem = max(1.0, remote_timeout_s - (time.monotonic() - t0))
+        res = run_cmd(ssh_cmd, timeout_s=rem, input_bytes=tar_bytes)
+        last_res = res
+        if res.timed_out:
+            return name, False, res.stderr.strip(), time.monotonic() - t0
+        if res.returncode == 99:
+            return (
+                name,
+                False,
+                f"[REMOTE BUSY] another ci.py instance holds {remote_dir}/temp/ci.remote.lock on '{name}'",
+                time.monotonic() - t0,
+            )
+        # Retry only on transient SSH connection failure (rc=255) before remote command ran
+        if res.returncode == 255 and attempt < 3:
+            time.sleep(2)
+            continue
+        break
+
+    assert last_res is not None
+    out = (last_res.stdout + ("\n" + last_res.stderr if last_res.stderr else "")).strip()
+    return name, (last_res.returncode == 0), out, time.monotonic() - t0
 
 
 def run_local(cfg: dict[str, Any], cfg_src: str, ir_only: bool, jobs: int) -> tuple[bool, str]:
@@ -520,15 +797,16 @@ def run_local(cfg: dict[str, Any], cfg_src: str, ir_only: bool, jobs: int) -> tu
     lines.append(f"=== LOCAL CI [{host_label}] config={cfg_src} ===")
 
     compilers = cfg["compilers"]
+    timeouts = cfg["timeouts"]
     work_dir = ROOT_DIR / "temp" / "ci"
     work_dir.mkdir(parents=True, exist_ok=True)
 
     built_by_name: dict[str, BuildResult] = {}
     all_ok = True
     for spec in compilers:
-        br = build_compiler(spec, work_dir)
+        br = build_compiler(spec, work_dir, timeouts["build_s"])
         built_by_name[spec["name"]] = br
-        status = "OK" if br.ok else "FAIL"
+        status = "TIMEOUT" if br.timed_out else ("OK" if br.ok else "FAIL")
         tags = []
         if spec["baseline"]:
             tags.append("baseline")
@@ -548,7 +826,7 @@ def run_local(cfg: dict[str, Any], cfg_src: str, ir_only: bool, jobs: int) -> tu
     ref_br = built_by_name[ref_spec["name"]]
     other_brs = [built_by_name[s["name"]] for s in compilers if not s["baseline"]]
 
-    s1 = run_stage1_diff(ref_br, other_brs, cfg["opt_modes"], jobs)
+    s1 = run_stage1_diff(ref_br, other_brs, cfg["opt_modes"], jobs, timeouts["stage1_s"])
     if other_brs:
         other_names = ",".join(b.name for b in other_brs)
         s1_status = "PASS" if not s1.failures else "FAIL"
@@ -570,8 +848,8 @@ def run_local(cfg: dict[str, Any], cfg_src: str, ir_only: bool, jobs: int) -> tu
                 continue
             br = built_by_name[spec["name"]]
             lines.append(f"  [STAGE2] running full suites with cevc({br.name})")
-            for sr in run_stage2_suites(br.bin_path):
-                st = "PASS" if sr.ok else "FAIL"
+            for sr in run_stage2_suites(br.bin_path, timeouts["suite_s"]):
+                st = "TIMEOUT" if sr.timed_out else ("PASS" if sr.ok else "FAIL")
                 lines.append(f"    [{st}] {sr.name:8s} {sr.summary_line} ({sr.elapsed_s:.1f}s)")
                 if not sr.ok:
                     all_ok = False
@@ -583,6 +861,8 @@ def run_local(cfg: dict[str, Any], cfg_src: str, ir_only: bool, jobs: int) -> tu
 
 
 def main() -> int:
+    configure_stdio_utf8()
+
     ap = argparse.ArgumentParser(description="Cev multi-compiler IR diff and full CI runner.")
     ap.add_argument("--config", type=Path, default=None, help="Path to CI JSON config (default: tools/ci-local/ci.json)")
     ap.add_argument("--local-only", action="store_true", help="Run only on the local machine (ignore targets[])")
@@ -593,38 +873,51 @@ def main() -> int:
     cfg, cfg_src = load_config(args.config)
     targets = [] if args.local_only else list(cfg.get("targets", []))
 
-    t_all = time.monotonic()
-    overall_ok = True
+    missing = preflight_executables(cfg["compilers"], targets)
+    if missing:
+        print("error: preflight check failed — missing required executable(s) in PATH:", file=sys.stderr)
+        for item in missing:
+            print(f"  - {item}", file=sys.stderr)
+        return 1
 
-    if not targets:
-        ok, report = run_local(cfg, cfg_src, args.ir_only, args.jobs)
-        print(report)
-        return 0 if ok else 1
+    lock = InstanceLock(LOCK_FILE)
+    lock.acquire()
+    try:
+        t_all = time.monotonic()
+        overall_ok = True
 
-    tar_bytes = build_sync_tar()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1 + len(targets)) as pool:
-        local_fut = pool.submit(run_local, cfg, cfg_src, args.ir_only, args.jobs)
-        remote_futs = [
-            pool.submit(run_remote_target, tgt, tar_bytes, args.ir_only)
-            for tgt in targets
-        ]
+        if not targets:
+            ok, report = run_local(cfg, cfg_src, args.ir_only, args.jobs)
+            print(report)
+            return 0 if ok else 1
 
-        local_ok, local_report = local_fut.result()
-        print(local_report)
-        print()
-        if not local_ok:
-            overall_ok = False
+        tar_bytes = build_sync_tar()
+        remote_timeout_s = cfg["timeouts"]["remote_s"]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1 + len(targets)) as pool:
+            local_fut = pool.submit(run_local, cfg, cfg_src, args.ir_only, args.jobs)
+            remote_futs = [
+                pool.submit(run_remote_target, tgt, tar_bytes, args.ir_only, remote_timeout_s)
+                for tgt in targets
+            ]
 
-        for fut in remote_futs:
-            rname, rok, rout, rdt = fut.result()
-            print(f"--- REMOTE TARGET [{rname}] ({rdt:.1f}s) ---")
-            print(rout)
+            local_ok, local_report = local_fut.result()
+            print(local_report)
             print()
-            if not rok:
+            if not local_ok:
                 overall_ok = False
 
-    print(f"=== OVERALL CI {'PASSED' if overall_ok else 'FAILED'} ({time.monotonic() - t_all:.1f}s) ===")
-    return 0 if overall_ok else 1
+            for fut in remote_futs:
+                rname, rok, rout, rdt = fut.result()
+                print(f"--- REMOTE TARGET [{rname}] ({rdt:.1f}s) ---")
+                print(rout)
+                print()
+                if not rok:
+                    overall_ok = False
+
+        print(f"=== OVERALL CI {'PASSED' if overall_ok else 'FAILED'} ({time.monotonic() - t_all:.1f}s) ===")
+        return 0 if overall_ok else 1
+    finally:
+        lock.release()
 
 
 if __name__ == "__main__":
