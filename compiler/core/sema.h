@@ -65,6 +65,7 @@ struct SemaType {
 bool cev_sema_check(CevProgram *prog,
                     CevArena *arena,
                     CevDiagList *diags,
-                    CevRuntimeMode runtime_mode);
+                    CevRuntimeMode runtime_mode,
+                    bool whole_program_exe);
 
 #endif /* CEV_SEMA_H */

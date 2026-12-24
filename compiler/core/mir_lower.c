@@ -2123,7 +2123,7 @@ bool cev_mir_lower_program(const CevProgram *prog,
 
     uint32_t count = 0u;
     for (size_t i = 0u; i < prog->fn_count; i++) {
-        if (prog->fns[i]->body != NULL) {
+        if (prog->fns[i]->body != NULL && prog->fns[i]->is_reachable) {
             count++;
         }
     }
@@ -2140,7 +2140,7 @@ bool cev_mir_lower_program(const CevProgram *prog,
 
     uint32_t idx = 0u;
     for (size_t i = 0u; i < prog->fn_count; i++) {
-        if (prog->fns[i]->body == NULL) {
+        if (prog->fns[i]->body == NULL || !prog->fns[i]->is_reachable) {
             continue;
         }
         if (!cev_mir_lower_fn(prog->fns[i], arena, diags, &out_mir->fns[idx++])) {

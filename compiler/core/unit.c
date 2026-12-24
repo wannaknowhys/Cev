@@ -34,6 +34,7 @@ struct CevUnit {
     bool checked;
     CevOptMode opt_mode;
     CevRuntimeMode runtime_mode;
+    bool whole_program;
 
     /* Package loader state */
     const char *root_dir;
@@ -577,6 +578,16 @@ CevRuntimeMode cev_unit_get_runtime_mode(const CevUnit *unit) {
     return unit->runtime_mode;
 }
 
+void cev_unit_set_whole_program(CevUnit *unit, bool whole_program) {
+    if (unit != NULL) {
+        unit->whole_program = whole_program;
+    }
+}
+
+bool cev_unit_get_whole_program(const CevUnit *unit) {
+    return unit != NULL && unit->whole_program;
+}
+
 void cev_unit_set_pkg_loader(CevUnit *unit,
                              const char *root_dir,
                              const char *root_pkg_name,
@@ -628,11 +639,11 @@ bool cev_unit_lex(CevUnit *unit) {
         return false;
     }
     if (unit->lexed) {
-        return unit->diags.count == 0u && !unit->diags.oom;
+        return unit->diags.error_count == 0u && !unit->diags.oom;
     }
     unit->lexed = true;
     bool ok = cev_lex(unit->src, unit->src_len, &unit->arena, &unit->diags, &unit->tokens);
-    return ok && unit->diags.count == 0u && !unit->diags.oom;
+    return ok && unit->diags.error_count == 0u && !unit->diags.oom;
 }
 
 bool cev_unit_parse(CevUnit *unit) {
@@ -643,7 +654,7 @@ bool cev_unit_parse(CevUnit *unit) {
         return false;
     }
     if (unit->parsed) {
-        return unit->diags.count == 0u && !unit->diags.oom;
+        return unit->diags.error_count == 0u && !unit->diags.oom;
     }
     unit->parsed = true;
     return cev_parse(&unit->tokens, &unit->arena, &unit->diags, &unit->prog);
@@ -657,13 +668,13 @@ bool cev_unit_check(CevUnit *unit) {
         return false;
     }
     if (unit->checked) {
-        return unit->diags.count == 0u && !unit->diags.oom;
+        return unit->diags.error_count == 0u && !unit->diags.oom;
     }
     unit->checked = true;
     if (!load_packages_and_merge(unit)) {
         return false;
     }
-    return cev_sema_check(&unit->prog, &unit->arena, &unit->diags, unit->runtime_mode);
+    return cev_sema_check(&unit->prog, &unit->arena, &unit->diags, unit->runtime_mode, unit->whole_program);
 }
 
 bool cev_unit_dump_tokens(CevUnit *unit, CevStr *out) {

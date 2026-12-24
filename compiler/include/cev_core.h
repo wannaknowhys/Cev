@@ -74,6 +74,9 @@ CevOptMode cev_unit_get_opt_mode(const CevUnit *unit);
 void cev_unit_set_runtime_mode(CevUnit *unit, CevRuntimeMode mode);
 CevRuntimeMode cev_unit_get_runtime_mode(const CevUnit *unit);
 
+void cev_unit_set_whole_program(CevUnit *unit, bool whole_program);
+bool cev_unit_get_whole_program(const CevUnit *unit);
+
 typedef struct {
     const char *filename;
     const char *src;

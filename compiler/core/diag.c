@@ -11,6 +11,7 @@ void cev_diag_init(CevDiagList *list, CevArena *arena) {
     list->arena = arena;
     list->items = NULL;
     list->count = 0u;
+    list->error_count = 0u;
     list->cap = 0u;
     list->oom = false;
 }
@@ -46,6 +47,7 @@ static const char *copy_cstr(CevDiagList *list, const char *s) {
 }
 
 static void push_diag(CevDiagList *list,
+                      CevDiagSeverity severity,
                       CevSpan span,
                       const char *msg,
                       bool has_note,
@@ -70,7 +72,10 @@ static void push_diag(CevDiagList *list,
     }
 
     CevDiag *d = &list->items[list->count++];
-    d->severity = CEV_DIAG_ERROR;
+    d->severity = severity;
+    if (severity == CEV_DIAG_ERROR) {
+        list->error_count++;
+    }
     d->span = span;
     d->msg = msg;
     d->has_note = has_note;
@@ -88,7 +93,20 @@ void cev_diag_errorf(CevDiagList *list, CevSpan span, const char *fmt, ...) {
     va_end(args);
 
     CevSpan empty = {0u, 0u, 0u, 0u, 0u};
-    push_diag(list, span, msg, false, empty, NULL);
+    push_diag(list, CEV_DIAG_ERROR, span, msg, false, empty, NULL);
+}
+
+void cev_diag_warningf(CevDiagList *list, CevSpan span, const char *fmt, ...) {
+    if (list == NULL || fmt == NULL) {
+        return;
+    }
+    va_list args;
+    va_start(args, fmt);
+    const char *msg = copy_fmt(list, fmt, args);
+    va_end(args);
+
+    CevSpan empty = {0u, 0u, 0u, 0u, 0u};
+    push_diag(list, CEV_DIAG_WARNING, span, msg, false, empty, NULL);
 }
 
 void cev_diag_errorf_note(CevDiagList *list,
@@ -106,5 +124,5 @@ void cev_diag_errorf_note(CevDiagList *list,
     va_end(args);
 
     const char *note_copy = copy_cstr(list, note_msg);
-    push_diag(list, span, msg, note_copy != NULL, note_span, note_copy);
+    push_diag(list, CEV_DIAG_ERROR, span, msg, note_copy != NULL, note_span, note_copy);
 }

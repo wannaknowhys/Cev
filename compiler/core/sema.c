@@ -6154,10 +6154,282 @@ static void run_fn_escape_fixpoint(Sema *s, const CevFnDecl *fn) {
     verify_expr_escapes(s, fn->body);
 }
 
+/* =========================================================================
+ * Pass 3c: Generic function-reference collector & reachability DCE
+ * ========================================================================= */
+
+typedef struct {
+    const CevProgram *prog;
+    CevArena *arena;
+    CevDiagList *diags;
+    size_t *refs;
+    size_t ref_count;
+    size_t ref_cap;
+} FnRefCollector;
+
+static void ref_collector_add(FnRefCollector *rc, const CevFnDecl *fn) {
+    if (fn == NULL) return;
+    size_t idx = find_fn_index(rc->prog, fn);
+    if (idx >= rc->prog->fn_count) return;
+    for (size_t i = 0u; i < rc->ref_count; i++) {
+        if (rc->refs[i] == idx) return;
+    }
+    if (rc->ref_count == rc->ref_cap) {
+        size_t next_cap = rc->ref_cap == 0u ? 8u : rc->ref_cap * 2u;
+        size_t *next = cev_arena_alloc(rc->arena, next_cap * sizeof(size_t), sizeof(void *));
+        if (next == NULL) {
+            rc->diags->oom = true;
+            return;
+        }
+        if (rc->ref_count > 0u) {
+            memcpy(next, rc->refs, rc->ref_count * sizeof(size_t));
+        }
+        rc->refs = next;
+        rc->ref_cap = next_cap;
+    }
+    rc->refs[rc->ref_count++] = idx;
+}
+
+static void collect_fn_refs_stmt(FnRefCollector *rc, const CevStmt *st);
+
+static void collect_fn_refs_expr(FnRefCollector *rc, const CevExpr *e) {
+    if (e == NULL) return;
+    if (e->sema_type != NULL &&
+        e->sema_type->kind == STY_FN &&
+        e->sema_type->as.fn.decl != NULL) {
+        ref_collector_add(rc, e->sema_type->as.fn.decl);
+    }
+    switch (e->kind) {
+        case EXPR_INT:
+        case EXPR_FLOAT:
+        case EXPR_STR:
+        case EXPR_CHAR:
+        case EXPR_BOOL:
+        case EXPR_NULL:
+        case EXPR_IDENT:
+            break;
+        case EXPR_DOT_VARIANT:
+            if (e->as.dot_variant.has_arg) {
+                collect_fn_refs_expr(rc, e->as.dot_variant.arg);
+            }
+            break;
+        case EXPR_STRUCT_LIT:
+            for (size_t i = 0u; i < e->as.struct_lit.field_count; i++) {
+                collect_fn_refs_expr(rc, e->as.struct_lit.fields[i].value);
+            }
+            break;
+        case EXPR_ARRAY_LIT:
+            for (size_t i = 0u; i < e->as.array_lit.elem_count; i++) {
+                collect_fn_refs_expr(rc, e->as.array_lit.elems[i]);
+            }
+            break;
+        case EXPR_POSTFIX_DEREF:
+        case EXPR_POSTFIX_ADDR:
+        case EXPR_POSTFIX_UNWRAP:
+        case EXPR_RESULT_LIFT:
+        case EXPR_POSTFIX_SIZE:
+        case EXPR_POSTFIX_TAG:
+            collect_fn_refs_expr(rc, e->as.unary.target);
+            break;
+        case EXPR_POSTFIX_INDEX:
+            collect_fn_refs_expr(rc, e->as.index.target);
+            collect_fn_refs_expr(rc, e->as.index.index);
+            break;
+        case EXPR_POSTFIX_SLICE:
+            collect_fn_refs_expr(rc, e->as.slice.target);
+            collect_fn_refs_expr(rc, e->as.slice.lo);
+            collect_fn_refs_expr(rc, e->as.slice.hi);
+            break;
+        case EXPR_POSTFIX_FIELD:
+            if (e->as.field.is_pkg_fn && e->as.field.fn_decl != NULL) {
+                ref_collector_add(rc, e->as.field.fn_decl);
+            }
+            collect_fn_refs_expr(rc, e->as.field.target);
+            break;
+        case EXPR_POSTFIX_CAST:
+            collect_fn_refs_expr(rc, e->as.cast.target);
+            break;
+        case EXPR_CALL:
+            collect_fn_refs_expr(rc, e->as.call.callee);
+            for (size_t i = 0u; i < e->as.call.arg_count; i++) {
+                collect_fn_refs_expr(rc, e->as.call.args[i]);
+            }
+            break;
+        case EXPR_BUILTIN_CALL:
+            for (size_t i = 0u; i < e->as.builtin.arg_count; i++) {
+                collect_fn_refs_expr(rc, e->as.builtin.args[i]);
+            }
+            break;
+        case EXPR_BINARY:
+            collect_fn_refs_expr(rc, e->as.binary.lhs);
+            collect_fn_refs_expr(rc, e->as.binary.rhs);
+            break;
+        case EXPR_IF:
+            collect_fn_refs_expr(rc, e->as.if_expr.cond);
+            collect_fn_refs_expr(rc, e->as.if_expr.then_branch);
+            collect_fn_refs_expr(rc, e->as.if_expr.else_branch);
+            break;
+        case EXPR_SWITCH:
+            collect_fn_refs_expr(rc, e->as.switch_expr.cond);
+            for (size_t i = 0u; i < e->as.switch_expr.arm_count; i++) {
+                collect_fn_refs_expr(rc, e->as.switch_expr.arms[i].body);
+            }
+            break;
+        case EXPR_BLOCK:
+            for (size_t i = 0u; i < e->as.block.stmt_count; i++) {
+                collect_fn_refs_stmt(rc, e->as.block.stmts[i]);
+            }
+            break;
+        case EXPR_AWAIT_SINGLE:
+            collect_fn_refs_expr(rc, e->as.await_single.expr);
+            break;
+        case EXPR_AWAIT_ALL:
+        case EXPR_AWAIT_ANY:
+            for (size_t i = 0u; i < e->as.await_group.call_count; i++) {
+                collect_fn_refs_expr(rc, e->as.await_group.calls[i]);
+            }
+            break;
+    }
+}
+
+static void collect_fn_refs_stmt(FnRefCollector *rc, const CevStmt *st) {
+    if (st == NULL) return;
+    switch (st->kind) {
+        case STMT_VAR:
+            collect_fn_refs_expr(rc, st->as.var_decl.init);
+            break;
+        case STMT_DESTRUCT_VAR:
+            collect_fn_refs_expr(rc, st->as.destruct_var.init);
+            break;
+        case STMT_ASSIGN:
+            collect_fn_refs_expr(rc, st->as.assign.lhs);
+            collect_fn_refs_expr(rc, st->as.assign.rhs);
+            break;
+        case STMT_RETURN:
+            collect_fn_refs_expr(rc, st->as.ret.value);
+            break;
+        case STMT_DEFER:
+            collect_fn_refs_stmt(rc, st->as.defer_stmt.stmt);
+            break;
+        case STMT_SPAWN:
+            collect_fn_refs_expr(rc, st->as.spawn_stmt.call);
+            break;
+        case STMT_WHILE:
+            collect_fn_refs_expr(rc, st->as.while_stmt.cond);
+            collect_fn_refs_expr(rc, st->as.while_stmt.body);
+            break;
+        case STMT_BREAK:
+            collect_fn_refs_expr(rc, st->as.brk.value);
+            break;
+        case STMT_CONTINUE:
+            break;
+        case STMT_EXPR:
+            collect_fn_refs_expr(rc, st->as.expr_stmt.expr);
+            break;
+    }
+}
+
+static void run_reachability_pass(CevProgram *prog,
+                                  CevArena *arena,
+                                  CevDiagList *diags,
+                                  bool whole_program_exe) {
+    if (prog->fn_count == 0u) return;
+
+    uint8_t *visited = cev_arena_alloc(arena, prog->fn_count * sizeof(uint8_t), 1u);
+    size_t *queue = cev_arena_alloc(arena, prog->fn_count * sizeof(size_t), sizeof(void *));
+    if (visited == NULL || queue == NULL) {
+        diags->oom = true;
+        return;
+    }
+    memset(visited, 0, prog->fn_count * sizeof(uint8_t));
+
+    bool has_main = false;
+    for (size_t i = 0u; i < prog->fn_count; i++) {
+        const CevFnDecl *fn = prog->fns[i];
+        if (fn->pkg_id == 0u && cev_str_eq_cstr(fn->name, "main")) {
+            has_main = true;
+            break;
+        }
+    }
+    bool prune_pub = whole_program_exe && has_main;
+
+    size_t q_head = 0u;
+    size_t q_tail = 0u;
+    for (size_t i = 0u; i < prog->fn_count; i++) {
+        const CevFnDecl *fn = prog->fns[i];
+        bool is_root = false;
+        if (fn->pkg_id == 0u &&
+            (cev_str_eq_cstr(fn->name, "main") || cev_str_eq_cstr(fn->name, "on_exit"))) {
+            is_root = true;
+        } else if (fn->is_extern && fn->body != NULL) {
+            is_root = true;
+        } else if (!prune_pub && fn->is_pub && fn->body != NULL) {
+            is_root = true;
+        }
+        if (is_root && !visited[i]) {
+            visited[i] = 1u;
+            queue[q_tail++] = i;
+        }
+    }
+
+    /* Seed functions referenced from global variable/constant initializers. */
+    FnRefCollector global_rc;
+    memset(&global_rc, 0, sizeof(global_rc));
+    global_rc.prog = prog;
+    global_rc.arena = arena;
+    global_rc.diags = diags;
+    for (size_t g = 0u; g < prog->global_count; g++) {
+        if (prog->globals[g]->init != NULL) {
+            collect_fn_refs_expr(&global_rc, prog->globals[g]->init);
+        }
+    }
+    for (size_t r = 0u; r < global_rc.ref_count; r++) {
+        size_t idx = global_rc.refs[r];
+        if (!visited[idx]) {
+            visited[idx] = 1u;
+            queue[q_tail++] = idx;
+        }
+    }
+
+    while (q_head < q_tail) {
+        size_t cur = queue[q_head++];
+        const CevFnDecl *fn = prog->fns[cur];
+        if (fn->body == NULL) continue;
+        FnRefCollector rc;
+        memset(&rc, 0, sizeof(rc));
+        rc.prog = prog;
+        rc.arena = arena;
+        rc.diags = diags;
+        collect_fn_refs_expr(&rc, fn->body);
+        if (diags->oom) return;
+        for (size_t r = 0u; r < rc.ref_count; r++) {
+            size_t next_idx = rc.refs[r];
+            if (!visited[next_idx]) {
+                visited[next_idx] = 1u;
+                queue[q_tail++] = next_idx;
+            }
+        }
+    }
+
+    for (size_t i = 0u; i < prog->fn_count; i++) {
+        CevFnDecl *fn = prog->fns[i];
+        fn->is_reachable = (visited[i] != 0u);
+        if (fn->body != NULL && !fn->is_reachable &&
+            fn->pkg_id == 0u && !fn->is_pub && !fn->is_extern) {
+            if (fn->name.len == 0u || fn->name.ptr[0] != '_') {
+                cev_diag_warningf(diags, fn->span,
+                                  "unused private function '%.*s' (prefix with '_' to ignore)",
+                                  (int)fn->name.len, fn->name.ptr);
+            }
+        }
+    }
+}
+
 bool cev_sema_check(CevProgram *prog,
                     CevArena *arena,
                     CevDiagList *diags,
-                    CevRuntimeMode runtime_mode) {
+                    CevRuntimeMode runtime_mode,
+                    bool whole_program_exe) {
     if (prog == NULL || arena == NULL || diags == NULL) {
         return false;
     }
@@ -6692,7 +6964,7 @@ bool cev_sema_check(CevProgram *prog,
         s.cur_fn = NULL;
     }
 
-    if (diags->count != 0u || diags->oom) {
+    if (diags->error_count != 0u || diags->oom) {
         return false;
     }
 
@@ -6700,5 +6972,10 @@ bool cev_sema_check(CevProgram *prog,
     run_coloring_pass(prog, arena, diags);
     /* Pass 3b: static sync-spawn purity propagation for exported C callbacks & on_exit */
     run_sync_spawn_purity_pass(prog, arena, diags);
-    return diags->count == 0u && !diags->oom;
+    if (diags->error_count != 0u || diags->oom) {
+        return false;
+    }
+    /* Pass 3c: whole-unit function reachability DCE & unused private function warnings */
+    run_reachability_pass(prog, arena, diags, whole_program_exe);
+    return diags->error_count == 0u && !diags->oom;
 }

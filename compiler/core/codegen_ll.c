@@ -3284,7 +3284,7 @@ static void emit_extern_decls(LlCg *cg, const CevProgram *prog) {
 }
 
 static void emit_function(LlCg *cg, const CevFnDecl *fn) {
-    if (fn->is_extern && fn->body == NULL) {
+    if ((fn->is_extern && fn->body == NULL) || !fn->is_reachable) {
         return;
     }
 

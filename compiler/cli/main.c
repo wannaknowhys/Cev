@@ -632,6 +632,7 @@ int main(int argc, char **argv) {
     }
     cev_unit_set_opt_mode(unit, opt_mode);
     cev_unit_set_runtime_mode(unit, runtime_mode);
+    cev_unit_set_whole_program(unit, mode == MODE_BUILD && runtime_mode != CEV_RT_NONE);
 
     if (has_root_pkg) {
         size_t start_i = input_is_dir ? 1u : 0u;
@@ -682,6 +683,9 @@ int main(int argc, char **argv) {
             print_diagnostics(unit, input_path, src, src_len, stderr);
             exit_code = 1;
         } else {
+            if (cev_unit_diag_count(unit) > 0u) {
+                print_diagnostics(unit, input_path, src, src_len, stderr);
+            }
             fwrite(out.ptr, 1u, out.len, stdout);
         }
     } else if (mode == MODE_EMIT_LL) {
@@ -689,13 +693,18 @@ int main(int argc, char **argv) {
         if (!cev_unit_emit_ll(unit, &ll_src)) {
             print_diagnostics(unit, input_path, src, src_len, stderr);
             exit_code = 1;
-        } else if (output_path != NULL) {
+        } else {
+            if (cev_unit_diag_count(unit) > 0u) {
+                print_diagnostics(unit, input_path, src, src_len, stderr);
+            }
+            if (output_path != NULL) {
             if (!write_entire_file(output_path, ll_src)) {
                 fprintf(stderr, "cevc: failed to write '%s'\n", output_path);
                 exit_code = 1;
             }
-        } else {
-            fwrite(ll_src.ptr, 1u, ll_src.len, stdout);
+            } else {
+                fwrite(ll_src.ptr, 1u, ll_src.len, stdout);
+            }
         }
     } else if (mode == MODE_EMIT_OBJ) {
         CevStr ll_src = {NULL, 0u};
@@ -703,6 +712,9 @@ int main(int argc, char **argv) {
             print_diagnostics(unit, input_path, src, src_len, stderr);
             exit_code = 1;
         } else {
+            if (cev_unit_diag_count(unit) > 0u) {
+                print_diagnostics(unit, input_path, src, src_len, stderr);
+            }
             const char *obj_out = output_path != NULL ? output_path : "a.o";
             size_t tmp_len = strlen(obj_out) + 10u;
             char *tmp_ll = malloc(tmp_len);
@@ -738,6 +750,9 @@ int main(int argc, char **argv) {
             print_diagnostics(unit, input_path, src, src_len, stderr);
             exit_code = 1;
         } else {
+            if (cev_unit_diag_count(unit) > 0u) {
+                print_diagnostics(unit, input_path, src, src_len, stderr);
+            }
 #ifdef _WIN32
             const char *exe_out = output_path != NULL ? output_path : "a.exe";
 #else

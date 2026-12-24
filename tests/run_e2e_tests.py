@@ -746,9 +746,10 @@ def main() -> int:
                 f5 += 1
 
     n6, f6 = run_versioning_checks(cevc_path, cc_path, repo_root, out_dir)
+    n7, f7 = run_dead_code_checks(cevc_path, cc_path, repo_root, out_dir)
 
-    total = n1 + n2 + n3 + n4 + n5 + n6
-    failures = f1 + f2 + f3 + f4 + f5 + f6
+    total = n1 + n2 + n3 + n4 + n5 + n6 + n7
+    failures = f1 + f2 + f3 + f4 + f5 + f6 + f7
     print(f"\nSummary: {total - failures}/{total} e2e tests passed")
     return 0 if failures == 0 else 1
 
@@ -821,6 +822,246 @@ def run_versioning_checks(cevc_path: Path, cc_path: str | None, repo_root: Path,
 
     return total, failures
 
+
+
+def run_dead_code_checks(cevc_path: Path, cc_path: str | None, repo_root: Path, out_dir: Path) -> tuple[int, int]:
+    total = 0
+    failures = 0
+    dce_dir = out_dir / "dead_code_checks"
+    dce_dir.mkdir(parents=True, exist_ok=True)
+    cc_args = ["--cc", str(cc_path)] if cc_path else []
+    exe_suffix = ".exe" if os.name == "nt" else ""
+
+    # 1. Sync call chain + global function pointer + extern callback with body all preserved
+    total += 1
+    src1 = dce_dir / "sync_global_extern.cev"
+    src1.write_text(
+        """global const CB: sync fn(i32) i32 = global_cb;
+
+sync fn sync_leaf(x: i32) i32 {
+    return x + 1;
+}
+
+sync fn sync_mid(x: i32) i32 {
+    return sync_leaf(x) * 2;
+}
+
+sync fn global_cb(x: i32) i32 {
+    return x + 10;
+}
+
+extern sync fn c_callback(x: i32) i32 {
+    return x + 7;
+}
+
+fn main() i32 {
+    return sync_mid(5) + CB(3);
+}
+""",
+        encoding="utf-8",
+        newline="\n",
+    )
+    exe1 = dce_dir / f"sync_global_extern{exe_suffix}"
+    ll1 = Path(f"{exe1}.tmp.ll")
+    p1 = run_cmd([str(cevc_path), "--keep-ll", *cc_args, str(src1), "-o", str(exe1)])
+    r1 = run_cmd([str(exe1)]) if p1.returncode == 0 and exe1.exists() else None
+    ir1 = ll1.read_text(encoding="utf-8", errors="replace") if ll1.exists() else ""
+    if (
+        p1.returncode == 0
+        and r1 is not None
+        and r1.returncode == 25
+        and "define " in ir1
+        and "@cev_fn_sync_leaf(" in ir1
+        and "@cev_fn_sync_mid(" in ir1
+        and "@cev_fn_global_cb(" in ir1
+        and "@c_callback(" in ir1
+        and "warning:" not in p1.stderr
+    ):
+        print("[PASS] dce_sync_chain_global_fnptr_and_extern_cb")
+    else:
+        print(
+            f"[FAIL] dce_sync_chain_global_fnptr_and_extern_cb "
+            f"(build_rc={p1.returncode}, run_rc={r1.returncode if r1 else None}, stderr={p1.stderr.strip()!r})"
+        )
+        failures += 1
+
+    # 2. Dead self-recursion & mutual recursion eliminated together; root private warnings + '_' suppression
+    total += 1
+    src2 = dce_dir / "dead_recursion.cev"
+    src2.write_text(
+        """fn dead_self(n: i32) i32 {
+    if (n <= 0) {
+        return 0;
+    }
+    return dead_self(n - 1);
+}
+
+fn dead_ping(n: i32) i32 {
+    if (n <= 0) {
+        return 0;
+    }
+    return dead_pong(n - 1);
+}
+
+fn dead_pong(n: i32) i32 {
+    if (n <= 0) {
+        return 0;
+    }
+    return dead_ping(n - 1);
+}
+
+fn _ignored_helper() i32 {
+    return 99;
+}
+
+fn main() i32 {
+    return 0;
+}
+""",
+        encoding="utf-8",
+        newline="\n",
+    )
+    ll2 = dce_dir / "dead_recursion.ll"
+    p2 = run_cmd([str(cevc_path), "--emit-ll", str(src2), "-o", str(ll2)])
+    ir2 = ll2.read_text(encoding="utf-8", errors="replace") if ll2.exists() else ""
+    if (
+        p2.returncode == 0
+        and "@cev_fn_dead_self(" not in ir2
+        and "@cev_fn_dead_ping(" not in ir2
+        and "@cev_fn_dead_pong(" not in ir2
+        and "@cev_fn__ignored_helper(" not in ir2
+        and "warning:" in p2.stderr
+        and "'dead_self'" in p2.stderr
+        and "'dead_ping'" in p2.stderr
+        and "'dead_pong'" in p2.stderr
+        and "_ignored_helper" not in p2.stderr
+    ):
+        print("[PASS] dce_dead_recursion_and_warnings")
+    else:
+        print(f"[FAIL] dce_dead_recursion_and_warnings (rc={p2.returncode}, stderr={p2.stderr.strip()!r})")
+        failures += 1
+
+    # 3. --emit-ll preserves unused pub fn with zero warnings
+    total += 1
+    src3 = dce_dir / "pub_api.cev"
+    src3.write_text(
+        """pub fn exported_api(x: i32) i32 {
+    return x + 42;
+}
+
+fn main() i32 {
+    return 0;
+}
+""",
+        encoding="utf-8",
+        newline="\n",
+    )
+    ll3 = dce_dir / "pub_api.ll"
+    p3 = run_cmd([str(cevc_path), "--emit-ll", str(src3), "-o", str(ll3)])
+    ir3 = ll3.read_text(encoding="utf-8", errors="replace") if ll3.exists() else ""
+    if p3.returncode == 0 and "@cev_fn_exported_api(" in ir3 and "warning:" not in p3.stderr:
+        print("[PASS] dce_pub_preserved_in_emit_ll")
+    else:
+        print(f"[FAIL] dce_pub_preserved_in_emit_ll (rc={p3.returncode}, stderr={p3.stderr.strip()!r})")
+        failures += 1
+
+    # 4. -c object mode preserves unused pub fn with zero warnings
+    total += 1
+    obj4 = dce_dir / "pub_api.o"
+    ll4 = Path(f"{obj4}.tmp.ll")
+    p4 = run_cmd([str(cevc_path), "-c", "--keep-ll", *cc_args, str(src3), "-o", str(obj4)])
+    ir4 = ll4.read_text(encoding="utf-8", errors="replace") if ll4.exists() else ""
+    if p4.returncode == 0 and obj4.exists() and "@cev_fn_exported_api(" in ir4 and "warning:" not in p4.stderr:
+        print("[PASS] dce_pub_preserved_in_obj")
+    else:
+        print(f"[FAIL] dce_pub_preserved_in_obj (rc={p4.returncode}, stderr={p4.stderr.strip()!r})")
+        failures += 1
+
+    # 5. Whole-program exe mode prunes unused pub fn (including imported std) with zero warnings
+    total += 1
+    src5 = dce_dir / "exe_prune_pub.cev"
+    src5.write_text(
+        """const mem = import "std/mem";
+
+pub fn unused_pub() i32 {
+    return 123;
+}
+
+fn main() i32 {
+    if (mem.is_power_of_two(8)) {
+        return 0;
+    }
+    return 1;
+}
+""",
+        encoding="utf-8",
+        newline="\n",
+    )
+    exe5 = dce_dir / f"exe_prune_pub{exe_suffix}"
+    ll5 = Path(f"{exe5}.tmp.ll")
+    p5 = run_cmd([str(cevc_path), "--keep-ll", *cc_args, str(src5), "-o", str(exe5)])
+    r5 = run_cmd([str(exe5)]) if p5.returncode == 0 and exe5.exists() else None
+    ir5 = ll5.read_text(encoding="utf-8", errors="replace") if ll5.exists() else ""
+    if (
+        p5.returncode == 0
+        and r5 is not None
+        and r5.returncode == 0
+        and "@cev_fn_unused_pub(" not in ir5
+        and "define " in ir5
+        and "is_power_of_two" in ir5
+        and "align_forward(" not in ir5 and "align_backward(" not in ir5
+        and "warning:" not in p5.stderr
+    ):
+        print("[PASS] dce_pub_pruned_in_exe_with_std")
+    else:
+        print(
+            f"[FAIL] dce_pub_pruned_in_exe_with_std "
+            f"(build_rc={p5.returncode}, run_rc={r5.returncode if r5 else None}, stderr={p5.stderr.strip()!r})"
+        )
+        failures += 1
+
+    # 6. Freestanding extern entry keeps its callees while pruning dead private fn
+    total += 1
+    src6 = dce_dir / "freestanding_dce.cev"
+    src6.write_text(
+        """sync fn helper() i32 {
+    return 7;
+}
+
+sync fn dead_priv() i32 {
+    return 1;
+}
+
+extern sync fn kmain() i32 {
+    return helper();
+}
+""",
+        encoding="utf-8",
+        newline="\n",
+    )
+    ll6 = dce_dir / "freestanding_dce.ll"
+    p6 = run_cmd([
+        str(cevc_path),
+        "--target", "x86_64-unknown-none-elf",
+        "--emit-ll",
+        str(src6),
+        "-o", str(ll6),
+    ])
+    ir6 = ll6.read_text(encoding="utf-8", errors="replace") if ll6.exists() else ""
+    if (
+        p6.returncode == 0
+        and "@kmain(" in ir6
+        and "@cev_fn_helper(" in ir6
+        and "@cev_fn_dead_priv(" not in ir6
+        and "warning:" in p6.stderr
+        and "'dead_priv'" in p6.stderr
+    ):
+        print("[PASS] dce_freestanding_extern_root")
+    else:
+        print(f"[FAIL] dce_freestanding_extern_root (rc={p6.returncode}, stderr={p6.stderr.strip()!r})")
+        failures += 1
+
+    return total, failures
 
 if __name__ == "__main__":
     raise SystemExit(main())
