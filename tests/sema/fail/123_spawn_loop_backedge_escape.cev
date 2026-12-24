@@ -1,0 +1,20 @@
+// EXPECT-ERROR: cannot pass pointer to local variable into 'spawn'
+// P1-5 regression: loop back-edge taint propagation must catch escape on iteration >= 2.
+global var g: i32 = 1;
+fn child(p: .* i32) {
+    _ = p.*;
+}
+fn f() {
+    var x: i32 = 5;
+    var p: .* i32 = g.&;
+    var i: i32 = 0;
+    while (i < 2) {
+        spawn child(p);
+        p = x.&;
+        i += 1;
+    }
+}
+fn main() i32 {
+    f();
+    return 0;
+}

@@ -57,6 +57,8 @@ typedef struct {
     uint8_t *typedef_state; /* 0 = unvisited, 1 = visiting, 2 = done */
     uint8_t *local_ptr_taint;
     size_t local_ptr_taint_cap;
+    struct LocalAliasList *local_aliases;
+    size_t local_aliases_cap;
 
     SemaType *ty_void;
     SemaType *ty_bool;
@@ -710,6 +712,160 @@ static bool is_builtin_type_name(CevStr n) {
            cev_str_eq_cstr(n, "str");
 }
 
+static bool checked_add_u64(uint64_t a, uint64_t b, uint64_t *out) {
+    if (a > (uint64_t)INT64_MAX - b) return false;
+    *out = a + b;
+    return true;
+}
+
+static bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t *out) {
+    if (a != 0u && b > (uint64_t)INT64_MAX / a) return false;
+    *out = a * b;
+    return true;
+}
+
+static bool checked_align_up_u64(uint64_t v, uint64_t a, uint64_t *out) {
+    if (a <= 1u) {
+        if (v > (uint64_t)INT64_MAX) return false;
+        *out = v;
+        return true;
+    }
+    uint64_t rem = v % a;
+    if (rem == 0u) {
+        if (v > (uint64_t)INT64_MAX) return false;
+        *out = v;
+        return true;
+    }
+    return checked_add_u64(v, a - rem, out);
+}
+
+static bool checked_type_layout_depth(const SemaType *t,
+                                      uint64_t *out_size,
+                                      uint64_t *out_align,
+                                      int depth) {
+    if (t == NULL || depth > 64) {
+        *out_size = 0u;
+        *out_align = 1u;
+        return true;
+    }
+    switch (t->kind) {
+    case STY_VOID:
+        *out_size = 0u;
+        *out_align = 1u;
+        return true;
+    case STY_BOOL:
+        *out_size = 1u;
+        *out_align = 1u;
+        return true;
+    case STY_INT: {
+        uint64_t sz = t->as.int_ty.is_size ? 8u : (uint64_t)(t->as.int_ty.bits / 8u);
+        if (sz == 0u) sz = 1u;
+        *out_size = sz;
+        *out_align = sz;
+        return true;
+    }
+    case STY_FLOAT: {
+        uint64_t sz = (t->as.float_ty.bits == 32u) ? 4u : 8u;
+        *out_size = sz;
+        *out_align = sz;
+        return true;
+    }
+    case STY_PTR:
+    case STY_FN:
+    case STY_NULL:
+    case STY_UNTYPED_DOT_VARIANT:
+    case STY_UNTYPED_INT:
+    case STY_UNTYPED_CHAR:
+    case STY_UNTYPED_FLOAT:
+        *out_size = 8u;
+        *out_align = 8u;
+        return true;
+    case STY_STR:
+    case STY_SLICE:
+    case STY_UNTYPED_EMPTY_SLICE:
+        *out_size = 16u;
+        *out_align = 8u;
+        return true;
+    case STY_ARRAY: {
+        uint64_t esz = 0u, eal = 1u, stride = 0u, total = 0u;
+        if (!checked_type_layout_depth(t->as.array.elem, &esz, &eal, depth + 1)) return false;
+        if (!checked_align_up_u64(esz, eal, &stride)) return false;
+        if (!checked_mul_u64(stride, t->as.array.len, &total)) return false;
+        *out_size = total;
+        *out_align = eal;
+        return true;
+    }
+    case STY_STRUCT: {
+        const CevStructDecl *sd = t->as.strct.decl;
+        if (sd == NULL) {
+            *out_size = 1u;
+            *out_align = 1u;
+            return true;
+        }
+        uint64_t off = 0u;
+        uint64_t max_a = 1u;
+        for (size_t i = 0u; i < sd->field_count; i++) {
+            if (sd->fields[i].resolved_type == NULL) continue;
+            uint64_t fsz = 0u, fal = 1u;
+            if (!checked_type_layout_depth(sd->fields[i].resolved_type, &fsz, &fal, depth + 1)) {
+                return false;
+            }
+            if (fal > max_a) max_a = fal;
+            if (!checked_align_up_u64(off, fal, &off)) return false;
+            if (!checked_add_u64(off, fsz, &off)) return false;
+        }
+        *out_align = max_a;
+        if (sd->field_count == 0u) {
+            *out_size = 1u;
+            return true;
+        }
+        return checked_align_up_u64(off, max_a, out_size);
+    }
+    case STY_ENUM: {
+        const CevEnumDecl *ed = t->as.enm.decl;
+        if (ed == NULL) {
+            *out_size = 4u;
+            *out_align = 4u;
+            return true;
+        }
+        uint64_t tsz = 4u, tal = 4u;
+        if (ed->resolved_tag_type != NULL) {
+            if (!checked_type_layout_depth(ed->resolved_tag_type, &tsz, &tal, depth + 1)) {
+                return false;
+            }
+        }
+        if (!ed->has_payload) {
+            *out_size = tsz;
+            *out_align = tal;
+            return true;
+        }
+        uint64_t max_p = 1u;
+        uint64_t max_a = tal;
+        for (size_t i = 0u; i < ed->variant_count; i++) {
+            if (ed->variants[i].resolved_payload == NULL) continue;
+            uint64_t psz = 0u, pal = 1u;
+            if (!checked_type_layout_depth(ed->variants[i].resolved_payload, &psz, &pal, depth + 1)) {
+                return false;
+            }
+            if (psz > max_p) max_p = psz;
+            if (pal > max_a) max_a = pal;
+        }
+        uint64_t pay_off = 0u, tot = 0u;
+        if (!checked_align_up_u64(tsz, max_a, &pay_off)) return false;
+        if (!checked_add_u64(pay_off, max_p, &tot)) return false;
+        *out_align = max_a;
+        return checked_align_up_u64(tot, max_a, out_size);
+    }
+    }
+    *out_size = 0u;
+    *out_align = 1u;
+    return true;
+}
+
+static bool checked_type_layout(const SemaType *t, uint64_t *out_size, uint64_t *out_align) {
+    return checked_type_layout_depth(t, out_size, out_align, 0);
+}
+
 static SemaType *resolve_type(Sema *s, const CevType *t);
 static bool check_c_abi_type(Sema *s, const SemaType *t, bool allow_void, CevSpan span);
 
@@ -872,6 +1028,14 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
         if (arr == NULL) return NULL;
         arr->as.array.len = len;
         arr->as.array.elem = elem;
+        {
+            uint64_t arr_sz = 0u, arr_al = 1u;
+            if (!checked_type_layout(arr, &arr_sz, &arr_al)) {
+                cev_diag_errorf(s->diags, t->span,
+                                "array type size overflows maximum object size");
+                return NULL;
+            }
+        }
         return arr;
     }
     case TY_FN: {
@@ -2388,15 +2552,21 @@ static bool type_may_contain_ptr(const SemaType *t) {
     return type_may_contain_ptr_depth(t, 0);
 }
 
-static void mark_local_ptr_taint(Sema *s, size_t local_id, uint8_t bits) {
-    if (bits == 0u) return;
+typedef struct LocalAliasList {
+    size_t *ids;
+    size_t count;
+    size_t cap;
+} LocalAliasList;
+
+static bool mark_local_ptr_taint_changed(Sema *s, size_t local_id, uint8_t bits) {
+    if (bits == 0u) return false;
     if (local_id >= s->local_ptr_taint_cap) {
         size_t new_cap = s->local_ptr_taint_cap == 0u ? 32u : s->local_ptr_taint_cap * 2u;
         while (new_cap <= local_id) new_cap *= 2u;
-        uint8_t *nb = cev_arena_alloc(s->arena, new_cap * sizeof(uint8_t), 1u);
+        uint8_t *nb = cev_arena_alloc(s->arena, new_cap * sizeof(uint8_t), sizeof(uint8_t));
         if (nb == NULL) {
             s->diags->oom = true;
-            return;
+            return false;
         }
         memset(nb, 0, new_cap * sizeof(uint8_t));
         if (s->local_ptr_taint != NULL && s->local_ptr_taint_cap > 0u) {
@@ -2405,7 +2575,51 @@ static void mark_local_ptr_taint(Sema *s, size_t local_id, uint8_t bits) {
         s->local_ptr_taint = nb;
         s->local_ptr_taint_cap = new_cap;
     }
-    s->local_ptr_taint[local_id] |= bits;
+    uint8_t prev = s->local_ptr_taint[local_id];
+    uint8_t next = (uint8_t)(prev | bits);
+    s->local_ptr_taint[local_id] = next;
+    return next != prev;
+}
+
+static void mark_local_ptr_taint(Sema *s, size_t local_id, uint8_t bits) {
+    (void)mark_local_ptr_taint_changed(s, local_id, bits);
+}
+
+static bool add_local_alias_changed(Sema *s, size_t ptr_local_id, size_t target_local_id) {
+    if (ptr_local_id >= s->local_aliases_cap) {
+        size_t new_cap = s->local_aliases_cap == 0u ? 32u : s->local_aliases_cap * 2u;
+        while (new_cap <= ptr_local_id) new_cap *= 2u;
+        LocalAliasList *na = cev_arena_alloc(s->arena, new_cap * sizeof(LocalAliasList), sizeof(void *));
+        if (na == NULL) {
+            s->diags->oom = true;
+            return false;
+        }
+        memset(na, 0, new_cap * sizeof(LocalAliasList));
+        if (s->local_aliases != NULL && s->local_aliases_cap > 0u) {
+            memcpy(na, s->local_aliases, s->local_aliases_cap * sizeof(LocalAliasList));
+        }
+        s->local_aliases = na;
+        s->local_aliases_cap = new_cap;
+    }
+    LocalAliasList *al = &s->local_aliases[ptr_local_id];
+    for (size_t i = 0u; i < al->count; i++) {
+        if (al->ids[i] == target_local_id) return false;
+    }
+    if (al->count == al->cap) {
+        size_t nc = al->cap == 0u ? 4u : al->cap * 2u;
+        size_t *ni = cev_arena_alloc(s->arena, nc * sizeof(size_t), sizeof(size_t));
+        if (ni == NULL) {
+            s->diags->oom = true;
+            return false;
+        }
+        if (al->count > 0u) {
+            memcpy(ni, al->ids, al->count * sizeof(size_t));
+        }
+        al->ids = ni;
+        al->cap = nc;
+    }
+    al->ids[al->count++] = target_local_id;
+    return true;
 }
 
 static uint8_t get_local_ptr_taint(const Sema *s, size_t local_id) {
@@ -3982,23 +4196,7 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                                 "'%s' requires async or 'extern await fn' calls (cannot pass sync function)", kw);
                 return NULL;
             }
-            if (is_any) {
-                for (size_t ai = 0u; ai < c->as.call.arg_count; ai++) {
-                    uint8_t taint = expr_ptr_taint(s, c->as.call.args[ai]);
-                    if ((taint & CEV_TAINT_LOCAL) != 0u) {
-                        cev_diag_errorf(
-                            s->diags, c->as.call.args[ai]->span,
-                            "cannot pass pointer to local variable into 'await.any' (losing branches may outlive the current frame; use 'global' or heap storage)");
-                        return NULL;
-                    }
-                    if ((taint & CEV_TAINT_PARAM) != 0u) {
-                        cev_diag_errorf(
-                            s->diags, c->as.call.args[ai]->span,
-                            "cannot pass parameter-derived pointer or slice into 'await.any' (losing branches detach and may outlive the caller's borrow; pass by value or heap-owned handle)");
-                        return NULL;
-                    }
-                }
-            }
+            /* Escape checks for await.any run in post-pass monotone fixpoint. */
             if (i == 0u) {
                 first_t = rt;
             } else if (!same_base_type(first_t, rt, false)) {
@@ -4241,13 +4439,7 @@ static bool check_stmt(Sema *s, CevStmt *st) {
         }
         if (check_expr(s, val) == NULL) return false;
         if (!coerce_expr(s, val, s->cur_ret_type)) return false;
-        if (type_may_contain_ptr(s->cur_ret_type) &&
-            (expr_ptr_taint(s, val) & CEV_TAINT_LOCAL) != 0u) {
-            cev_diag_errorf(
-                s->diags, val->span,
-                "cannot return pointer or slice referencing a local variable (dangling reference after frame exit)");
-            return false;
-        }
+        /* Return escape check runs in post-pass monotone fixpoint. */
         return true;
     }
     case STMT_DEFER: {
@@ -4324,14 +4516,7 @@ static bool check_stmt(Sema *s, CevStmt *st) {
                             type_str(s, spawn_res_ty));
             return false;
         }
-        for (size_t ai = 0u; ai < call->as.call.arg_count; ai++) {
-            if ((expr_ptr_taint(s, call->as.call.args[ai]) & CEV_TAINT_LOCAL) != 0u) {
-                cev_diag_errorf(
-                    s->diags, call->as.call.args[ai]->span,
-                    "cannot pass pointer to local variable into 'spawn' (local frame may not outlive spawned task; use 'global' or heap storage)");
-                return false;
-            }
-        }
+        /* Spawn escape checks run in post-pass monotone fixpoint. */
         return true;
     }
     case STMT_WHILE: {
@@ -5456,6 +5641,508 @@ static void run_sync_spawn_purity_pass(const CevProgram *prog,
     }
 }
 
+
+static void collect_alias_add(size_t id, size_t *out, size_t *count, size_t max_out) {
+    for (size_t i = 0u; i < *count; i++) {
+        if (out[i] == id) return;
+    }
+    if (*count < max_out) {
+        out[(*count)++] = id;
+    }
+}
+
+static void collect_expr_alias_targets_depth(const Sema *s,
+                                             const CevExpr *e,
+                                             size_t *out,
+                                             size_t *count,
+                                             size_t max_out,
+                                             int depth) {
+    if (e == NULL || depth > 32) return;
+    switch (e->kind) {
+    case EXPR_POSTFIX_ADDR: {
+        size_t rid = 0u;
+        if (find_root_local_id(e->as.unary.target, &rid)) {
+            collect_alias_add(rid, out, count, max_out);
+        }
+        return;
+    }
+    case EXPR_IDENT:
+        if (e->as.ident.is_local &&
+            e->as.ident.local_id < s->local_aliases_cap &&
+            s->local_aliases != NULL) {
+            const LocalAliasList *al = &s->local_aliases[e->as.ident.local_id];
+            for (size_t i = 0u; i < al->count; i++) {
+                collect_alias_add(al->ids[i], out, count, max_out);
+            }
+        }
+        return;
+    case EXPR_POSTFIX_CAST:
+        collect_expr_alias_targets_depth(s, e->as.cast.target, out, count, max_out, depth + 1);
+        return;
+    case EXPR_POSTFIX_UNWRAP:
+    case EXPR_RESULT_LIFT:
+        collect_expr_alias_targets_depth(s, e->as.unary.target, out, count, max_out, depth + 1);
+        return;
+    case EXPR_DOT_VARIANT:
+        if (e->as.dot_variant.has_arg) {
+            collect_expr_alias_targets_depth(s, e->as.dot_variant.arg, out, count, max_out, depth + 1);
+        }
+        return;
+    case EXPR_IF:
+        collect_expr_alias_targets_depth(s, e->as.if_expr.then_branch, out, count, max_out, depth + 1);
+        collect_expr_alias_targets_depth(s, e->as.if_expr.else_branch, out, count, max_out, depth + 1);
+        return;
+    case EXPR_SWITCH:
+        for (size_t i = 0u; i < e->as.switch_expr.arm_count; i++) {
+            collect_expr_alias_targets_depth(s, e->as.switch_expr.arms[i].body, out, count, max_out, depth + 1);
+        }
+        return;
+    case EXPR_BLOCK:
+        if (e->as.block.stmt_count > 0u) {
+            const CevStmt *last = e->as.block.stmts[e->as.block.stmt_count - 1u];
+            if (last->kind == STMT_EXPR) {
+                collect_expr_alias_targets_depth(s, last->as.expr_stmt.expr, out, count, max_out, depth + 1);
+            }
+        }
+        return;
+    default:
+        return;
+    }
+}
+
+static const CevExpr *find_deref_base_ptr(const CevExpr *lhs) {
+    while (lhs != NULL) {
+        if (lhs->kind == EXPR_POSTFIX_DEREF) {
+            return lhs->as.unary.target;
+        }
+        if (lhs->kind == EXPR_POSTFIX_FIELD) {
+            if (lhs->as.field.target != NULL &&
+                lhs->as.field.target->sema_type != NULL &&
+                lhs->as.field.target->sema_type->kind == STY_PTR) {
+                return lhs->as.field.target;
+            }
+            lhs = lhs->as.field.target;
+            continue;
+        }
+        if (lhs->kind == EXPR_POSTFIX_INDEX) {
+            if (lhs->as.index.target != NULL &&
+                lhs->as.index.target->sema_type != NULL &&
+                lhs->as.index.target->sema_type->kind == STY_PTR) {
+                return lhs->as.index.target;
+            }
+            lhs = lhs->as.index.target;
+            continue;
+        }
+        break;
+    }
+    return NULL;
+}
+
+static void propagate_stmt_escapes(Sema *s, const CevStmt *st, bool *changed);
+
+static void propagate_expr_escapes(Sema *s, const CevExpr *e, bool *changed) {
+    if (e == NULL) return;
+    switch (e->kind) {
+    case EXPR_BLOCK:
+        for (size_t i = 0u; i < e->as.block.stmt_count; i++) {
+            propagate_stmt_escapes(s, e->as.block.stmts[i], changed);
+        }
+        return;
+    case EXPR_IF:
+        propagate_expr_escapes(s, e->as.if_expr.cond, changed);
+        propagate_expr_escapes(s, e->as.if_expr.then_branch, changed);
+        propagate_expr_escapes(s, e->as.if_expr.else_branch, changed);
+        return;
+    case EXPR_SWITCH: {
+        const CevExpr *cond = e->as.switch_expr.cond;
+        propagate_expr_escapes(s, cond, changed);
+        uint8_t cond_taint = expr_ptr_taint(s, cond);
+        uint8_t cond_addr_taint = expr_place_taint(s, cond);
+        size_t cond_aliases[64];
+        size_t cond_alias_cnt = 0u;
+        collect_expr_alias_targets_depth(s, cond, cond_aliases, &cond_alias_cnt, 64u, 0);
+        size_t cond_root = 0u;
+        bool cond_has_root = find_root_local_id(cond, &cond_root);
+
+        for (size_t i = 0u; i < e->as.switch_expr.arm_count; i++) {
+            const CevSwitchArm *arm = &e->as.switch_expr.arms[i];
+            if (arm->is_else && arm->else_has_bind &&
+                !(arm->else_bind_name.len == 1u && arm->else_bind_name.ptr[0] == '_')) {
+                if (mark_local_ptr_taint_changed(s, arm->else_local_id, cond_taint)) {
+                    *changed = true;
+                }
+                for (size_t ai = 0u; ai < cond_alias_cnt; ai++) {
+                    if (add_local_alias_changed(s, arm->else_local_id, cond_aliases[ai])) {
+                        *changed = true;
+                    }
+                }
+            } else if (!arm->is_else && arm->pat_count == 1u) {
+                const CevSwitchPat *pat = &arm->pats[0];
+                if (pat->bind_kind == SBIND_VAL) {
+                    if (mark_local_ptr_taint_changed(s, pat->local_id, cond_taint)) {
+                        *changed = true;
+                    }
+                    for (size_t ai = 0u; ai < cond_alias_cnt; ai++) {
+                        if (add_local_alias_changed(s, pat->local_id, cond_aliases[ai])) {
+                            *changed = true;
+                        }
+                    }
+                } else if (pat->bind_kind == SBIND_PTR) {
+                    if (mark_local_ptr_taint_changed(s, pat->local_id, cond_addr_taint)) {
+                        *changed = true;
+                    }
+                    if (cond_has_root && add_local_alias_changed(s, pat->local_id, cond_root)) {
+                        *changed = true;
+                    }
+                }
+            }
+            propagate_expr_escapes(s, arm->body, changed);
+        }
+        return;
+    }
+    case EXPR_CALL:
+        propagate_expr_escapes(s, e->as.call.callee, changed);
+        for (size_t i = 0u; i < e->as.call.arg_count; i++) {
+            propagate_expr_escapes(s, e->as.call.args[i], changed);
+        }
+        return;
+    case EXPR_BUILTIN_CALL:
+        for (size_t i = 0u; i < e->as.builtin.arg_count; i++) {
+            propagate_expr_escapes(s, e->as.builtin.args[i], changed);
+        }
+        return;
+    case EXPR_AWAIT_SINGLE:
+        propagate_expr_escapes(s, e->as.await_single.expr, changed);
+        return;
+    case EXPR_AWAIT_ALL:
+    case EXPR_AWAIT_ANY:
+        for (size_t i = 0u; i < e->as.await_group.call_count; i++) {
+            propagate_expr_escapes(s, e->as.await_group.calls[i], changed);
+        }
+        return;
+    case EXPR_BINARY:
+        propagate_expr_escapes(s, e->as.binary.lhs, changed);
+        propagate_expr_escapes(s, e->as.binary.rhs, changed);
+        return;
+    case EXPR_POSTFIX_DEREF:
+    case EXPR_POSTFIX_ADDR:
+    case EXPR_POSTFIX_UNWRAP:
+    case EXPR_RESULT_LIFT:
+    case EXPR_POSTFIX_SIZE:
+    case EXPR_POSTFIX_TAG:
+        propagate_expr_escapes(s, e->as.unary.target, changed);
+        return;
+    case EXPR_POSTFIX_CAST:
+        propagate_expr_escapes(s, e->as.cast.target, changed);
+        return;
+    case EXPR_POSTFIX_FIELD:
+        propagate_expr_escapes(s, e->as.field.target, changed);
+        return;
+    case EXPR_POSTFIX_INDEX:
+        propagate_expr_escapes(s, e->as.index.target, changed);
+        propagate_expr_escapes(s, e->as.index.index, changed);
+        return;
+    case EXPR_POSTFIX_SLICE:
+        propagate_expr_escapes(s, e->as.slice.target, changed);
+        propagate_expr_escapes(s, e->as.slice.lo, changed);
+        propagate_expr_escapes(s, e->as.slice.hi, changed);
+        return;
+    case EXPR_STRUCT_LIT:
+        for (size_t i = 0u; i < e->as.struct_lit.field_count; i++) {
+            propagate_expr_escapes(s, e->as.struct_lit.fields[i].value, changed);
+        }
+        return;
+    case EXPR_ARRAY_LIT:
+        for (size_t i = 0u; i < e->as.array_lit.elem_count; i++) {
+            propagate_expr_escapes(s, e->as.array_lit.elems[i], changed);
+        }
+        return;
+    case EXPR_DOT_VARIANT:
+        if (e->as.dot_variant.has_arg) {
+            propagate_expr_escapes(s, e->as.dot_variant.arg, changed);
+        }
+        return;
+    default:
+        return;
+    }
+}
+
+static void propagate_stmt_escapes(Sema *s, const CevStmt *st, bool *changed) {
+    if (st == NULL) return;
+    switch (st->kind) {
+    case STMT_VAR:
+        if (st->as.var_decl.init != NULL) {
+            const CevExpr *init = st->as.var_decl.init;
+            propagate_expr_escapes(s, init, changed);
+            uint8_t taint = expr_ptr_taint(s, init);
+            if (mark_local_ptr_taint_changed(s, st->as.var_decl.local_id, taint)) {
+                *changed = true;
+            }
+            size_t aliases[64];
+            size_t acnt = 0u;
+            collect_expr_alias_targets_depth(s, init, aliases, &acnt, 64u, 0);
+            for (size_t i = 0u; i < acnt; i++) {
+                if (add_local_alias_changed(s, st->as.var_decl.local_id, aliases[i])) {
+                    *changed = true;
+                }
+            }
+        }
+        return;
+    case STMT_DESTRUCT_VAR:
+        if (st->as.destruct_var.init != NULL &&
+            st->as.destruct_var.init->kind == EXPR_AWAIT_ALL) {
+            const CevExpr *init = st->as.destruct_var.init;
+            propagate_expr_escapes(s, init, changed);
+            for (size_t i = 0u; i < st->as.destruct_var.binding_count &&
+                                i < init->as.await_group.call_count; i++) {
+                const CevExpr *call = init->as.await_group.calls[i];
+                size_t lid = st->as.destruct_var.bindings[i].local_id;
+                uint8_t taint = expr_ptr_taint(s, call);
+                if (mark_local_ptr_taint_changed(s, lid, taint)) {
+                    *changed = true;
+                }
+            }
+        }
+        return;
+    case STMT_ASSIGN: {
+        const CevExpr *lhs = st->as.assign.lhs;
+        const CevExpr *rhs = st->as.assign.rhs;
+        propagate_expr_escapes(s, lhs, changed);
+        propagate_expr_escapes(s, rhs, changed);
+        if (st->as.assign.op == TOK_ASSIGN) {
+            uint8_t taint = expr_ptr_taint(s, rhs);
+            size_t rhs_aliases[64];
+            size_t rhs_acnt = 0u;
+            collect_expr_alias_targets_depth(s, rhs, rhs_aliases, &rhs_acnt, 64u, 0);
+
+            size_t root_id = 0u;
+            if (find_root_local_id(lhs, &root_id)) {
+                if (mark_local_ptr_taint_changed(s, root_id, taint)) {
+                    *changed = true;
+                }
+                for (size_t i = 0u; i < rhs_acnt; i++) {
+                    if (add_local_alias_changed(s, root_id, rhs_aliases[i])) {
+                        *changed = true;
+                    }
+                }
+            } else {
+                const CevExpr *base_ptr = find_deref_base_ptr(lhs);
+                if (base_ptr != NULL && (taint != 0u || rhs_acnt > 0u)) {
+                    size_t dst_targets[64];
+                    size_t dst_cnt = 0u;
+                    collect_expr_alias_targets_depth(s, base_ptr, dst_targets, &dst_cnt, 64u, 0);
+                    for (size_t i = 0u; i < dst_cnt; i++) {
+                        if (taint != 0u && mark_local_ptr_taint_changed(s, dst_targets[i], taint)) {
+                            *changed = true;
+                        }
+                        for (size_t j = 0u; j < rhs_acnt; j++) {
+                            if (add_local_alias_changed(s, dst_targets[i], rhs_aliases[j])) {
+                                *changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+    case STMT_WHILE:
+        propagate_expr_escapes(s, st->as.while_stmt.cond, changed);
+        propagate_expr_escapes(s, st->as.while_stmt.body, changed);
+        return;
+    case STMT_DEFER:
+        propagate_stmt_escapes(s, st->as.defer_stmt.stmt, changed);
+        return;
+    case STMT_RETURN:
+        propagate_expr_escapes(s, st->as.ret.value, changed);
+        return;
+    case STMT_BREAK:
+        propagate_expr_escapes(s, st->as.brk.value, changed);
+        return;
+    case STMT_SPAWN:
+        propagate_expr_escapes(s, st->as.spawn_stmt.call, changed);
+        return;
+    case STMT_EXPR:
+        propagate_expr_escapes(s, st->as.expr_stmt.expr, changed);
+        return;
+    case STMT_CONTINUE:
+        return;
+    }
+}
+
+static void verify_stmt_escapes(Sema *s, const CevStmt *st);
+
+static void verify_expr_escapes(Sema *s, const CevExpr *e) {
+    if (e == NULL) return;
+    switch (e->kind) {
+    case EXPR_BLOCK:
+        for (size_t i = 0u; i < e->as.block.stmt_count; i++) {
+            verify_stmt_escapes(s, e->as.block.stmts[i]);
+        }
+        return;
+    case EXPR_IF:
+        verify_expr_escapes(s, e->as.if_expr.cond);
+        verify_expr_escapes(s, e->as.if_expr.then_branch);
+        verify_expr_escapes(s, e->as.if_expr.else_branch);
+        return;
+    case EXPR_SWITCH:
+        verify_expr_escapes(s, e->as.switch_expr.cond);
+        for (size_t i = 0u; i < e->as.switch_expr.arm_count; i++) {
+            verify_expr_escapes(s, e->as.switch_expr.arms[i].body);
+        }
+        return;
+    case EXPR_AWAIT_ANY:
+        for (size_t i = 0u; i < e->as.await_group.call_count; i++) {
+            const CevExpr *c = e->as.await_group.calls[i];
+            if (c != NULL && c->kind == EXPR_CALL) {
+                for (size_t ai = 0u; ai < c->as.call.arg_count; ai++) {
+                    uint8_t taint = expr_ptr_taint(s, c->as.call.args[ai]);
+                    if ((taint & CEV_TAINT_LOCAL) != 0u) {
+                        cev_diag_errorf(
+                            s->diags, c->as.call.args[ai]->span,
+                            "cannot pass pointer to local variable into 'await.any' (losing branches may outlive the current frame; use 'global' or heap storage)");
+                    } else if ((taint & CEV_TAINT_PARAM) != 0u) {
+                        cev_diag_errorf(
+                            s->diags, c->as.call.args[ai]->span,
+                            "cannot pass parameter-derived pointer or slice into 'await.any' (losing branches detach and may outlive the caller's borrow; pass by value or heap-owned handle)");
+                    }
+                }
+            }
+            verify_expr_escapes(s, c);
+        }
+        return;
+    case EXPR_AWAIT_ALL:
+        for (size_t i = 0u; i < e->as.await_group.call_count; i++) {
+            verify_expr_escapes(s, e->as.await_group.calls[i]);
+        }
+        return;
+    case EXPR_AWAIT_SINGLE:
+        verify_expr_escapes(s, e->as.await_single.expr);
+        return;
+    case EXPR_CALL:
+        verify_expr_escapes(s, e->as.call.callee);
+        for (size_t i = 0u; i < e->as.call.arg_count; i++) {
+            verify_expr_escapes(s, e->as.call.args[i]);
+        }
+        return;
+    case EXPR_BUILTIN_CALL:
+        for (size_t i = 0u; i < e->as.builtin.arg_count; i++) {
+            verify_expr_escapes(s, e->as.builtin.args[i]);
+        }
+        return;
+    case EXPR_BINARY:
+        verify_expr_escapes(s, e->as.binary.lhs);
+        verify_expr_escapes(s, e->as.binary.rhs);
+        return;
+    case EXPR_POSTFIX_DEREF:
+    case EXPR_POSTFIX_ADDR:
+    case EXPR_POSTFIX_UNWRAP:
+    case EXPR_RESULT_LIFT:
+    case EXPR_POSTFIX_SIZE:
+    case EXPR_POSTFIX_TAG:
+        verify_expr_escapes(s, e->as.unary.target);
+        return;
+    case EXPR_POSTFIX_CAST:
+        verify_expr_escapes(s, e->as.cast.target);
+        return;
+    case EXPR_POSTFIX_FIELD:
+        verify_expr_escapes(s, e->as.field.target);
+        return;
+    case EXPR_POSTFIX_INDEX:
+        verify_expr_escapes(s, e->as.index.target);
+        verify_expr_escapes(s, e->as.index.index);
+        return;
+    case EXPR_POSTFIX_SLICE:
+        verify_expr_escapes(s, e->as.slice.target);
+        verify_expr_escapes(s, e->as.slice.lo);
+        verify_expr_escapes(s, e->as.slice.hi);
+        return;
+    case EXPR_STRUCT_LIT:
+        for (size_t i = 0u; i < e->as.struct_lit.field_count; i++) {
+            verify_expr_escapes(s, e->as.struct_lit.fields[i].value);
+        }
+        return;
+    case EXPR_ARRAY_LIT:
+        for (size_t i = 0u; i < e->as.array_lit.elem_count; i++) {
+            verify_expr_escapes(s, e->as.array_lit.elems[i]);
+        }
+        return;
+    case EXPR_DOT_VARIANT:
+        if (e->as.dot_variant.has_arg) {
+            verify_expr_escapes(s, e->as.dot_variant.arg);
+        }
+        return;
+    default:
+        return;
+    }
+}
+
+static void verify_stmt_escapes(Sema *s, const CevStmt *st) {
+    if (st == NULL) return;
+    switch (st->kind) {
+    case STMT_VAR:
+        verify_expr_escapes(s, st->as.var_decl.init);
+        return;
+    case STMT_DESTRUCT_VAR:
+        verify_expr_escapes(s, st->as.destruct_var.init);
+        return;
+    case STMT_ASSIGN:
+        verify_expr_escapes(s, st->as.assign.lhs);
+        verify_expr_escapes(s, st->as.assign.rhs);
+        return;
+    case STMT_RETURN:
+        if (st->as.ret.value != NULL) {
+            verify_expr_escapes(s, st->as.ret.value);
+            if (s->cur_ret_type != NULL &&
+                type_may_contain_ptr(s->cur_ret_type) &&
+                (expr_ptr_taint(s, st->as.ret.value) & CEV_TAINT_LOCAL) != 0u) {
+                cev_diag_errorf(
+                    s->diags, st->as.ret.value->span,
+                    "cannot return pointer or slice referencing a local variable (dangling reference after frame exit)");
+            }
+        }
+        return;
+    case STMT_DEFER:
+        verify_stmt_escapes(s, st->as.defer_stmt.stmt);
+        return;
+    case STMT_SPAWN:
+        if (st->as.spawn_stmt.call != NULL && st->as.spawn_stmt.call->kind == EXPR_CALL) {
+            const CevExpr *call = st->as.spawn_stmt.call;
+            for (size_t ai = 0u; ai < call->as.call.arg_count; ai++) {
+                if ((expr_ptr_taint(s, call->as.call.args[ai]) & CEV_TAINT_LOCAL) != 0u) {
+                    cev_diag_errorf(
+                        s->diags, call->as.call.args[ai]->span,
+                        "cannot pass pointer to local variable into 'spawn' (local frame may not outlive spawned task; use 'global' or heap storage)");
+                }
+            }
+        }
+        verify_expr_escapes(s, st->as.spawn_stmt.call);
+        return;
+    case STMT_WHILE:
+        verify_expr_escapes(s, st->as.while_stmt.cond);
+        verify_expr_escapes(s, st->as.while_stmt.body);
+        return;
+    case STMT_BREAK:
+        verify_expr_escapes(s, st->as.brk.value);
+        return;
+    case STMT_EXPR:
+        verify_expr_escapes(s, st->as.expr_stmt.expr);
+        return;
+    case STMT_CONTINUE:
+        return;
+    }
+}
+
+static void run_fn_escape_fixpoint(Sema *s, const CevFnDecl *fn) {
+    if (fn == NULL || fn->body == NULL) return;
+    bool changed = false;
+    do {
+        changed = false;
+        propagate_expr_escapes(s, fn->body, &changed);
+    } while (changed && !s->diags->oom);
+    verify_expr_escapes(s, fn->body);
+}
+
 bool cev_sema_check(CevProgram *prog,
                     CevArena *arena,
                     CevDiagList *diags,
@@ -5722,6 +6409,37 @@ bool cev_sema_check(CevProgram *prog,
         }
     }
 
+    /* Validate cumulative byte-size layouts for all acyclic structs and enums (P1-6) */
+    if (diags->count == 0u) {
+        for (size_t i = 0u; i < prog->struct_count; i++) {
+            CevStructDecl *sd = prog->structs[i];
+            SemaType tmp;
+            memset(&tmp, 0, sizeof(tmp));
+            tmp.kind = STY_STRUCT;
+            tmp.as.strct.decl = sd;
+            uint64_t sz = 0u, al = 1u;
+            if (!checked_type_layout(&tmp, &sz, &al)) {
+                cev_diag_errorf(diags, sd->span,
+                                "struct '%.*s' size overflows maximum object size",
+                                (int)sd->name.len, sd->name.ptr);
+            }
+        }
+        for (size_t i = 0u; i < prog->enum_count; i++) {
+            CevEnumDecl *ed = prog->enums[i];
+            if (ed->is_result) continue;
+            SemaType tmp;
+            memset(&tmp, 0, sizeof(tmp));
+            tmp.kind = STY_ENUM;
+            tmp.as.enm.decl = ed;
+            uint64_t sz = 0u, al = 1u;
+            if (!checked_type_layout(&tmp, &sz, &al)) {
+                cev_diag_errorf(diags, ed->span,
+                                "enum '%.*s' size overflows maximum object size",
+                                (int)ed->name.len, ed->name.ptr);
+            }
+        }
+    }
+
     /* Pass 1: register all function signatures & check duplicate names */
     const CevFnDecl *main_fn = NULL;
     const CevFnDecl *on_exit_fn = NULL;
@@ -5925,6 +6643,9 @@ bool cev_sema_check(CevProgram *prog,
         s.cur_ret_type = fn->resolved_ret_type;
         s.local_ptr_taint = NULL;
         s.local_ptr_taint_cap = 0u;
+        s.local_aliases = NULL;
+        s.local_aliases_cap = 0u;
+        size_t fn_diags_before = diags->count;
         if (!push_scope(&s)) return false;
         for (size_t k = 0u; k < fn->param_count; k++) {
             if (fn->params[k].resolved_type != NULL) {
@@ -5951,6 +6672,9 @@ bool cev_sema_check(CevProgram *prog,
                 cev_diag_errorf(diags, fn->span,
                                 "non-void function '%.*s' may exit without returning a value",
                                 (int)fn->name.len, fn->name.ptr);
+            }
+            if (diags->count == fn_diags_before && !diags->oom) {
+                run_fn_escape_fixpoint(&s, fn);
             }
         }
         pop_scope(&s);

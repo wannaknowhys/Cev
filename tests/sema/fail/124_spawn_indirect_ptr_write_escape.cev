@@ -1,0 +1,17 @@
+// EXPECT-ERROR: cannot pass pointer to local variable into 'spawn'
+// P1-5 regression: storing a local address through a pointer alias must taint the target local.
+global var g: i32 = 1;
+fn child(p: .* i32) {
+    _ = p.*;
+}
+fn f() {
+    var x: i32 = 5;
+    var p: .* i32 = g.&;
+    const pp = p.&;
+    pp.* = x.&;
+    spawn child(p);
+}
+fn main() i32 {
+    f();
+    return 0;
+}

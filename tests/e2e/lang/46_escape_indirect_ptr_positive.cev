@@ -1,0 +1,38 @@
+// P1-5 positive regression: legitimate non-local indirect pointer writes,
+// switch payload bindings of global pointers, and parameter-pointer forwarding
+// into spawn (matching std/fs shared handle patterns) must remain accepted.
+global var g_val: i32 = 41;
+global var g_done: i32 = 0;
+
+enum PtrBox {
+    P: .* i32,
+}
+
+fn worker(p: .* i32) {
+    _ = @atomic_fetch_add(g_done.&, p.*);
+}
+
+fn forward_param(p: .* i32) {
+    spawn worker(p);
+}
+
+fn main() i32 {
+    var p: .* i32 = g_val.&;
+    const pp = p.&;
+    pp.* = g_val.&;
+    spawn worker(p);
+
+    const b = PtrBox.P(g_val.&);
+    switch (b) {
+        case .P(q): {
+            spawn worker(q);
+        }
+    }
+
+    forward_param(g_val.&);
+    while (@atomic_load(g_done.&) < 123) {
+        @sleep_ms(1);
+    }
+    @println("escape_positive_ok");
+    return 0;
+}

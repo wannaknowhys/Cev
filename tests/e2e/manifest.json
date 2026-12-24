@@ -450,6 +450,16 @@
       ],
       "expect_rc": 0,
       "expect_stdout": "offload_scaling_ok\n"
+    },
+    {
+      "name": "46_escape_indirect_ptr_positive",
+      "file": "tests/e2e/lang/46_escape_indirect_ptr_positive.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "escape_positive_ok\n"
     }
   ],
   "ir_checks": [

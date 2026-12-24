@@ -1,0 +1,21 @@
+// EXPECT-ERROR: cannot pass pointer to local variable into 'spawn'
+// P1-5 regression: switch payload binding must inherit local pointer taint from scrutinee.
+fn child(p: .* i32) {
+    _ = p.*;
+}
+enum Box {
+    P: .* i32,
+}
+fn f() {
+    var x: i32 = 5;
+    const b = Box.P(x.&);
+    switch (b) {
+        case .P(q): {
+            spawn child(q);
+        }
+    }
+}
+fn main() i32 {
+    f();
+    return 0;
+}
