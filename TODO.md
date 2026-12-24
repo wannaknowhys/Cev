@@ -43,6 +43,10 @@
 - [ ] **测试文档卫生（P2，不阻断主线）**
   - 将 `Language guarantee` / `Compiler implementation note` 双段头注释推广至剩余 e2e 文件（`14`/`15`/`19`/`23`/`27`）；按需为 `run_e2e_tests.py` 增加 `--only=lang|compiler` 过滤参数。
 
+- [ ] **Apple Silicon 128B cache line 伪共享评估与微基准（P2，纯性能项，不影响正确性）**（`runtime/cev_rt.h`、`runtime/cev_os.c`、`runtime/cev_rt.ll`）
+  - 现状：`CevRing` 当前按 64B 缓存行隔离 `enqueue_pos`（0..64）与 `dequeue_pos`（64..128），在 128B cache line 的 Apple Silicon 上两者落入同一缓存行；`ring->slots` / `ring->seqs`（SoA `uint64_t[]`，相邻 16 槽共用一条 128B 线）与 `CevWorker` 数组当前按 64B 对齐。
+  - 待办：后续在真机 Apple Silicon 上用独立 MPMC 乒乓微基准量化收益（不进 CI 必过门禁）；若调整 `CevRing` 布局需同步更新 `runtime/cev_rt.ll` 偏移并 bump `CEV_RT_ABI_VERSION`。
+
 ---
 
 ## 2. 后续核心演进路线
