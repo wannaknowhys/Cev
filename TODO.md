@@ -1,7 +1,7 @@
 # Cev TODO（放行边界与后续演进待办）
 
 > 与根目录 [`DESIGN.md`](DESIGN.md)、[`DONE.md`](DONE.md) 并列维护，记录已明确“暂时放行”的工程边界及后续排期任务；已完成并验证的条目按规范原文归档至 `DONE.md`。
-> 基线：Windows + Alpine Linux (musl) + Debian 12 (glibc, Clang 19/22) + GitHub Actions（Linux LLVM 19–22 + Windows + macOS arm64）全套测试 `-Werror` 零警告通过（`36/36` syntax、`125/125` sema、`13/13` runtime、`126/126` Win / `127/127` Linux e2e、`234/234` IR alloca-entry lint；`std/mem`、`std/fs` `io_uring`/IOCP、hosted/embedded 信号隔离、`@offload` 挂起亲和性）。
+> 基线：Windows + Alpine Linux (musl) + Debian 12 (glibc, Clang 19/22) + GitHub Actions（Linux LLVM 19–22 + Windows + macOS arm64）全套测试 `-Werror` 零警告通过（`36/36` syntax、`126/126` sema、`13/13` runtime、`133/133` e2e、`246/246` IR alloca-entry lint；`std/mem`、`std/fs` `io_uring`/IOCP、hosted/embedded 信号隔离、`@offload` 挂起亲和性）。
 
 ---
 
@@ -45,7 +45,8 @@
 
 - [ ] **Apple Silicon 128B cache line 伪共享评估与微基准（P2，纯性能项，不影响正确性）**（`runtime/cev_rt.h`、`runtime/cev_os.c`、`runtime/cev_rt.ll`）
   - 现状：`CevRing` 当前按 64B 缓存行隔离 `enqueue_pos`（0..64）与 `dequeue_pos`（64..128），在 128B cache line 的 Apple Silicon 上两者落入同一缓存行；`ring->slots` / `ring->seqs`（SoA `uint64_t[]`，相邻 16 槽共用一条 128B 线）与 `CevWorker` 数组当前按 64B 对齐。
-  - 待办：后续在真机 Apple Silicon 上用独立 MPMC 乒乓微基准量化收益（不进 CI 必过门禁）；若调整 `CevRing` 布局需同步更新 `runtime/cev_rt.ll` 偏移并 bump `CEV_RT_ABI_VERSION`。
+  - 三条候选路线对比（留待真机 Apple Silicon 实测取舍）：① 保持紧凑 **SoA**（低竞争/批量扫省内存、L1 密度高，配合未来每核 Local 队列后 Global 环竞争大幅下降）；② **AoS 128B 每槽**（`seq` 塞入 128B padding，单次操作 2→1 cache miss 且消灭相邻槽伪共享，SQE 64B 膨胀 ~1.8× 较划算，但 CQE 32B 塞 88B pad 膨胀 ~3.2×）；③ **Index striding / swizzling**（零内存膨胀打散逻辑相邻槽位到不同 128B 线，牺牲顺序批扫局部性）。
+  - 待办：后续在真机 Apple Silicon 上用独立 MPMC 乒乓微基准量化三条路线收益（不进 CI 必过门禁）；若调整 `CevRing` 布局需同步更新 `runtime/cev_rt.ll` 偏移并 bump `CEV_RT_ABI_VERSION`。
 
 ---
 
