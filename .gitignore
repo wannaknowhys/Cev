@@ -20,3 +20,6 @@ __pycache__/
 # OS / editor noise
 .DS_Store
 Thumbs.db
+
+# Local CI machine configs (compilers & remote targets, see tools/ci.example.json)
+tools/ci-local/

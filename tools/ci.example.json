@@ -1,0 +1,38 @@
+{
+  "opt_modes": ["Debug", "ReleaseSafe", "ReleaseFast", "ReleaseSmall"],
+  "compilers": [
+    {
+      "name": "msvc",
+      "driver": "cmake",
+      "generator": "",
+      "cc": "",
+      "flags": ["/W4", "/WX"],
+      "baseline": true,
+      "run_e2e": true
+    },
+    {
+      "name": "clang",
+      "driver": "direct",
+      "cc": "clang",
+      "flags": [
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Wpedantic",
+        "-Werror",
+        "-O2",
+        "-D_CRT_SECURE_NO_WARNINGS"
+      ],
+      "baseline": false,
+      "run_e2e": false
+    }
+  ],
+  "targets": [
+    {
+      "name": "example-linux",
+      "ssh": "linux-host",
+      "remote_dir": "/path/to/Cev",
+      "python": "python3"
+    }
+  ]
+}
