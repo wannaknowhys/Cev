@@ -49,7 +49,7 @@ jobs:
           REL_VER="${TAG_NAME#v}"
           GIT_SHA="$(git rev-parse --short HEAD)"
           docker run --rm -e REL_VER="$REL_VER" -e GIT_SHA="$GIT_SHA" -v "$PWD:/src" -w /src alpine:latest sh -eu -c '
-            apk add --no-cache clang lld compiler-rt cmake samurai musl-dev
+            apk add --no-cache clang lld llvm compiler-rt cmake samurai musl-dev
             clang --version | head -n 1
             cmake -G Ninja -S compiler -B build -DCMAKE_BUILD_TYPE=Release -DCEV_VERSION_STR="$REL_VER" -DCEV_GIT_SHA="$GIT_SHA"
             cmake --build build

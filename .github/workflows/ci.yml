@@ -126,7 +126,7 @@ jobs:
         run: |
           set -euo pipefail
           docker run --rm -v "$PWD:/src" -w /src alpine:latest sh -eu -c '
-            apk add --no-cache clang lld compiler-rt cmake samurai musl-dev >/dev/null
+            apk add --no-cache clang lld llvm compiler-rt cmake samurai musl-dev >/dev/null
             echo "Alpine: $(cat /etc/alpine-release)"
             clang --version | head -n 1
             apk info -e musl
