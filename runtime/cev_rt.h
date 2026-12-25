@@ -36,7 +36,7 @@ enum CevSqeOp {
     CEV_OP_NOP = 0,
     /* Allocate a frame for step_fn (target), size >= aux (min 128), copy args[0..3] to frame + 64. */
     CEV_OP_CALL_FN = 1,
-    /* Resume an existing heap frame pointed to by target. */
+    /* Internal scheduler opcode: resume an existing heap frame (not accepted by cev_rt_submit). */
     CEV_OP_RESUME_FRM = 2
 };
 
@@ -247,7 +247,8 @@ void cev_rt_emergency_exit_now(int code);
 CevWorker *cev_os_current_worker(void);
 /*
  * Request an immediate emergency shutdown of rt with the given non-zero exit
- * code. Safe to invoke from asynchronous signal / console control handlers.
+ * code and wake all parked workers and dedicated waiters.
+ * Thread-safe for normal host threads (not async-signal-safe).
  */
 void cev_rt_request_emergency_shutdown(CevRt *rt, int exit_code);
 /*

@@ -690,38 +690,46 @@ void cev_os_page_free_aligned(void *ptr, uint64_t len, uint64_t align) {
 }
 
 #if defined(_WIN32)
-static _Atomic uint32_t g_tls_alloc_slot = TLS_OUT_OF_INDEXES;
+static _Atomic uint32_t g_tls_alloc_slot = FLS_OUT_OF_INDEXES;
 static SRWLOCK g_alloc_global_lock = SRWLOCK_INIT;
+
+static VOID WINAPI cev_alloc_fls_dtor(PVOID heap) {
+    if (heap != NULL) {
+        cev_mi_thread_abandon_heap(heap);
+    }
+}
 
 static DWORD cev_tls_alloc_key(void) {
     DWORD key = (DWORD)atomic_load_explicit(&g_tls_alloc_slot, memory_order_acquire);
-    if (key != TLS_OUT_OF_INDEXES) {
+    if (key != FLS_OUT_OF_INDEXES) {
         return key;
     }
-    DWORD created = TlsAlloc();
-    if (created == TLS_OUT_OF_INDEXES) {
-        cev_rt_trap("TlsAlloc failed for allocator TLS");
+    DWORD created = FlsAlloc(cev_alloc_fls_dtor);
+    if (created == FLS_OUT_OF_INDEXES) {
+        cev_rt_trap("FlsAlloc failed for allocator FLS");
     }
-    uint32_t expected = TLS_OUT_OF_INDEXES;
+    uint32_t expected = FLS_OUT_OF_INDEXES;
     if (atomic_compare_exchange_strong_explicit(
             &g_tls_alloc_slot, &expected, (uint32_t)created,
             memory_order_acq_rel, memory_order_acquire)) {
         return created;
     }
-    TlsFree(created);
+    FlsFree(created);
     return (DWORD)expected;
 }
 
 void *cev_os_alloc_tls_get(void) {
     DWORD key = (DWORD)atomic_load_explicit(&g_tls_alloc_slot, memory_order_acquire);
-    if (key == TLS_OUT_OF_INDEXES) {
+    if (key == FLS_OUT_OF_INDEXES) {
         return NULL;
     }
-    return TlsGetValue(key);
+    return FlsGetValue(key);
 }
 
 void cev_os_alloc_tls_set(void *heap) {
-    TlsSetValue(cev_tls_alloc_key(), heap);
+    if (!FlsSetValue(cev_tls_alloc_key(), heap)) {
+        cev_rt_trap("FlsSetValue failed for allocator FLS");
+    }
 }
 
 void cev_os_alloc_global_lock(void) {
@@ -2708,7 +2716,7 @@ int cev_rt_submit(CevRt *rt, const CevSqe *sqe) {
     if (rt == NULL || rt->os_state == NULL || sqe == NULL) {
         return CEV_RT_ERR_INVALID;
     }
-    if (sqe->opcode != CEV_OP_CALL_FN && sqe->opcode != CEV_OP_RESUME_FRM) {
+    if (sqe->opcode != CEV_OP_CALL_FN) {
         return CEV_RT_ERR_INVALID;
     }
 
@@ -2725,39 +2733,33 @@ int cev_rt_submit(CevRt *rt, const CevSqe *sqe) {
     }
 
     /* Ring saturated: materialize using oversize aligned alloc so we never race worker freelists. */
-    if (sqe->opcode == CEV_OP_CALL_FN) {
-        size_t alloc_size = sqe->aux < 128u ? 128u : (size_t)sqe->aux;
-        CevFrameHdr *f = (CevFrameHdr *)cev_aligned_alloc(64u, alloc_size);
-        if (f == NULL) {
-            return CEV_RT_ERR_NOMEM;
-        }
-        memset(f, 0, sizeof(*f));
-        f->step_fn = (void *)(uintptr_t)sqe->target;
-        f->parent = (void *)(uintptr_t)sqe->user_data;
-        f->size_class = (uint8_t)CEV_SLAB_OVERSIZE;
-        f->flags = (uint8_t)CEV_FRM_F_COUNTED;
-        if ((sqe->flags & CEV_SQE_F_ROOT) != 0u) {
-            f->flags |= (uint8_t)CEV_FRM_F_ROOT;
-        }
-        if ((sqe->flags & CEV_SQE_F_DETACHED) != 0u) {
-            f->flags |= (uint8_t)CEV_FRM_F_DETACHED;
-        }
-        f->parent_slot = sqe->slot;
-        memcpy((uint8_t *)f + sizeof(*f), sqe->args, sizeof(sqe->args));
+    size_t alloc_size = sqe->aux < 128u ? 128u : (size_t)sqe->aux;
+    CevFrameHdr *f = (CevFrameHdr *)cev_aligned_alloc(64u, alloc_size);
+    if (f == NULL) {
+        return CEV_RT_ERR_NOMEM;
+    }
+    memset(f, 0, sizeof(*f));
+    f->step_fn = (void *)(uintptr_t)sqe->target;
+    f->parent = (void *)(uintptr_t)sqe->user_data;
+    f->size_class = (uint8_t)CEV_SLAB_OVERSIZE;
+    f->flags = (uint8_t)CEV_FRM_F_COUNTED;
+    if ((sqe->flags & CEV_SQE_F_ROOT) != 0u) {
+        f->flags |= (uint8_t)CEV_FRM_F_ROOT;
+    }
+    if ((sqe->flags & CEV_SQE_F_DETACHED) != 0u) {
+        f->flags |= (uint8_t)CEV_FRM_F_DETACHED;
+    }
+    f->parent_slot = sqe->slot;
+    memcpy((uint8_t *)f + sizeof(*f), sqe->args, sizeof(sqe->args));
 
 #if CEV_RT_STATS
-        cev_mutex_lock(&os->aux_lock);
-        os->host_frames_allocated += 1u;
-        cev_mutex_unlock(&os->aux_lock);
+    cev_mutex_lock(&os->aux_lock);
+    os->host_frames_allocated += 1u;
+    cev_mutex_unlock(&os->aux_lock);
 #endif
 
-        atomic_fetch_add_explicit((_Atomic int64_t *)&rt->active_tasks, 1, memory_order_seq_cst);
-        cev_os_overflow_push(rt, f);
-        return CEV_RT_OK;
-    }
-
     atomic_fetch_add_explicit((_Atomic int64_t *)&rt->active_tasks, 1, memory_order_seq_cst);
-    cev_os_overflow_push(rt, (void *)(uintptr_t)sqe->target);
+    cev_os_overflow_push(rt, f);
     return CEV_RT_OK;
 }
 
@@ -2772,7 +2774,7 @@ static _Atomic(CevRt *) g_active_rt = NULL;
 static _Atomic int32_t g_emergency_stage = 0;
 static _Atomic uint32_t g_emergency_grace_ms = CEV_EMERGENCY_GRACE_DEFAULT_MS;
 
-void cev_rt_request_emergency_shutdown(CevRt *rt, int exit_code) {
+static void cev_rt_request_emergency_shutdown_signal_safe(CevRt *rt, int exit_code) {
     if (rt == NULL || rt->os_state == NULL) {
         return;
     }
@@ -2783,6 +2785,14 @@ void cev_rt_request_emergency_shutdown(CevRt *rt, int exit_code) {
         (_Atomic int32_t *)&os->emergency_exit_code, &expected, code,
         memory_order_seq_cst, memory_order_relaxed);
     atomic_store_explicit((_Atomic int32_t *)&rt->shutdown, 1, memory_order_seq_cst);
+}
+
+void cev_rt_request_emergency_shutdown(CevRt *rt, int exit_code) {
+    if (rt == NULL || rt->os_state == NULL) {
+        return;
+    }
+    cev_rt_request_emergency_shutdown_signal_safe(rt, exit_code);
+    cev_os_wake_all(rt);
 }
 
 int cev_rt_emergency_exit_code(const CevRt *rt) {
@@ -2827,7 +2837,6 @@ static BOOL WINAPI cev_console_ctrl_handler(DWORD ctrl_type) {
     CevRt *rt = atomic_load_explicit(&g_active_rt, memory_order_acquire);
     if (rt != NULL) {
         cev_rt_request_emergency_shutdown(rt, code);
-        cev_os_wake_all(rt);
     }
     /* Console control handler runs on an OS-spawned thread; hard-exit after grace if workers hang. */
     Sleep(grace);
@@ -2919,7 +2928,7 @@ static void cev_posix_signal_handler(int sig) {
     }
     CevRt *rt = atomic_load_explicit(&g_active_rt, memory_order_acquire);
     if (rt != NULL) {
-        cev_rt_request_emergency_shutdown(rt, code);
+        cev_rt_request_emergency_shutdown_signal_safe(rt, code);
     }
     int wfd = atomic_load_explicit(&g_sig_wake_fd, memory_order_acquire);
     if (wfd >= 0) {

@@ -812,8 +812,8 @@ typedef struct DedShutdownArg {
 static DWORD WINAPI ded_shutdown_thread_proc(LPVOID p) {
     DedShutdownArg *a = (DedShutdownArg *)p;
     Sleep(25u);
+    /* Public API alone must wake parked workers and dedicated waiters. */
     cev_rt_request_emergency_shutdown(a->rt, 143);
-    cev_os_wake_all(a->rt);
     return 0u;
 }
 #else
@@ -823,8 +823,8 @@ static void *ded_shutdown_thread_proc(void *p) {
     ts.tv_sec = 0;
     ts.tv_nsec = 25000000L;
     nanosleep(&ts, NULL);
+    /* Public API alone must wake parked workers and dedicated waiters. */
     cev_rt_request_emergency_shutdown(a->rt, 143);
-    cev_os_wake_all(a->rt);
     return NULL;
 }
 #endif
@@ -922,6 +922,117 @@ static int case_offload_suspend_affinity_and_1000_stress(void) {
     return 0;
 }
 
+static int case_submit_rejects_resume_frm(void) {
+    CevRt rt;
+    CevRtConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.num_workers = 1u;
+    cfg.sq_capacity = 16u;
+    cfg.cq_capacity = 16u;
+    if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
+        return fail_msg("submit_rejects_resume_frm: init failed");
+    }
+
+    CevSqe sqe;
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = (uint16_t)CEV_OP_RESUME_FRM;
+    sqe.target = 0x1000u;
+    int rc = cev_rt_submit(&rt, &sqe);
+    int64_t active = rt.active_tasks;
+    cev_rt_destroy(&rt);
+
+    if (rc != CEV_RT_ERR_INVALID || active != 0) {
+        fprintf(stderr, "submit_rejects_resume_frm: expected ERR_INVALID and active=0, got rc=%d active=%lld\n",
+                rc, (long long)active);
+        return 1;
+    }
+    printf("[PASS] submit_rejects_resume_frm (rc=%d active=%lld)\n", rc, (long long)active);
+    return 0;
+}
+
+#if defined(_WIN32)
+static DWORD WINAPI ext_alloc_thread_proc(LPVOID arg) {
+    (void)arg;
+    void *a = cev_mi_alloc(64u, 8u);
+    void *b = cev_mi_alloc(256u, 8u);
+    if (a == NULL || b == NULL) {
+        return 1u;
+    }
+    ((uint8_t *)a)[0] = 0x5Au;
+    ((uint8_t *)b)[255] = 0xA5u;
+    cev_mi_free(a, 64u, 8u);
+    cev_mi_free(b, 256u, 8u);
+    /* Intentionally exit without cev_mi_thread_abandon_current(): FLS dtor must clean up. */
+    return 0u;
+}
+#else
+static void *ext_alloc_thread_proc(void *arg) {
+    (void)arg;
+    void *a = cev_mi_alloc(64u, 8u);
+    void *b = cev_mi_alloc(256u, 8u);
+    if (a == NULL || b == NULL) {
+        return (void *)(uintptr_t)1u;
+    }
+    ((uint8_t *)a)[0] = 0x5Au;
+    ((uint8_t *)b)[255] = 0xA5u;
+    cev_mi_free(a, 64u, 8u);
+    cev_mi_free(b, 256u, 8u);
+    /* Intentionally exit without cev_mi_thread_abandon_current(): pthread_key dtor must clean up. */
+    return NULL;
+}
+#endif
+
+static int case_external_threads_alloc_abandon_stability(void) {
+    const int total_threads = 2000;
+    const int batch = 4;
+    double t0 = test_now_ms();
+    for (int base = 0; base < total_threads; base += batch) {
+#if defined(_WIN32)
+        HANDLE hs[4];
+        for (int i = 0; i < batch; ++i) {
+            hs[i] = CreateThread(NULL, 64u * 1024u, ext_alloc_thread_proc, NULL, 0, NULL);
+            if (hs[i] == NULL) {
+                for (int j = 0; j < i; ++j) {
+                    WaitForSingleObject(hs[j], INFINITE);
+                    CloseHandle(hs[j]);
+                }
+                return fail_msg("external_threads_alloc_abandon: CreateThread failed");
+            }
+        }
+        WaitForMultipleObjects((DWORD)batch, hs, TRUE, INFINITE);
+        for (int i = 0; i < batch; ++i) {
+            DWORD code = 1u;
+            GetExitCodeThread(hs[i], &code);
+            CloseHandle(hs[i]);
+            if (code != 0u) {
+                return fail_msg("external_threads_alloc_abandon: thread alloc failed");
+            }
+        }
+#else
+        pthread_t ths[4];
+        for (int i = 0; i < batch; ++i) {
+            if (pthread_create(&ths[i], NULL, ext_alloc_thread_proc, NULL) != 0) {
+                for (int j = 0; j < i; ++j) {
+                    pthread_join(ths[j], NULL);
+                }
+                return fail_msg("external_threads_alloc_abandon: pthread_create failed");
+            }
+        }
+        for (int i = 0; i < batch; ++i) {
+            void *ret = NULL;
+            pthread_join(ths[i], &ret);
+            if (ret != NULL) {
+                return fail_msg("external_threads_alloc_abandon: thread alloc failed");
+            }
+        }
+#endif
+    }
+    double ms = test_now_ms() - t0;
+    printf("[PASS] external_threads_alloc_abandon_stability (threads=%d elapsed=%.1fms)\n",
+           total_threads, ms);
+    return 0;
+}
+
 int main(void) {
     int fails = 0;
     fails += case_single_worker_fact();
@@ -937,11 +1048,13 @@ int main(void) {
     fails += case_reentrant_any_early_return_and_loser_drain();
     fails += case_embedded_concurrent_and_signal_isolation();
     fails += case_offload_suspend_affinity_and_1000_stress();
+    fails += case_submit_rejects_resume_frm();
+    fails += case_external_threads_alloc_abandon_stability();
 
     if (fails != 0) {
         fprintf(stderr, "\nSummary: %d runtime test case(s) failed\n", fails);
         return 1;
     }
-    printf("\nSummary: 13/13 runtime tests passed\n");
+    printf("\nSummary: 15/15 runtime tests passed\n");
     return 0;
 }
