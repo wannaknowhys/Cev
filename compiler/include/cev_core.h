@@ -113,7 +113,7 @@ bool cev_unit_parse(CevUnit *unit);
 bool cev_unit_check(CevUnit *unit);
 
 /*
- * Serialize tokens, AST, or generated C11 into unit-arena-owned strings.
+ * Serialize tokens, AST, MIR, or generated LLVM IR into unit-arena-owned strings.
  * Returned CevStr remains valid until `cev_unit_destroy`.
  */
 bool cev_unit_dump_tokens(CevUnit *unit, CevStr *out);

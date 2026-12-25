@@ -2,7 +2,7 @@
 
 > **Experimental**: Cev is under active development. Language syntax, standard library APIs, runtime internals, and CLI flags have no stability guarantees.
 
-Cev is a statically typed systems programming language with an explicit `sync`/`async` split, a completion-based work-stealing runtime (`preserve_nonecc` + `musttail`), and a text LLVM IR backend (`cevc`).
+Cev is a statically typed systems programming language with an explicit `sync`/`async` split, a completion-based multi-worker runtime (`preserve_nonecc` + `musttail`), and a text LLVM IR backend (`cevc`).
 
 *(Note: Cev is an independent project and is unrelated to the synchronous reactive language **Céu**.)*
 
@@ -87,7 +87,7 @@ For a taste of Cev's explicit `sync`/`async` split and structured concurrency (`
 
 ## Running Tests
 
-Run all four test suites (syntax, sema, runtime, e2e) via the root scripts:
+Run all test suites (syntax, sema, IR lint, runtime, e2e) via the root scripts:
 
 ### Windows
 
@@ -106,6 +106,7 @@ Individual runners can also be invoked directly once `cevc` is built:
 ```sh
 python3 tests/run_syntax_tests.py <path-to-cevc>
 python3 tests/run_sema_tests.py <path-to-cevc>
+python3 tests/run_ir_lint.py <path-to-cevc>
 python3 tests/run_runtime_tests.py
 python3 tests/run_e2e_tests.py <path-to-cevc>
 ```
@@ -115,7 +116,7 @@ Note: On Linux containers with `seccomp` blocking `io_uring_setup`, the `io_urin
 ## Current Status
 
 - **Completed**: Phase B async I/O and `std/fs` are closed end-to-end across Linux (`io_uring` + offload fallback) and Windows (`IOCP` + offload fallback), along with the initial `std/mem` allocator foundation and P0 compiler/runtime safety fixes.
-- **Known limitations**: Escape checking is scoped to Route A obvious local/parameter escapes (not a full borrow checker); the runtime still depends on `libc` for parts of OS/allocation plumbing; `std/` covers only core `mem` and `fs` so far.
+- **Known limitations**: Escape checking is scoped to Route A obvious local/parameter escapes (not a full borrow checker); the runtime still depends on `libc` for parts of OS/allocation plumbing; `std/` covers core `mem`, `fs`, `time`, and `cpu` so far.
 
 ## Documentation
 

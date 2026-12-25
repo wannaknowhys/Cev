@@ -96,7 +96,7 @@ endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "Clang")
     find_program(_cev_linux_lld ld.lld)
-    if(CEV_STATIC_MUSL AND _cev_musl_ld AND _cev_linux_lld)
+    if(CEV_STATIC_MUSL AND _cev_musl_ld AND CEV_USE_LLD AND _cev_linux_lld)
         target_link_options(cevc PRIVATE
             -static
             -fuse-ld=lld
