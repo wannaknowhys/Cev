@@ -31,6 +31,10 @@
   - 现状：`cev_fast_call_sqe` / `cev_fast_ret_cqe` 仅在调用/返回与 `@yield()` 边界检查时间片；函数内部无调用、无 `@yield()` 的纯算术死循环或超长循环不插编译器轮询桩。
   - 说明：按系统级语言零隐藏税原则刻意放行；长耗时 CPU 任务由调用方显式 `@offload(...)` 或函数首行 `@mode_require(offload);` 约束。仅在未来真实基准/调度需求明确时再评估可选安全模式抢占桩。
 
+- [ ] **包级 `CevRtConfig` 默认配置（库模式 vs `main` 可执行入口）**（`cev.pkg`、`compiler/core/codegen_ll.c`）
+  - 现状：`CevRtConfig` 已包含 `num_workers`、`max_blocking_threads`（`soft_cap`）、`max_blocking_hard_cap`（`hard_cap`）与 `blocking_idle_timeout_ms`，零值统一按可用逻辑核数自动估算；库嵌入大宿主进程时需由调用方显式限流（已在 `runtime/cev_rt.h` 注释警示）。
+  - 待办：后续在包清单中支持分别声明作为库被嵌入时的默认 `CevRtConfig` 与 `main` 独立入口时的默认 `CevRtConfig`。
+
 - [ ] **C FFI 聚合类型按值跨界拦截放行**（`compiler/core/sema.c` `check_c_abi_type`、`DESIGN.md` §11）
   - 现状：`extern` 边界当前拒绝按值传/返 `str`、数组、带载荷 `enum` 与 `struct`（要求显式传指针 `.* T` 与 `.ptr`/`.len`），且暂不支持 C 可变参数 `...`。
   - 待办：若后续需直连按值传小结构体的 C 库，需在 `codegen_ll` 补齐目标平台 C ABI 前端分类降级（Win64 `<= 8B` 整数寄存器 / `> 8B` 隐式指针 vs SysV x86_64 eightbyte 拆分）；同步评估 `extern union` 裸联合体、C11 匿名成员 FFI 边界提升以及可变参数 `...`。

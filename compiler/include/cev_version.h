@@ -6,7 +6,7 @@
 #define CEV_VERSION_STR "0.1.0-dev"
 #endif
 
-#define CEV_RT_ABI_VERSION 1u
+#define CEV_RT_ABI_VERSION 2u
 #define CEV_LLVM_MIN_MAJOR 19u
 
 #ifndef CEV_GIT_SHA

@@ -8,7 +8,7 @@ extern "C" {
 #endif
 
 /* Runtime ABI version checked by cevc driver before compiling/linking. */
-#define CEV_RT_ABI_VERSION 1u
+#define CEV_RT_ABI_VERSION 2u
 
 /* Size-class pool covers 64, 128, 256, 512, 1024, and 2048 byte frames. */
 #define CEV_SLAB_CLASSES 6u
@@ -182,7 +182,10 @@ typedef struct CevRt {
     uint64_t pad_tail[4];      /* offset 352..384 */
 } CevRt;
 
-/* Configuration for cev_rt_init (0 selects defaults). */
+/* Configuration for cev_rt_init (0 selects defaults).
+ * Note for embedded/library hosts (install_signal_handlers == 0): num_workers == 0
+ * auto-sizes to available logical CPUs (and blocking soft_cap defaults to max(C, 4)).
+ * Set explicit caps if sharing a high-core host process with other worker pools. */
 typedef struct CevRtConfig {
     uint32_t num_workers;              /* 0 -> auto (available logical CPUs, min 1) */
     uint32_t sq_capacity;              /* 0 -> 1024 (must be power of 2 >= 2) */
