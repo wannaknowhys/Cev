@@ -4,6 +4,8 @@
 
 Cev is a statically typed systems programming language with an explicit `sync`/`async` split, a completion-based work-stealing runtime (`preserve_nonecc` + `musttail`), and a text LLVM IR backend (`cevc`).
 
+*(Note: Cev is an independent project and is unrelated to the synchronous reactive language **Céu**.)*
+
 ## Architecture & Build Model
 
 Building and running a Cev program currently happens in two stages:
@@ -76,6 +78,13 @@ Expected output:
 Hello, Cev!
 ```
 
+For a taste of Cev's explicit `sync`/`async` split and structured concurrency (`spawn` / `await.all`), see [`examples/primes.cev`](examples/primes.cev) and [`examples/arena.cev`](examples/arena.cev):
+
+```sh
+./build/cevc examples/primes.cev -o build/primes && ./build/primes
+./build/cevc examples/arena.cev -o build/arena && ./build/arena
+```
+
 ## Running Tests
 
 Run all four test suites (syntax, sema, runtime, e2e) via the root scripts:
@@ -115,3 +124,15 @@ Note: On Linux containers with `seccomp` blocking `io_uring_setup`, the `io_urin
 - [`DESIGN.md`](DESIGN.md) — Working architecture and language design specification (including §1 safety model boundaries)
 - [`TODO.md`](TODO.md) — Active roadmap and backlog
 - [`DONE.md`](DONE.md) — Historical archive of completed milestones
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — Bug reports, PR expectations, and contribution guidelines
+
+## Development & Acknowledgments
+
+- **Development process**: Cev is developed as a personal project using an AI-assisted workflow for design review, implementation, and auditing. All language design ideas are original or explicitly attributed, and no third-party source code is copied into the repository.
+- **Design inspirations**:
+  - **[Zig](https://ziglang.org/)**: explicit allocator interfaces (`std/mem`), error-union / `defer` / `errdefer` ergonomics, and single-toolchain distribution philosophy.
+  - **[mimalloc](https://github.com/microsoft/mimalloc)**: conceptual inspiration for segment/page-based allocator architecture in `std/mem` (implemented from scratch in Cev).
+
+## License
+
+Cev (compiler, standard library, and runtime) is licensed under the [MIT License](LICENSE). Linking the Cev runtime into your compiled programs imposes no copyleft or viral licensing obligations on your code.
