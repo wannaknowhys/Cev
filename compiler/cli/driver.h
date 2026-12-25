@@ -37,6 +37,8 @@ bool cev_driver_compile_ll(const char *ll_path,
                            CevIoEngine io_engine,
                            bool rt_stats_enabled,
                            bool link_libc,
+                           bool disable_lld,
+                           bool disable_compiler_rt,
                            const char *const *extra_c_srcs,
                            size_t extra_c_count);
 

@@ -614,12 +614,6 @@ static bool compile_c_obj(const char *cc,
 }
 
 #if defined(__linux__)
-static bool linux_env_disabled(const char *name) {
-    const char *v = getenv(name);
-    return v != NULL && (strcmp(v, "0") == 0 || strcmp(v, "off") == 0 || strcmp(v, "OFF") == 0 ||
-                         strcmp(v, "false") == 0 || strcmp(v, "FALSE") == 0);
-}
-
 static bool linux_is_zig_cc(const char *cc) {
     if (cc == NULL) return false;
     const char *tok_start = NULL;
@@ -690,14 +684,19 @@ static bool linux_has_compiler_rt(const char *cc) {
     return ok;
 }
 
-static void append_linux_llvm_link_flags(const char *cc, char *buf, size_t cap, size_t *pos) {
+static void append_linux_llvm_link_flags(const char *cc,
+                                         bool disable_lld,
+                                         bool disable_compiler_rt,
+                                         char *buf,
+                                         size_t cap,
+                                         size_t *pos) {
     if (linux_is_zig_cc(cc)) {
         return;
     }
-    if (!linux_env_disabled("CEV_USE_LLD") && linux_has_lld(cc)) {
+    if (!disable_lld && linux_has_lld(cc)) {
         append_raw(buf, cap, pos, " -fuse-ld=lld ");
     }
-    if (!linux_env_disabled("CEV_USE_COMPILER_RT") && linux_has_compiler_rt(cc)) {
+    if (!disable_compiler_rt && linux_has_compiler_rt(cc)) {
         append_raw(buf, cap, pos, " --rtlib=compiler-rt --unwindlib=none ");
     }
 }
@@ -714,6 +713,8 @@ bool cev_driver_compile_ll(const char *ll_path,
                            CevIoEngine io_engine,
                            bool rt_stats_enabled,
                            bool link_libc,
+                           bool disable_lld,
+                           bool disable_compiler_rt,
                            const char *const *extra_c_srcs,
                            size_t extra_c_count) {
     if (ll_path == NULL || exe_path == NULL) {
@@ -886,6 +887,8 @@ bool cev_driver_compile_ll(const char *ll_path,
             append_arg(inner, sizeof(inner), &pos, target_triple, false);
         }
 #ifdef _WIN32
+        (void)disable_lld;
+        (void)disable_compiler_rt;
         if (!link_libc) {
             append_raw(inner, sizeof(inner), &pos,
                        " -nostdlib -Wl,/entry:cev_win_entry -Wl,/subsystem:console ");
@@ -899,7 +902,10 @@ bool cev_driver_compile_ll(const char *ll_path,
         append_raw(inner, sizeof(inner), &pos, opt_flag);
         append_raw(inner, sizeof(inner), &pos, " ");
 #if defined(__linux__)
-        append_linux_llvm_link_flags(cc, inner, sizeof(inner), &pos);
+        append_linux_llvm_link_flags(cc, disable_lld, disable_compiler_rt, inner, sizeof(inner), &pos);
+#else
+        (void)disable_lld;
+        (void)disable_compiler_rt;
 #endif
 #endif
         append_arg(inner, sizeof(inner), &pos, obj_prog, false);

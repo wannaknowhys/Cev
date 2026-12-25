@@ -42,6 +42,14 @@ build.bat
 
 A thin forwarding [`CMakeLists.txt`](CMakeLists.txt) is also provided at the repository root, so standard `cmake -S . -B build && cmake --build build` works as well.
 
+**LLVM Toolchain Defaults (Linux)**:
+- **Building `cevc` (CMake options)**:
+  - `CEV_USE_LLD` (default `ON`): when building with Clang on Linux and `ld.lld` is available, links with `-fuse-ld=lld` (and uses `llvm-ar`/`llvm-ranlib` on pure-LLVM musl hosts). Pass `-DCEV_USE_LLD=OFF` to disable.
+  - `CEV_STATIC_MUSL` (default `ON`): when building with Clang on a Linux musl host (e.g. Alpine with `clang lld llvm compiler-rt cmake samurai musl-dev`, no `gcc` required), builds a static, stripped binary (`-static -fuse-ld=lld --rtlib=compiler-rt --unwindlib=none`, plus `-s` for non-Debug configs). Pass `-DCEV_STATIC_MUSL=OFF` for dynamic linking.
+- **Linking user programs (`cevc` driver)**:
+  - On Linux, `cevc` automatically probes for `ld.lld` and Clang `compiler-rt` builtins; when found, it links with `-fuse-ld=lld` and `--rtlib=compiler-rt --unwindlib=none` (skipped when `--cc` is `zig cc`, and falls back to the compiler's default linker/runtime when absent).
+  - Pass `--no-lld` and/or `--no-compiler-rt` to opt out.
+
 ## Quickstart
 
 Compile and run [`examples/hello.cev`](examples/hello.cev):

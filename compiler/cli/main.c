@@ -246,7 +246,7 @@ static void print_usage(FILE *out) {
             "  cevc <file.cev|pkg_dir> [-o <output>] [-O Debug|ReleaseSafe|ReleaseFast|ReleaseSmall]\n"
             "       [--runtime=auto|posix|win32|none] [--io=auto|io_uring|iocp|offload]\n"
             "       [--runtime-dir <dir>] [--std-dir <dir>] [--cc <compiler>] [--c-src <file.c>]\n"
-            "       [--rt-stats | --no-rt-stats] [--link-libc | -lc] [--keep-ll]\n"
+            "       [--rt-stats | --no-rt-stats] [--link-libc | -lc] [--no-lld] [--no-compiler-rt] [--keep-ll]\n"
             "  cevc -c | --emit-obj <file.cev|pkg_dir> [-o <out.o>] [-O <mode>] [--target <triple>] [--freestanding | --runtime=...]\n"
             "  cevc --emit-ll <file.cev|pkg_dir> [-O <mode>] [--freestanding | --runtime=...] [-o <out.ll>]\n"
             "  cevc --dump-ast <file.cev|pkg_dir>\n"
@@ -273,6 +273,8 @@ int main(int argc, char **argv) {
     bool keep_ll = false;
     int rt_stats_override = -1; /* -1: auto by opt_mode, 0: force off, 1: force on */
     bool link_libc = false;
+    bool disable_lld = false;
+    bool disable_compiler_rt = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "-V") == 0) {
@@ -360,6 +362,10 @@ int main(int argc, char **argv) {
             rt_stats_override = 0;
         } else if (strcmp(argv[i], "--link-libc") == 0 || strcmp(argv[i], "-lc") == 0) {
             link_libc = true;
+        } else if (strcmp(argv[i], "--no-lld") == 0) {
+            disable_lld = true;
+        } else if (strcmp(argv[i], "--no-compiler-rt") == 0) {
+            disable_compiler_rt = true;
         } else if (strcmp(argv[i], "--release") == 0) {
             fprintf(stderr,
                     "cevc: ambiguous '--release' is not supported; use '-O ReleaseSafe', '-O ReleaseFast', or '-O ReleaseSmall'\n");
@@ -781,6 +787,7 @@ int main(int argc, char **argv) {
                                                runtime_dir_override, argv[0],
                                                opt_mode, rt_backend, io_engine,
                                                rt_stats_enabled, link_libc,
+                                               disable_lld, disable_compiler_rt,
                                                extra_c_srcs, extra_c_count)) {
                         fprintf(stderr, "cevc: LLVM IR backend compilation failed\n");
                         exit_code = 1;
