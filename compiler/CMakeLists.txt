@@ -4,18 +4,7 @@ option(CEV_USE_LLD "Prefer LLVM lld linker on Linux when building with Clang" ON
 option(CEV_STATIC_MUSL "Build static stripped binary on Linux musl when building with Clang" ON)
 
 # On pure-LLVM musl hosts (no gcc/binutils installed), bootstrap lld + compiler-rt
-# before if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Windows" AND (CMAKE_C_COMPILER MATCHES "clang" OR "$ENV{CC}" MATCHES "clang"))
-    find_program(_cev_win_ar llvm-ar)
-    if(_cev_win_ar AND NOT CMAKE_AR)
-        set(CMAKE_AR "${_cev_win_ar}" CACHE FILEPATH "Archiver")
-    endif()
-    find_program(_cev_win_ranlib llvm-ranlib)
-    if(_cev_win_ranlib AND NOT CMAKE_RANLIB)
-        set(CMAKE_RANLIB "${_cev_win_ranlib}" CACHE FILEPATH "Ranlib")
-    endif()
-endif()
-
-project(cevc C) so CMake's own compiler ABI link probe succeeds with zero external flags.
+# before project() so CMake's own compiler ABI link probe succeeds with zero external flags.
 file(GLOB _cev_musl_ld "/lib/ld-musl-*.so*")
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND _cev_musl_ld)
     find_program(_cev_lld ld.lld)
@@ -33,6 +22,17 @@ if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND _cev_musl_ld)
         if(_cev_llvm_ranlib AND NOT CMAKE_RANLIB)
             set(CMAKE_RANLIB "${_cev_llvm_ranlib}" CACHE FILEPATH "Ranlib")
         endif()
+    endif()
+endif()
+
+if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Windows" AND (CMAKE_C_COMPILER MATCHES "clang" OR "$ENV{CC}" MATCHES "clang"))
+    find_program(_cev_win_ar llvm-ar)
+    if(_cev_win_ar AND NOT CMAKE_AR)
+        set(CMAKE_AR "${_cev_win_ar}" CACHE FILEPATH "Archiver")
+    endif()
+    find_program(_cev_win_ranlib llvm-ranlib)
+    if(_cev_win_ranlib AND NOT CMAKE_RANLIB)
+        set(CMAKE_RANLIB "${_cev_win_ranlib}" CACHE FILEPATH "Ranlib")
     endif()
 endif()
 
