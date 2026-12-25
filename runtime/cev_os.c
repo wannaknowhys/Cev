@@ -2178,7 +2178,10 @@ static void *cev_io_uring_poller_proc(void *arg) {
         }
         int er = cev_io_uring_enter_raw(os->uring_fd, 0u, 1u, CEV_IORING_ENTER_GETEVENTS);
         if (er < 0 && er != -EINTR && er != -EAGAIN && er != -EBUSY) {
-            break;
+            if (atomic_load_explicit((_Atomic int32_t *)&os->uring_shutdown, memory_order_acquire) != 0) {
+                break;
+            }
+            cev_rt_trap("io_uring_enter(GETEVENTS) failed unrecoverably");
         }
     }
 
@@ -2218,7 +2221,11 @@ static void cev_io_uring_submit(CevRt *rt,
         wake_sqe.fd = os->uring_wake_efd;
         wake_sqe.op_flags = (uint32_t)POLLIN;
         wake_sqe.user_data = 0u;
-        (void)cev_io_uring_push_sqe_locked(os, &wake_sqe);
+        if (cev_io_uring_push_sqe_locked(os, &wake_sqe) < 0) {
+            cev_aligned_free(wp);
+            cev_mutex_unlock(&os->uring_sq_lock);
+            cev_rt_trap("failed to arm io_uring shutdown wake eventfd");
+        }
 
         if (!cev_thread_spawn(&os->uring_poller_thread, cev_io_uring_poller_proc, wp, os->worker_stack_size)) {
             cev_aligned_free(wp);
