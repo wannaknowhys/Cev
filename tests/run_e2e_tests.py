@@ -1061,6 +1061,35 @@ extern sync fn kmain() i32 {
         print(f"[FAIL] dce_freestanding_extern_root (rc={p6.returncode}, stderr={p6.stderr.strip()!r})")
         failures += 1
 
+    # 7. Unused bodyless extern decl omitted from --emit-ll; used extern decl preserved
+    total += 1
+    src7 = dce_dir / "extern_decl_dce.cev"
+    src7.write_text(
+        """extern sync fn unused_c_fn(x: i32) i32;
+extern sync fn used_c_fn(x: i32) i32;
+
+fn main() i32 {
+    return used_c_fn(42);
+}
+""",
+        encoding="utf-8",
+        newline="\n",
+    )
+    ll7 = dce_dir / "extern_decl_dce.ll"
+    p7 = run_cmd([str(cevc_path), "--emit-ll", str(src7), "-o", str(ll7)])
+    ir7 = ll7.read_text(encoding="utf-8", errors="replace") if ll7.exists() else ""
+    if (
+        p7.returncode == 0
+        and "declare " in ir7
+        and "@used_c_fn(" in ir7
+        and "@unused_c_fn(" not in ir7
+        and "warning:" not in p7.stderr
+    ):
+        print("[PASS] dce_extern_decl_pruned")
+    else:
+        print(f"[FAIL] dce_extern_decl_pruned (rc={p7.returncode}, stderr={p7.stderr.strip()!r})")
+        failures += 1
+
     return total, failures
 
 if __name__ == "__main__":

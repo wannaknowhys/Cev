@@ -6159,35 +6159,20 @@ static void run_fn_escape_fixpoint(Sema *s, const CevFnDecl *fn) {
  * ========================================================================= */
 
 typedef struct {
-    const CevProgram *prog;
-    CevArena *arena;
-    CevDiagList *diags;
-    size_t *refs;
-    size_t ref_count;
-    size_t ref_cap;
+    size_t fn_count;
+    uint8_t *visited;
+    size_t *queue;
+    size_t *q_tail;
 } FnRefCollector;
 
 static void ref_collector_add(FnRefCollector *rc, const CevFnDecl *fn) {
     if (fn == NULL) return;
-    size_t idx = find_fn_index(rc->prog, fn);
-    if (idx >= rc->prog->fn_count) return;
-    for (size_t i = 0u; i < rc->ref_count; i++) {
-        if (rc->refs[i] == idx) return;
+    size_t idx = fn->fn_index;
+    if (idx >= rc->fn_count) return;
+    if (!rc->visited[idx]) {
+        rc->visited[idx] = 1u;
+        rc->queue[(*rc->q_tail)++] = idx;
     }
-    if (rc->ref_count == rc->ref_cap) {
-        size_t next_cap = rc->ref_cap == 0u ? 8u : rc->ref_cap * 2u;
-        size_t *next = cev_arena_alloc(rc->arena, next_cap * sizeof(size_t), sizeof(void *));
-        if (next == NULL) {
-            rc->diags->oom = true;
-            return;
-        }
-        if (rc->ref_count > 0u) {
-            memcpy(next, rc->refs, rc->ref_count * sizeof(size_t));
-        }
-        rc->refs = next;
-        rc->ref_cap = next_cap;
-    }
-    rc->refs[rc->ref_count++] = idx;
 }
 
 static void collect_fn_refs_stmt(FnRefCollector *rc, const CevStmt *st);
@@ -6345,10 +6330,10 @@ static void run_reachability_pass(CevProgram *prog,
 
     bool has_main = false;
     for (size_t i = 0u; i < prog->fn_count; i++) {
-        const CevFnDecl *fn = prog->fns[i];
+        CevFnDecl *fn = prog->fns[i];
+        fn->fn_index = i;
         if (fn->pkg_id == 0u && cev_str_eq_cstr(fn->name, "main")) {
             has_main = true;
-            break;
         }
     }
     bool prune_pub = whole_program_exe && has_main;
@@ -6372,22 +6357,15 @@ static void run_reachability_pass(CevProgram *prog,
         }
     }
 
-    /* Seed functions referenced from global variable/constant initializers. */
-    FnRefCollector global_rc;
-    memset(&global_rc, 0, sizeof(global_rc));
-    global_rc.prog = prog;
-    global_rc.arena = arena;
-    global_rc.diags = diags;
+    /* Seed functions referenced from global variable/constant initializers, then BFS. */
+    FnRefCollector rc;
+    rc.fn_count = prog->fn_count;
+    rc.visited = visited;
+    rc.queue = queue;
+    rc.q_tail = &q_tail;
     for (size_t g = 0u; g < prog->global_count; g++) {
         if (prog->globals[g]->init != NULL) {
-            collect_fn_refs_expr(&global_rc, prog->globals[g]->init);
-        }
-    }
-    for (size_t r = 0u; r < global_rc.ref_count; r++) {
-        size_t idx = global_rc.refs[r];
-        if (!visited[idx]) {
-            visited[idx] = 1u;
-            queue[q_tail++] = idx;
+            collect_fn_refs_expr(&rc, prog->globals[g]->init);
         }
     }
 
@@ -6395,20 +6373,7 @@ static void run_reachability_pass(CevProgram *prog,
         size_t cur = queue[q_head++];
         const CevFnDecl *fn = prog->fns[cur];
         if (fn->body == NULL) continue;
-        FnRefCollector rc;
-        memset(&rc, 0, sizeof(rc));
-        rc.prog = prog;
-        rc.arena = arena;
-        rc.diags = diags;
         collect_fn_refs_expr(&rc, fn->body);
-        if (diags->oom) return;
-        for (size_t r = 0u; r < rc.ref_count; r++) {
-            size_t next_idx = rc.refs[r];
-            if (!visited[next_idx]) {
-                visited[next_idx] = 1u;
-                queue[q_tail++] = next_idx;
-            }
-        }
     }
 
     for (size_t i = 0u; i < prog->fn_count; i++) {

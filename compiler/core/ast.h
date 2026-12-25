@@ -371,6 +371,7 @@ struct CevFnDecl {
     bool requires_offload;
     bool lower_as_frame; /* false = Track 1 register preserve_nonecc, true = Track 2 Heap Frame */
     bool is_reachable;   /* populated by sema Pass 3c reachability DCE */
+    size_t fn_index;     /* 0-based index in prog->fns, populated by Pass 3c */
     CevParam *params;
     size_t param_count;
     CevType *return_type;         /* NULL means void */

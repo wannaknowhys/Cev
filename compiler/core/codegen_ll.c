@@ -3257,10 +3257,11 @@ static void emit_user_types(LlCg *cg, const CevProgram *prog) {
 static void emit_extern_decls(LlCg *cg, const CevProgram *prog) {
     for (size_t i = 0u; i < prog->fn_count; i++) {
         const CevFnDecl *fn = prog->fns[i];
-        if (!fn->is_extern || fn->body != NULL) continue;
+        if (!fn->is_extern || fn->body != NULL || !fn->is_reachable) continue;
         bool already_emitted = false;
         for (size_t k = 0u; k < prog->fn_count; k++) {
             const CevFnDecl *prev = prog->fns[k];
+            if (!prev->is_reachable) continue;
             if (prev->is_extern && prev->body != NULL && cev_str_eq(prev->name, fn->name)) {
                 already_emitted = true;
                 break;
