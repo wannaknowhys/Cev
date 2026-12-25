@@ -337,7 +337,14 @@ static void cev_cond_broadcast(CevCond *c) { pthread_cond_broadcast(c); }
 static void cev_cond_wait(CevCond *c, CevMutex *m) { pthread_cond_wait(c, m); }
 static void cev_cond_timedwait_ms(CevCond *c, CevMutex *m, uint32_t ms) {
     struct timespec ts;
-#if defined(CLOCK_MONOTONIC) && !defined(__APPLE__)
+#if defined(__APPLE__)
+    /* macOS lacks pthread_condattr_setclock(CLOCK_MONOTONIC); use relative wait
+     * so timer wakeups are immune to wall-clock/NTP jumps. */
+    ts.tv_sec = (time_t)(ms / 1000u);
+    ts.tv_nsec = (long)(ms % 1000u) * 1000000L;
+    pthread_cond_timedwait_relative_np(c, m, &ts);
+#else
+#if defined(CLOCK_MONOTONIC)
     clock_gettime(CLOCK_MONOTONIC, &ts);
 #else
     clock_gettime(CLOCK_REALTIME, &ts);
@@ -349,6 +356,7 @@ static void cev_cond_timedwait_ms(CevCond *c, CevMutex *m, uint32_t ms) {
         ts.tv_nsec -= 1000000000L;
     }
     pthread_cond_timedwait(c, m, &ts);
+#endif
 }
 #endif
 
