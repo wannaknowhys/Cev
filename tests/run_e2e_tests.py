@@ -820,6 +820,34 @@ def run_versioning_checks(cevc_path: Path, cc_path: str | None, repo_root: Path,
         print(f"[FAIL] version_llvm_capability_probe (rc={p_probe.returncode}, stderr={p_probe.stderr.strip()!r})")
         failures += 1
 
+    # 5. Driver compiles & links cleanly when source, output, and --runtime-dir contain spaces
+    total += 1
+    space_root = out_dir / "space path test"
+    space_rt = space_root / "rt dir with spaces"
+    space_rt.mkdir(parents=True, exist_ok=True)
+    for rt_file in (repo_root / "runtime").iterdir():
+        if rt_file.is_file():
+            shutil.copy2(rt_file, space_rt / rt_file.name)
+    space_src = space_root / "hello space.cev"
+    shutil.copy2(sample_src, space_src)
+    exe_suffix = ".exe" if os.name == "nt" else ""
+    space_exe = space_root / f"out prog{exe_suffix}"
+    space_cmd = [str(cevc_path), "--runtime-dir", str(space_rt)]
+    if cc_path:
+        space_cmd += ["--cc", str(cc_path)]
+    space_cmd += [str(space_src), "-o", str(space_exe)]
+    p_sp_build = run_cmd(space_cmd)
+    if p_sp_build.returncode == 0 and space_exe.exists():
+        p_sp_run = run_cmd([str(space_exe)])
+        if p_sp_run.returncode == 0:
+            print("[PASS] driver_paths_with_spaces")
+        else:
+            print(f"[FAIL] driver_paths_with_spaces (run rc={p_sp_run.returncode}, stderr={p_sp_run.stderr.strip()!r})")
+            failures += 1
+    else:
+        print(f"[FAIL] driver_paths_with_spaces (build rc={p_sp_build.returncode}, stderr={p_sp_build.stderr.strip()!r})")
+        failures += 1
+
     return total, failures
 
 

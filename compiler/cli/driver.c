@@ -8,65 +8,46 @@
 #include <windows.h>
 #else
 #define _POSIX_C_SOURCE 200809L
-#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
 #include "cev_version.h"
 #include "driver.h"
+#include "proc.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static bool run_shell_quiet_probe(const char *cc) {
-    char cmd[512];
-#ifdef _WIN32
-    int n = snprintf(cmd, sizeof(cmd), "%s --version >nul 2>nul", cc);
-#else
-    int n = snprintf(cmd, sizeof(cmd), "%s --version >/dev/null 2>&1", cc);
-#endif
-    if (n < 0 || (size_t)n >= sizeof(cmd)) {
+static bool run_cc_quiet_probe(const char *cc) {
+    CevArgv argv;
+    cev_argv_init(&argv);
+    if (!cev_argv_push_cc_spec(&argv, cc) || !cev_argv_push(&argv, "--version")) {
+        cev_argv_free(&argv);
         return false;
     }
-    return system(cmd) == 0;
-}
-
-static const char *next_cc_token(const char *p, const char **out_start, const char **out_end) {
-    while (*p == ' ' || *p == '\t') p++;
-    if (*p == '\0') {
-        *out_start = p;
-        *out_end = p;
-        return p;
-    }
-    if (*p == '"' || *p == '\'') {
-        char q = *p++;
-        *out_start = p;
-        while (*p != '\0' && *p != q) p++;
-        *out_end = p;
-        if (*p == q) p++;
-        return p;
-    }
-    *out_start = p;
-    while (*p != '\0' && *p != ' ' && *p != '\t') p++;
-    *out_end = p;
-    return p;
+    CevProcOpts opts = { .quiet = true };
+    bool ok = cev_proc_run(&argv, &opts);
+    cev_argv_free(&argv);
+    return ok;
 }
 
 static bool env_cc_supports_llvm_ir(const char *spec) {
     if (spec == NULL) return false;
-    const char *cur = spec;
-    for (int depth = 0; depth < 3; depth++) {
-        const char *tok_start = NULL;
-        const char *tok_end = NULL;
-        cur = next_cc_token(cur, &tok_start, &tok_end);
-        if (tok_start == tok_end) return false;
-
-        const char *base = tok_start;
-        for (const char *p = tok_start; p < tok_end; p++) {
+    CevArgv toks;
+    cev_argv_init(&toks);
+    if (!cev_argv_push_cc_spec(&toks, spec)) {
+        cev_argv_free(&toks);
+        return false;
+    }
+    bool supported = false;
+    for (size_t idx = 0u; idx < toks.count && idx < 3u; idx++) {
+        const char *tok = toks.items[idx];
+        const char *base = tok;
+        for (const char *p = tok; *p != '\0'; p++) {
             if (*p == '/' || *p == '\\') base = p + 1;
         }
-        size_t blen = (size_t)(tok_end - base);
+        size_t blen = strlen(base);
         if (blen >= 4u &&
             base[blen - 4u] == '.' &&
             (base[blen - 3u] == 'e' || base[blen - 3u] == 'E') &&
@@ -81,7 +62,8 @@ static bool env_cc_supports_llvm_ir(const char *spec) {
             continue;
         }
         if (blen == 5u && memcmp(base, "clang", 5u) == 0) {
-            return true;
+            supported = true;
+            break;
         }
         if (blen > 6u && memcmp(base, "clang-", 6u) == 0) {
             bool all_digits = true;
@@ -91,19 +73,21 @@ static bool env_cc_supports_llvm_ir(const char *spec) {
                     break;
                 }
             }
-            if (all_digits) return true;
-        }
-        if (blen == 3u && memcmp(base, "zig", 3u) == 0) {
-            const char *ns = NULL;
-            const char *ne = NULL;
-            (void)next_cc_token(cur, &ns, &ne);
-            if ((size_t)(ne - ns) == 2u && ns[0] == 'c' && ns[1] == 'c') {
-                return true;
+            if (all_digits) {
+                supported = true;
+                break;
             }
         }
-        return false;
+        if (blen == 3u && memcmp(base, "zig", 3u) == 0) {
+            if (idx + 1u < toks.count && strcmp(toks.items[idx + 1u], "cc") == 0) {
+                supported = true;
+            }
+            break;
+        }
+        break;
     }
-    return false;
+    cev_argv_free(&toks);
+    return supported;
 }
 
 static const char *resolve_compiler(const char *cc_override, bool prefer_clang) {
@@ -122,7 +106,7 @@ static const char *resolve_compiler(const char *cc_override, bool prefer_clang) 
             "zig cc"
         };
         for (size_t i = 0u; i < sizeof(ll_candidates) / sizeof(ll_candidates[0]); i++) {
-            if (run_shell_quiet_probe(ll_candidates[i])) {
+            if (run_cc_quiet_probe(ll_candidates[i])) {
                 return ll_candidates[i];
             }
         }
@@ -135,77 +119,11 @@ static const char *resolve_compiler(const char *cc_override, bool prefer_clang) 
         "zig cc"
     };
     for (size_t i = 0u; i < sizeof(c_candidates) / sizeof(c_candidates[0]); i++) {
-        if (run_shell_quiet_probe(c_candidates[i])) {
+        if (run_cc_quiet_probe(c_candidates[i])) {
             return c_candidates[i];
         }
     }
     return NULL;
-}
-
-static bool needs_quoting(const char *s) {
-    for (size_t i = 0u; s[i] != '\0'; i++) {
-        if (s[i] == ' ' || s[i] == '\t') {
-            return true;
-        }
-    }
-    return false;
-}
-
-static void append_arg(char *buf, size_t cap, size_t *pos, const char *arg, bool allow_raw_multiword) {
-    bool quote = needs_quoting(arg);
-    if (allow_raw_multiword && strcmp(arg, "zig cc") == 0) {
-        quote = false;
-    }
-    int n = 0;
-    if (quote) {
-        n = snprintf(buf + *pos, cap - *pos, "\"%s\"", arg);
-    } else {
-        n = snprintf(buf + *pos, cap - *pos, "%s", arg);
-    }
-    if (n > 0 && *pos + (size_t)n < cap) {
-        *pos += (size_t)n;
-    } else {
-        *pos = cap;
-    }
-}
-
-static void append_raw(char *buf, size_t cap, size_t *pos, const char *s) {
-    int n = snprintf(buf + *pos, cap - *pos, "%s", s);
-    if (n > 0 && *pos + (size_t)n < cap) {
-        *pos += (size_t)n;
-    } else {
-        *pos = cap;
-    }
-}
-
-static bool run_cmd_line(const char *inner) {
-#ifdef _WIN32
-    char cmd[4120];
-    if (strchr(inner, '"') != NULL) {
-        int n = snprintf(cmd, sizeof(cmd), "\"%s\"", inner);
-        if (n < 0 || (size_t)n >= sizeof(cmd)) {
-            fprintf(stderr, "cevc: compiler command line too long\n");
-            return false;
-        }
-        return system(cmd) == 0;
-    }
-#endif
-    return system(inner) == 0;
-}
-
-static bool file_exists_utf8(const char *path) {
-#ifdef _WIN32
-    wchar_t wpath[1024];
-    int n = MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, 1024);
-    if (n <= 0) {
-        return false;
-    }
-    DWORD attr = GetFileAttributesW(wpath);
-    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
-#else
-    struct stat st;
-    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
-#endif
 }
 
 static bool has_runtime_files(const char *dir) {
@@ -216,7 +134,7 @@ static bool has_runtime_files(const char *dir) {
     if (n1 < 0 || (size_t)n1 >= sizeof(rt_ll) || n2 < 0 || (size_t)n2 >= sizeof(rt_os)) {
         return false;
     }
-    return file_exists_utf8(rt_ll) && file_exists_utf8(rt_os);
+    return cev_proc_file_exists_utf8(rt_ll) && cev_proc_file_exists_utf8(rt_os);
 }
 
 static bool get_self_exe_path(const char *argv0, char *out, size_t cap) {
@@ -401,24 +319,21 @@ static void diagnose_llvm_capability_on_failure(const char *cc,
         return;
     }
 
-    char inner[4096];
-    size_t pos = 0u;
-    inner[0] = '\0';
-    append_arg(inner, sizeof(inner), &pos, cc, true);
+    CevArgv argv;
+    cev_argv_init(&argv);
+    (void)cev_argv_push_cc_spec(&argv, cc);
     if (target_triple != NULL && target_triple[0] != '\0') {
-        append_raw(inner, sizeof(inner), &pos, " --target=");
-        append_arg(inner, sizeof(inner), &pos, target_triple, false);
+        (void)cev_argv_push_join(&argv, "--target=", target_triple);
     }
-    append_raw(inner, sizeof(inner), &pos, " -c -Wno-override-module ");
-    append_arg(inner, sizeof(inner), &pos, probe_ll, false);
-    append_raw(inner, sizeof(inner), &pos, " -o ");
-    append_arg(inner, sizeof(inner), &pos, probe_obj, false);
-#ifdef _WIN32
-    append_raw(inner, sizeof(inner), &pos, " >nul 2>nul");
-#else
-    append_raw(inner, sizeof(inner), &pos, " >/dev/null 2>&1");
-#endif
-    bool supported = (pos < sizeof(inner)) && run_cmd_line(inner);
+    (void)cev_argv_push(&argv, "-c");
+    (void)cev_argv_push(&argv, "-Wno-override-module");
+    (void)cev_argv_push(&argv, probe_ll);
+    (void)cev_argv_push(&argv, "-o");
+    (void)cev_argv_push(&argv, probe_obj);
+
+    CevProcOpts opts = { .quiet = true };
+    bool supported = !argv.oom && cev_proc_run(&argv, &opts);
+    cev_argv_free(&argv);
     remove(probe_ll);
     remove(probe_obj);
     if (!supported) {
@@ -434,25 +349,26 @@ static bool compile_ll_obj(const char *cc,
                            const char *ll_path,
                            const char *obj_path,
                            const char *opt_flag) {
-    char inner[4096];
-    size_t pos = 0u;
-    inner[0] = '\0';
-    append_arg(inner, sizeof(inner), &pos, cc, true);
+    CevArgv argv;
+    cev_argv_init(&argv);
+    (void)cev_argv_push_cc_spec(&argv, cc);
     if (target_triple != NULL && target_triple[0] != '\0') {
-        append_raw(inner, sizeof(inner), &pos, " --target=");
-        append_arg(inner, sizeof(inner), &pos, target_triple, false);
+        (void)cev_argv_push_join(&argv, "--target=", target_triple);
     }
-    append_raw(inner, sizeof(inner), &pos, " -c -Wno-override-module ");
-    append_raw(inner, sizeof(inner), &pos, opt_flag);
-    append_raw(inner, sizeof(inner), &pos, " ");
-    append_arg(inner, sizeof(inner), &pos, ll_path, false);
-    append_raw(inner, sizeof(inner), &pos, " -o ");
-    append_arg(inner, sizeof(inner), &pos, obj_path, false);
-    if (pos >= sizeof(inner)) {
-        fprintf(stderr, "cevc: compiler command line too long\n");
+    (void)cev_argv_push(&argv, "-c");
+    (void)cev_argv_push(&argv, "-Wno-override-module");
+    (void)cev_argv_push(&argv, opt_flag);
+    (void)cev_argv_push(&argv, ll_path);
+    (void)cev_argv_push(&argv, "-o");
+    (void)cev_argv_push(&argv, obj_path);
+    if (argv.oom) {
+        cev_argv_free(&argv);
+        fprintf(stderr, "cevc: out of memory building compiler argv\n");
         return false;
     }
-    if (!run_cmd_line(inner)) {
+    bool ok = cev_proc_run(&argv, NULL);
+    cev_argv_free(&argv);
+    if (!ok) {
         diagnose_llvm_capability_on_failure(cc, target_triple, obj_path);
         return false;
     }
@@ -524,20 +440,20 @@ static bool write_rt_ll_nostats(const char *src_path, const char *dst_path) {
 
 static const char *rt_backend_define_flag(CevRtBackend rt_backend) {
     switch (rt_backend) {
-        case CEV_RT_BACKEND_POSIX: return " -DCEV_RT_BACKEND=CEV_RT_BACKEND_POSIX ";
-        case CEV_RT_BACKEND_WIN32: return " -DCEV_RT_BACKEND=CEV_RT_BACKEND_WIN32 ";
+        case CEV_RT_BACKEND_POSIX: return "-DCEV_RT_BACKEND=CEV_RT_BACKEND_POSIX";
+        case CEV_RT_BACKEND_WIN32: return "-DCEV_RT_BACKEND=CEV_RT_BACKEND_WIN32";
         case CEV_RT_BACKEND_AUTO:
-        default: return " -DCEV_RT_BACKEND=CEV_RT_BACKEND_AUTO ";
+        default: return "-DCEV_RT_BACKEND=CEV_RT_BACKEND_AUTO";
     }
 }
 
 static const char *io_engine_define_flag(CevIoEngine io_engine) {
     switch (io_engine) {
-        case CEV_IO_ENGINE_IO_URING: return " -DCEV_IO_ENGINE=CEV_IO_ENGINE_IO_URING ";
-        case CEV_IO_ENGINE_IOCP: return " -DCEV_IO_ENGINE=CEV_IO_ENGINE_IOCP ";
-        case CEV_IO_ENGINE_OFFLOAD: return " -DCEV_IO_ENGINE=CEV_IO_ENGINE_OFFLOAD ";
+        case CEV_IO_ENGINE_IO_URING: return "-DCEV_IO_ENGINE=CEV_IO_ENGINE_IO_URING";
+        case CEV_IO_ENGINE_IOCP: return "-DCEV_IO_ENGINE=CEV_IO_ENGINE_IOCP";
+        case CEV_IO_ENGINE_OFFLOAD: return "-DCEV_IO_ENGINE=CEV_IO_ENGINE_OFFLOAD";
         case CEV_IO_ENGINE_AUTO:
-        default: return " -DCEV_IO_ENGINE=CEV_IO_ENGINE_AUTO ";
+        default: return "-DCEV_IO_ENGINE=CEV_IO_ENGINE_AUTO";
     }
 }
 
@@ -550,36 +466,30 @@ static bool compile_rt_os_obj(const char *cc,
                               CevRtBackend rt_backend,
                               CevIoEngine io_engine,
                               bool rt_stats_enabled) {
-    char inner[4096];
-    char inc_flag[1056];
-    int inc_n = snprintf(inc_flag, sizeof(inc_flag), "-I%s", rt_dir);
-    if (inc_n < 0 || (size_t)inc_n >= sizeof(inc_flag)) {
-        fprintf(stderr, "cevc: runtime include path too long\n");
-        return false;
-    }
-
-    size_t pos = 0u;
-    inner[0] = '\0';
-    append_arg(inner, sizeof(inner), &pos, cc, true);
+    CevArgv argv;
+    cev_argv_init(&argv);
+    (void)cev_argv_push_cc_spec(&argv, cc);
     if (target_triple != NULL && target_triple[0] != '\0') {
-        append_raw(inner, sizeof(inner), &pos, " --target=");
-        append_arg(inner, sizeof(inner), &pos, target_triple, false);
+        (void)cev_argv_push_join(&argv, "--target=", target_triple);
     }
-    append_raw(inner, sizeof(inner), &pos, " -c -std=c11 ");
-    append_raw(inner, sizeof(inner), &pos, rt_opt_flag);
-    append_raw(inner, sizeof(inner), &pos, rt_stats_enabled ? " -DCEV_RT_STATS=1 " : " -DCEV_RT_STATS=0 ");
-    append_raw(inner, sizeof(inner), &pos, rt_backend_define_flag(rt_backend));
-    append_raw(inner, sizeof(inner), &pos, io_engine_define_flag(io_engine));
-    append_arg(inner, sizeof(inner), &pos, inc_flag, false);
-    append_raw(inner, sizeof(inner), &pos, " ");
-    append_arg(inner, sizeof(inner), &pos, os_c_path, false);
-    append_raw(inner, sizeof(inner), &pos, " -o ");
-    append_arg(inner, sizeof(inner), &pos, obj_path, false);
-    if (pos >= sizeof(inner)) {
-        fprintf(stderr, "cevc: compiler command line too long\n");
+    (void)cev_argv_push(&argv, "-c");
+    (void)cev_argv_push(&argv, "-std=c11");
+    (void)cev_argv_push(&argv, rt_opt_flag);
+    (void)cev_argv_push(&argv, rt_stats_enabled ? "-DCEV_RT_STATS=1" : "-DCEV_RT_STATS=0");
+    (void)cev_argv_push(&argv, rt_backend_define_flag(rt_backend));
+    (void)cev_argv_push(&argv, io_engine_define_flag(io_engine));
+    (void)cev_argv_push_join(&argv, "-I", rt_dir);
+    (void)cev_argv_push(&argv, os_c_path);
+    (void)cev_argv_push(&argv, "-o");
+    (void)cev_argv_push(&argv, obj_path);
+    if (argv.oom) {
+        cev_argv_free(&argv);
+        fprintf(stderr, "cevc: out of memory building compiler argv\n");
         return false;
     }
-    return run_cmd_line(inner);
+    bool ok = cev_proc_run(&argv, NULL);
+    cev_argv_free(&argv);
+    return ok;
 }
 
 static bool compile_c_obj(const char *cc,
@@ -587,117 +497,122 @@ static bool compile_c_obj(const char *cc,
                           const char *c_path,
                           const char *obj_path,
                           const char *opt_flag,
-                          const char *extra_flags) {
-    char inner[4096];
-    size_t pos = 0u;
-    inner[0] = '\0';
-    append_arg(inner, sizeof(inner), &pos, cc, true);
+                          const char *include_dir,
+                          const char *extra_flag) {
+    CevArgv argv;
+    cev_argv_init(&argv);
+    (void)cev_argv_push_cc_spec(&argv, cc);
     if (target_triple != NULL && target_triple[0] != '\0') {
-        append_raw(inner, sizeof(inner), &pos, " --target=");
-        append_arg(inner, sizeof(inner), &pos, target_triple, false);
+        (void)cev_argv_push_join(&argv, "--target=", target_triple);
     }
-    append_raw(inner, sizeof(inner), &pos, " -c -std=c11 ");
-    append_raw(inner, sizeof(inner), &pos, opt_flag);
-    if (extra_flags != NULL && extra_flags[0] != '\0') {
-        append_raw(inner, sizeof(inner), &pos, " ");
-        append_raw(inner, sizeof(inner), &pos, extra_flags);
+    (void)cev_argv_push(&argv, "-c");
+    (void)cev_argv_push(&argv, "-std=c11");
+    (void)cev_argv_push(&argv, opt_flag);
+    if (include_dir != NULL && include_dir[0] != '\0') {
+        (void)cev_argv_push_join(&argv, "-I", include_dir);
     }
-    append_raw(inner, sizeof(inner), &pos, " ");
-    append_arg(inner, sizeof(inner), &pos, c_path, false);
-    append_raw(inner, sizeof(inner), &pos, " -o ");
-    append_arg(inner, sizeof(inner), &pos, obj_path, false);
-    if (pos >= sizeof(inner)) {
-        fprintf(stderr, "cevc: compiler command line too long\n");
+    if (extra_flag != NULL && extra_flag[0] != '\0') {
+        (void)cev_argv_push(&argv, extra_flag);
+    }
+    (void)cev_argv_push(&argv, c_path);
+    (void)cev_argv_push(&argv, "-o");
+    (void)cev_argv_push(&argv, obj_path);
+    if (argv.oom) {
+        cev_argv_free(&argv);
+        fprintf(stderr, "cevc: out of memory building compiler argv\n");
         return false;
     }
-    return run_cmd_line(inner);
+    bool ok = cev_proc_run(&argv, NULL);
+    cev_argv_free(&argv);
+    return ok;
 }
 
 #if defined(__linux__)
 static bool linux_is_zig_cc(const char *cc) {
     if (cc == NULL) return false;
-    const char *tok_start = NULL;
-    const char *tok_end = NULL;
-    const char *rest = next_cc_token(cc, &tok_start, &tok_end);
-    const char *base = tok_start;
-    for (const char *q = tok_start; q < tok_end; q++) {
+    CevArgv toks;
+    cev_argv_init(&toks);
+    if (!cev_argv_push_cc_spec(&toks, cc) || toks.count < 2u) {
+        cev_argv_free(&toks);
+        return false;
+    }
+    const char *base = toks.items[0];
+    for (const char *q = toks.items[0]; *q != '\0'; q++) {
         if (*q == '/') base = q + 1;
     }
-    if ((size_t)(tok_end - base) == 3u && memcmp(base, "zig", 3u) == 0) {
-        const char *ns = NULL;
-        const char *ne = NULL;
-        (void)next_cc_token(rest, &ns, &ne);
-        if ((size_t)(ne - ns) == 2u && ns[0] == 'c' && ns[1] == 'c') {
-            return true;
-        }
-    }
-    return false;
+    bool ok = (strcmp(base, "zig") == 0 && strcmp(toks.items[1], "cc") == 0);
+    cev_argv_free(&toks);
+    return ok;
 }
 
 static bool linux_has_lld(const char *cc) {
     if (cc != NULL) {
-        const char *tok_start = NULL;
-        const char *tok_end = NULL;
-        (void)next_cc_token(cc, &tok_start, &tok_end);
-        const char *slash = NULL;
-        for (const char *q = tok_start; q < tok_end; q++) {
-            if (*q == '/') slash = q;
-        }
-        if (slash != NULL) {
-            size_t dir_len = (size_t)(slash - tok_start);
-            char cand[1024];
-            if (dir_len + 8u < sizeof(cand)) {
-                memcpy(cand, tok_start, dir_len);
-                memcpy(cand + dir_len, "/ld.lld", 8u);
-                if (access(cand, X_OK) == 0) {
-                    return true;
+        CevArgv toks;
+        cev_argv_init(&toks);
+        if (cev_argv_push_cc_spec(&toks, cc) && toks.count > 0u) {
+            const char *exe = toks.items[0];
+            const char *slash = strrchr(exe, '/');
+            if (slash != NULL) {
+                size_t dir_len = (size_t)(slash - exe);
+                char *cand = (char *)malloc(dir_len + 8u);
+                if (cand != NULL) {
+                    memcpy(cand, exe, dir_len);
+                    memcpy(cand + dir_len, "/ld.lld", 8u);
+                    bool found = (access(cand, X_OK) == 0);
+                    free(cand);
+                    if (found) {
+                        cev_argv_free(&toks);
+                        return true;
+                    }
                 }
             }
         }
+        cev_argv_free(&toks);
     }
-    return system("command -v ld.lld >/dev/null 2>&1") == 0;
+    CevArgv probe;
+    cev_argv_init(&probe);
+    (void)cev_argv_push(&probe, "ld.lld");
+    (void)cev_argv_push(&probe, "--version");
+    CevProcOpts opts = { .quiet = true };
+    bool ok = !probe.oom && cev_proc_run(&probe, &opts);
+    cev_argv_free(&probe);
+    return ok;
 }
 
 static bool linux_has_compiler_rt(const char *cc) {
     if (cc == NULL) return false;
-    char cmd[512];
-    int n = snprintf(cmd, sizeof(cmd), "%s --rtlib=compiler-rt --print-libgcc-file-name 2>/dev/null", cc);
-    if (n < 0 || (size_t)n >= sizeof(cmd)) {
-        return false;
-    }
-    FILE *fp = popen(cmd, "r");
-    if (fp == NULL) {
-        return false;
-    }
+    CevArgv argv;
+    cev_argv_init(&argv);
+    (void)cev_argv_push_cc_spec(&argv, cc);
+    (void)cev_argv_push(&argv, "--rtlib=compiler-rt");
+    (void)cev_argv_push(&argv, "--print-libgcc-file-name");
     char path[1024];
-    bool ok = false;
-    if (fgets(path, sizeof(path), fp) != NULL) {
-        size_t len = strlen(path);
-        while (len > 0u && (path[len - 1u] == '\n' || path[len - 1u] == '\r')) {
-            path[--len] = '\0';
-        }
-        if (len > 0u && strstr(path, "clang_rt") != NULL && access(path, R_OK) == 0) {
-            ok = true;
-        }
+    bool ran = !argv.oom && cev_proc_capture_stdout(&argv, path, sizeof(path));
+    cev_argv_free(&argv);
+    if (!ran) {
+        return false;
     }
-    (void)pclose(fp);
-    return ok;
+    /* Keep only the first line of output. */
+    char *nl = strpbrk(path, "\r\n");
+    if (nl != NULL) {
+        *nl = '\0';
+    }
+    return path[0] != '\0' && strstr(path, "clang_rt") != NULL && access(path, R_OK) == 0;
 }
 
 static void append_linux_llvm_link_flags(const char *cc,
                                          bool disable_lld,
                                          bool disable_compiler_rt,
-                                         char *buf,
-                                         size_t cap,
-                                         size_t *pos) {
+                                         CevArgv *argv) {
     if (linux_is_zig_cc(cc)) {
         return;
     }
     if (!disable_lld && linux_has_lld(cc)) {
-        append_raw(buf, cap, pos, " -fuse-ld=lld ");
+        (void)cev_argv_push(argv, "-fuse-ld=lld");
     }
     if (!disable_compiler_rt && linux_has_compiler_rt(cc)) {
-        append_raw(buf, cap, pos, " --rtlib=compiler-rt --unwindlib=none ");
+        (void)cev_argv_push(argv, "--rtlib=compiler-rt");
+        (void)cev_argv_push(argv, "--unwindlib=none");
     }
 }
 #endif
@@ -732,7 +647,7 @@ bool cev_driver_compile_ll(const char *ll_path,
     }
 #else
     if (rt_backend == CEV_RT_BACKEND_WIN32) {
-        fprintf(stderr, "cevc: '--runtime=win32' is only supported on Windows targets\n");
+        fprintf(stderr, "cevc: '--runtime=win32' is not supported on Windows targets\n");
         return false;
     }
     if (io_engine == CEV_IO_ENGINE_IOCP) {
@@ -821,18 +736,12 @@ bool cev_driver_compile_ll(const char *ll_path,
     }
 
     if (ok) {
-        char alloc_flags[1100];
 #ifdef _WIN32
-        int afn = snprintf(alloc_flags, sizeof(alloc_flags), "-I%s %s", rt_dir, link_libc ? "-D_DLL" : "-fno-builtin");
+        const char *alloc_extra = link_libc ? "-D_DLL" : "-fno-builtin";
 #else
-        int afn = snprintf(alloc_flags, sizeof(alloc_flags), "-I%s", rt_dir);
+        const char *alloc_extra = NULL;
 #endif
-        if (afn < 0 || (size_t)afn >= sizeof(alloc_flags)) {
-            fprintf(stderr, "cevc: runtime include path too long\n");
-            ok = false;
-        } else {
-            ok = compile_c_obj(cc, target_triple, rt_alloc, obj_alloc, rt_opt_flag, alloc_flags);
-        }
+        ok = compile_c_obj(cc, target_triple, rt_alloc, obj_alloc, rt_opt_flag, rt_dir, alloc_extra);
     }
 
 #ifdef _WIN32
@@ -847,7 +756,7 @@ bool cev_driver_compile_ll(const char *ll_path,
             fprintf(stderr, "cevc: path too long\n");
             ok = false;
         } else {
-            ok = compile_c_obj(cc, target_triple, rt_nostdlib, obj_nostdlib, rt_opt_flag, "-fno-builtin");
+            ok = compile_c_obj(cc, target_triple, rt_nostdlib, obj_nostdlib, rt_opt_flag, NULL, "-fno-builtin");
             if (ok) {
                 has_obj_nostdlib = true;
             } else {
@@ -858,7 +767,7 @@ bool cev_driver_compile_ll(const char *ll_path,
     const char *c_extra_flags = link_libc ? "-D_DLL" : "-fno-builtin";
 #else
     (void)link_libc;
-    const char *c_extra_flags = "";
+    const char *c_extra_flags = NULL;
 #endif
 
     for (size_t i = 0u; ok && i < extra_c_count; i++) {
@@ -869,7 +778,7 @@ bool cev_driver_compile_ll(const char *ll_path,
             ok = false;
             break;
         }
-        ok = compile_c_obj(cc, target_triple, extra_c_srcs[i], extra_objs[i], opt_flag, c_extra_flags);
+        ok = compile_c_obj(cc, target_triple, extra_c_srcs[i], extra_objs[i], opt_flag, NULL, c_extra_flags);
         if (ok) {
             built_extras = i + 1u;
         } else {
@@ -878,70 +787,61 @@ bool cev_driver_compile_ll(const char *ll_path,
     }
 
     if (ok) {
-        char inner[4096];
-        size_t pos = 0u;
-        inner[0] = '\0';
-        append_arg(inner, sizeof(inner), &pos, cc, true);
+        CevArgv argv;
+        cev_argv_init(&argv);
+        (void)cev_argv_push_cc_spec(&argv, cc);
         if (target_triple != NULL && target_triple[0] != '\0') {
-            append_raw(inner, sizeof(inner), &pos, " --target=");
-            append_arg(inner, sizeof(inner), &pos, target_triple, false);
+            (void)cev_argv_push_join(&argv, "--target=", target_triple);
         }
 #ifdef _WIN32
         (void)disable_lld;
         (void)disable_compiler_rt;
         if (!link_libc) {
-            append_raw(inner, sizeof(inner), &pos,
-                       " -nostdlib -Wl,/entry:cev_win_entry -Wl,/subsystem:console ");
+            (void)cev_argv_push(&argv, "-nostdlib");
+            (void)cev_argv_push(&argv, "-Wl,/entry:cev_win_entry");
+            (void)cev_argv_push(&argv, "-Wl,/subsystem:console");
         } else {
-            append_raw(inner, sizeof(inner), &pos, " ");
-            append_raw(inner, sizeof(inner), &pos, opt_flag);
-            append_raw(inner, sizeof(inner), &pos, " ");
+            (void)cev_argv_push(&argv, opt_flag);
         }
 #else
-        append_raw(inner, sizeof(inner), &pos, " ");
-        append_raw(inner, sizeof(inner), &pos, opt_flag);
-        append_raw(inner, sizeof(inner), &pos, " ");
+        (void)cev_argv_push(&argv, opt_flag);
 #if defined(__linux__)
-        append_linux_llvm_link_flags(cc, disable_lld, disable_compiler_rt, inner, sizeof(inner), &pos);
+        append_linux_llvm_link_flags(cc, disable_lld, disable_compiler_rt, &argv);
 #else
         (void)disable_lld;
         (void)disable_compiler_rt;
 #endif
 #endif
-        append_arg(inner, sizeof(inner), &pos, obj_prog, false);
-        append_raw(inner, sizeof(inner), &pos, " ");
-        append_arg(inner, sizeof(inner), &pos, obj_rt, false);
-        append_raw(inner, sizeof(inner), &pos, " ");
-        append_arg(inner, sizeof(inner), &pos, obj_os, false);
-        append_raw(inner, sizeof(inner), &pos, " ");
-        append_arg(inner, sizeof(inner), &pos, obj_alloc, false);
+        (void)cev_argv_push(&argv, obj_prog);
+        (void)cev_argv_push(&argv, obj_rt);
+        (void)cev_argv_push(&argv, obj_os);
+        (void)cev_argv_push(&argv, obj_alloc);
 #ifdef _WIN32
         if (has_obj_nostdlib) {
-            append_raw(inner, sizeof(inner), &pos, " ");
-            append_arg(inner, sizeof(inner), &pos, obj_nostdlib, false);
+            (void)cev_argv_push(&argv, obj_nostdlib);
         }
 #endif
         for (size_t i = 0u; i < built_extras; i++) {
-            append_raw(inner, sizeof(inner), &pos, " ");
-            append_arg(inner, sizeof(inner), &pos, extra_objs[i], false);
+            (void)cev_argv_push(&argv, extra_objs[i]);
         }
 #ifdef _WIN32
         if (!link_libc) {
-            append_raw(inner, sizeof(inner), &pos, " -lkernel32");
+            (void)cev_argv_push(&argv, "-lkernel32");
         } else {
             /* Hybrid CRT: dynamic system UCRT (ucrtbase.dll) + static libvcruntime (zero vcruntime140.dll). */
-            append_raw(inner, sizeof(inner), &pos, " -Wl,/nodefaultlib:libucrt.lib -lucrt");
+            (void)cev_argv_push(&argv, "-Wl,/nodefaultlib:libucrt.lib");
+            (void)cev_argv_push(&argv, "-lucrt");
         }
 #else
-        append_raw(inner, sizeof(inner), &pos, " -pthread");
+        (void)cev_argv_push(&argv, "-pthread");
 #endif
-        append_raw(inner, sizeof(inner), &pos, " -o ");
-        append_arg(inner, sizeof(inner), &pos, exe_path, false);
-        if (pos >= sizeof(inner)) {
-            fprintf(stderr, "cevc: linker command line too long\n");
+        (void)cev_argv_push(&argv, "-o");
+        (void)cev_argv_push(&argv, exe_path);
+        if (argv.oom) {
+            fprintf(stderr, "cevc: out of memory building linker argv\n");
             ok = false;
         } else {
-            ok = run_cmd_line(inner);
+            ok = cev_proc_run(&argv, NULL);
 #ifdef _WIN32
             if (!ok && !link_libc) {
                 fprintf(stderr,
@@ -949,6 +849,7 @@ bool cev_driver_compile_ll(const char *ll_path,
             }
 #endif
         }
+        cev_argv_free(&argv);
     }
 
     for (size_t i = 0u; i < built_extras; i++) {
@@ -981,29 +882,30 @@ bool cev_driver_compile_ll_obj(const char *ll_path,
         return false;
     }
     const char *opt_flag = opt_mode_cc_flag(opt_mode);
-    char inner[4096];
-    size_t pos = 0u;
-    inner[0] = '\0';
-    append_arg(inner, sizeof(inner), &pos, cc, true);
-    append_raw(inner, sizeof(inner), &pos, " -c -Wno-override-module ");
+    CevArgv argv;
+    cev_argv_init(&argv);
+    (void)cev_argv_push_cc_spec(&argv, cc);
+    (void)cev_argv_push(&argv, "-c");
+    (void)cev_argv_push(&argv, "-Wno-override-module");
     if (target_triple != NULL && target_triple[0] != '\0') {
-        append_raw(inner, sizeof(inner), &pos, "--target=");
-        append_arg(inner, sizeof(inner), &pos, target_triple, false);
-        append_raw(inner, sizeof(inner), &pos, " ");
+        (void)cev_argv_push_join(&argv, "--target=", target_triple);
     }
     if (freestanding) {
-        append_raw(inner, sizeof(inner), &pos, "-ffreestanding -fno-builtin ");
+        (void)cev_argv_push(&argv, "-ffreestanding");
+        (void)cev_argv_push(&argv, "-fno-builtin");
     }
-    append_raw(inner, sizeof(inner), &pos, opt_flag);
-    append_raw(inner, sizeof(inner), &pos, " ");
-    append_arg(inner, sizeof(inner), &pos, ll_path, false);
-    append_raw(inner, sizeof(inner), &pos, " -o ");
-    append_arg(inner, sizeof(inner), &pos, obj_path, false);
-    if (pos >= sizeof(inner)) {
-        fprintf(stderr, "cevc: compiler command line too long\n");
+    (void)cev_argv_push(&argv, opt_flag);
+    (void)cev_argv_push(&argv, ll_path);
+    (void)cev_argv_push(&argv, "-o");
+    (void)cev_argv_push(&argv, obj_path);
+    if (argv.oom) {
+        cev_argv_free(&argv);
+        fprintf(stderr, "cevc: out of memory building compiler argv\n");
         return false;
     }
-    if (!run_cmd_line(inner)) {
+    bool ok = cev_proc_run(&argv, NULL);
+    cev_argv_free(&argv);
+    if (!ok) {
         diagnose_llvm_capability_on_failure(cc, target_triple, obj_path);
         return false;
     }
