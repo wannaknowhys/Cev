@@ -211,32 +211,29 @@ static bool parse_io_arg(const char *s, CevIoEngine *out_engine) {
     return false;
 }
 
-static const char *path_basename(const char *path) {
-    const char *p = path;
-    const char *last = path;
-    while (*p != '\0') {
-        if (*p == '/' || *p == '\\') {
-            last = p + 1;
-        }
-        p++;
-    }
-    return last;
-}
-
-static bool same_filename_in_dir(const char *a, const char *b) {
-    const char *ba = path_basename(a);
-    const char *bb = path_basename(b);
+static bool same_source_file(const char *a, const char *b) {
+    if (a == NULL || b == NULL) return false;
 #ifdef _WIN32
-    while (*ba != '\0' && *bb != '\0') {
-        if (tolower((unsigned char)*ba) != tolower((unsigned char)*bb)) {
+    char ca[4096];
+    char cb[4096];
+    const char *pa = (_fullpath(ca, a, sizeof(ca)) != NULL) ? ca : a;
+    const char *pb = (_fullpath(cb, b, sizeof(cb)) != NULL) ? cb : b;
+    while (*pa != '\0' && *pb != '\0') {
+        char xa = (*pa == '/') ? '\\' : (char)tolower((unsigned char)*pa);
+        char xb = (*pb == '/') ? '\\' : (char)tolower((unsigned char)*pb);
+        if (xa != xb) {
             return false;
         }
-        ba++;
-        bb++;
+        pa++;
+        pb++;
     }
-    return *ba == '\0' && *bb == '\0';
+    return *pa == '\0' && *pb == '\0';
 #else
-    return strcmp(ba, bb) == 0;
+    char ca[4096];
+    char cb[4096];
+    const char *pa = (realpath(a, ca) != NULL) ? ca : a;
+    const char *pb = (realpath(b, cb) != NULL) ? cb : b;
+    return strcmp(pa, pb) == 0;
 #endif
 }
 
@@ -644,7 +641,7 @@ int main(int argc, char **argv) {
         size_t start_i = input_is_dir ? 1u : 0u;
         for (size_t fi = start_i; fi < root_pkg.file_count; fi++) {
             if (!input_is_dir &&
-                same_filename_in_dir(input_path, root_pkg.files[fi].filename)) {
+                same_source_file(input_path, root_pkg.files[fi].filename)) {
                 continue;
             }
             if (!cev_unit_add_root_source(unit,

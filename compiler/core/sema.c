@@ -2520,10 +2520,12 @@ static bool is_atomic_scalar_type(const SemaType *t, bool allow_ptr_and_bool) {
 #define CEV_TAINT_PARAM 2u
 
 static bool type_may_contain_ptr_depth(const SemaType *t, int depth) {
-    if (t == NULL || depth > 16) return false;
+    if (t == NULL) return false;
+    if (depth > 16) return true;
     switch (t->kind) {
     case STY_PTR:
     case STY_SLICE:
+    case STY_STR:
         return true;
     case STY_ARRAY:
         return type_may_contain_ptr_depth(t->as.array.elem, depth + 1);
@@ -2720,6 +2722,26 @@ static uint8_t expr_ptr_taint(const Sema *s, const CevExpr *e) {
         if (e->as.call.is_enum_init || type_may_contain_ptr(e->sema_type)) {
             for (size_t i = 0u; i < e->as.call.arg_count; i++) {
                 t |= expr_ptr_taint(s, e->as.call.args[i]);
+            }
+        }
+        return t;
+    }
+    case EXPR_AWAIT_SINGLE:
+        return expr_ptr_taint(s, e->as.await_single.expr);
+    case EXPR_AWAIT_ALL:
+    case EXPR_AWAIT_ANY: {
+        uint8_t t = 0u;
+        for (size_t i = 0u; i < e->as.await_group.call_count; i++) {
+            t |= expr_ptr_taint(s, e->as.await_group.calls[i]);
+        }
+        return t;
+    }
+    case EXPR_BUILTIN_CALL: {
+        uint8_t t = 0u;
+        if (cev_str_eq_cstr(e->as.builtin.name, "@offload") ||
+            type_may_contain_ptr(e->sema_type)) {
+            for (size_t i = 0u; i < e->as.builtin.arg_count; i++) {
+                t |= expr_ptr_taint(s, e->as.builtin.args[i]);
             }
         }
         return t;

@@ -1,0 +1,14 @@
+// EXPECT-ERROR: escape
+fn ident_slice(s: [] u8) [] u8 {
+    return s;
+}
+
+fn bad_await() [] u8 {
+    var buf: [4] u8 = [1, 2, 3, 4];
+    return await ident_slice(buf[0..4]);
+}
+
+fn main() i32 {
+    _ = await bad_await();
+    return 0;
+}

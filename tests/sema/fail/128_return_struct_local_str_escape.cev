@@ -1,0 +1,15 @@
+// EXPECT-ERROR: escape
+struct Wrap {
+    text: str,
+}
+
+sync fn bad_wrap() Wrap {
+    var buf: [4] u8 = [65, 66, 67, 68];
+    const s: str = buf[0..4].@cast(str);
+    return Wrap { text = s };
+}
+
+fn main() i32 {
+    _ = bad_wrap();
+    return 0;
+}

@@ -30,8 +30,11 @@ struct CevUnit {
     CevTokenList tokens;
     CevProgram prog;
     bool lexed;
+    bool lexed_ok;
     bool parsed;
+    bool parsed_ok;
     bool checked;
+    bool checked_ok;
     CevOptMode opt_mode;
     CevRuntimeMode runtime_mode;
     bool whole_program;
@@ -565,7 +568,7 @@ CevOptMode cev_unit_get_opt_mode(const CevUnit *unit) {
 }
 
 void cev_unit_set_runtime_mode(CevUnit *unit, CevRuntimeMode mode) {
-    if (unit == NULL) {
+    if (unit == NULL || unit->checked) {
         return;
     }
     unit->runtime_mode = mode;
@@ -579,7 +582,7 @@ CevRuntimeMode cev_unit_get_runtime_mode(const CevUnit *unit) {
 }
 
 void cev_unit_set_whole_program(CevUnit *unit, bool whole_program) {
-    if (unit != NULL) {
+    if (unit != NULL && !unit->checked) {
         unit->whole_program = whole_program;
     }
 }
@@ -593,7 +596,7 @@ void cev_unit_set_pkg_loader(CevUnit *unit,
                              const char *root_pkg_name,
                              CevPkgLoadFn loader_fn,
                              void *loader_ctx) {
-    if (unit == NULL) {
+    if (unit == NULL || unit->checked) {
         return;
     }
     unit->root_dir = root_dir;
@@ -606,7 +609,7 @@ bool cev_unit_add_root_source(CevUnit *unit,
                               const char *filename,
                               const char *src,
                               size_t src_len) {
-    if (unit == NULL || (src == NULL && src_len > 0u)) {
+    if (unit == NULL || unit->checked || (src == NULL && src_len > 0u)) {
         return false;
     }
     if (unit->extra_root_count == unit->extra_root_cap) {
@@ -639,49 +642,55 @@ bool cev_unit_lex(CevUnit *unit) {
         return false;
     }
     if (unit->lexed) {
-        return unit->diags.error_count == 0u && !unit->diags.oom;
+        return unit->lexed_ok;
     }
     unit->lexed = true;
     bool ok = cev_lex(unit->src, unit->src_len, &unit->arena, &unit->diags, &unit->tokens);
-    return ok && unit->diags.error_count == 0u && !unit->diags.oom;
+    unit->lexed_ok = ok && unit->diags.error_count == 0u && !unit->diags.oom;
+    return unit->lexed_ok;
 }
 
 bool cev_unit_parse(CevUnit *unit) {
     if (unit == NULL) {
         return false;
     }
-    if (!unit->lexed && !cev_unit_lex(unit)) {
+    if (!cev_unit_lex(unit)) {
         return false;
     }
     if (unit->parsed) {
-        return unit->diags.error_count == 0u && !unit->diags.oom;
+        return unit->parsed_ok;
     }
     unit->parsed = true;
-    return cev_parse(&unit->tokens, &unit->arena, &unit->diags, &unit->prog);
+    bool ok = cev_parse(&unit->tokens, &unit->arena, &unit->diags, &unit->prog);
+    unit->parsed_ok = ok && unit->diags.error_count == 0u && !unit->diags.oom;
+    return unit->parsed_ok;
 }
 
 bool cev_unit_check(CevUnit *unit) {
     if (unit == NULL) {
         return false;
     }
-    if (!unit->parsed && !cev_unit_parse(unit)) {
+    if (!cev_unit_parse(unit)) {
         return false;
     }
     if (unit->checked) {
-        return unit->diags.error_count == 0u && !unit->diags.oom;
+        return unit->checked_ok;
     }
     unit->checked = true;
     if (!load_packages_and_merge(unit)) {
+        unit->checked_ok = false;
         return false;
     }
-    return cev_sema_check(&unit->prog, &unit->arena, &unit->diags, unit->runtime_mode, unit->whole_program);
+    bool ok = cev_sema_check(&unit->prog, &unit->arena, &unit->diags, unit->runtime_mode, unit->whole_program);
+    unit->checked_ok = ok && unit->diags.error_count == 0u && !unit->diags.oom;
+    return unit->checked_ok;
 }
 
 bool cev_unit_dump_tokens(CevUnit *unit, CevStr *out) {
     if (unit == NULL || out == NULL) {
         return false;
     }
-    if (!unit->lexed && !cev_unit_lex(unit)) {
+    if (!cev_unit_lex(unit)) {
         return false;
     }
     CevBuf buf;
@@ -705,7 +714,7 @@ bool cev_unit_dump_ast(CevUnit *unit, CevStr *out) {
     if (unit == NULL || out == NULL) {
         return false;
     }
-    if (!unit->parsed && !cev_unit_parse(unit)) {
+    if (!cev_unit_parse(unit)) {
         return false;
     }
     CevBuf buf;
@@ -723,7 +732,7 @@ bool cev_unit_dump_mir(CevUnit *unit, CevStr *out) {
     if (unit == NULL || out == NULL) {
         return false;
     }
-    if (!unit->checked && !cev_unit_check(unit)) {
+    if (!cev_unit_check(unit)) {
         return false;
     }
     MirProgram mir;
@@ -745,7 +754,7 @@ bool cev_unit_emit_ll(CevUnit *unit, CevStr *out) {
     if (unit == NULL || out == NULL) {
         return false;
     }
-    if (!unit->checked && !cev_unit_check(unit)) {
+    if (!cev_unit_check(unit)) {
         return false;
     }
     CevBuf buf;
@@ -759,7 +768,7 @@ bool cev_unit_emit_ll(CevUnit *unit, CevStr *out) {
 }
 
 bool cev_unit_has_entry_main(const CevUnit *unit) {
-    if (unit == NULL || !unit->checked) {
+    if (unit == NULL || !unit->checked_ok) {
         return false;
     }
     for (size_t i = 0u; i < unit->prog.fn_count; i++) {

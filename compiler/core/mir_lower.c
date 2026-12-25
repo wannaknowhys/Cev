@@ -641,6 +641,10 @@ static MirOperand lower_await_group(MirBuilder *b,
         } else {
             callee_op = lower_expr(b, call->as.call.callee);
             if (b->oom || is_terminated(b)) return empty;
+            if (call->as.call.arg_count > 0u || bi + 1u < n) {
+                MirLocalId cloc = operand_to_local(b, callee_op, call->as.call.callee->span, true);
+                callee_op = make_local_op(b, cloc);
+            }
         }
         uint32_t argc = (uint32_t)call->as.call.arg_count;
         MirOperand *args = NULL;
@@ -1956,6 +1960,10 @@ static void lower_stmt(MirBuilder *b, const CevStmt *st) {
         } else {
             callee_op = lower_expr(b, call->as.call.callee);
             if (b->oom || is_terminated(b)) break;
+            if (call->as.call.arg_count > 0u) {
+                MirLocalId cloc = operand_to_local(b, callee_op, call->as.call.callee->span, true);
+                callee_op = make_local_op(b, cloc);
+            }
         }
         uint32_t argc = (uint32_t)call->as.call.arg_count;
         MirOperand *args = NULL;

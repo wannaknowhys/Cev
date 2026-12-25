@@ -1,0 +1,11 @@
+// EXPECT-ERROR: escape
+sync fn bad_str() str {
+    var buf: [4] u8 = [65, 66, 67, 68];
+    const s: [] const u8 = buf[0..4];
+    return s.@cast(str);
+}
+
+fn main() i32 {
+    _ = bad_str();
+    return 0;
+}
