@@ -3135,7 +3135,7 @@ static void emit_runtime_preamble(LlCg *cg) {
             "%CevRing = type { ptr, ptr, i64, i64, i64, [3 x i64], i64, [7 x i64] }\n"
             "%CevWorker = type { ptr, i32, i32, [6 x ptr], i32, i32, i64, i64, i64, i64, i64, i64, i64, %CevSqe, %CevCqe, i64, i64, i64, i64 }\n"
             "%CevRt = type { %CevRing, %CevRing, i64, i32, i32, i32, i32, ptr, ptr, i64, [2 x i64], %CevCqe, [4 x i64] }\n"
-            "%CevRtConfig = type { i32, i32, i32, i32, i32, i32, i32, i32, i32 }\n"
+            "%CevRtConfig = type { i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32 }\n"
         );
     }
     cev_buf_putc(&cg->types_buf, '\n');
@@ -3521,7 +3521,7 @@ static void emit_c_main_trampoline(LlCg *cg, const CevFnDecl *main_fn,
         "  %cfg = alloca %CevRtConfig, align 8\n"
         "  %sqe = alloca %CevSqe, align 8\n"
         "  %cqe = alloca %CevCqe, align 8\n"
-        "  call void @llvm.memset.p0.i64(ptr align 8 %cfg, i8 0, i64 36, i1 false)\n"
+        "  call void @llvm.memset.p0.i64(ptr align 8 %cfg, i8 0, i64 44, i1 false)\n"
         "  %sig_p = getelementptr inbounds %CevRtConfig, ptr %cfg, i32 0, i32 7\n"
         "  store i32 1, ptr %sig_p, align 4\n"
         "  %init_rc = call i32 @cev_rt_init(ptr %rt, ptr %cfg)\n"

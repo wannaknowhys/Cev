@@ -243,12 +243,12 @@ _Static_assert(offsetof(CevRt, parked_workers) == 264, "CevRt.parked_workers off
 _Static_assert(offsetof(CevRt, shutdown) == 268, "CevRt.shutdown offset");
 _Static_assert(offsetof(CevRt, overflow_count) == 272, "CevRt.overflow_count offset");
 _Static_assert(offsetof(CevRt, num_workers) == 276, "CevRt.num_workers offset");
+_Static_assert(sizeof(CevRtConfig) == 44, "CevRtConfig size must match codegen_ll.c");
 _Static_assert(offsetof(CevRt, workers) == 280, "CevRt.workers offset");
 _Static_assert(offsetof(CevRt, os_state) == 288, "CevRt.os_state offset");
 _Static_assert(offsetof(CevRt, root_done) == 296, "CevRt.root_done offset");
 _Static_assert(offsetof(CevRt, slice_ticks) == 304, "CevRt.slice_ticks offset");
 _Static_assert(offsetof(CevRt, root_cqe) == 320, "CevRt.root_cqe offset");
-_Static_assert(sizeof(CevRtConfig) == 36, "CevRtConfig must be 36 bytes");
 
 /*
  * Runtime statistics toggle.
@@ -377,9 +377,10 @@ typedef struct CevBlkJob {
 } CevBlkJob;
 
 typedef struct CevBlkSlot {
+    CevWorker worker;            /* MUST be first: 64-byte aligned for O(1) CevWorker* -> CevBlkSlot* */
+    struct CevBlkSlot *prev;
+    struct CevBlkSlot *next;
     CevThread thread;
-    CevWorker *worker;
-    int started;
     CevMutex mbox_lock;
     CevCond mbox_cv;
     _Atomic(void *) waiting_frame;
@@ -414,15 +415,32 @@ typedef struct CevOsState {
     /* Instance-scoped lazy dedicated blocking thread pool. */
     CevMutex blk_lock;
     CevCond blk_cv;
+    CevCond blk_done_cv;
     CevBlkJob *blk_head;
     CevBlkJob *blk_tail;
-    CevBlkSlot *blk_slots;
-    uint32_t max_blocking;
-    _Atomic uint32_t blk_spawned;
+    CevBlkSlot *blk_slots_head;
+    CevBlkSlot *blk_slots_tail;
+    uint32_t blk_soft_cap;
+    uint32_t blk_hard_cap;
+    uint32_t blk_idle_timeout_ms;
+    uint32_t blk_next_worker_id;
+    uint32_t blk_live;
     uint32_t blk_idle;
+    uint32_t blk_waiting;
     uint32_t blk_queued;
+    uint64_t blk_total_spawned;
     int blk_shutdown;
     uint64_t offload_jobs_executed;
+#if CEV_RT_STATS
+    uint64_t blk_retired_frames_allocated;
+    uint64_t blk_retired_frames_freed;
+    uint64_t blk_retired_steps_executed;
+    uint64_t blk_retired_sqes_pushed;
+    uint64_t blk_retired_cqes_pushed;
+    uint64_t blk_retired_fast_calls;
+    uint64_t blk_retired_fast_returns;
+    uint64_t blk_retired_fast_yields;
+#endif
 
     /* Instance-scoped lazy async timer min-heap thread. */
     CevMutex timer_lock;
@@ -993,6 +1011,42 @@ void cev_os_oversize_free(CevWorker *w, void *frame) {
     cev_aligned_free(frame);
 }
 
+static uint32_t cev_os_logical_cpu_count(void) {
+#if defined(_WIN32)
+    DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    if (n == 0u) {
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        n = si.dwNumberOfProcessors;
+    }
+    return (n > 0u) ? (uint32_t)n : 1u;
+#else
+#if defined(__linux__) && defined(__NR_sched_getaffinity)
+    unsigned long mask[16];
+    memset(mask, 0, sizeof(mask));
+    long rc = syscall(__NR_sched_getaffinity, (long)0, (long)sizeof(mask), mask);
+    if (rc > 0) {
+        uint32_t count = 0u;
+        const uint8_t *bytes = (const uint8_t *)mask;
+        for (long i = 0; i < rc; ++i) {
+            uint8_t b = bytes[i];
+            while (b != 0u) {
+                count += (uint32_t)(b & 1u);
+                b >>= 1u;
+            }
+        }
+        if (count > 0u) {
+            return count;
+        }
+    }
+#endif
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return (n > 0) ? (uint32_t)n : 1u;
+#endif
+}
+
+static void cev_blk_maybe_spawn_overflow_locked(CevRt *rt, CevOsState *os);
+
 void cev_os_wake_one(CevRt *rt) {
     CevOsState *os = (CevOsState *)rt->os_state;
     /* Lock/unlock fence ensures a parking worker cannot miss this wakeup. */
@@ -1007,29 +1061,24 @@ void cev_os_wake_all(CevRt *rt) {
     cev_mutex_unlock(&os->park_lock);
     cev_cond_broadcast(&os->park_cv);
 
-    /* Wake any dedicated offload threads parked in cev_os_ded_wait (ascending lock order). */
-    uint32_t blk_n = atomic_load_explicit(&os->blk_spawned, memory_order_acquire);
-    for (uint32_t i = 0u; i < blk_n; ++i) {
-        cev_mutex_lock(&os->blk_slots[i].mbox_lock);
-        cev_cond_broadcast(&os->blk_slots[i].mbox_cv);
-        cev_mutex_unlock(&os->blk_slots[i].mbox_lock);
+    /* Wake any dedicated offload threads parked in cev_os_ded_wait (blk_lock -> mbox_lock order). */
+    cev_mutex_lock(&os->blk_lock);
+    for (CevBlkSlot *s = os->blk_slots_head; s != NULL; s = s->next) {
+        cev_mutex_lock(&s->mbox_lock);
+        cev_cond_broadcast(&s->mbox_cv);
+        cev_mutex_unlock(&s->mbox_lock);
     }
+    cev_mutex_unlock(&os->blk_lock);
 }
 
 static CevBlkSlot *cev_os_ded_slot_for_worker(CevWorker *w) {
     if (w == NULL || w->rt == NULL || w->rt->os_state == NULL || w->is_dedicated == 0u) {
         cev_rt_trap("invalid dedicated worker mailbox context");
     }
-    CevRt *rt = w->rt;
-    CevOsState *os = (CevOsState *)rt->os_state;
-    if (w->worker_id < rt->num_workers) {
+    if (w->worker_id < w->rt->num_workers || w->worker_id >= UINT32_MAX - 2u) {
         cev_rt_trap("dedicated worker id out of range");
     }
-    uint32_t ded_idx = w->worker_id - rt->num_workers;
-    if (ded_idx >= os->max_blocking) {
-        cev_rt_trap("dedicated worker mailbox index out of range");
-    }
-    return &os->blk_slots[ded_idx];
+    return (CevBlkSlot *)w;
 }
 
 void cev_os_ded_arm(CevWorker *w, void *frame) {
@@ -1065,10 +1114,9 @@ void cev_os_ded_deliver(CevRt *rt, void *parent, const CevCqe *cqe) {
         return;
     }
     CevOsState *os = (CevOsState *)rt->os_state;
-    uint32_t blk_n = atomic_load_explicit(&os->blk_spawned, memory_order_acquire);
-    /* Traverse strictly in ascending slot order (matching cev_os_wake_all). */
-    for (uint32_t i = 0u; i < blk_n; ++i) {
-        CevBlkSlot *slot = &os->blk_slots[i];
+    /* Lock order: blk_lock -> mbox_lock (prevents slot reclamation while delivering). */
+    cev_mutex_lock(&os->blk_lock);
+    for (CevBlkSlot *slot = os->blk_slots_head; slot != NULL; slot = slot->next) {
         if (atomic_load_explicit(&slot->waiting_frame, memory_order_acquire) != parent) {
             continue;
         }
@@ -1078,36 +1126,72 @@ void cev_os_ded_deliver(CevRt *rt, void *parent, const CevCqe *cqe) {
             slot->mbox_has_cqe = 1;
             cev_cond_signal(&slot->mbox_cv);
             cev_mutex_unlock(&slot->mbox_lock);
+            cev_mutex_unlock(&os->blk_lock);
             return;
         }
         cev_mutex_unlock(&slot->mbox_lock);
     }
+    cev_mutex_unlock(&os->blk_lock);
 }
 
 void *cev_os_ded_wait(CevWorker *w) {
     CevBlkSlot *slot = cev_os_ded_slot_for_worker(w);
     CevRt *rt = w->rt;
+    CevOsState *os = (CevOsState *)rt->os_state;
+
+    /* Fast path: CQE already deposited inline or before entering wait. */
+    cev_mutex_lock(&slot->mbox_lock);
+    if (slot->mbox_has_cqe != 0 ||
+        atomic_load_explicit((_Atomic int32_t *)&rt->shutdown, memory_order_seq_cst) != 0) {
+        CevFrameHdr *f = (CevFrameHdr *)atomic_load_explicit(&slot->waiting_frame, memory_order_relaxed);
+        if (slot->mbox_has_cqe != 0 && f != NULL) {
+            memcpy(&f->inbox, &slot->mbox_cqe, sizeof(CevCqe));
+            f->flags &= (uint8_t)~CEV_FRM_F_DEDICATED;
+            atomic_store_explicit(&slot->waiting_frame, NULL, memory_order_release);
+            slot->mbox_has_cqe = 0;
+            cev_mutex_unlock(&slot->mbox_lock);
+            return f;
+        }
+        if (f != NULL) {
+            f->flags &= (uint8_t)~CEV_FRM_F_DEDICATED;
+        }
+        atomic_store_explicit(&slot->waiting_frame, NULL, memory_order_release);
+        slot->mbox_has_cqe = 0;
+        cev_mutex_unlock(&slot->mbox_lock);
+        return NULL;
+    }
+    cev_mutex_unlock(&slot->mbox_lock);
+
+    /* Slow path: register as waiting under blk_lock and break starvation if all threads are waiting. */
+    cev_mutex_lock(&os->blk_lock);
+    os->blk_waiting += 1u;
+    cev_blk_maybe_spawn_overflow_locked(rt, os);
+    cev_mutex_unlock(&os->blk_lock);
+
     cev_mutex_lock(&slot->mbox_lock);
     while (slot->mbox_has_cqe == 0 &&
            atomic_load_explicit((_Atomic int32_t *)&rt->shutdown, memory_order_seq_cst) == 0) {
         cev_cond_wait(&slot->mbox_cv, &slot->mbox_lock);
     }
     CevFrameHdr *f = (CevFrameHdr *)atomic_load_explicit(&slot->waiting_frame, memory_order_relaxed);
+    void *ret = NULL;
     if (slot->mbox_has_cqe != 0 && f != NULL) {
         memcpy(&f->inbox, &slot->mbox_cqe, sizeof(CevCqe));
         f->flags &= (uint8_t)~CEV_FRM_F_DEDICATED;
-        atomic_store_explicit(&slot->waiting_frame, NULL, memory_order_release);
-        slot->mbox_has_cqe = 0;
-        cev_mutex_unlock(&slot->mbox_lock);
-        return f;
-    }
-    if (f != NULL) {
+        ret = f;
+    } else if (f != NULL) {
         f->flags &= (uint8_t)~CEV_FRM_F_DEDICATED;
     }
     atomic_store_explicit(&slot->waiting_frame, NULL, memory_order_release);
     slot->mbox_has_cqe = 0;
     cev_mutex_unlock(&slot->mbox_lock);
-    return NULL;
+
+    cev_mutex_lock(&os->blk_lock);
+    if (os->blk_waiting > 0u) {
+        os->blk_waiting -= 1u;
+    }
+    cev_mutex_unlock(&os->blk_lock);
+    return ret;
 }
 
 void cev_os_overflow_push(CevRt *rt, void *frame) {
@@ -1675,17 +1759,99 @@ void cev_os_io_stats_snapshot(uint32_t *out_engine,
     if (out_iocp_ops != NULL) *out_iocp_ops = st.io_iocp_ops;
 }
 
-static void cev_blk_worker_loop(CevWorker *w_ded) {
+static void cev_blk_unlink_slot_locked(CevOsState *os, CevBlkSlot *slot) {
+    if (slot->prev != NULL) {
+        slot->prev->next = slot->next;
+    } else if (os->blk_slots_head == slot) {
+        os->blk_slots_head = slot->next;
+    }
+    if (slot->next != NULL) {
+        slot->next->prev = slot->prev;
+    } else if (os->blk_slots_tail == slot) {
+        os->blk_slots_tail = slot->prev;
+    }
+    slot->prev = NULL;
+    slot->next = NULL;
+#if CEV_RT_STATS
+    CevWorker *bw = &slot->worker;
+    os->blk_retired_frames_allocated += CEV_STAT_READ_LOCAL(bw->frames_allocated);
+    os->blk_retired_frames_freed += CEV_STAT_READ_LOCAL(bw->frames_freed);
+    os->blk_retired_steps_executed += CEV_STAT_READ_LOCAL(bw->steps_executed);
+    os->blk_retired_sqes_pushed += CEV_STAT_READ_LOCAL(bw->sqes_pushed);
+    os->blk_retired_cqes_pushed += CEV_STAT_READ_LOCAL(bw->cqes_pushed);
+    os->blk_retired_fast_calls += CEV_STAT_READ_LOCAL(bw->fast_calls);
+    os->blk_retired_fast_returns += CEV_STAT_READ_LOCAL(bw->fast_returns);
+    os->blk_retired_fast_yields += CEV_STAT_READ_LOCAL(bw->fast_yields);
+#endif
+}
+
+static void cev_blk_worker_loop(CevBlkSlot *slot) {
+    CevWorker *w_ded = &slot->worker;
     CevRt *rt = w_ded->rt;
     CevOsState *os = (CevOsState *)rt->os_state;
     cev_tls_set_worker(w_ded);
 
+    int self_reclaimed = 0;
     for (;;) {
         cev_mutex_lock(&os->blk_lock);
+        uint64_t idle_start = 0u;
+        uint64_t timeout_ticks = cev_os_ms_to_ticks(os->blk_idle_timeout_ms);
         while (os->blk_head == NULL && os->blk_shutdown == 0) {
-            os->blk_idle += 1u;
-            cev_cond_wait(&os->blk_cv, &os->blk_lock);
-            os->blk_idle -= 1u;
+            if (os->blk_live > os->blk_soft_cap && os->blk_idle_timeout_ms > 0u) {
+                uint64_t now = cev_os_now_ticks();
+                if (idle_start == 0u) {
+                    idle_start = now;
+                }
+                uint64_t elapsed = (now >= idle_start) ? (now - idle_start) : 0u;
+                if (elapsed >= timeout_ticks) {
+                    self_reclaimed = 1;
+                    break;
+                }
+                uint64_t rem_ticks = timeout_ticks - elapsed;
+                uint64_t rem_ms = rem_ticks / 1000000ULL;
+                if (rem_ms == 0u) {
+                    rem_ms = 1u;
+                }
+                uint32_t wait_ms = (rem_ms > 0x7fffffffULL) ? 0x7fffffffu : (uint32_t)rem_ms;
+                os->blk_idle += 1u;
+                cev_cond_timedwait_ms(&os->blk_cv, &os->blk_lock, wait_ms);
+                os->blk_idle -= 1u;
+            } else {
+                idle_start = 0u;
+                os->blk_idle += 1u;
+                cev_cond_wait(&os->blk_cv, &os->blk_lock);
+                os->blk_idle -= 1u;
+            }
+        }
+        if (self_reclaimed != 0) {
+            /* Reclaim temporary overflow thread above soft_cap cleanly. */
+            cev_blk_unlink_slot_locked(os, slot);
+#if defined(_WIN32)
+            HANDLE h = slot->thread;
+            slot->thread = NULL;
+#endif
+            cev_mutex_unlock(&os->blk_lock);
+#if defined(_WIN32)
+            if (h != NULL) {
+                CloseHandle(h);
+            }
+#else
+            pthread_detach(pthread_self());
+#endif
+            cev_cond_destroy(&slot->mbox_cv);
+            cev_mutex_destroy(&slot->mbox_lock);
+            cev_tls_set_worker(NULL);
+            cev_aligned_free(slot);
+            cev_mi_thread_abandon_current();
+            cev_mutex_lock(&os->blk_lock);
+            if (os->blk_live > 0u) {
+                os->blk_live -= 1u;
+            }
+            if (os->blk_live == 0u) {
+                cev_cond_broadcast(&os->blk_done_cv);
+            }
+            cev_mutex_unlock(&os->blk_lock);
+            return;
         }
         if (os->blk_shutdown != 0) {
             cev_mutex_unlock(&os->blk_lock);
@@ -1727,19 +1893,103 @@ static void cev_blk_worker_loop(CevWorker *w_ded) {
     }
     cev_mi_thread_abandon_current();
     cev_tls_set_worker(NULL);
+    cev_mutex_lock(&os->blk_lock);
+    if (os->blk_live > 0u) {
+        os->blk_live -= 1u;
+    }
+    if (os->blk_live == 0u) {
+        cev_cond_broadcast(&os->blk_done_cv);
+    }
+    cev_mutex_unlock(&os->blk_lock);
 }
 
 #if defined(_WIN32)
 static DWORD WINAPI cev_blk_thread_proc(LPVOID arg) {
-    cev_blk_worker_loop((CevWorker *)arg);
+    cev_blk_worker_loop((CevBlkSlot *)arg);
     return 0u;
 }
 #else
 static void *cev_blk_thread_proc(void *arg) {
-    cev_blk_worker_loop((CevWorker *)arg);
+    cev_blk_worker_loop((CevBlkSlot *)arg);
     return NULL;
 }
 #endif
+
+/* Caller MUST hold os->blk_lock. Returns 1 on success, 0 on OOM/thread failure. */
+static int cev_blk_spawn_thread_locked(CevRt *rt, CevOsState *os) {
+    CevBlkSlot *slot = (CevBlkSlot *)cev_aligned_alloc(64u, sizeof(CevBlkSlot));
+    if (slot == NULL) {
+        return 0;
+    }
+    memset(slot, 0, sizeof(*slot));
+    slot->worker.rt = rt;
+    uint32_t wid = os->blk_next_worker_id;
+    if (wid < rt->num_workers || wid >= UINT32_MAX - 2u) {
+        wid = rt->num_workers;
+    }
+    os->blk_next_worker_id = (wid + 1u < UINT32_MAX - 2u) ? (wid + 1u) : rt->num_workers;
+    slot->worker.worker_id = wid;
+    slot->worker.cq_budget_rem = CEV_CQ_BUDGET_DEFAULT;
+    slot->worker.slice_budget = 0x7fffffff;
+    slot->worker.is_dedicated = 1u;
+
+    cev_mutex_init(&slot->mbox_lock);
+    cev_cond_init(&slot->mbox_cv);
+    atomic_store_explicit(&slot->waiting_frame, NULL, memory_order_relaxed);
+    slot->mbox_has_cqe = 0;
+
+    /* Link before spawn so the new thread is visible immediately under blk_lock. */
+    slot->prev = os->blk_slots_tail;
+    slot->next = NULL;
+    if (os->blk_slots_tail != NULL) {
+        os->blk_slots_tail->next = slot;
+    } else {
+        os->blk_slots_head = slot;
+    }
+    os->blk_slots_tail = slot;
+    os->blk_live += 1u;
+    os->blk_total_spawned += 1u;
+
+    if (cev_thread_spawn(&slot->thread, cev_blk_thread_proc, slot, os->blocking_stack_size)) {
+        return 1;
+    }
+
+    /* Roll back on thread creation failure. */
+    if (slot->prev != NULL) {
+        slot->prev->next = NULL;
+    } else {
+        os->blk_slots_head = NULL;
+    }
+    os->blk_slots_tail = slot->prev;
+    os->blk_live -= 1u;
+    os->blk_total_spawned -= 1u;
+    cev_cond_destroy(&slot->mbox_cv);
+    cev_mutex_destroy(&slot->mbox_lock);
+    cev_aligned_free(slot);
+    return 0;
+}
+
+/* Caller MUST hold os->blk_lock. Breaks nested ded_wait starvation rings or traps on hard_cap. */
+static void cev_blk_maybe_spawn_overflow_locked(CevRt *rt, CevOsState *os) {
+    if (os->blk_shutdown != 0 || os->blk_queued == 0u || os->blk_idle > 0u) {
+        return;
+    }
+    uint32_t running = (os->blk_live > os->blk_idle + os->blk_waiting)
+                           ? (os->blk_live - os->blk_idle - os->blk_waiting)
+                           : 0u;
+    if (running > 0u || os->blk_waiting == 0u) {
+        return;
+    }
+    if (os->blk_live < os->blk_hard_cap) {
+        if (cev_blk_spawn_thread_locked(rt, os)) {
+            return;
+        }
+        cev_mutex_unlock(&os->blk_lock);
+        cev_rt_trap("failed to spawn overflow blocking thread to break deadlock");
+    }
+    cev_mutex_unlock(&os->blk_lock);
+    cev_rt_trap("blocking pool deadlock: all dedicated threads waiting while blocking queue is non-empty");
+}
 
 static void cev_blk_enqueue_job(CevRt *rt, CevBlkJob *job) {
     CevOsState *os = (CevOsState *)rt->os_state;
@@ -1765,49 +2015,17 @@ static void cev_blk_enqueue_job(CevRt *rt, CevBlkJob *job) {
         cev_cond_signal(&os->blk_cv);
     }
 
-    uint32_t spawned = atomic_load_explicit(&os->blk_spawned, memory_order_relaxed);
-    if (spawned < os->max_blocking) {
-        uint32_t idx = spawned;
-        CevWorker *w_ded = (CevWorker *)cev_aligned_alloc(64u, sizeof(CevWorker));
-        if (w_ded == NULL) {
-            if (spawned == 0u) {
-                cev_mutex_unlock(&os->blk_lock);
-                cev_rt_trap("out of memory allocating dedicated blocking worker");
-            }
-            cev_mutex_unlock(&os->blk_lock);
-            return;
-        }
-        memset(w_ded, 0, sizeof(CevWorker));
-        w_ded->rt = rt;
-        w_ded->worker_id = rt->num_workers + idx;
-        w_ded->cq_budget_rem = CEV_CQ_BUDGET_DEFAULT;
-        w_ded->slice_budget = 0x7fffffff;
-        w_ded->is_dedicated = 1u;
-
-        cev_mutex_init(&os->blk_slots[idx].mbox_lock);
-        cev_cond_init(&os->blk_slots[idx].mbox_cv);
-        atomic_store_explicit(&os->blk_slots[idx].waiting_frame, NULL, memory_order_relaxed);
-        os->blk_slots[idx].mbox_has_cqe = 0;
-
-        int ok = cev_thread_spawn(
-            &os->blk_slots[idx].thread, cev_blk_thread_proc, w_ded, os->blocking_stack_size);
-        if (ok) {
-            os->blk_slots[idx].worker = w_ded;
-            os->blk_slots[idx].started = 1;
-            atomic_store_explicit(&os->blk_spawned, idx + 1u, memory_order_release);
-            cev_mutex_unlock(&os->blk_lock);
-            return;
-        }
-
-        cev_cond_destroy(&os->blk_slots[idx].mbox_cv);
-        cev_mutex_destroy(&os->blk_slots[idx].mbox_lock);
-        cev_aligned_free(w_ded);
-        if (spawned == 0u) {
+    if (os->blk_live < os->blk_soft_cap) {
+        int was_zero = (os->blk_live == 0u);
+        if (!cev_blk_spawn_thread_locked(rt, os) && was_zero) {
             cev_mutex_unlock(&os->blk_lock);
             cev_rt_trap("failed to spawn dedicated blocking pool thread");
         }
+        cev_mutex_unlock(&os->blk_lock);
+        return;
     }
 
+    cev_blk_maybe_spawn_overflow_locked(rt, os);
     cev_mutex_unlock(&os->blk_lock);
 }
 
@@ -1929,7 +2147,7 @@ void cev_os_timer_arm(CevWorker *w, void *frame, uint64_t ms) {
         }
         memset(tw, 0, sizeof(*tw));
         tw->rt = rt;
-        tw->worker_id = rt->num_workers + os->max_blocking;
+        tw->worker_id = UINT32_MAX - 1u;
         tw->is_dedicated = 1u;
         os->timer_worker = tw;
         if (!cev_thread_spawn(&os->timer_thread, cev_timer_thread_proc, rt, os->worker_stack_size)) {
@@ -2217,7 +2435,7 @@ static void cev_io_uring_submit(CevRt *rt,
         }
         memset(wp, 0, sizeof(CevWorker));
         wp->rt = rt;
-        wp->worker_id = rt->num_workers + os->max_blocking + 2u;
+        wp->worker_id = UINT32_MAX - 2u;
         wp->cq_budget_rem = CEV_CQ_BUDGET_DEFAULT;
         wp->slice_budget = 0x7fffffff;
         wp->is_dedicated = 1u;
@@ -2383,7 +2601,7 @@ static void cev_iocp_submit(CevWorker *w,
         }
         memset(wp, 0, sizeof(CevWorker));
         wp->rt = rt;
-        wp->worker_id = rt->num_workers + os->max_blocking + 2u;
+        wp->worker_id = UINT32_MAX - 2u;
         wp->cq_budget_rem = CEV_CQ_BUDGET_DEFAULT;
         wp->slice_budget = 0x7fffffff;
         wp->is_dedicated = 1u;
@@ -2548,9 +2766,10 @@ int cev_rt_init(CevRt *rt, const CevRtConfig *cfg) {
         return CEV_RT_ERR_INVALID;
     }
 
+    uint32_t cpu_cnt = cev_os_logical_cpu_count();
     uint32_t num_workers = (cfg != NULL && cfg->num_workers != 0u)
                                ? cfg->num_workers
-                               : CEV_DEFAULT_WORKERS;
+                               : cpu_cnt;
     uint32_t sq_cap = (cfg != NULL && cfg->sq_capacity != 0u)
                           ? cfg->sq_capacity
                           : CEV_DEFAULT_SQ_CAP;
@@ -2615,25 +2834,38 @@ int cev_rt_init(CevRt *rt, const CevRtConfig *cfg) {
         return err;
     }
 
-    uint32_t max_blk = (cfg != NULL && cfg->max_blocking_threads != 0u)
-                           ? cfg->max_blocking_threads
-                           : CEV_DEFAULT_MAX_BLOCKING_THREADS;
-
-    os->blk_slots = (CevBlkSlot *)cev_heap_calloc((size_t)max_blk, sizeof(CevBlkSlot));
-    if (os->blk_slots == NULL) {
-        cev_ring_destroy(&rt->cq);
-        cev_ring_destroy(&rt->sq);
-        cev_aligned_free(workers);
-        cev_heap_free(os->threads);
-        cev_mutex_destroy(&os->aux_lock);
-        cev_cond_destroy(&os->park_cv);
-        cev_mutex_destroy(&os->park_lock);
-        cev_heap_free(os);
-        return CEV_RT_ERR_NOMEM;
+    uint32_t soft_cap = (cfg != NULL && cfg->max_blocking_threads != 0u)
+                            ? cfg->max_blocking_threads
+                            : ((cpu_cnt > 4u) ? cpu_cnt : 4u);
+    uint32_t hard_cap;
+    if (cfg != NULL && cfg->max_blocking_hard_cap != 0u) {
+        hard_cap = cfg->max_blocking_hard_cap;
+        if (hard_cap < soft_cap) {
+            soft_cap = hard_cap;
+        }
+    } else if (soft_cap == UINT32_MAX) {
+        hard_cap = UINT32_MAX;
+    } else {
+        uint64_t auto_hard = (uint64_t)cpu_cnt * 4ULL;
+        if (auto_hard < 64ULL) {
+            auto_hard = 64ULL;
+        }
+        if (auto_hard < (uint64_t)soft_cap) {
+            auto_hard = (uint64_t)soft_cap;
+        }
+        hard_cap = (auto_hard > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)auto_hard;
     }
+    uint32_t idle_timeout_ms = (cfg != NULL && cfg->blocking_idle_timeout_ms != 0u)
+                                   ? cfg->blocking_idle_timeout_ms
+                                   : CEV_DEFAULT_BLOCKING_IDLE_TIMEOUT_MS;
+
     cev_mutex_init(&os->blk_lock);
     cev_cond_init(&os->blk_cv);
-    os->max_blocking = max_blk;
+    cev_cond_init(&os->blk_done_cv);
+    os->blk_soft_cap = soft_cap;
+    os->blk_hard_cap = hard_cap;
+    os->blk_idle_timeout_ms = idle_timeout_ms;
+    os->blk_next_worker_id = num_workers;
     os->install_signal_handlers = (cfg != NULL && cfg->install_signal_handlers != 0u) ? 1u : 0u;
     if (cfg != NULL && cfg->emergency_grace_ms == CEV_EMERGENCY_GRACE_IMMEDIATE) {
         os->emergency_grace_ms = CEV_EMERGENCY_GRACE_IMMEDIATE;
@@ -3095,21 +3327,26 @@ void cev_rt_get_stats(const CevRt *rt, CevRtStats *out_stats) {
     }
 
     cev_mutex_lock(&os->blk_lock);
-    uint32_t blk_n = atomic_load_explicit(&os->blk_spawned, memory_order_acquire);
-    out_stats->blocking_threads_spawned = blk_n;
+    out_stats->blocking_threads_spawned = os->blk_total_spawned;
     out_stats->offload_jobs_executed = os->offload_jobs_executed;
-    for (uint32_t i = 0u; i < blk_n; ++i) {
-        CevWorker *bw = os->blk_slots[i].worker;
-        if (bw != NULL) {
-            out_stats->frames_allocated += CEV_STAT_READ_LOCAL(bw->frames_allocated);
-            out_stats->frames_freed += CEV_STAT_READ_LOCAL(bw->frames_freed);
-            out_stats->steps_executed += CEV_STAT_READ_LOCAL(bw->steps_executed);
-            out_stats->sqes_pushed += CEV_STAT_READ_LOCAL(bw->sqes_pushed);
-            out_stats->cqes_pushed += CEV_STAT_READ_LOCAL(bw->cqes_pushed);
-            out_stats->fast_calls += CEV_STAT_READ_LOCAL(bw->fast_calls);
-            out_stats->fast_returns += CEV_STAT_READ_LOCAL(bw->fast_returns);
-            out_stats->fast_yields += CEV_STAT_READ_LOCAL(bw->fast_yields);
-        }
+    out_stats->frames_allocated += os->blk_retired_frames_allocated;
+    out_stats->frames_freed += os->blk_retired_frames_freed;
+    out_stats->steps_executed += os->blk_retired_steps_executed;
+    out_stats->sqes_pushed += os->blk_retired_sqes_pushed;
+    out_stats->cqes_pushed += os->blk_retired_cqes_pushed;
+    out_stats->fast_calls += os->blk_retired_fast_calls;
+    out_stats->fast_returns += os->blk_retired_fast_returns;
+    out_stats->fast_yields += os->blk_retired_fast_yields;
+    for (CevBlkSlot *s = os->blk_slots_head; s != NULL; s = s->next) {
+        CevWorker *bw = &s->worker;
+        out_stats->frames_allocated += CEV_STAT_READ_LOCAL(bw->frames_allocated);
+        out_stats->frames_freed += CEV_STAT_READ_LOCAL(bw->frames_freed);
+        out_stats->steps_executed += CEV_STAT_READ_LOCAL(bw->steps_executed);
+        out_stats->sqes_pushed += CEV_STAT_READ_LOCAL(bw->sqes_pushed);
+        out_stats->cqes_pushed += CEV_STAT_READ_LOCAL(bw->cqes_pushed);
+        out_stats->fast_calls += CEV_STAT_READ_LOCAL(bw->fast_calls);
+        out_stats->fast_returns += CEV_STAT_READ_LOCAL(bw->fast_returns);
+        out_stats->fast_yields += CEV_STAT_READ_LOCAL(bw->fast_yields);
     }
     cev_mutex_unlock(&os->blk_lock);
 
@@ -3160,31 +3397,40 @@ void cev_rt_destroy(CevRt *rt) {
     /* Shut down and join any lazily spawned dedicated blocking threads first. */
     cev_mutex_lock(&os->blk_lock);
     os->blk_shutdown = 1;
-    uint32_t blk_n = atomic_load_explicit(&os->blk_spawned, memory_order_acquire);
     cev_cond_broadcast(&os->blk_cv);
+    for (CevBlkSlot *s = os->blk_slots_head; s != NULL; s = s->next) {
+        cev_mutex_lock(&s->mbox_lock);
+        cev_cond_broadcast(&s->mbox_cv);
+        cev_mutex_unlock(&s->mbox_lock);
+    }
+    CevBlkSlot *join_list = os->blk_slots_head;
+    os->blk_slots_head = NULL;
+    os->blk_slots_tail = NULL;
     cev_mutex_unlock(&os->blk_lock);
 
-    for (uint32_t i = 0u; i < blk_n; ++i) {
-        cev_mutex_lock(&os->blk_slots[i].mbox_lock);
-        cev_cond_broadcast(&os->blk_slots[i].mbox_cv);
-        cev_mutex_unlock(&os->blk_slots[i].mbox_lock);
+    for (CevBlkSlot *s = join_list; s != NULL; ) {
+        CevBlkSlot *next = s->next;
+        cev_thread_join(s->thread);
+        cev_cond_destroy(&s->mbox_cv);
+        cev_mutex_destroy(&s->mbox_lock);
+        cev_aligned_free(s);
+        s = next;
     }
 
-    for (uint32_t i = 0u; i < blk_n; ++i) {
-        if (os->blk_slots[i].started != 0) {
-            cev_thread_join(os->blk_slots[i].thread);
-            cev_cond_destroy(&os->blk_slots[i].mbox_cv);
-            cev_mutex_destroy(&os->blk_slots[i].mbox_lock);
-        }
-        cev_aligned_free(os->blk_slots[i].worker);
+    /* Wait for any self-detached temporary threads that were already mid-exit. */
+    cev_mutex_lock(&os->blk_lock);
+    while (os->blk_live > 0u) {
+        cev_cond_wait(&os->blk_done_cv, &os->blk_lock);
     }
+    cev_mutex_unlock(&os->blk_lock);
+
     CevBlkJob *jb = os->blk_head;
     while (jb != NULL) {
         CevBlkJob *next = jb->next;
         cev_heap_free(jb);
         jb = next;
     }
-    cev_heap_free(os->blk_slots);
+    cev_cond_destroy(&os->blk_done_cv);
     cev_cond_destroy(&os->blk_cv);
     cev_mutex_destroy(&os->blk_lock);
 

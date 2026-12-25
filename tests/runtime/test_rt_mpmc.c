@@ -82,7 +82,7 @@ static int case_single_worker_fact(void) {
 
     for (size_t i = 0; i < 5u; ++i) {
         CevRt rt;
-        CevRtConfig cfg = {1u, 64u, 128u, 0u, 0u, 0u, 0u, 0u, 0u};
+        CevRtConfig cfg = {1u, 64u, 128u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
         if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
             return fail_msg("single_worker_fact: init failed");
         }
@@ -128,7 +128,7 @@ static int case_single_worker_fact(void) {
 static int case_multi_worker_fact_and_spawns(void) {
     const uint64_t fact_fn = test_get_fact_fn();
     CevRt rt;
-    CevRtConfig cfg = {4u, 64u, 128u, 0u, 0u, 0u, 0u, 0u, 0u};
+    CevRtConfig cfg = {4u, 64u, 128u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
     if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
         return fail_msg("multi_worker_fact: init failed");
     }
@@ -183,7 +183,7 @@ static int case_cqe32_dual_u64_and_error_tag(void) {
     /* Happy path: tag = 0 + full 128-bit payload. */
     {
         CevRt rt;
-        CevRtConfig cfg = {4u, 32u, 64u, 0u, 0u, 0u, 0u, 0u, 0u};
+        CevRtConfig cfg = {4u, 32u, 64u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
         if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
             return fail_msg("cqe32 ok: init failed");
         }
@@ -212,7 +212,7 @@ static int case_cqe32_dual_u64_and_error_tag(void) {
     /* Error path: nonzero tag (404) + dual-u64 error context payload. */
     {
         CevRt rt;
-        CevRtConfig cfg = {4u, 32u, 64u, 0u, 0u, 0u, 0u, 0u, 0u};
+        CevRtConfig cfg = {4u, 32u, 64u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
         if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
             return fail_msg("cqe32 err: init failed");
         }
@@ -254,7 +254,7 @@ static int case_saturation_overflow_stress(void) {
 
     _Atomic uint64_t acc = 0u;
     CevRt rt;
-    CevRtConfig cfg = {4u, 16u, 32u, 0u, 0u, 0u, 0u, 0u, 0u};
+    CevRtConfig cfg = {4u, 16u, 32u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
     if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
         return fail_msg("stress: init failed");
     }
@@ -310,8 +310,8 @@ static int case_saturation_overflow_stress(void) {
 static int case_multi_instance_isolation(void) {
     const uint64_t fact_fn = test_get_fact_fn();
     CevRt rt1, rt2;
-    CevRtConfig cfg1 = {2u, 32u, 64u, 0u, 0u, 0u, 0u, 0u, 0u};
-    CevRtConfig cfg2 = {3u, 32u, 64u, 0u, 0u, 0u, 0u, 0u, 0u};
+    CevRtConfig cfg1 = {2u, 32u, 64u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    CevRtConfig cfg2 = {3u, 32u, 64u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
 
     if (cev_rt_init(&rt1, &cfg1) != CEV_RT_OK || cev_rt_init(&rt2, &cfg2) != CEV_RT_OK) {
         cev_rt_destroy(&rt1);
@@ -360,7 +360,7 @@ static int case_multi_instance_isolation(void) {
 static int case_fast_path_scratch_fib(void) {
     const uint64_t fib_fn = test_get_fast_fib_fn();
     CevRt rt;
-    CevRtConfig cfg = {1u, 64u, 128u, 100000u, 0u, 0u, 0u, 0u, 0u};
+    CevRtConfig cfg = {1u, 64u, 128u, 100000u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
     if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
         return fail_msg("fast_fib: init failed");
     }
@@ -403,7 +403,7 @@ static int case_fast_path_scratch_fib(void) {
 static int case_timeslice_preemption_fast_fib(void) {
     const uint64_t fib_fn = test_get_fast_fib_fn();
     CevRt rt;
-    CevRtConfig cfg = {4u, 64u, 128u, 1u, 0u, 0u, 0u, 0u, 0u};
+    CevRtConfig cfg = {4u, 64u, 128u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
     if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
         return fail_msg("preempt_fib: init failed");
     }
@@ -460,7 +460,7 @@ static int case_fast_yield_cooperative_loop(void) {
 
     _Atomic uint64_t acc = 0u;
     CevRt rt;
-    CevRtConfig cfg = {4u, 64u, 128u, 20u, 0u, 0u, 0u, 0u, 0u};
+    CevRtConfig cfg = {4u, 64u, 128u, 20u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
     if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
         return fail_msg("fast_yield: init failed");
     }
@@ -516,7 +516,7 @@ static int case_lazy_blocking_pool_sqe_and_thunk(void) {
 
     _Atomic uint64_t acc = 0u;
     CevRt rt;
-    CevRtConfig cfg = {4u, 64u, 128u, 0u, 2u, 2u * 1024u * 1024u, 2u * 1024u * 1024u, 0u, 0u};
+    CevRtConfig cfg = {4u, 64u, 128u, 0u, 2u, 2u * 1024u * 1024u, 2u * 1024u * 1024u, 0u, 0u, 0u, 0u};
     if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
         return fail_msg("lazy_blocking_pool: init failed");
     }
@@ -1033,6 +1033,153 @@ static int case_external_threads_alloc_abandon_stability(void) {
     return 0;
 }
 
+typedef struct NestedBlkCtx {
+    CevRt *rt;
+    CevFrameHdr *wait_hdr;
+    _Atomic int armed;
+    _Atomic int child_ran;
+    _Atomic int parent_resumed;
+} NestedBlkCtx;
+
+static void nested_child_thunk(CevWorker *w_ded, void *args, CevCqe *out_cqe) {
+    (void)w_ded;
+    NestedBlkCtx *ctx = (NestedBlkCtx *)args;
+    atomic_store_explicit(&ctx->child_ran, 1, memory_order_release);
+    out_cqe->tag = 0u;
+    out_cqe->payload[0] = 4242u;
+    out_cqe->payload[1] = 0u;
+}
+
+#if defined(_WIN32)
+static DWORD WINAPI nested_helper_thread_proc(LPVOID arg) {
+    NestedBlkCtx *ctx = (NestedBlkCtx *)arg;
+    while (atomic_load_explicit(&ctx->armed, memory_order_acquire) == 0) {
+        Sleep(1u);
+    }
+    /* Submit child blocking job from non-dedicated core worker while the sole soft_cap=1 thread waits. */
+    cev_os_offload_thunk(&ctx->rt->workers[0], ctx->wait_hdr, nested_child_thunk, ctx);
+    return 0u;
+}
+#else
+static void *nested_helper_thread_proc(void *arg) {
+    NestedBlkCtx *ctx = (NestedBlkCtx *)arg;
+    while (atomic_load_explicit(&ctx->armed, memory_order_acquire) == 0) {
+        struct timespec ts = {0, 1000000L};
+        nanosleep(&ts, NULL);
+    }
+    cev_os_offload_thunk(&ctx->rt->workers[0], ctx->wait_hdr, nested_child_thunk, ctx);
+    return NULL;
+}
+#endif
+
+static void nested_parent_thunk(CevWorker *w_ded, void *args, CevCqe *out_cqe) {
+    NestedBlkCtx *ctx = (NestedBlkCtx *)args;
+    CevFrameHdr wait_hdr;
+    memset(&wait_hdr, 0, sizeof(wait_hdr));
+    ctx->wait_hdr = &wait_hdr;
+    cev_os_ded_arm(w_ded, &wait_hdr);
+    atomic_store_explicit(&ctx->armed, 1, memory_order_release);
+    void *resumed = cev_os_ded_wait(w_ded);
+    if (resumed == &wait_hdr && wait_hdr.inbox.payload[0] == 4242u) {
+        atomic_store_explicit(&ctx->parent_resumed, 1, memory_order_release);
+    }
+    out_cqe->tag = 0u;
+    out_cqe->payload[0] = 777u;
+}
+
+static int case_auto_cpu_workers_and_nested_blk_overflow(void) {
+    /* Subtest A: num_workers=0 auto-detects >= 1, and UINT32_MAX caps initialize without OOM. */
+    CevRt rt_auto;
+    CevRtConfig cfg_auto;
+    memset(&cfg_auto, 0, sizeof(cfg_auto));
+    cfg_auto.num_workers = 0u;
+    cfg_auto.max_blocking_threads = CEV_BLOCKING_UNBOUNDED;
+    cfg_auto.max_blocking_hard_cap = CEV_BLOCKING_UNBOUNDED;
+    if (cev_rt_init(&rt_auto, &cfg_auto) != CEV_RT_OK) {
+        return fail_msg("auto_cpu_and_nested_blk: auto/unbounded init failed");
+    }
+    uint32_t detected_workers = rt_auto.num_workers;
+    cev_rt_destroy(&rt_auto);
+    if (detected_workers == 0u) {
+        return fail_msg("auto_cpu_and_nested_blk: detected_workers == 0");
+    }
+
+    /* Subtest B: soft_cap=1, hard_cap=4, idle_timeout=40ms breaks nested ded_wait deadlock and reclaims. */
+    CevRt rt;
+    CevRtConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.num_workers = 2u;
+    cfg.sq_capacity = 32u;
+    cfg.cq_capacity = 64u;
+    cfg.max_blocking_threads = 1u;
+    cfg.max_blocking_hard_cap = 4u;
+    cfg.blocking_idle_timeout_ms = 40u;
+    if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
+        return fail_msg("auto_cpu_and_nested_blk: init failed");
+    }
+
+    NestedBlkCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.rt = &rt;
+    atomic_store_explicit(&ctx.armed, 0, memory_order_relaxed);
+    atomic_store_explicit(&ctx.child_ran, 0, memory_order_relaxed);
+    atomic_store_explicit(&ctx.parent_resumed, 0, memory_order_relaxed);
+
+#if defined(_WIN32)
+    HANDLE h_help = CreateThread(NULL, 0, nested_helper_thread_proc, &ctx, 0, NULL);
+    if (h_help == NULL) {
+        cev_rt_destroy(&rt);
+        return fail_msg("auto_cpu_and_nested_blk: CreateThread failed");
+    }
+#else
+    pthread_t th_help;
+    if (pthread_create(&th_help, NULL, nested_helper_thread_proc, &ctx) != 0) {
+        cev_rt_destroy(&rt);
+        return fail_msg("auto_cpu_and_nested_blk: pthread_create failed");
+    }
+#endif
+
+    cev_os_offload_thunk(&rt.workers[0], NULL, nested_parent_thunk, &ctx);
+    CevCqe cqe;
+    memset(&cqe, 0, sizeof(cqe));
+    int rc = cev_rt_run(&rt, &cqe);
+
+#if defined(_WIN32)
+    WaitForSingleObject(h_help, INFINITE);
+    CloseHandle(h_help);
+    Sleep(100u);
+#else
+    pthread_join(th_help, NULL);
+    {
+        struct timespec ts = {0, 100000000L};
+        nanosleep(&ts, NULL);
+    }
+#endif
+
+    CevRtStats st;
+    cev_rt_get_stats(&rt, &st);
+    cev_rt_destroy(&rt);
+
+    if (rc != CEV_RT_OK ||
+        atomic_load_explicit(&ctx.child_ran, memory_order_acquire) != 1 ||
+        atomic_load_explicit(&ctx.parent_resumed, memory_order_acquire) != 1 ||
+        st.blocking_threads_spawned < 2u) {
+        fprintf(stderr,
+                "auto_cpu_and_nested_blk: rc=%d child=%d resumed=%d spawned=%llu\n",
+                rc,
+                atomic_load_explicit(&ctx.child_ran, memory_order_acquire),
+                atomic_load_explicit(&ctx.parent_resumed, memory_order_acquire),
+                (unsigned long long)st.blocking_threads_spawned);
+        return 1;
+    }
+
+    printf("[PASS] auto_cpu_workers_and_nested_blk_overflow (auto_workers=%u spawned=%llu jobs=%llu)\n",
+           detected_workers,
+           (unsigned long long)st.blocking_threads_spawned,
+           (unsigned long long)st.offload_jobs_executed);
+    return 0;
+}
+
 int main(void) {
     int fails = 0;
     fails += case_single_worker_fact();
@@ -1050,11 +1197,12 @@ int main(void) {
     fails += case_offload_suspend_affinity_and_1000_stress();
     fails += case_submit_rejects_resume_frm();
     fails += case_external_threads_alloc_abandon_stability();
+    fails += case_auto_cpu_workers_and_nested_blk_overflow();
 
     if (fails != 0) {
         fprintf(stderr, "\nSummary: %d runtime test case(s) failed\n", fails);
         return 1;
     }
-    printf("\nSummary: 15/15 runtime tests passed\n");
+    printf("\nSummary: 16/16 runtime tests passed\n");
     return 0;
 }

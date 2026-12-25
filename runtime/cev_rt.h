@@ -17,6 +17,8 @@ extern "C" {
 #define CEV_SLICE_BUDGET_DEFAULT 64
 #define CEV_DEFAULT_TIMESLICE_US 200u
 #define CEV_DEFAULT_MAX_BLOCKING_THREADS 16u
+#define CEV_DEFAULT_BLOCKING_IDLE_TIMEOUT_MS 5000u
+#define CEV_BLOCKING_UNBOUNDED UINT32_MAX
 #define CEV_DEFAULT_WORKER_STACK_BYTES (4u * 1024u * 1024u)
 #define CEV_DEFAULT_BLOCKING_STACK_BYTES (4u * 1024u * 1024u)
 #define CEV_EMERGENCY_GRACE_DEFAULT_MS 500u
@@ -182,15 +184,17 @@ typedef struct CevRt {
 
 /* Configuration for cev_rt_init (0 selects defaults). */
 typedef struct CevRtConfig {
-    uint32_t num_workers;             /* 0 -> 4 */
-    uint32_t sq_capacity;             /* 0 -> 1024 (must be power of 2 >= 2) */
-    uint32_t cq_capacity;             /* 0 -> 2 * sq_capacity (must be power of 2 >= 2) */
-    uint32_t timeslice_us;            /* 0 -> CEV_DEFAULT_TIMESLICE_US (200 us) */
-    uint32_t max_blocking_threads;    /* 0 -> CEV_DEFAULT_MAX_BLOCKING_THREADS (16) */
-    uint32_t worker_stack_size;       /* 0 -> CEV_DEFAULT_WORKER_STACK_BYTES (4 MiB) */
-    uint32_t blocking_stack_size;     /* 0 -> CEV_DEFAULT_BLOCKING_STACK_BYTES (4 MiB) */
-    uint32_t install_signal_handlers; /* 0 -> embedded/library (default, no global hooks); 1 -> hosted owns-main */
-    uint32_t emergency_grace_ms;      /* 0 -> 500ms default; CEV_EMERGENCY_GRACE_IMMEDIATE -> immediate hard exit */
+    uint32_t num_workers;              /* 0 -> auto (available logical CPUs, min 1) */
+    uint32_t sq_capacity;              /* 0 -> 1024 (must be power of 2 >= 2) */
+    uint32_t cq_capacity;              /* 0 -> 2 * sq_capacity (must be power of 2 >= 2) */
+    uint32_t timeslice_us;             /* 0 -> CEV_DEFAULT_TIMESLICE_US (200 us) */
+    uint32_t max_blocking_threads;     /* soft_cap: 0 -> max(C, 4); UINT32_MAX -> unbounded */
+    uint32_t worker_stack_size;        /* 0 -> CEV_DEFAULT_WORKER_STACK_BYTES (4 MiB) */
+    uint32_t blocking_stack_size;      /* 0 -> CEV_DEFAULT_BLOCKING_STACK_BYTES (4 MiB) */
+    uint32_t install_signal_handlers;  /* 0 -> embedded/library (default, no global hooks); 1 -> hosted owns-main */
+    uint32_t emergency_grace_ms;       /* 0 -> 500ms default; CEV_EMERGENCY_GRACE_IMMEDIATE -> immediate hard exit */
+    uint32_t max_blocking_hard_cap;    /* hard_cap: 0 -> max(4*C, max(soft_cap, 64)); == soft_cap -> no reserve (trap); UINT32_MAX -> unbounded */
+    uint32_t blocking_idle_timeout_ms; /* 0 -> 5000ms (reclaim temp threads above soft_cap) */
 } CevRtConfig;
 
 /* Active IO engine reported in CevRtStats.io_engine_active. */

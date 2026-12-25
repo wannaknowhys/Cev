@@ -31,13 +31,13 @@
 
 ---
 
-## 二、待拍板项（设计讨论中）
+## 二、已完成项（续）
 
-### 4. 默认 Worker 数与阻塞线程池弹性策略（P1-01 及配置体系演进）
+### [x] 4. 默认 Worker 数与阻塞线程池弹性策略（P1-01 及配置体系演进）
 - **核心问题**：
   1. 当前默认异步 worker 固定为 `4`（`CEV_DEFAULT_WORKERS`）、默认阻塞池上限固定为 `16`（`CEV_DEFAULT_MAX_BLOCKING_THREADS`），无法按宿主机核数自适应，也无法满足 CPU 密集型 C 任务跑满全核的需求。
   2. 在专门线程内调用 `await.all` / `await.any`，子任务回到核心异步 worker 后再发起 `@offload` / `extern await fn` / `--io=offload` 时，若所有专门线程均停在 `cev_os_ded_wait()` 等待子任务，会撞上固定硬上限形成循环等待死锁。
-- **已定方向（待下一阶段实现）**：
+- **已落地实现**：
   - **异步 Core Workers**：`num_workers == 0` 按进程可用逻辑核数 `C`（含容器亲和掩码，夹紧 `>= 1`）自动设置。
   - **阻塞池双上限拆分（`soft_cap` / `hard_cap`）**：
     - `0` = 自动挡：`soft_cap = max(C, 4)`（常规并发排队门槛），`hard_cap = max(4 * C, 64)`（全员 `ded_wait` 饥饿环时的防死锁弹性上限）。
