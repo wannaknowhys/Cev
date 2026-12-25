@@ -4,7 +4,18 @@ option(CEV_USE_LLD "Prefer LLVM lld linker on Linux when building with Clang" ON
 option(CEV_STATIC_MUSL "Build static stripped binary on Linux musl when building with Clang" ON)
 
 # On pure-LLVM musl hosts (no gcc/binutils installed), bootstrap lld + compiler-rt
-# before project(cevc C) so CMake's own compiler ABI link probe succeeds with zero external flags.
+# before if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Windows" AND (CMAKE_C_COMPILER MATCHES "clang" OR "$ENV{CC}" MATCHES "clang"))
+    find_program(_cev_win_ar llvm-ar)
+    if(_cev_win_ar AND NOT CMAKE_AR)
+        set(CMAKE_AR "${_cev_win_ar}" CACHE FILEPATH "Archiver")
+    endif()
+    find_program(_cev_win_ranlib llvm-ranlib)
+    if(_cev_win_ranlib AND NOT CMAKE_RANLIB)
+        set(CMAKE_RANLIB "${_cev_win_ranlib}" CACHE FILEPATH "Ranlib")
+    endif()
+endif()
+
+project(cevc C) so CMake's own compiler ABI link probe succeeds with zero external flags.
 file(GLOB _cev_musl_ld "/lib/ld-musl-*.so*")
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND _cev_musl_ld)
     find_program(_cev_lld ld.lld)
@@ -96,4 +107,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "Clang")
     elseif(CEV_USE_LLD AND _cev_linux_lld)
         target_link_options(cevc PRIVATE -fuse-ld=lld)
     endif()
+endif()
+
+if(WIN32 AND CMAKE_C_COMPILER_ID MATCHES "Clang")
+    set_property(TARGET cev_core PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    set_property(TARGET cevc PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    find_program(_cev_win_lld lld-link)
+    if(CEV_USE_LLD AND _cev_win_lld)
+        target_link_options(cevc PRIVATE -fuse-ld=lld)
+    endif()
+    target_link_options(cevc PRIVATE $<$<NOT:$<CONFIG:Debug>>:-Wl,/OPT:REF,/OPT:ICF>)
 endif()

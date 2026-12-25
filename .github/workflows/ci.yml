@@ -79,7 +79,7 @@ jobs:
           python3 -u tools/ci.py --config temp/gh_ci.json --local-only
 
   windows:
-    name: Windows (MSVC + LLVM)
+    name: Windows (Clang + MSVC IR diff)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
@@ -89,11 +89,53 @@ jobs:
         run: |
           cmake --version
           clang --version
+          lld-link --version
           python --version
 
-      - name: Build and test
-        shell: cmd
-        run: build.bat test
+      - name: Run full CI (IR lint + Stage 1 Clang vs MSVC diff + Stage 2 suites with Clang cevc)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path temp | Out-Null
+          @'
+          {
+            "opt_modes": ["Debug", "ReleaseSafe", "ReleaseFast", "ReleaseSmall"],
+            "timeouts": {
+              "build_s": 600,
+              "stage1_s": 120,
+              "suite_s": 1800,
+              "remote_s": 1800
+            },
+            "compilers": [
+              {
+                "name": "clang",
+                "driver": "direct",
+                "cc": "clang",
+                "flags": ["-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-O2", "-D_CRT_SECURE_NO_WARNINGS", "-fuse-ld=lld"],
+                "baseline": true,
+                "run_e2e": true
+              },
+              {
+                "name": "msvc",
+                "driver": "cmake",
+                "generator": "",
+                "cc": "",
+                "flags": ["/W4", "/WX"],
+                "baseline": false,
+                "run_e2e": false
+              }
+            ],
+            "llvm_backends": [
+              {
+                "name": "clang",
+                "cc": "clang"
+              }
+            ],
+            "targets": []
+          }
+          '@ | Set-Content -Path temp/gh_win_ci.json -Encoding utf8NoBOM
+          $env:PYTHONUTF8 = "1"
+          python -u tools/ci.py --config temp/gh_win_ci.json --local-only
 
   macos-arm64:
     name: macOS arm64 (Homebrew LLVM)

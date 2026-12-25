@@ -34,12 +34,16 @@ jobs:
             musl_static: true
           - os: windows-latest
             asset_name: cevc-windows-x86_64.exe
-            bin_rel: build/Release/cevc.exe
+            bin_rel: build/cevc.exe
             musl_static: false
     steps:
       - uses: actions/checkout@v5
         with:
           ref: ${{ inputs.tag || github.ref }}
+
+      - name: Setup Windows SDK environment for Clang + lld-link
+        if: matrix.os == 'windows-latest'
+        uses: ilammy/msvc-dev-cmd@v1
 
       - name: Build cevc (Release, LLVM/Clang + musl static)
         if: matrix.musl_static
@@ -53,9 +57,12 @@ jobs:
             clang --version | head -n 1
             cmake -G Ninja -S compiler -B build -DCMAKE_BUILD_TYPE=Release -DCEV_VERSION_STR="$REL_VER" -DCEV_GIT_SHA="$GIT_SHA"
             cmake --build build
+            printf "%s | %s | %s\n" "Alpine $(cat /etc/alpine-release)" "$(clang --version | head -n 1)" "$(apk info -e musl)" > build/linux_toolchain.txt
           '
           mkdir -p dist
           cp "${{ matrix.bin_rel }}" "dist/${{ matrix.asset_name }}"
+          cp build/linux_toolchain.txt dist/linux_toolchain.txt
+          cat dist/linux_toolchain.txt
           file "dist/${{ matrix.asset_name }}"
           file "dist/${{ matrix.asset_name }}" | grep -Eq "statically linked|static-pie linked"
           ls -lh "dist/${{ matrix.asset_name }}"
@@ -67,8 +74,14 @@ jobs:
           set -euo pipefail
           REL_VER="${TAG_NAME#v}"
           GIT_SHA="$(git rev-parse --short HEAD)"
-          cmake -S compiler -B build             -DCMAKE_BUILD_TYPE=Release             -DCEV_VERSION_STR="$REL_VER"             -DCEV_GIT_SHA="$GIT_SHA"
-          cmake --build build --config Release
+          if [ "${{ matrix.os }}" = "windows-latest" ]; then
+            clang --version
+            CC=clang cmake -G Ninja -S compiler -B build               -DCMAKE_BUILD_TYPE=Release               -DCEV_VERSION_STR="$REL_VER"               -DCEV_GIT_SHA="$GIT_SHA"
+            cmake --build build
+          else
+            cmake -S compiler -B build               -DCMAKE_BUILD_TYPE=Release               -DCEV_VERSION_STR="$REL_VER"               -DCEV_GIT_SHA="$GIT_SHA"
+            cmake --build build --config Release
+          fi
           mkdir -p dist
           cp "${{ matrix.bin_rel }}" "dist/${{ matrix.asset_name }}"
           if [ "${{ matrix.os }}" = "macos-15" ]; then
@@ -172,9 +185,7 @@ jobs:
             echo "$ARENA_OUT (rc=$ARENA_RC)"
             test "$ARENA_OUT" = "5050"
             test "$ARENA_RC" -eq 42
-            printf '%s | %s | %s\n' "Alpine $(cat /etc/alpine-release)" "$(clang --version | head -n 1)" "$(apk info -e musl)" > /work/linux_toolchain.txt
           '
-          cp "${TMP_CHECK}/linux_toolchain.txt" /tmp/linux_toolchain.txt
 
       - name: Generate SHA256SUMS
         shell: bash
@@ -202,11 +213,11 @@ jobs:
           ./cevc examples/arena.cev -o arena && ./arena
           ```
           EOF
-          if [ -s /tmp/linux_toolchain.txt ]; then
+          if [ -s staged/linux_toolchain.txt ]; then
             {
               echo ""
               echo "### Linux Static Bundle Toolchain"
-              echo "- \`$(cat /tmp/linux_toolchain.txt)\`"
+              echo "- \`$(cat staged/linux_toolchain.txt)\`"
             } >> /tmp/release_notes.md
           fi
 
