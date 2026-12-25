@@ -274,6 +274,27 @@ fn test_zero_len_and_lifecycle(path: str) bool {
         return false;
     }
 
+    // ReadOnly + CreateAlways must be rejected without truncating existing file content.
+    const ro_ca: fs.File ! fs.IoError = fs.open(path, fs.OpenOptions {
+        access: .ReadOnly,
+        disposition: .CreateAlways,
+        perm: 0,
+        direct: false,
+        write_through: false,
+    });
+    var got_ro_ca_err: bool = false;
+    switch (ro_ca) {
+        case .Ok(bad_f): {
+            var tmp_f: fs.File = bad_f;
+            _ = fs.close(tmp_f.&);
+            return false;
+        }
+        else: { got_ro_ca_err = true; }
+    }
+    if (@not(got_ro_ca_err)) {
+        return false;
+    }
+
     // Normal close succeeds.
     const c1: void ! fs.IoError = fs.close(f.&);
     switch (c1) {

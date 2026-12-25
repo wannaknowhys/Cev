@@ -131,13 +131,17 @@ sync fn map_rw_err(f: .* File, code: i32, buf_addr: usize, len: usize, offset: u
 sync fn acquire_inflight(f: .* File) bool {
     while (true) {
         const cur: u32 = @atomic_load(f.*.state.&);
-        if (((cur & STATE_CLOSING) != 0) || (f.*.handle < 0)) {
+        if ((cur & STATE_CLOSING) != 0) {
             return false;
         }
         if ((cur & STATE_COUNT_MASK) == STATE_COUNT_MASK) {
             return false;
         }
         if (@atomic_cas(f.*.state.&, cur, cur + 1)) {
+            if (f.*.handle < 0) {
+                release_inflight(f);
+                return false;
+            }
             return true;
         }
     }

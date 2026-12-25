@@ -1418,8 +1418,8 @@ int32_t cev_os_fs_open(const uint8_t *path_ptr,
     if (access > 2u || disposition > 4u) {
         return -1;
     }
-    /* ReadOnly + TruncateExisting is unspecified on POSIX and invalid on Win32. */
-    if (access == 0u && disposition == 4u) {
+    /* ReadOnly + CreateAlways or TruncateExisting is invalid/truncating across platforms. */
+    if (access == 0u && (disposition == 1u || disposition == 4u)) {
         return -1;
     }
     *out_handle = -1;
@@ -2079,20 +2079,61 @@ static int cev_io_uring_init(CevOsState *os) {
     return 1;
 }
 
-/* Caller MUST hold os->uring_sq_lock. */
-static void cev_io_uring_push_sqe_locked(CevOsState *os, const CevIoUringSqe *sqe) {
+/* Caller MUST hold os->uring_sq_lock. Returns 0 if accepted by the kernel, or
+ * negative -errno if the SQE could not be submitted (sq_tail rolled back). */
+static int cev_io_uring_push_sqe_locked(CevOsState *os, const CevIoUringSqe *sqe) {
     uint32_t entries = *os->uring_sq_entries;
     uint32_t mask = *os->uring_sq_mask;
     uint32_t tail = atomic_load_explicit((_Atomic uint32_t *)os->uring_sq_tail, memory_order_relaxed);
-    while ((tail - atomic_load_explicit((_Atomic uint32_t *)os->uring_sq_head, memory_order_acquire)) >= entries) {
-        (void)cev_io_uring_enter_raw(os->uring_fd, 0u, 0u, 0u);
+    for (;;) {
+        uint32_t head = atomic_load_explicit((_Atomic uint32_t *)os->uring_sq_head, memory_order_acquire);
+        uint32_t pending = tail - head;
+        if (pending < entries) {
+            break;
+        }
+        int r = cev_io_uring_enter_raw(os->uring_fd, pending, 0u, 0u);
+        if (r < 0 && r != -EINTR && r != -EAGAIN && r != -EBUSY) {
+            return r;
+        }
         sched_yield();
     }
     uint32_t idx = tail & mask;
     os->uring_sqes[idx] = *sqe;
     os->uring_sq_array[idx] = idx;
-    atomic_store_explicit((_Atomic uint32_t *)os->uring_sq_tail, tail + 1u, memory_order_release);
-    (void)cev_io_uring_enter_raw(os->uring_fd, 1u, 0u, 0u);
+    uint32_t new_tail = tail + 1u;
+    atomic_store_explicit((_Atomic uint32_t *)os->uring_sq_tail, new_tail, memory_order_release);
+
+    for (;;) {
+        uint32_t head = atomic_load_explicit((_Atomic uint32_t *)os->uring_sq_head, memory_order_acquire);
+        uint32_t pending = new_tail - head;
+        if (pending == 0u) {
+            return 0;
+        }
+        int r = cev_io_uring_enter_raw(os->uring_fd, pending, 0u, 0u);
+        if (r >= 0) {
+            uint32_t head2 = atomic_load_explicit((_Atomic uint32_t *)os->uring_sq_head, memory_order_acquire);
+            if ((uint32_t)(new_tail - head2) == 0u) {
+                return 0;
+            }
+            if (r == 0) {
+                sched_yield();
+            }
+            continue;
+        }
+        if (r == -EINTR || r == -EAGAIN || r == -EBUSY) {
+            if (r != -EINTR) {
+                sched_yield();
+            }
+            continue;
+        }
+        /* Non-retryable error: if our SQE was not yet consumed, roll back sq_tail. */
+        uint32_t head2 = atomic_load_explicit((_Atomic uint32_t *)os->uring_sq_head, memory_order_acquire);
+        if ((uint32_t)(new_tail - head2) > 0u) {
+            atomic_store_explicit((_Atomic uint32_t *)os->uring_sq_tail, tail, memory_order_release);
+            return r;
+        }
+        return 0;
+    }
 }
 
 static void *cev_io_uring_poller_proc(void *arg) {
@@ -2135,7 +2176,10 @@ static void *cev_io_uring_poller_proc(void *arg) {
         if (stop || atomic_load_explicit((_Atomic int32_t *)&os->uring_shutdown, memory_order_acquire) != 0) {
             break;
         }
-        (void)cev_io_uring_enter_raw(os->uring_fd, 0u, 1u, CEV_IORING_ENTER_GETEVENTS);
+        int er = cev_io_uring_enter_raw(os->uring_fd, 0u, 1u, CEV_IORING_ENTER_GETEVENTS);
+        if (er < 0 && er != -EINTR && er != -EAGAIN && er != -EBUSY) {
+            break;
+        }
     }
 
     cev_mi_thread_abandon_current();
@@ -2174,7 +2218,7 @@ static void cev_io_uring_submit(CevRt *rt,
         wake_sqe.fd = os->uring_wake_efd;
         wake_sqe.op_flags = (uint32_t)POLLIN;
         wake_sqe.user_data = 0u;
-        cev_io_uring_push_sqe_locked(os, &wake_sqe);
+        (void)cev_io_uring_push_sqe_locked(os, &wake_sqe);
 
         if (!cev_thread_spawn(&os->uring_poller_thread, cev_io_uring_poller_proc, wp, os->worker_stack_size)) {
             cev_aligned_free(wp);
@@ -2201,8 +2245,13 @@ static void cev_io_uring_submit(CevRt *rt,
     sqe.addr = (uint64_t)(uintptr_t)buf;
     sqe.len = (uint32_t)((len > 0x7ffff000ULL) ? 0x7ffff000ULL : len);
     sqe.user_data = (uint64_t)(uintptr_t)frame;
-    cev_io_uring_push_sqe_locked(os, &sqe);
+    int submit_rc = cev_io_uring_push_sqe_locked(os, &sqe);
+    CevWorker *wp = os->uring_poller_worker;
     cev_mutex_unlock(&os->uring_sq_lock);
+    if (submit_rc < 0) {
+        int32_t err = -submit_rc;
+        cev_rt_dedicated_complete_thunk(wp, frame, err, (uint64_t)(-(int64_t)err), 0u);
+    }
 }
 #endif
 
