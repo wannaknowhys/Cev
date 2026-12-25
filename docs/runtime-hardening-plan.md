@@ -10,7 +10,7 @@
 - **现状问题**：`cev_rt_request_emergency_shutdown(CevRt *rt, int exit_code)`（`runtime/cev_os.c`）仅原子置位 `emergency_exit_code` 与 `rt->shutdown = 1`，不唤醒休眠中的 worker / dedicated waiter / timer 线程；嵌入式模式（`install_signal_handlers = 0`）无 watcher，只调公开 API 会挂起。
 - **方案**：
   - 拆分内部纯原子函数 `cev_rt_request_emergency_shutdown_signal_safe(CevRt *rt, int exit_code)`，供 POSIX 信号处理器在 async-signal-safe 上下文调用。
-  - 公开 API `cev_rt_request_emergency_shutdown(CevRt *rt, int exit_code)` 先调用内部纯原子置位，再调用 `cev_os_wake_all(rt)`（确保覆盖 core workers、dedicated `mbox_cv` 与 timer 线程）；在 `cev_rt.h` 注释明确该函数线程安全、非 async-signal-safe。
+  - 公开 API `cev_rt_request_emergency_shutdown(CevRt *rt, int exit_code)` 先调用内部纯原子置位，再调用 `cev_os_wake_all(rt)`（覆盖 core workers 的 `park_cv` 与 dedicated `mbox_cv`；timer 线程与 io_uring poller 不在此列，它们由 teardown 阶段的 `timer_shutdown` / `uring_shutdown` 收尾，不阻塞紧急退出）；在 `cev_rt.h` 注释明确该函数线程安全、非 async-signal-safe。
 - **回归验收**：`tests/run_runtime_tests.py` 新增 embedded 模式用例，worker 处于 park 状态时宿主线程仅调用公开 API `cev_rt_request_emergency_shutdown`，验证 Windows / POSIX 均在短时间内干净退出且退出码正确。
 
 ### [x] 2. `CEV_OP_RESUME_FRM` 移出公开 `cev_rt_submit`（P1-06）
@@ -24,7 +24,7 @@
 - **现状问题**：POSIX 侧通过 `pthread_key_create` 析构回调在任意线程退出时自动调用 `cev_mi_thread_abandon_heap`，而 Windows 侧使用 `TlsAlloc()` 无线程退出回调，非 Cev 托管的外部 C 线程分配后退出会泄漏线程本地 heap；且未检查 `TlsSetValue` 返回值。
 - **方案**：
   - Windows 侧分配器槽位由 `TlsAlloc/TlsGetValue/TlsSetValue/TlsFree` 替换为 `FlsAlloc(cev_alloc_fls_dtor)/FlsGetValue/FlsSetValue/FlsFree`。
-  - `cev_alloc_fls_dtor(PVOID heap)` 先清空当前线程 FLS 槽位防重入，若 `heap != NULL` 则调用 `cev_mi_thread_abandon_heap(heap)`。
+  - `cev_alloc_fls_dtor(PVOID heap)` 在 `heap != NULL` 时调用 `cev_mi_thread_abandon_heap(heap)`（析构不清空槽位：线程退出后槽位失效，无重入路径；Cev 自管线程走 `cev_mi_thread_abandon_current()` 先清零槽位，析构拿到 NULL 跳过）。
   - 核对 `cev_mi_thread_abandon_current()` 先清零槽位再 abandon，确保 Cev 自管线程显式清理与 FLS 回调之间幂等、无 double-abandon。
   - `FlsSetValue` 失败时直接 `cev_rt_trap("FlsSetValue failed for allocator FLS")`。
 - **回归验收**：`tests/run_runtime_tests.py` 新增跨平台压测：循环创建 2000 条外部 OS 线程，各执行 `cev_heap_alloc` / `cev_heap_free` 后直接退出（不手动 abandon），验证无崩溃、无 double-abandon、无堆泄漏。
