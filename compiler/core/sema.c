@@ -1,4 +1,6 @@
 #include "sema.h"
+#include "sema_internal.h"
+#include "sema_c_abi.h"
 #include "num_lit.h"
 #include "type_layout.h"
 
@@ -248,19 +250,23 @@ static void format_type_name(const SemaType *t, char *buf, size_t cap, size_t *p
     }
 }
 
-static const char *type_str(Sema *s, const SemaType *t) {
+const char *cev_sema_type_str(CevArena *arena, CevDiagList *diags, const SemaType *t) {
     char tmp[128];
     size_t pos = 0u;
     tmp[0] = '\0';
     format_type_name(t, tmp, sizeof(tmp), &pos);
     tmp[pos] = '\0';
-    char *copy = cev_arena_alloc(s->arena, pos + 1u, 1u);
+    char *copy = cev_arena_alloc(arena, pos + 1u, 1u);
     if (copy == NULL) {
-        s->diags->oom = true;
+        diags->oom = true;
         return "<type>";
     }
     memcpy(copy, tmp, pos + 1u);
     return copy;
+}
+
+static const char *type_str(Sema *s, const SemaType *t) {
+    return cev_sema_type_str(s->arena, s->diags, t);
 }
 
 static bool same_base_type(const SemaType *a, const SemaType *b, bool check_const) {
@@ -1033,343 +1039,18 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
     return NULL;
 }
 
-/* =========================================================================
- * Lightweight allocator-backed small buffers (stack inline + heap spill)
- * ========================================================================= */
+typedef CevSmallPtrVec SmallPtrVec;
+#define small_ptr_vec_init cev_small_ptr_vec_init
+#define small_ptr_vec_free cev_small_ptr_vec_free
+#define small_ptr_vec_push cev_small_ptr_vec_push
 
-typedef struct {
-    const CevAllocator *alloc;
-    const void **items;
-    size_t count;
-    size_t cap;
-    bool oom;
-    const void *inline_buf[64];
-} SmallPtrVec;
-
-static void small_ptr_vec_init(SmallPtrVec *v, const CevAllocator *alloc) {
-    v->alloc = alloc;
-    v->items = v->inline_buf;
-    v->count = 0u;
-    v->cap = 64u;
-    v->oom = false;
-}
-
-static void small_ptr_vec_free(SmallPtrVec *v) {
-    if (v->items != NULL && v->items != v->inline_buf) {
-        v->alloc->free(v->alloc->ctx, (void *)v->items);
-    }
-    v->items = NULL;
-    v->count = 0u;
-    v->cap = 0u;
-}
-
-static bool small_ptr_vec_push(SmallPtrVec *v, const void *ptr) {
-    if (v->oom) return false;
-    if (v->count == v->cap) {
-        if (v->cap > (SIZE_MAX / 2u) / sizeof(const void *)) {
-            v->oom = true;
-            return false;
-        }
-        size_t new_cap = v->cap * 2u;
-        const void **nb = (const void **)v->alloc->alloc(v->alloc->ctx, new_cap * sizeof(const void *));
-        if (nb == NULL) {
-            v->oom = true;
-            return false;
-        }
-        memcpy((void *)nb, (const void *)v->items, v->count * sizeof(const void *));
-        if (v->items != v->inline_buf) {
-            v->alloc->free(v->alloc->ctx, (void *)v->items);
-        }
-        v->items = nb;
-        v->cap = new_cap;
-    }
-    v->items[v->count++] = ptr;
-    return true;
-}
-
-typedef struct {
-    const CevAllocator *alloc;
-    size_t *items;
-    size_t count;
-    size_t cap;
-    bool oom;
-    size_t inline_buf[64];
-} SmallIdVec;
-
-static void small_id_vec_init(SmallIdVec *v, const CevAllocator *alloc) {
-    v->alloc = alloc;
-    v->items = v->inline_buf;
-    v->count = 0u;
-    v->cap = 64u;
-    v->oom = false;
-}
-
-static void small_id_vec_free(SmallIdVec *v) {
-    if (v->items != NULL && v->items != v->inline_buf) {
-        v->alloc->free(v->alloc->ctx, v->items);
-    }
-    v->items = NULL;
-    v->count = 0u;
-    v->cap = 0u;
-}
-
-static bool small_id_vec_push_unique(SmallIdVec *v, size_t id) {
-    if (v->oom) return false;
-    for (size_t i = 0u; i < v->count; i++) {
-        if (v->items[i] == id) return true;
-    }
-    if (v->count == v->cap) {
-        if (v->cap > (SIZE_MAX / 2u) / sizeof(size_t)) {
-            v->oom = true;
-            return false;
-        }
-        size_t new_cap = v->cap * 2u;
-        size_t *nb = (size_t *)v->alloc->alloc(v->alloc->ctx, new_cap * sizeof(size_t));
-        if (nb == NULL) {
-            v->oom = true;
-            return false;
-        }
-        memcpy(nb, v->items, v->count * sizeof(size_t));
-        if (v->items != v->inline_buf) {
-            v->alloc->free(v->alloc->ctx, v->items);
-        }
-        v->items = nb;
-        v->cap = new_cap;
-    }
-    v->items[v->count++] = id;
-    return true;
-}
-
-typedef struct {
-    const CevAllocator *alloc;
-    const void **slots;
-    size_t count;
-    size_t cap;
-    bool oom;
-    const void *inline_slots[128];
-} PtrHashSet;
-
-static void ptr_hash_set_init(PtrHashSet *hs, const CevAllocator *alloc) {
-    hs->alloc = alloc;
-    hs->slots = hs->inline_slots;
-    hs->count = 0u;
-    hs->cap = 128u;
-    hs->oom = false;
-    memset((void *)hs->inline_slots, 0, sizeof(hs->inline_slots));
-}
-
-static void ptr_hash_set_free(PtrHashSet *hs) {
-    if (hs->slots != NULL && hs->slots != hs->inline_slots) {
-        hs->alloc->free(hs->alloc->ctx, (void *)hs->slots);
-    }
-    hs->slots = NULL;
-    hs->count = 0u;
-    hs->cap = 0u;
-}
-
-static size_t ptr_hash_slot(const void *p, size_t mask) {
-    uint64_t h = (uint64_t)(uintptr_t)p;
-    h ^= h >> 33;
-    h *= 0xff51afd7ed558ccdULL;
-    h ^= h >> 33;
-    return (size_t)(h & (uint64_t)mask);
-}
-
-/* Returns true if newly inserted, false if already present or OOM (check hs->oom). */
-static bool ptr_hash_set_insert(PtrHashSet *hs, const void *key) {
-    if (key == NULL || hs->oom) return false;
-    if ((hs->count + 1u) * 2u > hs->cap) {
-        if (hs->cap > (SIZE_MAX / 2u) / sizeof(const void *)) {
-            hs->oom = true;
-            return false;
-        }
-        size_t new_cap = hs->cap * 2u;
-        const void **ns = (const void **)hs->alloc->alloc(hs->alloc->ctx, new_cap * sizeof(const void *));
-        if (ns == NULL) {
-            hs->oom = true;
-            return false;
-        }
-        memset((void *)ns, 0, new_cap * sizeof(const void *));
-        size_t nmask = new_cap - 1u;
-        for (size_t i = 0u; i < hs->cap; i++) {
-            const void *k = hs->slots[i];
-            if (k == NULL) continue;
-            size_t idx = ptr_hash_slot(k, nmask);
-            while (ns[idx] != NULL) {
-                idx = (idx + 1u) & nmask;
-            }
-            ns[idx] = k;
-        }
-        if (hs->slots != hs->inline_slots) {
-            hs->alloc->free(hs->alloc->ctx, (void *)hs->slots);
-        }
-        hs->slots = ns;
-        hs->cap = new_cap;
-    }
-    size_t mask = hs->cap - 1u;
-    size_t idx = ptr_hash_slot(key, mask);
-    while (hs->slots[idx] != NULL) {
-        if (hs->slots[idx] == key) return false;
-        idx = (idx + 1u) & mask;
-    }
-    hs->slots[idx] = key;
-    hs->count++;
-    return true;
-}
-
-static bool check_c_abi_pointee(Sema *s,
-                                const SemaType *root,
-                                CevSpan span) {
-    if (root == NULL) return true;
-    SmallPtrVec work;
-    PtrHashSet visited;
-    small_ptr_vec_init(&work, &s->arena->allocator);
-    ptr_hash_set_init(&visited, &s->arena->allocator);
-
-    bool ok = true;
-    if (!small_ptr_vec_push(&work, root)) {
-        s->diags->oom = true;
-        ok = false;
-    }
-
-    while (ok && work.count > 0u) {
-        const SemaType *t = (const SemaType *)work.items[--work.count];
-        if (t == NULL) continue;
-        switch (t->kind) {
-        case STY_VOID:
-        case STY_BOOL:
-        case STY_INT:
-        case STY_FLOAT:
-            break;
-        case STY_STR:
-        case STY_SLICE:
-            cev_diag_errorf(
-                s->diags, span,
-                "C ABI 'extern' pointer cannot reference Cev fat-pointer type '%s'; pass '.ptr' and '.len' explicitly",
-                type_str(s, t));
-            ok = false;
-            break;
-        case STY_PTR:
-            if (!small_ptr_vec_push(&work, t->as.ptr.inner)) {
-                s->diags->oom = true;
-                ok = false;
-            }
-            break;
-        case STY_ARRAY:
-            if (!small_ptr_vec_push(&work, t->as.array.elem)) {
-                s->diags->oom = true;
-                ok = false;
-            }
-            break;
-        case STY_FN:
-            if (!t->as.fn.is_extern) {
-                cev_diag_errorf(
-                    s->diags, span,
-                    "C ABI 'extern' pointer cannot reference internal Cev function pointer '%s'; use 'extern sync fn(...)'",
-                    type_str(s, t));
-                ok = false;
-            }
-            break;
-        case STY_STRUCT: {
-            const CevStructDecl *sd = t->as.strct.decl;
-            if (sd == NULL) break;
-            if (!ptr_hash_set_insert(&visited, sd)) {
-                if (visited.oom) {
-                    s->diags->oom = true;
-                    ok = false;
-                }
-                break;
-            }
-            for (size_t i = 0u; i < sd->field_count; i++) {
-                const SemaType *ft = sd->fields[i].resolved_type;
-                if (ft != NULL && !small_ptr_vec_push(&work, ft)) {
-                    s->diags->oom = true;
-                    ok = false;
-                    break;
-                }
-            }
-            break;
-        }
-        case STY_ENUM: {
-            const CevEnumDecl *ed = t->as.enm.decl;
-            if (ed == NULL || !ed->has_payload) break;
-            if (!ptr_hash_set_insert(&visited, ed)) {
-                if (visited.oom) {
-                    s->diags->oom = true;
-                    ok = false;
-                }
-                break;
-            }
-            for (size_t i = 0u; i < ed->variant_count; i++) {
-                const SemaType *pt = ed->variants[i].resolved_payload;
-                if (pt != NULL && !small_ptr_vec_push(&work, pt)) {
-                    s->diags->oom = true;
-                    ok = false;
-                    break;
-                }
-            }
-            break;
-        }
-        default:
-            break;
-        }
-    }
-
-    ptr_hash_set_free(&visited);
-    small_ptr_vec_free(&work);
-    return ok;
-}
+typedef CevSmallIdVec SmallIdVec;
+#define small_id_vec_init cev_small_id_vec_init
+#define small_id_vec_free cev_small_id_vec_free
+#define small_id_vec_push_unique cev_small_id_vec_push_unique
 
 static bool check_c_abi_type(Sema *s, const SemaType *t, bool allow_void, CevSpan span) {
-    if (t == NULL) return false;
-    switch (t->kind) {
-    case STY_VOID:
-        if (!allow_void) {
-            cev_diag_errorf(s->diags, span, "C ABI 'extern' parameter cannot have type 'void'");
-            return false;
-        }
-        return true;
-    case STY_BOOL:
-    case STY_INT:
-    case STY_FLOAT:
-        return true;
-    case STY_PTR:
-        return check_c_abi_pointee(s, t->as.ptr.inner, span);
-    case STY_ENUM:
-        if (t->as.enm.decl->has_payload) {
-            cev_diag_errorf(
-                s->diags, span,
-                "passing aggregate '%s' by value across C ABI 'extern' boundary is not supported; pass a pointer '.* ...' instead",
-                type_str(s, t));
-            return false;
-        }
-        return true;
-    case STY_STR:
-    case STY_ARRAY:
-    case STY_SLICE:
-        cev_diag_errorf(
-            s->diags, span,
-            "cannot pass '%s' by value across C ABI 'extern' boundary; pass '.ptr' and '.len' explicitly",
-            type_str(s, t));
-        return false;
-    case STY_STRUCT:
-        cev_diag_errorf(
-            s->diags, span,
-            "passing aggregate '%s' by value across C ABI 'extern' boundary is not supported; pass a pointer '.* ...' instead",
-            type_str(s, t));
-        return false;
-    case STY_FN:
-        if (!t->as.fn.is_extern) {
-            cev_diag_errorf(
-                s->diags, span,
-                "cannot pass internal Cev function pointer '%s' across C ABI 'extern' boundary; use 'extern sync fn(...)'",
-                type_str(s, t));
-            return false;
-        }
-        return true;
-    default:
-        return false;
-    }
+    return cev_sema_check_c_abi_type(s->arena, s->diags, t, allow_void, span);
 }
 
 static bool coerce_expr(Sema *s, CevExpr *e, SemaType *target);
