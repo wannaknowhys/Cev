@@ -55,7 +55,7 @@ jobs:
           docker run --rm -e REL_VER="$REL_VER" -e GIT_SHA="$GIT_SHA" -v "$PWD:/src" -w /src alpine:latest sh -eu -c '
             apk add --no-cache clang lld llvm compiler-rt cmake samurai musl-dev
             clang --version | head -n 1
-            cmake -G Ninja -S compiler -B build -DCMAKE_BUILD_TYPE=Release -DCEV_VERSION_STR="$REL_VER" -DCEV_GIT_SHA="$GIT_SHA"
+            cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DCEV_VERSION_STR="$REL_VER" -DCEV_GIT_SHA="$GIT_SHA"
             cmake --build build
             printf "%s | %s | %s\n" "Alpine $(cat /etc/alpine-release)" "$(clang --version | head -n 1)" "$(apk info -e musl)" > build/linux_toolchain.txt
           '
@@ -76,10 +76,16 @@ jobs:
           GIT_SHA="$(git rev-parse --short HEAD)"
           if [ "${{ matrix.os }}" = "windows-latest" ]; then
             clang --version
-            CC=clang cmake -G Ninja -S compiler -B build               -DCMAKE_BUILD_TYPE=Release               -DCEV_VERSION_STR="$REL_VER"               -DCEV_GIT_SHA="$GIT_SHA"
+            CC=clang cmake -G Ninja -S . -B build \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCEV_VERSION_STR="$REL_VER" \
+              -DCEV_GIT_SHA="$GIT_SHA"
             cmake --build build
           else
-            cmake -S compiler -B build               -DCMAKE_BUILD_TYPE=Release               -DCEV_VERSION_STR="$REL_VER"               -DCEV_GIT_SHA="$GIT_SHA"
+            cmake -S . -B build \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCEV_VERSION_STR="$REL_VER" \
+              -DCEV_GIT_SHA="$GIT_SHA"
             cmake --build build --config Release
           fi
           mkdir -p dist

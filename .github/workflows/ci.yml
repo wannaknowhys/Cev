@@ -176,7 +176,7 @@ jobs:
             echo "Alpine: $(cat /etc/alpine-release)"
             clang --version | head -n 1
             apk info -e musl
-            cmake -G Ninja -S compiler -B build -DCMAKE_BUILD_TYPE=Release
+            cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release
             cmake --build build
           '
           file build/cevc

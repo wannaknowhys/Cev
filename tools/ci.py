@@ -517,7 +517,7 @@ def build_compiler(spec: dict[str, Any], work_dir: Path, timeout_s: float) -> Bu
         bdir = work_dir / f"build-{name}"
         if bdir.exists():
             shutil.rmtree(bdir)
-        cfg_cmd = ["cmake", "-S", str(ROOT_DIR / "compiler"), "-B", str(bdir)]
+        cfg_cmd = ["cmake", "-S", str(ROOT_DIR), "-B", str(bdir)]
         gen = spec.get("generator", "")
         if gen:
             cfg_cmd += ["-G", gen]

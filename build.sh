@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 # Thin bootstrap build and test entry point for Cev (Linux / POSIX).
-# Build definition lives in compiler/CMakeLists.txt.
+# Build definition lives in CMakeLists.txt at the repository root.
 set -eu
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
@@ -122,8 +122,10 @@ is_legacy_cev_default_build() {
     cache="$dir/CMakeCache.txt"
     [ -f "$cache" ] || return 1
     [ ! -L "$cache" ] || return 1
-    expected="CMAKE_HOME_DIRECTORY:INTERNAL=$ROOT_DIR/compiler"
-    grep -Fx -- "$expected" "$cache" >/dev/null 2>&1
+    expected_root="CMAKE_HOME_DIRECTORY:INTERNAL=$ROOT_DIR"
+    expected_legacy="CMAKE_HOME_DIRECTORY:INTERNAL=$ROOT_DIR/compiler"
+    grep -Fx -- "$expected_root" "$cache" >/dev/null 2>&1 ||
+        grep -Fx -- "$expected_legacy" "$cache" >/dev/null 2>&1
 }
 
 dir_is_empty() {
@@ -248,7 +250,7 @@ else
 fi
 write_marker "$REAL_BUILD_DIR"
 
-cmake -S "$ROOT_DIR/compiler" -B "$REAL_BUILD_DIR" -DCMAKE_BUILD_TYPE="$CONFIG"
+cmake -S "$ROOT_DIR" -B "$REAL_BUILD_DIR" -DCMAKE_BUILD_TYPE="$CONFIG"
 cmake --build "$REAL_BUILD_DIR" "$@"
 
 CEVC_BIN="$REAL_BUILD_DIR/cevc"

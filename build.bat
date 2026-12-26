@@ -1,6 +1,6 @@
 @echo off
 rem Thin bootstrap build and test entry point for Cev (Windows).
-rem Build definition lives in compiler\CMakeLists.txt.
+rem Build definition lives in CMakeLists.txt at the repository root.
 setlocal EnableExtensions EnableDelayedExpansion
 
 for %%I in ("%~dp0.") do set "ROOT_DIR=%%~fI"
@@ -150,7 +150,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-cmake -S "%ROOT_DIR%\compiler" -B "!BUILD_DIR!" -DCMAKE_BUILD_TYPE=%CONFIG%
+cmake -S "%ROOT_DIR%" -B "!BUILD_DIR!" -DCMAKE_BUILD_TYPE=%CONFIG%
 if errorlevel 1 exit /b %errorlevel%
 
 cmake --build "!BUILD_DIR!" --config %CONFIG% %EXTRA_ARGS%
@@ -282,13 +282,15 @@ if exist "!BUILD_DIR!\!MARKER_NAME!" (
         )
     )
 )
-rem 2. Legacy default <ROOT_DIR>\build with non-symlink CMakeCache.txt pointing to this repo's compiler\
+rem 2. Legacy default <ROOT_DIR>\build with non-symlink CMakeCache.txt pointing to this repo
 set "_DEF_BUILD=!ROOT_DIR!\build"
 if /I "!BUILD_DIR!"=="!_DEF_BUILD!" (
     if exist "!BUILD_DIR!\CMakeCache.txt" (
         for %%I in ("!BUILD_DIR!\CMakeCache.txt") do set "_CATTR=%%~aI"
         if "!_CATTR:l=!"=="!_CATTR!" (
             set "_ROOT_FWD=!ROOT_DIR:\=/!"
+            findstr /I /X /C:"CMAKE_HOME_DIRECTORY:INTERNAL=!_ROOT_FWD!" "!BUILD_DIR!\CMakeCache.txt" >nul 2>nul
+            if not errorlevel 1 exit /b 0
             findstr /I /X /C:"CMAKE_HOME_DIRECTORY:INTERNAL=!_ROOT_FWD!/compiler" "!BUILD_DIR!\CMakeCache.txt" >nul 2>nul
             if not errorlevel 1 exit /b 0
         )
