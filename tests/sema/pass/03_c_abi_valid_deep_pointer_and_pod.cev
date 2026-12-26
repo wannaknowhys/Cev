@@ -1,0 +1,79 @@
+// Positive sema test: valid C ABI extern declarations with deeply nested POD struct pointers (>64 layers).
+
+struct Pod00 { v: i32, }
+struct Pod01 { inner: Pod00, }
+struct Pod02 { inner: Pod01, }
+struct Pod03 { inner: Pod02, }
+struct Pod04 { inner: Pod03, }
+struct Pod05 { inner: Pod04, }
+struct Pod06 { inner: Pod05, }
+struct Pod07 { inner: Pod06, }
+struct Pod08 { inner: Pod07, }
+struct Pod09 { inner: Pod08, }
+struct Pod10 { inner: Pod09, }
+struct Pod11 { inner: Pod10, }
+struct Pod12 { inner: Pod11, }
+struct Pod13 { inner: Pod12, }
+struct Pod14 { inner: Pod13, }
+struct Pod15 { inner: Pod14, }
+struct Pod16 { inner: Pod15, }
+struct Pod17 { inner: Pod16, }
+struct Pod18 { inner: Pod17, }
+struct Pod19 { inner: Pod18, }
+struct Pod20 { inner: Pod19, }
+struct Pod21 { inner: Pod20, }
+struct Pod22 { inner: Pod21, }
+struct Pod23 { inner: Pod22, }
+struct Pod24 { inner: Pod23, }
+struct Pod25 { inner: Pod24, }
+struct Pod26 { inner: Pod25, }
+struct Pod27 { inner: Pod26, }
+struct Pod28 { inner: Pod27, }
+struct Pod29 { inner: Pod28, }
+struct Pod30 { inner: Pod29, }
+struct Pod31 { inner: Pod30, }
+struct Pod32 { inner: Pod31, }
+struct Pod33 { inner: Pod32, }
+struct Pod34 { inner: Pod33, }
+struct Pod35 { inner: Pod34, }
+struct Pod36 { inner: Pod35, }
+struct Pod37 { inner: Pod36, }
+struct Pod38 { inner: Pod37, }
+struct Pod39 { inner: Pod38, }
+struct Pod40 { inner: Pod39, }
+struct Pod41 { inner: Pod40, }
+struct Pod42 { inner: Pod41, }
+struct Pod43 { inner: Pod42, }
+struct Pod44 { inner: Pod43, }
+struct Pod45 { inner: Pod44, }
+struct Pod46 { inner: Pod45, }
+struct Pod47 { inner: Pod46, }
+struct Pod48 { inner: Pod47, }
+struct Pod49 { inner: Pod48, }
+struct Pod50 { inner: Pod49, }
+struct Pod51 { inner: Pod50, }
+struct Pod52 { inner: Pod51, }
+struct Pod53 { inner: Pod52, }
+struct Pod54 { inner: Pod53, }
+struct Pod55 { inner: Pod54, }
+struct Pod56 { inner: Pod55, }
+struct Pod57 { inner: Pod56, }
+struct Pod58 { inner: Pod57, }
+struct Pod59 { inner: Pod58, }
+struct Pod60 { inner: Pod59, }
+struct Pod61 { inner: Pod60, }
+struct Pod62 { inner: Pod61, }
+struct Pod63 { inner: Pod62, }
+struct Pod64 { inner: Pod63, }
+struct Pod65 { inner: Pod64, }
+struct Pod66 { inner: Pod65, }
+struct Pod67 { inner: Pod66, }
+struct Pod68 { inner: Pod67, }
+
+extern sync fn c_accept_pod(p: .* const Pod68) i32;
+extern await fn c_async_pod(p: .* Pod68) i32;
+
+fn main() i32 {
+    var x: Pod68 = Pod68 { inner: Pod67 { inner: Pod66 { inner: Pod65 { inner: Pod64 { inner: Pod63 { inner: Pod62 { inner: Pod61 { inner: Pod60 { inner: Pod59 { inner: Pod58 { inner: Pod57 { inner: Pod56 { inner: Pod55 { inner: Pod54 { inner: Pod53 { inner: Pod52 { inner: Pod51 { inner: Pod50 { inner: Pod49 { inner: Pod48 { inner: Pod47 { inner: Pod46 { inner: Pod45 { inner: Pod44 { inner: Pod43 { inner: Pod42 { inner: Pod41 { inner: Pod40 { inner: Pod39 { inner: Pod38 { inner: Pod37 { inner: Pod36 { inner: Pod35 { inner: Pod34 { inner: Pod33 { inner: Pod32 { inner: Pod31 { inner: Pod30 { inner: Pod29 { inner: Pod28 { inner: Pod27 { inner: Pod26 { inner: Pod25 { inner: Pod24 { inner: Pod23 { inner: Pod22 { inner: Pod21 { inner: Pod20 { inner: Pod19 { inner: Pod18 { inner: Pod17 { inner: Pod16 { inner: Pod15 { inner: Pod14 { inner: Pod13 { inner: Pod12 { inner: Pod11 { inner: Pod10 { inner: Pod09 { inner: Pod08 { inner: Pod07 { inner: Pod06 { inner: Pod05 { inner: Pod04 { inner: Pod03 { inner: Pod02 { inner: Pod01 { inner: Pod00 { v: 1 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } };
+    return c_accept_pod(x.&) + await c_async_pod(x.&);
+}

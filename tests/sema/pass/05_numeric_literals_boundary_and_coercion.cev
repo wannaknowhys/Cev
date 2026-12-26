@@ -1,0 +1,21 @@
+// Positive sema test: integer & floating-point literal boundaries, underscores, and coercions.
+
+sync fn check_bounds() i32 {
+    const a: i8 = -128;
+    const b: i8 = 127;
+    const c: u8 = 255;
+    const d: i64 = -9223372036854775808;
+    const e: u64 = 18_446_744_073_709_551_615;
+    const f0: f32 = 0.0;
+    const f1: f32 = -0.0;
+    const f2: f64 = -42;
+    const f3: f64 = 1_000_000.000_001;
+    if (a < b && c > 0 && d < 0 && e > 0 && f0 == f1 && f2 < f3) {
+        return 0;
+    }
+    return 1;
+}
+
+fn main() i32 {
+    return check_bounds();
+}

@@ -1,0 +1,46 @@
+// Positive sema test: Result error union, exhaustive switch without trailing return, defer & errdefer.
+
+enum ParseErr {
+    Empty,
+    Overflow: i32,
+}
+
+sync fn parse_step(x: i32) i32 ! ParseErr {
+    if (x == 0) {
+        return .Empty;
+    }
+    if (x < 0) {
+        return .Overflow(x);
+    }
+    return .Ok(x * 2);
+}
+
+sync fn run_checked(x: i32) i32 ! ParseErr {
+    var cleanup: i32 = 0;
+    defer { cleanup += 1; }
+    errdefer { cleanup += 10; }
+    const v: i32 = parse_step(x)!;
+    return .Ok(v + cleanup);
+}
+
+sync fn classify(r: i32 ! ParseErr) i32 {
+    switch (r) {
+        case .Ok(v): { return v; }
+        case .Empty: { return -1; }
+        case .Overflow(code): { return code; }
+    }
+}
+
+sync fn unwrap_or_err(r: i32 ! ParseErr) i32 {
+    return switch (r) {
+        case .Ok(v): v,
+        else (err): switch (err) {
+            case .Empty: 1,
+            case .Overflow(c): c,
+        },
+    };
+}
+
+fn main() i32 {
+    return unwrap_or_err(run_checked(5)) + classify(run_checked(0));
+}

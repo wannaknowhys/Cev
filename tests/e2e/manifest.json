@@ -6,7 +6,14 @@
       "expect_stdout": "Hello, Cev!\n"
     },
     {
+      "name": "01_fn_arith_control",
       "file": "tests/e2e/lang/01_fn_arith_control.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
       "expect_rc": 0,
       "expect_stdout": "wrap_u: 4 sat_u: 255 sat_sub: 0\nwrap_i: -128 sat_mul: 127\nacc: 6 picked: 100 neg: -100 bnot0: -1 sz: 4\n"
     },
@@ -16,7 +23,14 @@
       "expect_stdout": "arr: 11 22\nx: 42 read_const: 42\nread_pp: 42\n"
     },
     {
+      "name": "03_defer_order",
       "file": "tests/e2e/lang/03_defer_order.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
       "expect_rc": 0,
       "expect_stdout": "blk-body\nblk-defer-2\nblk-defer-1\nfn-defer-1\nfn-defer-2\nret: 77 after: 99\n"
     },
@@ -61,7 +75,14 @@
       "expect_stdout": "single: 1 11 2\nops: 1 5\nwrap_sat_f: 4 255 0 4\n"
     },
     {
+      "name": "11_enum_tagged_union_switch",
       "file": "tests/e2e/lang/11_enum_tagged_union_switch.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
       "expect_rc": 0,
       "expect_stdout": "color: true true 2 1\nshape: 48 75 40 10 1 1\n"
     },
@@ -71,13 +92,26 @@
       "expect_stdout": "ch: 1 2 3\nint: 99 10 0\nstop-defer acc: 6 i: 3\n"
     },
     {
+      "name": "13_sync_fn_yield_and_fastpath",
       "file": "tests/e2e/lang/13_sync_fn_yield_and_fastpath.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
       "expect_rc": 0,
       "expect_stdout": "sync: 55 42 42\ntrack2: 55 5 35 cev-ir\norder:12 sum: 30 fp: 13\nyield: 5000\n"
     },
     {
       "name": "14_c_ffi_offload_and_qsort",
       "file": "tests/e2e/lang/14_c_ffi_offload_and_qsort.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
       "extra_args": [
         "--link-libc",
         "--c-src",
@@ -128,7 +162,9 @@
       "file": "tests/e2e/compiler/17_mir_cfg_edge_and_budget.cev",
       "opt_modes": [
         "Debug",
-        "ReleaseFast"
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
       ],
       "expect_rc": 0,
       "expect_stdout": "mir_edge: 12352 35 42\n"
@@ -138,7 +174,9 @@
       "file": "tests/e2e/lang/19_spawn_concurrency.cev",
       "opt_modes": [
         "Debug",
-        "ReleaseFast"
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
       ],
       "expect_rc": 0,
       "expect_stdout_chars_sorted": "BLLLLLLLLMT"
@@ -158,7 +196,9 @@
       "file": "tests/e2e/lang/21_await_all_and_any.cev",
       "opt_modes": [
         "Debug",
-        "ReleaseFast"
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
       ],
       "expect_rc": 0,
       "expect_stdout": "AWAIT_BASIC_OK\n"
@@ -178,7 +218,9 @@
       "file": "tests/e2e/lang/23_await_any_race_stress.cev",
       "opt_modes": [
         "Debug",
-        "ReleaseFast"
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
       ],
       "expect_rc": 0,
       "expect_stdout": "AWAIT_ANY_RACE_OK\n"
@@ -198,7 +240,9 @@
       "file": "tests/e2e/lang/25_global_atomics_and_escape.cev",
       "opt_modes": [
         "Debug",
-        "ReleaseFast"
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
       ],
       "expect_rc": 0,
       "expect_stdout": "GLOBAL_ATOMICS_OK\n"
@@ -218,7 +262,9 @@
       "file": "tests/e2e/lang/28_error_union_result.cev",
       "opt_modes": [
         "Debug",
-        "ReleaseFast"
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
       ],
       "expect_rc": 0,
       "expect_stdout": ""
@@ -228,7 +274,9 @@
       "file": "tests/e2e/pkg/app",
       "opt_modes": [
         "Debug",
-        "ReleaseFast"
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
       ],
       "expect_rc": 0,
       "expect_stdout": ""
@@ -260,7 +308,9 @@
       "file": "tests/e2e/compiler/30_prefix_neg_errdefer_discard.cev",
       "opt_modes": [
         "Debug",
-        "ReleaseFast"
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
       ],
       "expect_rc": 0,
       "expect_stdout": "neg_prec= 14  min8= -128\nok_trace= 3\nerr_trace= 43\ndyn_ok= 0\ndyn_err= 1000\nloop_by_ref= 33\n"
@@ -270,7 +320,9 @@
       "file": "tests/e2e/compiler/31_slices_and_str.cev",
       "opt_modes": [
         "Debug",
-        "ReleaseFast"
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
       ],
       "expect_rc": 0,
       "expect_stdout": "slices= 25 3 3 3 25 30 155 95\nempty= 0 1 0 8 0 8 0\nstr= 104 cev hello ok! 9\ngslice= 4 11 44 2 22 33\n"
@@ -329,7 +381,9 @@
       "file": "tests/e2e/lang/38_std_mem_allocators.cev",
       "opt_modes": [
         "Debug",
-        "ReleaseFast"
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
       ],
       "expect_rc": 0,
       "expect_stdout": "std_mem_ok\n"
@@ -349,7 +403,9 @@
       "file": "tests/e2e/lang/41_std_mem_os_and_mi_alloc.cev",
       "opt_modes": [
         "Debug",
-        "ReleaseFast"
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
       ],
       "expect_rc": 0,
       "expect_stdout": "std_mem_os_mi_ok\n"
@@ -359,7 +415,9 @@
       "file": "tests/e2e/lang/42_std_fs_basic_and_async_io.cev",
       "opt_modes": [
         "Debug",
-        "ReleaseFast"
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
       ],
       "expect_rc": 0,
       "expect_stdout": "std_fs_ok\n"
@@ -569,6 +627,12 @@
     {
       "name": "50_std_time_and_cpu",
       "file": "tests/e2e/lang/50_std_time_and_cpu.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
       "expect_rc": 0,
       "expect_stdout": "STD_TIME_CPU_OK\n"
     },
@@ -577,7 +641,9 @@
       "file": "tests/e2e/compiler/51_deep_type_layout_and_dag.cev",
       "opt_modes": [
         "Debug",
-        "ReleaseFast"
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
       ],
       "expect_rc": 0,
       "expect_stdout": "deep_layout_ok\n"
@@ -587,7 +653,9 @@
       "file": "tests/e2e/compiler/52_int_literal_to_float_neg.cev",
       "opt_modes": [
         "Debug",
-        "ReleaseFast"
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
       ],
       "expect_rc": 0,
       "expect_stdout": "int_to_float_neg_ok\n"

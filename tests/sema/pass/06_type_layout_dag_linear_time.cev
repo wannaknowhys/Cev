@@ -1,0 +1,32 @@
+// Positive sema test: shared DAG struct layout (20 levels = 2^20 paths) completes in linear time.
+
+struct D00 { a: u8, }
+struct D01 { l: D00, r: D00, }
+struct D02 { l: D01, r: D01, }
+struct D03 { l: D02, r: D02, }
+struct D04 { l: D03, r: D03, }
+struct D05 { l: D04, r: D04, }
+struct D06 { l: D05, r: D05, }
+struct D07 { l: D06, r: D06, }
+struct D08 { l: D07, r: D07, }
+struct D09 { l: D08, r: D08, }
+struct D10 { l: D09, r: D09, }
+struct D11 { l: D10, r: D10, }
+struct D12 { l: D11, r: D11, }
+struct D13 { l: D12, r: D12, }
+struct D14 { l: D13, r: D13, }
+struct D15 { l: D14, r: D14, }
+struct D16 { l: D15, r: D15, }
+struct D17 { l: D16, r: D16, }
+struct D18 { l: D17, r: D17, }
+struct D19 { l: D18, r: D18, }
+struct D20 { l: D19, r: D19, }
+
+fn main() i32 {
+    const p: .* D20 = null;
+    const sz: usize = p.*.@size;
+    if (sz == 1048576) {
+        return 0;
+    }
+    return 1;
+}

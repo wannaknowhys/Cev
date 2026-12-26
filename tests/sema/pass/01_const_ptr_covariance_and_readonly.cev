@@ -1,0 +1,30 @@
+// Positive sema test: valid const pointer/slice covariance and read-only views.
+
+sync fn read_ptr(p: .* const i32) i32 {
+    return p.*;
+}
+
+sync fn read_slice(s: [] const i32) i32 {
+    if (s.len == 0) {
+        return 0;
+    }
+    return s[0];
+}
+
+sync fn read_str(s: str) u8 {
+    if (s.len == 0) {
+        return 0;
+    }
+    return s[0];
+}
+
+fn main() i32 {
+    var x: i32 = 42;
+    var arr: [3] i32 = [10, 20, 30];
+    const p: .* const i32 = x.&;
+    const s: [] const i32 = arr[0..3];
+    const a: i32 = read_ptr(x.&) + read_ptr(p);
+    const b: i32 = read_slice(arr[0..3]) + read_slice(s);
+    const c: u8 = read_str("ok");
+    return a + b + c.@cast(i32);
+}

@@ -1,0 +1,30 @@
+// Positive sema test: local pointers/slices passed to sync and awaited calls do not escape.
+
+sync fn sum_slice(s: [] const i32) i32 {
+    var acc: i32 = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        acc += s[i];
+        i += 1;
+    }
+    return acc;
+}
+
+fn async_read(p: .* const i32) i32 {
+    @yield();
+    return p.* + 1;
+}
+
+fn main() i32 {
+    var local_val: i32 = 10;
+    var buf: [4] i32 = [1, 2, 3, 4];
+    var total: i32 = sum_slice(buf[0..4]);
+    total += await async_read(local_val.&);
+
+    const blk_val: i32 = blk: {
+        var inner: i32 = 7;
+        const p: .* const i32 = inner.&;
+        break :blk p.*;
+    };
+    return total + blk_val;
+}
