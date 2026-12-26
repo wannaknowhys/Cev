@@ -226,6 +226,33 @@ static bool lex_number(Lexer *lx, size_t start_pos, uint32_t line, uint32_t col)
         }
     }
 
+    if (peek_at(lx, 0u) == 'e' || peek_at(lx, 0u) == 'E') {
+        kind = TOK_FLOAT_LIT;
+        advance_char(lx);
+        char sign = peek_at(lx, 0u);
+        if (sign == '+' || sign == '-') {
+            advance_char(lx);
+        }
+        size_t exp_digits = 0u;
+        while (lx->pos < lx->len) {
+            unsigned char ch = (unsigned char)peek_at(lx, 0u);
+            if (is_digit(ch) || ch == '_') {
+                if (ch != '_') exp_digits++;
+                advance_char(lx);
+            } else {
+                break;
+            }
+        }
+        if (exp_digits == 0u || is_ident_cont((unsigned char)peek_at(lx, 0u))) {
+            while (lx->pos < lx->len && is_ident_cont((unsigned char)peek_at(lx, 0u))) {
+                advance_char(lx);
+            }
+            CevSpan sp = {(uint32_t)start_pos, (uint32_t)(lx->pos - start_pos), line, col, lx->file_id};
+            cev_diag_errorf(lx->diags, sp, "invalid floating-point exponent");
+            return push_token(lx, TOK_ERROR, start_pos, line, col);
+        }
+    }
+
     return push_token(lx, kind, start_pos, line, col);
 }
 

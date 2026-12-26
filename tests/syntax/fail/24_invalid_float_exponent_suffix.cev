@@ -1,0 +1,5 @@
+// EXPECT-ERROR: invalid floating-point exponent
+fn main() i32 {
+    var x: f64 = 1e2x;
+    return 0;
+}

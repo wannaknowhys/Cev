@@ -1,0 +1,20 @@
+// Positive sema test: scientific notation float literals (f32/f64, signs, underscores, zero exponent).
+
+sync fn check_sci() i32 {
+    const a: f64 = 1e6;
+    const b: f64 = 1E6;
+    const c: f64 = 1.5e-3;
+    const d: f64 = 2.5e+2;
+    const e: f64 = 1_000.25e+1_0;
+    const f: f64 = 0.0e-400;
+    const g: f32 = -3.5e2;
+    const h: f32 = 1e-10;
+    if (a == b && c > 0.0 && d == 250.0 && e > d && f == 0.0 && g < 0.0 && h > 0.0) {
+        return 0;
+    }
+    return 1;
+}
+
+fn main() i32 {
+    return check_sci();
+}

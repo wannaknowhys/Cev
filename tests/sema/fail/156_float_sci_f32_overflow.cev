@@ -1,0 +1,5 @@
+// EXPECT-ERROR: float literal out of range for 'f32'
+fn main() i32 {
+    var x: f32 = 1.0e40;
+    return 0;
+}
