@@ -765,6 +765,34 @@ def run_stage1_diff(
     return summary
 
 
+def run_rt_abi_check(timeout_s: float, clang_cc: str | None = None) -> SuiteResult:
+    py = sys.executable
+    t0 = time.monotonic()
+    cmd = [py, "tests/check_rt_abi.py"]
+    if clang_cc:
+        cmd += ["--cc", clang_cc]
+    r = run_cmd(cmd, cwd=ROOT_DIR, timeout_s=timeout_s)
+    out = (r.stdout + ("\n" + r.stderr if r.stderr else "")).strip()
+    summary_line = ""
+    if r.timed_out:
+        summary_line = f"[TIMEOUT] exceeded {timeout_s}s"
+    else:
+        for line in reversed(out.splitlines()):
+            if "Summary:" in line:
+                summary_line = line.strip()
+                break
+        if not summary_line:
+            summary_line = f"rc={r.returncode}"
+    return SuiteResult(
+        name="rt_abi",
+        ok=(r.returncode == 0 and not r.timed_out),
+        summary_line=summary_line,
+        elapsed_s=time.monotonic() - t0,
+        output=out if (r.returncode != 0 or r.timed_out) else "",
+        timed_out=r.timed_out,
+    )
+
+
 def run_ir_lint(cevc_bin: Path, timeout_s: float, clang_cc: str | None = None) -> SuiteResult:
     py = sys.executable
     t0 = time.monotonic()
@@ -1023,6 +1051,14 @@ def run_local(
     ir_lint_cc = llvm_backends[0]["cc"] if llvm_backends else None
 
     all_suite_rows: list[tuple[str, SuiteResult]] = []
+    abi_res = run_rt_abi_check(timeouts["suite_s"], clang_cc=ir_lint_cc)
+    all_suite_rows.append(("rt_abi", abi_res))
+    abi_st = "TIMEOUT" if abi_res.timed_out else ("PASS" if abi_res.ok else "FAIL")
+    lines.append(f"  [RT ABI  {abi_st}] {abi_res.summary_line} ({abi_res.elapsed_s:.1f}s)")
+    if not abi_res.ok:
+        all_ok = False
+        lines.append(abi_res.output[-1200:])
+
     lint_res = run_ir_lint(ref_br.bin_path, timeouts["suite_s"], clang_cc=ir_lint_cc)
     all_suite_rows.append((f"{ref_br.name}/ir_lint", lint_res))
     lint_st = "TIMEOUT" if lint_res.timed_out else ("PASS" if lint_res.ok else "FAIL")

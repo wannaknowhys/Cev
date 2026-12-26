@@ -265,6 +265,7 @@ fi
 
 PY=$(find_python)
 cd "$ROOT_DIR"
+"$PY" tests/check_rt_abi.py
 "$PY" tests/run_syntax_tests.py "$CEVC_BIN"
 "$PY" tests/run_sema_tests.py "$CEVC_BIN"
 "$PY" tests/run_ir_lint.py "$CEVC_BIN"

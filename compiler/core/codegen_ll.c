@@ -1,5 +1,6 @@
 #include "codegen_ll.h"
 #include "cev_version.h"
+#include "rt_abi.h"
 #include <inttypes.h>
 #include "frame_plan.h"
 #include "mir.h"
@@ -1134,13 +1135,13 @@ static void emit_fn_return_val(LlCg *cg, bool has_val, const char *rv) {
     const char *p0_p = fresh_tmp(cg);
     const char *p1_p = fresh_tmp(cg);
     cev_buf_printf(&cg->body_buf,
-                   "  %s = getelementptr inbounds %%CevWorker, ptr %%w, i32 0, i32 14\n", cqe_p);
+                   "  %s = getelementptr inbounds %%CevWorker, ptr %%w, i32 0, i32 " CEV_ABI_STR(CEV_WORKER_IDX_SCRATCH_CQE) "\n", cqe_p);
     cev_buf_printf(&cg->body_buf,
-                   "  %s = getelementptr inbounds %%CevCqe, ptr %s, i32 0, i32 1\n", tag_p, cqe_p);
+                   "  %s = getelementptr inbounds %%CevCqe, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_CQE_IDX_TAG) "\n", tag_p, cqe_p);
     cev_buf_printf(&cg->body_buf,
-                   "  %s = getelementptr inbounds %%CevCqe, ptr %s, i32 0, i32 4, i32 0\n", p0_p, cqe_p);
+                   "  %s = getelementptr inbounds %%CevCqe, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_CQE_IDX_PAYLOAD) ", i32 0\n", p0_p, cqe_p);
     cev_buf_printf(&cg->body_buf,
-                   "  %s = getelementptr inbounds %%CevCqe, ptr %s, i32 0, i32 4, i32 1\n", p1_p, cqe_p);
+                   "  %s = getelementptr inbounds %%CevCqe, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_CQE_IDX_PAYLOAD) ", i32 1\n", p1_p, cqe_p);
     cev_buf_printf(&cg->body_buf, "  store i32 0, ptr %s, align 8\n", tag_p);
     cev_buf_printf(&cg->body_buf, "  store i64 0, ptr %s, align 8\n", p0_p);
     cev_buf_printf(&cg->body_buf, "  store i64 0, ptr %s, align 8\n", p1_p);
@@ -1356,7 +1357,7 @@ static size_t emit_offload_thunk(LlCg *cg,
         if (is_result_type(ret_ty)) {
             const CevEnumDecl *ed = ret_ty->as.enm.decl;
             cev_buf_puts(&cg->thunks_buf,
-                         "  %t_tagp = getelementptr inbounds %CevCqe, ptr %cqe_p, i32 0, i32 1\n");
+                         "  %t_tagp = getelementptr inbounds %CevCqe, ptr %cqe_p, i32 0, i32 " CEV_ABI_STR(CEV_CQE_IDX_TAG) "\n");
             if (!ed->has_payload) {
                 cev_buf_puts(&cg->thunks_buf, "  store i32 %t_rv, ptr %t_tagp, align 4\n");
             } else {
@@ -1374,7 +1375,7 @@ static size_t emit_offload_thunk(LlCg *cg,
                     cev_buf_printf(&cg->thunks_buf, "  %%t_pay = extractvalue %%cev_e_%.*s %%t_rv, 1\n",
                                    (int)en.len, en.ptr);
                     cev_buf_puts(&cg->thunks_buf,
-                                 "  %t_p0 = getelementptr inbounds %CevCqe, ptr %cqe_p, i32 0, i32 4, i32 0\n");
+                                 "  %t_p0 = getelementptr inbounds %CevCqe, ptr %cqe_p, i32 0, i32 " CEV_ABI_STR(CEV_CQE_IDX_PAYLOAD) ", i32 0\n");
                     cev_buf_printf(&cg->thunks_buf, "  store [%llu x i%llu] %%t_pay, ptr %%t_p0, align 1\n",
                                    (unsigned long long)count, (unsigned long long)(unit * 8u));
                 }
@@ -1383,7 +1384,7 @@ static size_t emit_offload_thunk(LlCg *cg,
             cev_buf_printf(&cg->thunks_buf, "  store %s %%t_rv, ptr %%t_sret, align 1\n", rty);
         } else {
             cev_buf_puts(&cg->thunks_buf,
-                         "  %t_p0 = getelementptr inbounds %CevCqe, ptr %cqe_p, i32 0, i32 4, i32 0\n");
+                         "  %t_p0 = getelementptr inbounds %CevCqe, ptr %cqe_p, i32 0, i32 " CEV_ABI_STR(CEV_CQE_IDX_PAYLOAD) ", i32 0\n");
             cev_buf_printf(&cg->thunks_buf, "  store %s %%t_rv, ptr %%t_p0, align 1\n", rty);
         }
     }
@@ -1455,7 +1456,7 @@ static void emit_extern_await_step_wrapper(LlCg *cg,
     cev_buf_printf(&cg->thunks_buf,
                    "define internal preserve_nonecc void %s(ptr %%w, ptr %%frame) {\n"
                    "entry:\n"
-                   "  %%ip_p = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 3\n"
+                   "  %%ip_p = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 " CEV_ABI_STR(CEV_FRAME_HDR_IDX_IP) "\n"
                    "  %%ip = load i32, ptr %%ip_p, align 8\n"
                    "  %%is0 = icmp eq i32 %%ip, 0\n"
                    "  br i1 %%is0, label %%s0, label %%s1\n"
@@ -1476,8 +1477,8 @@ static void emit_extern_await_step_wrapper(LlCg *cg,
                    "  musttail call preserve_nonecc void @cev_worker_next(ptr %%w, ptr null)\n"
                    "  ret void\n"
                    "s1:\n"
-                   "  %%src_cqe = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 7\n"
-                   "  %%dst_cqe = getelementptr inbounds %%CevWorker, ptr %%w, i32 0, i32 14\n"
+                   "  %%src_cqe = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 " CEV_ABI_STR(CEV_FRAME_HDR_IDX_INBOX) "\n"
+                   "  %%dst_cqe = getelementptr inbounds %%CevWorker, ptr %%w, i32 0, i32 " CEV_ABI_STR(CEV_WORKER_IDX_SCRATCH_CQE) "\n"
                    "  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %%dst_cqe, ptr align 8 %%src_cqe, i64 32, i1 false)\n"
                    "  musttail call preserve_nonecc void @cev_fast_ret_cqe(ptr %%w, ptr %%frame)\n"
                    "  ret void\n"
@@ -2042,10 +2043,10 @@ static void emit_mir_inst(LlCg *cg, const MirInst *in) {
                 const char *fsz_p = fresh_tmp(cg);
                 fsz = fresh_tmp(cg);
                 cev_buf_printf(&cg->body_buf,
-                               "  %s = getelementptr inbounds %%CevAsyncFnDesc, ptr %s, i32 0, i32 0\n"
+                               "  %s = getelementptr inbounds %%CevAsyncFnDesc, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_ASYNC_FN_DESC_IDX_STEP_FN) "\n"
                                "  %s = load ptr, ptr %s, align 8\n"
                                "  %s = ptrtoint ptr %s to i64\n"
-                               "  %s = getelementptr inbounds %%CevAsyncFnDesc, ptr %s, i32 0, i32 1\n"
+                               "  %s = getelementptr inbounds %%CevAsyncFnDesc, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_ASYNC_FN_DESC_IDX_FRAME_SIZE) "\n"
                                "  %s = load i64, ptr %s, align 8\n",
                                step_p, cv, step_fn, step_p, tg_val, step_fn, fsz_p, cv, fsz, fsz_p);
             }
@@ -2054,10 +2055,10 @@ static void emit_mir_inst(LlCg *cg, const MirInst *in) {
         if (abytes <= 32u) {
             const char *sqe_p = fresh_tmp(cg);
             cev_buf_printf(&cg->body_buf,
-                           "  %s = getelementptr inbounds %%CevWorker, ptr %s, i32 0, i32 13\n", sqe_p, w_ptr);
+                           "  %s = getelementptr inbounds %%CevWorker, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_WORKER_IDX_SCRATCH_SQE) "\n", sqe_p, w_ptr);
             const char *sqe_args_p = fresh_tmp(cg);
             cev_buf_printf(&cg->body_buf,
-                           "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 7\n",
+                           "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_ARGS) "\n",
                            sqe_args_p, sqe_p);
             emit_memset_zero(cg, sqe_args_p, 32u);
 
@@ -2089,19 +2090,19 @@ static void emit_mir_inst(LlCg *cg, const MirInst *in) {
             const char *tg_p = fresh_tmp(cg);
             const char *ud_p = fresh_tmp(cg);
             const char *ax_p = fresh_tmp(cg);
-            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 0\n", op_p, sqe_p);
+            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_OPCODE) "\n", op_p, sqe_p);
             cev_buf_printf(&cg->body_buf, "  store i16 1, ptr %s, align 8\n", op_p);
-            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 1\n", fl_p, sqe_p);
+            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_FLAGS) "\n", fl_p, sqe_p);
             cev_buf_printf(&cg->body_buf, "  store i16 16, ptr %s, align 2\n", fl_p);
-            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 2\n", sl_p, sqe_p);
+            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_SLOT) "\n", sl_p, sqe_p);
             cev_buf_printf(&cg->body_buf, "  store i16 0, ptr %s, align 4\n", sl_p);
-            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 3\n", kd_p, sqe_p);
+            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_KIND) "\n", kd_p, sqe_p);
             cev_buf_printf(&cg->body_buf, "  store i16 0, ptr %s, align 2\n", kd_p);
-            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 4\n", tg_p, sqe_p);
+            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_TARGET) "\n", tg_p, sqe_p);
             cev_buf_printf(&cg->body_buf, "  store i64 %s, ptr %s, align 8\n", tg_val, tg_p);
-            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 5\n", ud_p, sqe_p);
+            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_USER_DATA) "\n", ud_p, sqe_p);
             cev_buf_printf(&cg->body_buf, "  store i64 0, ptr %s, align 8\n", ud_p);
-            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 6\n", ax_p, sqe_p);
+            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_AUX) "\n", ax_p, sqe_p);
             if (fsz != NULL) {
                 cev_buf_printf(&cg->body_buf, "  store i64 %s, ptr %s, align 8\n", fsz, ax_p);
             } else {
@@ -2127,11 +2128,11 @@ static void emit_mir_inst(LlCg *cg, const MirInst *in) {
             const char *par_p = fresh_tmp(cg);
             const char *fl_p = fresh_tmp(cg);
             cev_buf_printf(&cg->body_buf, "  %s = inttoptr i64 %s to ptr\n", fn_ptr, tg_val);
-            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevFrameHdr, ptr %s, i32 0, i32 0\n", fn_p, child);
+            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevFrameHdr, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_FRAME_HDR_IDX_STEP_FN) "\n", fn_p, child);
             cev_buf_printf(&cg->body_buf, "  store ptr %s, ptr %s, align 8\n", fn_ptr, fn_p);
-            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevFrameHdr, ptr %s, i32 0, i32 1\n", par_p, child);
+            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevFrameHdr, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_FRAME_HDR_IDX_PARENT) "\n", par_p, child);
             cev_buf_printf(&cg->body_buf, "  store ptr null, ptr %s, align 8\n", par_p);
-            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevFrameHdr, ptr %s, i32 0, i32 5\n", fl_p, child);
+            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevFrameHdr, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_FRAME_HDR_IDX_FLAGS) "\n", fl_p, child);
             cev_buf_printf(&cg->body_buf, "  store i8 2, ptr %s, align 1\n", fl_p);
 
             const char *pack_dst = fresh_tmp(cg);
@@ -2196,7 +2197,7 @@ static void emit_mir_inst(LlCg *cg, const MirInst *in) {
             const char *ded_v = fresh_tmp(cg);
             const char *is_ded = fresh_tmp(cg);
             cev_buf_printf(&cg->body_buf,
-                           "  %s = getelementptr inbounds %%CevWorker, ptr %%w, i32 0, i32 5\n", ded_p);
+                           "  %s = getelementptr inbounds %%CevWorker, ptr %%w, i32 0, i32 " CEV_ABI_STR(CEV_WORKER_IDX_IS_DEDICATED) "\n", ded_p);
             cev_buf_printf(&cg->body_buf, "  %s = load i32, ptr %s, align 4\n", ded_v, ded_p);
             cev_buf_printf(&cg->body_buf, "  %s = icmp ne i32 %s, 0\n", is_ded, ded_v);
             emit_cond_br(cg, is_ded, ok_bb, trap_bb);
@@ -2367,7 +2368,7 @@ static void emit_call_suspend(LlCg *cg, MirBlockId from_bb, const MirTerm *term)
         const char *ded_lbl = fresh_lbl(cg, "blk_inline");
         const char *off_lbl = fresh_lbl(cg, "blk_offload");
         cev_buf_printf(&cg->body_buf,
-                       "  %s = getelementptr inbounds %%CevWorker, ptr %%w, i32 0, i32 5\n", ded_p);
+                       "  %s = getelementptr inbounds %%CevWorker, ptr %%w, i32 0, i32 " CEV_ABI_STR(CEV_WORKER_IDX_IS_DEDICATED) "\n", ded_p);
         cev_buf_printf(&cg->body_buf, "  %s = load i32, ptr %s, align 4\n", ded_v, ded_p);
         cev_buf_printf(&cg->body_buf, "  %s = icmp ne i32 %s, 0\n", is_ded, ded_v);
         emit_cond_br(cg, is_ded, ded_lbl, off_lbl);
@@ -2484,7 +2485,7 @@ static void emit_call_suspend(LlCg *cg, MirBlockId from_bb, const MirTerm *term)
             emit_cut_spills(cg, cut_id);
             const char *ip_p = fresh_tmp(cg);
             cev_buf_printf(&cg->body_buf,
-                           "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 3\n", ip_p);
+                           "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 " CEV_ABI_STR(CEV_FRAME_HDR_IDX_IP) "\n", ip_p);
             cev_buf_printf(&cg->body_buf, "  store i32 %zu, ptr %s, align 8\n", nip, ip_p);
             cev_buf_printf(&cg->body_buf,
                            "  call void @cev_os_offload_thunk(ptr %%w, ptr %%frame, ptr %s, ptr %s)\n",
@@ -2504,10 +2505,10 @@ static void emit_call_suspend(LlCg *cg, MirBlockId from_bb, const MirTerm *term)
                     const char *in_tag = fresh_tmp(cg);
                     const char *in_p = fresh_tmp(cg);
                     cev_buf_printf(&cg->body_buf,
-                                   "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 7, i32 1\n",
+                                   "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 " CEV_ABI_STR(CEV_FRAME_HDR_IDX_INBOX) ", i32 " CEV_ABI_STR(CEV_CQE_IDX_TAG) "\n",
                                    in_tag);
                     cev_buf_printf(&cg->body_buf,
-                                   "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 7, i32 4, i32 0\n",
+                                   "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 " CEV_ABI_STR(CEV_FRAME_HDR_IDX_INBOX) ", i32 " CEV_ABI_STR(CEV_CQE_IDX_PAYLOAD) ", i32 0\n",
                                    in_p);
                     emit_unpack_cqe_to_ptr(cg, slot_ptr(cg, dst), ret_ty, in_tag, in_p);
                 }
@@ -2525,10 +2526,10 @@ static void emit_call_suspend(LlCg *cg, MirBlockId from_bb, const MirTerm *term)
 
     const char *sqe_p = fresh_tmp(cg);
     cev_buf_printf(&cg->body_buf,
-                   "  %s = getelementptr inbounds %%CevWorker, ptr %%w, i32 0, i32 13\n", sqe_p);
+                   "  %s = getelementptr inbounds %%CevWorker, ptr %%w, i32 0, i32 " CEV_ABI_STR(CEV_WORKER_IDX_SCRATCH_SQE) "\n", sqe_p);
     const char *sqe_args_p = fresh_tmp(cg);
     cev_buf_printf(&cg->body_buf,
-                   "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 7\n", sqe_args_p, sqe_p);
+                   "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_ARGS) "\n", sqe_args_p, sqe_p);
     emit_memset_zero(cg, sqe_args_p, 32u);
 
     const char *pack_dst = sqe_args_p;
@@ -2564,13 +2565,13 @@ static void emit_call_suspend(LlCg *cg, MirBlockId from_bb, const MirTerm *term)
     const char *tg_p = fresh_tmp(cg);
     const char *ud_p = fresh_tmp(cg);
     const char *ax_p = fresh_tmp(cg);
-    cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 0\n", op_p, sqe_p);
+    cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_OPCODE) "\n", op_p, sqe_p);
     cev_buf_printf(&cg->body_buf, "  store i16 1, ptr %s, align 8\n", op_p);
-    cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 1\n", fl_p, sqe_p);
+    cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_FLAGS) "\n", fl_p, sqe_p);
     cev_buf_printf(&cg->body_buf, "  store i16 0, ptr %s, align 2\n", fl_p);
-    cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 2\n", sl_p, sqe_p);
+    cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_SLOT) "\n", sl_p, sqe_p);
     cev_buf_printf(&cg->body_buf, "  store i16 0, ptr %s, align 4\n", sl_p);
-    cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 3\n", kd_p, sqe_p);
+    cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_KIND) "\n", kd_p, sqe_p);
     cev_buf_printf(&cg->body_buf, "  store i16 0, ptr %s, align 2\n", kd_p);
 
     const char *tg_val = fresh_tmp(cg);
@@ -2587,22 +2588,22 @@ static void emit_call_suspend(LlCg *cg, MirBlockId from_bb, const MirTerm *term)
         const char *fsz_p = fresh_tmp(cg);
         indirect_fsz = fresh_tmp(cg);
         cev_buf_printf(&cg->body_buf,
-                       "  %s = getelementptr inbounds %%CevAsyncFnDesc, ptr %s, i32 0, i32 0\n"
+                       "  %s = getelementptr inbounds %%CevAsyncFnDesc, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_ASYNC_FN_DESC_IDX_STEP_FN) "\n"
                        "  %s = load ptr, ptr %s, align 8\n"
                        "  %s = ptrtoint ptr %s to i64\n"
-                       "  %s = getelementptr inbounds %%CevAsyncFnDesc, ptr %s, i32 0, i32 1\n"
+                       "  %s = getelementptr inbounds %%CevAsyncFnDesc, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_ASYNC_FN_DESC_IDX_FRAME_SIZE) "\n"
                        "  %s = load i64, ptr %s, align 8\n",
                        step_p, cv, step_fn, step_p, tg_val, step_fn, fsz_p, cv, indirect_fsz, fsz_p);
     }
-    cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 4\n", tg_p, sqe_p);
+    cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_TARGET) "\n", tg_p, sqe_p);
     cev_buf_printf(&cg->body_buf, "  store i64 %s, ptr %s, align 8\n", tg_val, tg_p);
 
     const char *ud_val = fresh_tmp(cg);
     cev_buf_printf(&cg->body_buf, "  %s = ptrtoint ptr %%frame to i64\n", ud_val);
-    cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 5\n", ud_p, sqe_p);
+    cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_USER_DATA) "\n", ud_p, sqe_p);
     cev_buf_printf(&cg->body_buf, "  store i64 %s, ptr %s, align 8\n", ud_val, ud_p);
 
-    cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 6\n", ax_p, sqe_p);
+    cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_AUX) "\n", ax_p, sqe_p);
     if (is_direct) {
         const CevFnDecl *decl = term->as.call_suspend.callee.as.fn_decl;
         CevStr fs = fn_sym(decl);
@@ -2618,7 +2619,7 @@ static void emit_call_suspend(LlCg *cg, MirBlockId from_bb, const MirTerm *term)
     emit_cut_spills(cg, cut_id);
     const char *ip_p = fresh_tmp(cg);
     cev_buf_printf(&cg->body_buf,
-                   "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 3\n", ip_p);
+                   "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 " CEV_ABI_STR(CEV_FRAME_HDR_IDX_IP) "\n", ip_p);
     cev_buf_printf(&cg->body_buf, "  store i32 %zu, ptr %s, align 8\n", nip, ip_p);
     if (sk == MIR_SUSP_OFFLOAD_FRAME) {
         const char *ded_p = fresh_tmp(cg);
@@ -2627,7 +2628,7 @@ static void emit_call_suspend(LlCg *cg, MirBlockId from_bb, const MirTerm *term)
         const char *ded_lbl = fresh_lbl(cg, "off_inline");
         const char *pool_lbl = fresh_lbl(cg, "off_pool");
         cev_buf_printf(&cg->body_buf,
-                       "  %s = getelementptr inbounds %%CevWorker, ptr %%w, i32 0, i32 5\n", ded_p);
+                       "  %s = getelementptr inbounds %%CevWorker, ptr %%w, i32 0, i32 " CEV_ABI_STR(CEV_WORKER_IDX_IS_DEDICATED) "\n", ded_p);
         cev_buf_printf(&cg->body_buf, "  %s = load i32, ptr %s, align 4\n", ded_v, ded_p);
         cev_buf_printf(&cg->body_buf, "  %s = icmp ne i32 %s, 0\n", is_ded, ded_v);
         emit_cond_br(cg, is_ded, ded_lbl, pool_lbl);
@@ -2658,10 +2659,10 @@ static void emit_call_suspend(LlCg *cg, MirBlockId from_bb, const MirTerm *term)
             const char *in_tag = fresh_tmp(cg);
             const char *in_p = fresh_tmp(cg);
             cev_buf_printf(&cg->body_buf,
-                           "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 7, i32 1\n",
+                           "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 " CEV_ABI_STR(CEV_FRAME_HDR_IDX_INBOX) ", i32 " CEV_ABI_STR(CEV_CQE_IDX_TAG) "\n",
                            in_tag);
             cev_buf_printf(&cg->body_buf,
-                           "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 7, i32 4, i32 0\n",
+                           "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 " CEV_ABI_STR(CEV_FRAME_HDR_IDX_INBOX) ", i32 " CEV_ABI_STR(CEV_CQE_IDX_PAYLOAD) ", i32 0\n",
                            in_p);
             emit_unpack_cqe_to_ptr(cg, slot_ptr(cg, dst), ret_ty, in_tag, in_p);
         }
@@ -2750,10 +2751,10 @@ static void emit_await_group(LlCg *cg, MirBlockId bb_id, const MirTerm *term) {
                 const char *fsz_p = fresh_tmp(cg);
                 fsz = fresh_tmp(cg);
                 cev_buf_printf(&cg->body_buf,
-                               "  %s = getelementptr inbounds %%CevAsyncFnDesc, ptr %s, i32 0, i32 0\n"
+                               "  %s = getelementptr inbounds %%CevAsyncFnDesc, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_ASYNC_FN_DESC_IDX_STEP_FN) "\n"
                                "  %s = load ptr, ptr %s, align 8\n"
                                "  %s = ptrtoint ptr %s to i64\n"
-                               "  %s = getelementptr inbounds %%CevAsyncFnDesc, ptr %s, i32 0, i32 1\n"
+                               "  %s = getelementptr inbounds %%CevAsyncFnDesc, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_ASYNC_FN_DESC_IDX_FRAME_SIZE) "\n"
                                "  %s = load i64, ptr %s, align 8\n",
                                step_p, cv, step_fn, step_p, tg_val, step_fn, fsz_p, cv, fsz, fsz_p);
             }
@@ -2781,10 +2782,10 @@ static void emit_await_group(LlCg *cg, MirBlockId bb_id, const MirTerm *term) {
         if (abytes <= 32u) {
             const char *sqe_p = fresh_tmp(cg);
             cev_buf_printf(&cg->body_buf,
-                           "  %s = getelementptr inbounds %%CevWorker, ptr %%w, i32 0, i32 13\n", sqe_p);
+                           "  %s = getelementptr inbounds %%CevWorker, ptr %%w, i32 0, i32 " CEV_ABI_STR(CEV_WORKER_IDX_SCRATCH_SQE) "\n", sqe_p);
             const char *sqe_args_p = fresh_tmp(cg);
             cev_buf_printf(&cg->body_buf,
-                           "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 7\n",
+                           "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_ARGS) "\n",
                            sqe_args_p, sqe_p);
             emit_memset_zero(cg, sqe_args_p, 32u);
 
@@ -2816,19 +2817,19 @@ static void emit_await_group(LlCg *cg, MirBlockId bb_id, const MirTerm *term) {
             const char *tg_p = fresh_tmp(cg);
             const char *ud_p = fresh_tmp(cg);
             const char *ax_p = fresh_tmp(cg);
-            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 0\n", op_p, sqe_p);
+            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_OPCODE) "\n", op_p, sqe_p);
             cev_buf_printf(&cg->body_buf, "  store i16 1, ptr %s, align 8\n", op_p);
-            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 1\n", fl_p, sqe_p);
+            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_FLAGS) "\n", fl_p, sqe_p);
             cev_buf_printf(&cg->body_buf, "  store i16 0, ptr %s, align 2\n", fl_p);
-            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 2\n", sl_p, sqe_p);
+            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_SLOT) "\n", sl_p, sqe_p);
             cev_buf_printf(&cg->body_buf, "  store i16 %u, ptr %s, align 4\n", bi, sl_p);
-            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 3\n", kd_p, sqe_p);
+            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_KIND) "\n", kd_p, sqe_p);
             cev_buf_printf(&cg->body_buf, "  store i16 0, ptr %s, align 2\n", kd_p);
-            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 4\n", tg_p, sqe_p);
+            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_TARGET) "\n", tg_p, sqe_p);
             cev_buf_printf(&cg->body_buf, "  store i64 %s, ptr %s, align 8\n", tg_val, tg_p);
-            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 5\n", ud_p, sqe_p);
+            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_USER_DATA) "\n", ud_p, sqe_p);
             cev_buf_printf(&cg->body_buf, "  store i64 %s, ptr %s, align 8\n", af_i, ud_p);
-            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 6\n", ax_p, sqe_p);
+            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevSqe, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_AUX) "\n", ax_p, sqe_p);
             if (fsz != NULL) {
                 cev_buf_printf(&cg->body_buf, "  store i64 %s, ptr %s, align 8\n", fsz, ax_p);
             } else {
@@ -2855,13 +2856,13 @@ static void emit_await_group(LlCg *cg, MirBlockId bb_id, const MirTerm *term) {
             const char *fl_p = fresh_tmp(cg);
             const char *ps_p = fresh_tmp(cg);
             cev_buf_printf(&cg->body_buf, "  %s = inttoptr i64 %s to ptr\n", fn_ptr, tg_val);
-            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevFrameHdr, ptr %s, i32 0, i32 0\n", fn_p, child);
+            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevFrameHdr, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_FRAME_HDR_IDX_STEP_FN) "\n", fn_p, child);
             cev_buf_printf(&cg->body_buf, "  store ptr %s, ptr %s, align 8\n", fn_ptr, fn_p);
-            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevFrameHdr, ptr %s, i32 0, i32 1\n", par_p, child);
+            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevFrameHdr, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_FRAME_HDR_IDX_PARENT) "\n", par_p, child);
             cev_buf_printf(&cg->body_buf, "  store ptr %s, ptr %s, align 8\n", af, par_p);
-            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevFrameHdr, ptr %s, i32 0, i32 5\n", fl_p, child);
+            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevFrameHdr, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_FRAME_HDR_IDX_FLAGS) "\n", fl_p, child);
             cev_buf_printf(&cg->body_buf, "  store i8 0, ptr %s, align 1\n", fl_p);
-            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevFrameHdr, ptr %s, i32 0, i32 6\n", ps_p, child);
+            cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %%CevFrameHdr, ptr %s, i32 0, i32 " CEV_ABI_STR(CEV_FRAME_HDR_IDX_PARENT_SLOT) "\n", ps_p, child);
             cev_buf_printf(&cg->body_buf, "  store i16 %u, ptr %s, align 2\n", bi, ps_p);
 
             const char *pack_dst = fresh_tmp(cg);
@@ -2908,7 +2909,7 @@ static void emit_await_group(LlCg *cg, MirBlockId bb_id, const MirTerm *term) {
     emit_cut_spills(cg, cut_id);
     const char *ip_p = fresh_tmp(cg);
     cev_buf_printf(&cg->body_buf,
-                   "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 3\n", ip_p);
+                   "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 " CEV_ABI_STR(CEV_FRAME_HDR_IDX_IP) "\n", ip_p);
     cev_buf_printf(&cg->body_buf, "  store i32 %zu, ptr %s, align 8\n", nip, ip_p);
     cev_buf_printf(&cg->body_buf,
                    "  musttail call preserve_nonecc void @cev_reentrant_enter(ptr %%w, ptr %s)\n"
@@ -2924,10 +2925,10 @@ static void emit_await_group(LlCg *cg, MirBlockId bb_id, const MirTerm *term) {
             const char *in_tag = fresh_tmp(cg);
             const char *in_p = fresh_tmp(cg);
             cev_buf_printf(&cg->body_buf,
-                           "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 7, i32 1\n",
+                           "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 " CEV_ABI_STR(CEV_FRAME_HDR_IDX_INBOX) ", i32 " CEV_ABI_STR(CEV_CQE_IDX_TAG) "\n",
                            in_tag);
             cev_buf_printf(&cg->body_buf,
-                           "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 7, i32 4, i32 0\n",
+                           "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 " CEV_ABI_STR(CEV_FRAME_HDR_IDX_INBOX) ", i32 " CEV_ABI_STR(CEV_CQE_IDX_PAYLOAD) ", i32 0\n",
                            in_p);
             emit_unpack_cqe_to_ptr(cg, slot_ptr(cg, dst), any_ret_ty, in_tag, in_p);
         }
@@ -3029,7 +3030,7 @@ static void emit_mir_term(LlCg *cg, const MirBlock *bb) {
         emit_cut_spills(cg, cut_id);
         const char *ip_p = fresh_tmp(cg);
         cev_buf_printf(&cg->body_buf,
-                       "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 3\n", ip_p);
+                       "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 " CEV_ABI_STR(CEV_FRAME_HDR_IDX_IP) "\n", ip_p);
         cev_buf_printf(&cg->body_buf, "  store i32 %zu, ptr %s, align 8\n", nip, ip_p);
         cev_buf_puts(&cg->body_buf,
                      "  musttail call preserve_nonecc void @cev_fast_yield(ptr %w, ptr %frame)\n"
@@ -3049,7 +3050,7 @@ static void emit_mir_term(LlCg *cg, const MirBlock *bb) {
         emit_cut_spills(cg, cut_id);
         const char *ip_p = fresh_tmp(cg);
         cev_buf_printf(&cg->body_buf,
-                       "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 3\n", ip_p);
+                       "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 " CEV_ABI_STR(CEV_FRAME_HDR_IDX_IP) "\n", ip_p);
         cev_buf_printf(&cg->body_buf, "  store i32 %zu, ptr %s, align 8\n", nip, ip_p);
         const char *is_zero = fresh_tmp(cg);
         const char *z_lbl = fresh_lbl(cg, "sleep_zero");
@@ -3084,7 +3085,7 @@ static void emit_mir_term(LlCg *cg, const MirBlock *bb) {
         emit_cut_spills(cg, cut_id);
         const char *ip_p = fresh_tmp(cg);
         cev_buf_printf(&cg->body_buf,
-                       "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 3\n", ip_p);
+                       "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 " CEV_ABI_STR(CEV_FRAME_HDR_IDX_IP) "\n", ip_p);
         cev_buf_printf(&cg->body_buf, "  store i32 %zu, ptr %s, align 8\n", nip, ip_p);
         cev_buf_printf(&cg->body_buf,
                        "  call void @cev_os_io_submit(ptr %%w, ptr %%frame, i32 %s, i64 %s, ptr %s, i64 %s, i64 %s)\n"
@@ -3099,7 +3100,7 @@ static void emit_mir_term(LlCg *cg, const MirBlock *bb) {
             const char *in_p = fresh_tmp(cg);
             const char *res_v = fresh_tmp(cg);
             cev_buf_printf(&cg->body_buf,
-                           "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 7, i32 4, i32 0\n"
+                           "  %s = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 " CEV_ABI_STR(CEV_FRAME_HDR_IDX_INBOX) ", i32 " CEV_ABI_STR(CEV_CQE_IDX_PAYLOAD) ", i32 0\n"
                            "  %s = load i64, ptr %s, align 8\n"
                            "  store i64 %s, ptr %s, align 8\n",
                            in_p, res_v, in_p, res_v, slot_ptr(cg, term->as.io_submit.dst));
@@ -3135,16 +3136,7 @@ static void emit_runtime_preamble(LlCg *cg) {
         "%%cev_str = type { ptr, i64 }\n",
         CEV_VERSION_STR, (unsigned)CEV_RT_ABI_VERSION);
     if (cg->runtime_mode != CEV_RT_NONE) {
-        cev_buf_puts(&cg->types_buf,
-            "%CevSqe = type { i16, i16, i16, i16, i64, i64, i64, [4 x i64] }\n"
-            "%CevCqe = type { i64, i32, i16, i16, [2 x i64] }\n"
-            "%CevFrameHdr = type { ptr, ptr, ptr, i32, i8, i8, i16, %CevCqe }\n"
-            "%CevAsyncFnDesc = type { ptr, i64 }\n"
-            "%CevRing = type { ptr, ptr, i64, i64, i64, [3 x i64], i64, [7 x i64] }\n"
-            "%CevWorker = type { ptr, i32, i32, [6 x ptr], i32, i32, i64, i64, i64, i64, i64, i64, i64, %CevSqe, %CevCqe, i64, i64, i64, i64 }\n"
-            "%CevRt = type { %CevRing, %CevRing, i64, i32, i32, i32, i32, ptr, ptr, i64, [2 x i64], %CevCqe, [4 x i64] }\n"
-            "%CevRtConfig = type { i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32 }\n"
-        );
+        cev_buf_puts(&cg->types_buf, CEV_RT_LLVM_TYPES_IR);
     }
     cev_buf_putc(&cg->types_buf, '\n');
 
@@ -3502,7 +3494,7 @@ static void emit_function(LlCg *cg, const CevFnDecl *fn) {
     CevStr p = cev_buf_finish(&cg->prolog_buf);
     cev_buf_put_str(&cg->fns_buf, p);
     cev_buf_puts(&cg->fns_buf,
-                 "  %ip_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 3\n"
+                 "  %ip_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 " CEV_ABI_STR(CEV_FRAME_HDR_IDX_IP) "\n"
                  "  %ip = load i32, ptr %ip_p, align 8\n"
                  "  switch i32 %ip, label %ip_bad [\n"
                  "    i32 0, label %state_0\n");
@@ -3530,21 +3522,21 @@ static void emit_c_main_trampoline(LlCg *cg, const CevFnDecl *main_fn,
         "  %sqe = alloca %CevSqe, align 8\n"
         "  %cqe = alloca %CevCqe, align 8\n"
         "  call void @llvm.memset.p0.i64(ptr align 8 %cfg, i8 0, i64 44, i1 false)\n"
-        "  %sig_p = getelementptr inbounds %CevRtConfig, ptr %cfg, i32 0, i32 7\n"
+        "  %sig_p = getelementptr inbounds %CevRtConfig, ptr %cfg, i32 0, i32 " CEV_ABI_STR(CEV_RT_CFG_IDX_INSTALL_SIGNAL_HANDLERS) "\n"
         "  store i32 1, ptr %sig_p, align 4\n"
         "  %init_rc = call i32 @cev_rt_init(ptr %rt, ptr %cfg)\n"
         "  %init_ok = icmp eq i32 %init_rc, 0\n"
         "  br i1 %init_ok, label %submit, label %fail\n"
         "submit:\n"
         "  call void @llvm.memset.p0.i64(ptr align 8 %sqe, i8 0, i64 64, i1 false)\n"
-        "  %op_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 0\n"
+        "  %op_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_OPCODE) "\n"
         "  store i16 1, ptr %op_p, align 8\n"
-        "  %fl_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 1\n"
+        "  %fl_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_FLAGS) "\n"
         "  store i16 32, ptr %fl_p, align 2\n"
-        "  %tg_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 4\n"
+        "  %tg_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_TARGET) "\n"
         "  %fn_i = ptrtoint ptr @cev_fn_main_step to i64\n"
         "  store i64 %fn_i, ptr %tg_p, align 8\n"
-        "  %ax_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 6\n"
+        "  %ax_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_AUX) "\n"
         "  %fsz = ptrtoint ptr getelementptr (%Frame_main, ptr null, i32 1) to i64\n"
         "  store i64 %fsz, ptr %ax_p, align 8\n"
         "  %sub_rc = call i32 @cev_rt_submit(ptr %rt, ptr %sqe)\n"
@@ -3566,7 +3558,7 @@ static void emit_c_main_trampoline(LlCg *cg, const CevFnDecl *main_fn,
     );
     if (returns_i32) {
         cev_buf_puts(&cg->fns_buf,
-            "  %p0_p = getelementptr inbounds %CevCqe, ptr %cqe, i32 0, i32 4, i32 0\n"
+            "  %p0_p = getelementptr inbounds %CevCqe, ptr %cqe, i32 0, i32 " CEV_ABI_STR(CEV_CQE_IDX_PAYLOAD) ", i32 0\n"
             "  %p0 = load i64, ptr %p0_p, align 8\n"
             "  %main_rc = trunc i64 %p0 to i32\n"
         );
