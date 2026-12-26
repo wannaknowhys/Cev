@@ -1027,7 +1027,10 @@ bool cev_driver_compile_ll(const char *ll_path,
         (void)cev_argv_push(&argv, opt_flag);
         append_sanitize_flags(&argv, sanitize_spec, false);
 #if defined(__linux__)
-        append_linux_llvm_link_flags(cc, disable_lld, disable_compiler_rt, &argv);
+        /* Sanitizer runtimes require _Unwind_Backtrace and cannot be paired with --unwindlib=none. */
+        bool skip_compiler_rt = disable_compiler_rt ||
+                                (sanitize_spec != NULL && sanitize_spec[0] != '\0');
+        append_linux_llvm_link_flags(cc, disable_lld, skip_compiler_rt, &argv);
 #else
         (void)disable_lld;
         (void)disable_compiler_rt;

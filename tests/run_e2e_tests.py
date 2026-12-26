@@ -1334,7 +1334,7 @@ extern sync fn kmain() i32 {
             encoding="utf-8",
             newline="\n",
         )
-        ov_exe = hs_dir / f"ov_pkg{exe_suffix}"
+        ov_exe = hs_dir / f"ov_pkg_bin{exe_suffix}"
         ov_cmd = [str(cevc_path), str(ov_pkg), "-o", str(ov_exe)]
         if cc_path:
             ov_cmd += ["--cc", str(cc_path)]
