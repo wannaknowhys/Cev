@@ -1,0 +1,11 @@
+// Intentionally defines fini() without init() to exercise implicit no-op init() + warning.
+const base = import "../lifecycle_base";
+
+fn fini() {
+    @yield();
+    base.record(31);
+}
+
+pub sync fn right_ping() i32 {
+    return 2;
+}

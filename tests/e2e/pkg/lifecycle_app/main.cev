@@ -1,0 +1,61 @@
+const left = import "../lifecycle_left";
+const right = import "../lifecycle_right";
+const base = import "../lifecycle_base";
+const time = import "std/time";
+
+fn detached_main_work() {
+    time.sleep_ms(15);
+    base.record(51);
+}
+
+fn init() {
+    @yield();
+    base.record(40);
+}
+
+fn fini() {
+    @yield();
+    base.record(41);
+}
+
+fn main() i32 {
+    base.record(50);
+    spawn detached_main_work();
+    const s: i32 = left.left_ping() + right.right_ping();
+    if (s != 3) {
+        return 99;
+    }
+    return 7;
+}
+
+sync fn on_exit(code: i32) i32 {
+    base.record(60);
+    if (code != 7) {
+        @println("FAIL_CODE:", code);
+        return 1;
+    }
+    if (base.g_base_init_count != 1) {
+        @println("FAIL_IDEMPOTENT:", base.g_base_init_count);
+        return 2;
+    }
+    // Expected exact order (11 entries):
+    // 10(base.init), 20(left.init), 40(app.init),
+    // 50(main), 51(main detached spawn drained before fini),
+    // 41(app.fini), 31(right.fini), 21(left.fini), 22(left.fini spawn drained before base.fini),
+    // 11(base.fini), 60(on_exit)
+    if (base.g_len != 11) {
+        @println("FAIL_LEN:", base.g_len);
+        return 3;
+    }
+    if ((base.g_log[0] != 10) || (base.g_log[1] != 20) || (base.g_log[2] != 40) ||
+        (base.g_log[3] != 50) || (base.g_log[4] != 51) || (base.g_log[5] != 41) ||
+        (base.g_log[6] != 31) || (base.g_log[7] != 21) || (base.g_log[8] != 22) ||
+        (base.g_log[9] != 11) || (base.g_log[10] != 60)) {
+        @println("FAIL_ORDER:", base.g_log[0], base.g_log[1], base.g_log[2],
+                 base.g_log[3], base.g_log[4], base.g_log[5], base.g_log[6],
+                 base.g_log[7], base.g_log[8], base.g_log[9], base.g_log[10]);
+        return 4;
+    }
+    @println("pkg_lifecycle_ok");
+    return 0;
+}

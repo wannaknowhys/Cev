@@ -389,6 +389,8 @@ static void emit_runtime_preamble(LlCg *cg) {
             "declare i32 @cev_rt_init(ptr, ptr)\n"
             "declare i32 @cev_rt_submit(ptr, ptr)\n"
             "declare i32 @cev_rt_run(ptr, ptr)\n"
+            "declare void @cev_rt_register_fini(ptr, ptr)\n"
+            "declare i32 @cev_rt_run_fini_stack(ptr)\n"
             "declare i32 @cev_rt_emergency_exit_code(ptr)\n"
             "declare void @cev_rt_emergency_exit_now(i32)\n"
             "declare void @cev_rt_destroy(ptr)\n"
@@ -735,8 +737,260 @@ static void emit_function(LlCg *cg, const CevFnDecl *fn) {
     cev_buf_puts(&cg->fns_buf, "}\n\n");
 }
 
+static void emit_suspend_call_void0(CevBuf *buf,
+                                    const char *callee_step_sym,
+                                    const char *frame_size_expr,
+                                    size_t next_ip,
+                                    size_t tmp_base) {
+    cev_buf_printf(buf,
+        "  %%s%zu_sqe = getelementptr inbounds %%CevWorker, ptr %%w, i32 0, i32 " CEV_ABI_STR(CEV_WORKER_IDX_SCRATCH_SQE) "\n"
+        "  call void @llvm.memset.p0.i64(ptr align 8 %%s%zu_sqe, i8 0, i64 64, i1 false)\n"
+        "  %%s%zu_op = getelementptr inbounds %%CevSqe, ptr %%s%zu_sqe, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_OPCODE) "\n"
+        "  store i16 1, ptr %%s%zu_op, align 8\n"
+        "  %%s%zu_tg = getelementptr inbounds %%CevSqe, ptr %%s%zu_sqe, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_TARGET) "\n"
+        "  %%s%zu_fni = ptrtoint ptr %s to i64\n"
+        "  store i64 %%s%zu_fni, ptr %%s%zu_tg, align 8\n"
+        "  %%s%zu_ud = getelementptr inbounds %%CevSqe, ptr %%s%zu_sqe, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_USER_DATA) "\n"
+        "  %%s%zu_fri = ptrtoint ptr %%frame to i64\n"
+        "  store i64 %%s%zu_fri, ptr %%s%zu_ud, align 8\n"
+        "  %%s%zu_ax = getelementptr inbounds %%CevSqe, ptr %%s%zu_sqe, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_AUX) "\n"
+        "  %%s%zu_fsz = %s\n"
+        "  store i64 %%s%zu_fsz, ptr %%s%zu_ax, align 8\n"
+        "  %%s%zu_ipp = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 " CEV_ABI_STR(CEV_FRAME_HDR_IDX_IP) "\n"
+        "  store i32 %zu, ptr %%s%zu_ipp, align 8\n"
+        "  musttail call preserve_nonecc void @cev_fast_call_sqe(ptr %%w, ptr null)\n"
+        "  ret void\n",
+        tmp_base, tmp_base, tmp_base, tmp_base, tmp_base,
+        tmp_base, tmp_base, tmp_base, callee_step_sym, tmp_base, tmp_base,
+        tmp_base, tmp_base, tmp_base, tmp_base, tmp_base,
+        tmp_base, tmp_base, tmp_base, frame_size_expr, tmp_base, tmp_base,
+        tmp_base, next_ip, tmp_base);
+}
+
+static bool prog_has_pkg_lifecycle(const CevProgram *prog) {
+    for (size_t i = 0u; i < prog->pkg_count; i++) {
+        if (prog->pkgs[i].init_fn != NULL || prog->pkgs[i].fini_fn != NULL) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void emit_pkg_lifecycle_ir(LlCg *cg, const CevProgram *prog, const CevFnDecl *main_fn) {
+    size_t n_pkgs = prog->pkg_count;
+    uint32_t *deps = cev_arena_alloc(cg->arena, (n_pkgs > 0u ? n_pkgs : 1u) * sizeof(uint32_t), sizeof(uint32_t));
+    if (deps == NULL) {
+        cg->diags->oom = true;
+        return;
+    }
+
+    for (size_t pid = 0u; pid < n_pkgs; pid++) {
+        const CevPkgInfo *pkg = &prog->pkgs[pid];
+        const CevFnDecl *init_fn = pkg->init_fn;
+        const CevFnDecl *fini_fn = pkg->fini_fn;
+
+        /* Static idempotency flag for this package's ensure_init. */
+        cev_buf_printf(&cg->globals_buf,
+                       "@__cev_pkg_%zu_init_done = internal global i8 0, align 1\n", pid);
+
+        /* Static intrusive LIFO fini node (and Track 2 adapter if fini is Track 1 / sync). */
+        if (fini_fn != NULL) {
+            CevStr fs = cev_ll_fn_sym(fini_fn);
+            if (fini_fn->lower_as_frame) {
+                cev_buf_printf(&cg->globals_buf,
+                    "@__cev_pkg_%zu_fini_node = internal global %%CevPkgFiniNode "
+                    "{ ptr null, ptr @cev_fn_%.*s_step, i64 ptrtoint (ptr getelementptr (%%Frame_%.*s, ptr null, i32 1) to i64) }, align 8\n",
+                    pid, (int)fs.len, fs.ptr, (int)fs.len, fs.ptr);
+            } else {
+                cev_buf_printf(&cg->fns_buf,
+                    "define internal preserve_nonecc void @__cev_pkg_%zu_fini_step(ptr %%w, ptr %%frame) {\n"
+                    "entry:\n"
+                    "  call preserve_nonecc void @cev_fn_%.*s(ptr %%w)\n"
+                    "  %%scqe = getelementptr inbounds %%CevWorker, ptr %%w, i32 0, i32 " CEV_ABI_STR(CEV_WORKER_IDX_SCRATCH_CQE) "\n"
+                    "  %%tag_p = getelementptr inbounds %%CevCqe, ptr %%scqe, i32 0, i32 " CEV_ABI_STR(CEV_CQE_IDX_TAG) "\n"
+                    "  store i32 0, ptr %%tag_p, align 8\n"
+                    "  %%p0_p = getelementptr inbounds %%CevCqe, ptr %%scqe, i32 0, i32 " CEV_ABI_STR(CEV_CQE_IDX_PAYLOAD) ", i32 0\n"
+                    "  store i64 0, ptr %%p0_p, align 8\n"
+                    "  %%p1_p = getelementptr inbounds %%CevCqe, ptr %%scqe, i32 0, i32 " CEV_ABI_STR(CEV_CQE_IDX_PAYLOAD) ", i32 1\n"
+                    "  store i64 0, ptr %%p1_p, align 8\n"
+                    "  musttail call preserve_nonecc void @cev_fast_ret_cqe(ptr %%w, ptr %%frame)\n"
+                    "  ret void\n"
+                    "}\n\n",
+                    pid, (int)fs.len, fs.ptr);
+                cev_buf_printf(&cg->globals_buf,
+                    "@__cev_pkg_%zu_fini_node = internal global %%CevPkgFiniNode "
+                    "{ ptr null, ptr @__cev_pkg_%zu_fini_step, i64 64 }, align 8\n",
+                    pid, pid);
+            }
+        }
+
+        /* Collect unique direct package imports in deterministic source order. */
+        size_t dep_count = 0u;
+        for (size_t fi = 0u; fi < prog->file_count; fi++) {
+            if (prog->files[fi].pkg_id != (uint32_t)pid) continue;
+            for (size_t ii = 0u; ii < prog->files[fi].import_count; ii++) {
+                const CevImportDecl *imp = &prog->files[fi].imports[ii];
+                if (!imp->resolved || imp->target_pkg_id == (uint32_t)pid ||
+                    imp->target_pkg_id >= n_pkgs) {
+                    continue;
+                }
+                bool dup = false;
+                for (size_t k = 0u; k < dep_count; k++) {
+                    if (deps[k] == imp->target_pkg_id) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    deps[dep_count++] = imp->target_pkg_id;
+                }
+            }
+        }
+
+        bool init_is_async = (init_fn != NULL && init_fn->lower_as_frame);
+        size_t suspend_count = dep_count + (init_is_async ? 1u : 0u);
+
+        cev_buf_printf(&cg->fns_buf,
+            "define internal preserve_nonecc void @__cev_pkg_%zu_ensure_init_step(ptr %%w, ptr %%frame) {\n"
+            "entry:\n", pid);
+
+        if (suspend_count == 0u) {
+            cev_buf_printf(&cg->fns_buf,
+                "  %%done_v = load i8, ptr @__cev_pkg_%zu_init_done, align 1\n"
+                "  %%is_done = icmp ne i8 %%done_v, 0\n"
+                "  br i1 %%is_done, label %%ret_done, label %%do_init\n"
+                "do_init:\n", pid);
+            if (init_fn != NULL) {
+                CevStr isym = cev_ll_fn_sym(init_fn);
+                cev_buf_printf(&cg->fns_buf,
+                    "  call preserve_nonecc void @cev_fn_%.*s(ptr %%w)\n",
+                    (int)isym.len, isym.ptr);
+            }
+            if (fini_fn != NULL) {
+                cev_buf_printf(&cg->fns_buf,
+                    "  call void @cev_rt_register_fini(ptr %%w, ptr @__cev_pkg_%zu_fini_node)\n",
+                    pid);
+            }
+            cev_buf_printf(&cg->fns_buf,
+                "  store i8 1, ptr @__cev_pkg_%zu_init_done, align 1\n"
+                "  br label %%ret_done\n", pid);
+        } else {
+            cev_buf_puts(&cg->fns_buf,
+                "  %ip_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 " CEV_ABI_STR(CEV_FRAME_HDR_IDX_IP) "\n"
+                "  %ip = load i32, ptr %ip_p, align 8\n"
+                "  switch i32 %ip, label %ip_bad [\n"
+                "    i32 0, label %st_0\n");
+            for (size_t s = 1u; s <= suspend_count; s++) {
+                cev_buf_printf(&cg->fns_buf, "    i32 %zu, label %%st_%zu\n", s, s);
+            }
+            cev_buf_printf(&cg->fns_buf,
+                "  ]\n"
+                "ip_bad:\n"
+                "  unreachable\n"
+                "st_0:\n"
+                "  %%done_v = load i8, ptr @__cev_pkg_%zu_init_done, align 1\n"
+                "  %%is_done = icmp ne i8 %%done_v, 0\n"
+                "  br i1 %%is_done, label %%ret_done, label %%run_0\n", pid);
+
+            for (size_t d = 0u; d < dep_count; d++) {
+                char dep_sym[64];
+                snprintf(dep_sym, sizeof(dep_sym), "@__cev_pkg_%u_ensure_init_step", deps[d]);
+                if (d == 0u) {
+                    cev_buf_puts(&cg->fns_buf, "run_0:\n");
+                } else {
+                    cev_buf_printf(&cg->fns_buf, "st_%zu:\n", d);
+                }
+                emit_suspend_call_void0(&cg->fns_buf, dep_sym, "add i64 0, 64", d + 1u, d);
+            }
+
+            if (dep_count == 0u) {
+                cev_buf_puts(&cg->fns_buf, "run_0:\n");
+            } else {
+                cev_buf_printf(&cg->fns_buf, "st_%zu:\n", dep_count);
+            }
+
+            if (init_is_async) {
+                CevStr isym = cev_ll_fn_sym(init_fn);
+                char init_sym[256];
+                char fsz_expr[256];
+                snprintf(init_sym, sizeof(init_sym), "@cev_fn_%.*s_step", (int)isym.len, isym.ptr);
+                snprintf(fsz_expr, sizeof(fsz_expr),
+                         "ptrtoint ptr getelementptr (%%Frame_%.*s, ptr null, i32 1) to i64",
+                         (int)isym.len, isym.ptr);
+                emit_suspend_call_void0(&cg->fns_buf, init_sym, fsz_expr,
+                                        dep_count + 1u, dep_count);
+                cev_buf_printf(&cg->fns_buf, "st_%zu:\n", dep_count + 1u);
+            } else if (init_fn != NULL) {
+                CevStr isym = cev_ll_fn_sym(init_fn);
+                cev_buf_printf(&cg->fns_buf,
+                    "  call preserve_nonecc void @cev_fn_%.*s(ptr %%w)\n",
+                    (int)isym.len, isym.ptr);
+            }
+
+            if (fini_fn != NULL) {
+                cev_buf_printf(&cg->fns_buf,
+                    "  call void @cev_rt_register_fini(ptr %%w, ptr @__cev_pkg_%zu_fini_node)\n",
+                    pid);
+            }
+            cev_buf_printf(&cg->fns_buf,
+                "  store i8 1, ptr @__cev_pkg_%zu_init_done, align 1\n"
+                "  br label %%ret_done\n", pid);
+        }
+
+        cev_buf_puts(&cg->fns_buf,
+            "ret_done:\n"
+            "  %scqe = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 " CEV_ABI_STR(CEV_WORKER_IDX_SCRATCH_CQE) "\n"
+            "  %tag_p = getelementptr inbounds %CevCqe, ptr %scqe, i32 0, i32 " CEV_ABI_STR(CEV_CQE_IDX_TAG) "\n"
+            "  store i32 0, ptr %tag_p, align 8\n"
+            "  %p0_p = getelementptr inbounds %CevCqe, ptr %scqe, i32 0, i32 " CEV_ABI_STR(CEV_CQE_IDX_PAYLOAD) ", i32 0\n"
+            "  store i64 0, ptr %p0_p, align 8\n"
+            "  %p1_p = getelementptr inbounds %CevCqe, ptr %scqe, i32 0, i32 " CEV_ABI_STR(CEV_CQE_IDX_PAYLOAD) ", i32 1\n"
+            "  store i64 0, ptr %p1_p, align 8\n"
+            "  musttail call preserve_nonecc void @cev_fast_ret_cqe(ptr %w, ptr %frame)\n"
+            "  ret void\n"
+            "}\n\n");
+    }
+
+    /* Emit root entry wrapper: await pkg_0_ensure_init -> await main -> forward exit code. */
+    (void)main_fn;
+    cev_buf_puts(&cg->fns_buf,
+        "define internal preserve_nonecc void @__cev_entry_step(ptr %w, ptr %frame) {\n"
+        "entry:\n"
+        "  %ip_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 " CEV_ABI_STR(CEV_FRAME_HDR_IDX_IP) "\n"
+        "  %ip = load i32, ptr %ip_p, align 8\n"
+        "  switch i32 %ip, label %ip_bad [\n"
+        "    i32 0, label %st_init\n"
+        "    i32 1, label %st_main\n"
+        "    i32 2, label %st_done\n"
+        "  ]\n"
+        "ip_bad:\n"
+        "  unreachable\n"
+        "st_init:\n");
+    emit_suspend_call_void0(&cg->fns_buf, "@__cev_pkg_0_ensure_init_step", "add i64 0, 64", 1u, 0u);
+    cev_buf_puts(&cg->fns_buf, "st_main:\n");
+    emit_suspend_call_void0(&cg->fns_buf, "@cev_fn_main_step",
+                            "ptrtoint ptr getelementptr (%Frame_main, ptr null, i32 1) to i64",
+                            2u, 1u);
+    cev_buf_puts(&cg->fns_buf,
+        "st_done:\n"
+        "  %inbox_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 " CEV_ABI_STR(CEV_FRAME_HDR_IDX_INBOX) "\n"
+        "  %in_p0_p = getelementptr inbounds %CevCqe, ptr %inbox_p, i32 0, i32 " CEV_ABI_STR(CEV_CQE_IDX_PAYLOAD) ", i32 0\n"
+        "  %in_p0 = load i64, ptr %in_p0_p, align 8\n"
+        "  %scqe = getelementptr inbounds %CevWorker, ptr %w, i32 0, i32 " CEV_ABI_STR(CEV_WORKER_IDX_SCRATCH_CQE) "\n"
+        "  %tag_p = getelementptr inbounds %CevCqe, ptr %scqe, i32 0, i32 " CEV_ABI_STR(CEV_CQE_IDX_TAG) "\n"
+        "  store i32 0, ptr %tag_p, align 8\n"
+        "  %p0_p = getelementptr inbounds %CevCqe, ptr %scqe, i32 0, i32 " CEV_ABI_STR(CEV_CQE_IDX_PAYLOAD) ", i32 0\n"
+        "  store i64 %in_p0, ptr %p0_p, align 8\n"
+        "  %p1_p = getelementptr inbounds %CevCqe, ptr %scqe, i32 0, i32 " CEV_ABI_STR(CEV_CQE_IDX_PAYLOAD) ", i32 1\n"
+        "  store i64 0, ptr %p1_p, align 8\n"
+        "  musttail call preserve_nonecc void @cev_fast_ret_cqe(ptr %w, ptr %frame)\n"
+        "  ret void\n"
+        "}\n\n");
+}
+
 static void emit_c_main_trampoline(LlCg *cg, const CevFnDecl *main_fn,
-                                   const CevFnDecl *on_exit_fn) {
+                                   const CevFnDecl *on_exit_fn,
+                                   bool has_pkg_lifecycle) {
     bool returns_i32 = (main_fn->resolved_ret_type != NULL &&
                         main_fn->resolved_ret_type->kind == STY_INT);
     cev_buf_puts(&cg->fns_buf,
@@ -758,12 +1012,22 @@ static void emit_c_main_trampoline(LlCg *cg, const CevFnDecl *main_fn,
         "  store i16 1, ptr %op_p, align 8\n"
         "  %fl_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_FLAGS) "\n"
         "  store i16 32, ptr %fl_p, align 2\n"
-        "  %tg_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_TARGET) "\n"
-        "  %fn_i = ptrtoint ptr @cev_fn_main_step to i64\n"
-        "  store i64 %fn_i, ptr %tg_p, align 8\n"
-        "  %ax_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_AUX) "\n"
-        "  %fsz = ptrtoint ptr getelementptr (%Frame_main, ptr null, i32 1) to i64\n"
-        "  store i64 %fsz, ptr %ax_p, align 8\n"
+        "  %tg_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_TARGET) "\n");
+    if (has_pkg_lifecycle) {
+        cev_buf_puts(&cg->fns_buf,
+            "  %fn_i = ptrtoint ptr @__cev_entry_step to i64\n"
+            "  store i64 %fn_i, ptr %tg_p, align 8\n"
+            "  %ax_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_AUX) "\n"
+            "  store i64 64, ptr %ax_p, align 8\n");
+    } else {
+        cev_buf_puts(&cg->fns_buf,
+            "  %fn_i = ptrtoint ptr @cev_fn_main_step to i64\n"
+            "  store i64 %fn_i, ptr %tg_p, align 8\n"
+            "  %ax_p = getelementptr inbounds %CevSqe, ptr %sqe, i32 0, i32 " CEV_ABI_STR(CEV_SQE_IDX_AUX) "\n"
+            "  %fsz = ptrtoint ptr getelementptr (%Frame_main, ptr null, i32 1) to i64\n"
+            "  store i64 %fsz, ptr %ax_p, align 8\n");
+    }
+    cev_buf_puts(&cg->fns_buf,
         "  %sub_rc = call i32 @cev_rt_submit(ptr %rt, ptr %sqe)\n"
         "  %sub_ok = icmp eq i32 %sub_rc, 0\n"
         "  br i1 %sub_ok, label %run, label %fail_destroy\n"
@@ -777,10 +1041,27 @@ static void emit_c_main_trampoline(LlCg *cg, const CevFnDecl *main_fn,
         "  call void @cev_rt_emergency_exit_now(i32 %emerg_rc)\n"
         "  ret i32 %emerg_rc\n"
         "check_run:\n"
-        "  %run_ok = icmp eq i32 %run_rc, 0\n"
-        "  br i1 %run_ok, label %done, label %fail_destroy\n"
-        "done:\n"
-    );
+        "  %run_ok = icmp eq i32 %run_rc, 0\n");
+    if (has_pkg_lifecycle) {
+        cev_buf_puts(&cg->fns_buf,
+            "  br i1 %run_ok, label %run_fini, label %fail_destroy\n"
+            "run_fini:\n"
+            "  %fini_rc = call i32 @cev_rt_run_fini_stack(ptr %rt)\n"
+            "  %emerg_rc2 = call i32 @cev_rt_emergency_exit_code(ptr %rt)\n"
+            "  %is_emerg2 = icmp ne i32 %emerg_rc2, 0\n"
+            "  br i1 %is_emerg2, label %emerg_exit2, label %check_fini\n"
+            "emerg_exit2:\n"
+            "  call void @cev_rt_emergency_exit_now(i32 %emerg_rc2)\n"
+            "  ret i32 %emerg_rc2\n"
+            "check_fini:\n"
+            "  %fini_ok = icmp eq i32 %fini_rc, 0\n"
+            "  br i1 %fini_ok, label %done, label %fail_destroy\n"
+            "done:\n");
+    } else {
+        cev_buf_puts(&cg->fns_buf,
+            "  br i1 %run_ok, label %done, label %fail_destroy\n"
+            "done:\n");
+    }
     if (returns_i32) {
         cev_buf_puts(&cg->fns_buf,
             "  %p0_p = getelementptr inbounds %CevCqe, ptr %cqe, i32 0, i32 " CEV_ABI_STR(CEV_CQE_IDX_PAYLOAD) ", i32 0\n"
@@ -1088,7 +1369,12 @@ bool cev_codegen_ll(const CevProgram *prog,
     }
 
     if (main_fn != NULL && cg.runtime_mode != CEV_RT_NONE) {
-        emit_c_main_trampoline(&cg, main_fn, on_exit_fn);
+        bool has_pkg_lc = prog_has_pkg_lifecycle(prog);
+        if (has_pkg_lc) {
+            emit_pkg_lifecycle_ir(&cg, prog, main_fn);
+            if (diags->oom) return false;
+        }
+        emit_c_main_trampoline(&cg, main_fn, on_exit_fn, has_pkg_lc);
     }
 
     cev_buf_put_str(out, cev_buf_finish(&cg.types_buf));

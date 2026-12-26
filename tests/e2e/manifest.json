@@ -711,6 +711,18 @@
       ],
       "expect_nonzero": true,
       "expect_stderr_sub": "memcpy alias"
+    },
+    {
+      "name": "58_pkg_init_fini_diamond_lifecycle",
+      "file": "tests/e2e/pkg/lifecycle_app",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "pkg_lifecycle_ok\n"
     }
   ],
   "ir_checks": [

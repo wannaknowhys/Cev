@@ -83,6 +83,7 @@
     "%CevRing = type { ptr, ptr, i64, i64, i64, [3 x i64], i64, [7 x i64] }\n" \
     "%CevWorker = type { ptr, i32, i32, [6 x ptr], i32, i32, i64, i64, i64, i64, i64, i64, i64, %CevSqe, %CevCqe, i64, i64, i64, i64 }\n" \
     "%CevRt = type { %CevRing, %CevRing, i64, i32, i32, i32, i32, ptr, ptr, i64, [2 x i64], %CevCqe, [4 x i64] }\n" \
-    "%CevRtConfig = type { i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32 }\n"
+    "%CevRtConfig = type { i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32 }\n" \
+    "%CevPkgFiniNode = type { ptr, ptr, i64 }\n"
 
 #endif /* CEV_CORE_RT_ABI_H */

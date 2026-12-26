@@ -153,6 +153,15 @@ ABI_FIELD_MAP: list[tuple[str, str, list[tuple[str, int, str | None]]]] = [
             ("blocking_idle_timeout_ms", 10, "CEV_RT_CFG_IDX_BLOCKING_IDLE_TIMEOUT_MS"),
         ],
     ),
+    (
+        "CevPkgFiniNode",
+        "%CevPkgFiniNode",
+        [
+            ("next", 0, None),
+            ("step_fn", 1, None),
+            ("frame_size", 2, None),
+        ],
+    ),
 ]
 
 # Expected exported runtime core symbols: symbol -> (calling_conv, min_musttail_calls)

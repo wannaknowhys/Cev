@@ -934,6 +934,25 @@ def run_versioning_checks(cevc_path: Path, cc_path: str | None, repo_root: Path,
         print(f"[FAIL] float_underflow_warning_and_zero_clean (uf_rc={uf_res.returncode}, uf_err={uf_res.stderr.strip()!r}, z_rc={z_res.returncode}, z_err={z_res.stderr.strip()!r})")
         failures += 1
 
+    # 8b. Package fini-without-init emits warning while succeeding; freestanding rejects init/fini
+    total += 1
+    lc_app = repo_root / "tests" / "e2e" / "pkg" / "lifecycle_app"
+    lc_res = run_cmd([str(cevc_path), "--emit-ll", str(lc_app)])
+    fs_init_src = out_dir / "freestanding_init_bad.cev"
+    fs_init_src.write_text("sync fn init() {}\n", encoding="utf-8")
+    fs_init_res = run_cmd([str(cevc_path), "--freestanding", "--emit-ll", str(fs_init_src)])
+    lc_ok = (
+        lc_res.returncode == 0
+        and "warning: package 'lifecycle_right' defines 'fini()' without 'init()'" in lc_res.stderr
+        and fs_init_res.returncode != 0
+        and "lifecycle hook 'init' is not allowed with '--runtime=none' / '--freestanding'" in fs_init_res.stderr
+    )
+    if lc_ok:
+        print("[PASS] pkg_fini_without_init_warning_and_freestanding_guardrail")
+    else:
+        print(f"[FAIL] pkg_fini_without_init_warning_and_freestanding_guardrail (lc_rc={lc_res.returncode}, lc_err={lc_res.stderr.strip()!r}, fs_rc={fs_init_res.returncode}, fs_err={fs_init_res.stderr.strip()!r})")
+        failures += 1
+
     # 9. Valid 64-bit little-endian target triples accepted in --emit-ll (including x86_64h, arm64e, bare-metal)
     total += 1
     bm_src = repo_root / "tests" / "e2e" / "compiler" / "18_freestanding_bare_metal.cev"

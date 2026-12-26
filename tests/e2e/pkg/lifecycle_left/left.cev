@@ -1,0 +1,20 @@
+const base = import "../lifecycle_base";
+const time = import "std/time";
+
+fn left_fini_async_cleanup() {
+    time.sleep_ms(10);
+    base.record(22);
+}
+
+sync fn init() {
+    base.record(20);
+}
+
+sync fn fini() {
+    base.record(21);
+    spawn left_fini_async_cleanup();
+}
+
+pub sync fn left_ping() i32 {
+    return 1;
+}
