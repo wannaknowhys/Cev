@@ -1180,6 +1180,130 @@ static int case_auto_cpu_workers_and_nested_blk_overflow(void) {
     return 0;
 }
 
+extern __attribute__((preserve_none)) void cev_fast_ret_cqe(CevWorker *w, CevFrameHdr *frame);
+
+#define TEST_MUSTTAIL(call_expr)                                         \
+    do {                                                                 \
+        _Pragma("clang diagnostic push")                                 \
+        _Pragma("clang diagnostic ignored \"-Wpedantic\"")               \
+        __attribute__((musttail)) return call_expr;                      \
+        _Pragma("clang diagnostic pop")                                  \
+    } while (0)
+
+static _Atomic int g_fini_log[8];
+static _Atomic int g_fini_len;
+
+static void fini_log_push(int tag) {
+    int idx = atomic_fetch_add_explicit(&g_fini_len, 1, memory_order_seq_cst);
+    if (idx >= 0 && idx < 8) {
+        atomic_store_explicit(&g_fini_log[idx], tag, memory_order_seq_cst);
+    }
+}
+
+static void fini_spawned_cleanup_thunk(CevWorker *w_ded, void *args, CevCqe *out_cqe) {
+    (void)w_ded;
+    (void)args;
+#if defined(_WIN32)
+    Sleep(15u);
+#else
+    struct timespec ts = {0, 15000000L};
+    nanosleep(&ts, NULL);
+#endif
+    fini_log_push(20);
+    out_cqe->tag = 0u;
+    out_cqe->payload[0] = 0u;
+    out_cqe->payload[1] = 0u;
+}
+
+__attribute__((preserve_none))
+static void fini_step_1(CevWorker *w, CevFrameHdr *frame) {
+    fini_log_push(1);
+    w->scratch_cqe.tag = 0u;
+    w->scratch_cqe.payload[0] = 0u;
+    w->scratch_cqe.payload[1] = 0u;
+    TEST_MUSTTAIL(cev_fast_ret_cqe(w, frame));
+}
+
+__attribute__((preserve_none))
+static void fini_step_2_with_spawn(CevWorker *w, CevFrameHdr *frame) {
+    fini_log_push(2);
+    cev_os_offload_thunk(w, NULL, fini_spawned_cleanup_thunk, NULL);
+    w->scratch_cqe.tag = 0u;
+    w->scratch_cqe.payload[0] = 0u;
+    w->scratch_cqe.payload[1] = 0u;
+    TEST_MUSTTAIL(cev_fast_ret_cqe(w, frame));
+}
+
+__attribute__((preserve_none))
+static void fini_step_3(CevWorker *w, CevFrameHdr *frame) {
+    fini_log_push(3);
+    w->scratch_cqe.tag = 0u;
+    w->scratch_cqe.payload[0] = 0u;
+    w->scratch_cqe.payload[1] = 0u;
+    TEST_MUSTTAIL(cev_fast_ret_cqe(w, frame));
+}
+
+__attribute__((preserve_none))
+static void fini_step_emerg_abort(CevWorker *w, CevFrameHdr *frame) {
+    fini_log_push(99);
+    cev_rt_request_emergency_shutdown(w->rt, 143);
+    w->scratch_cqe.tag = 0u;
+    w->scratch_cqe.payload[0] = 0u;
+    w->scratch_cqe.payload[1] = 0u;
+    TEST_MUSTTAIL(cev_fast_ret_cqe(w, frame));
+}
+
+static int case_pkg_fini_lifo_drain_and_emergency_skip(void) {
+    CevRt rt;
+    CevRtConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.num_workers = 2u;
+    if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
+        return fail_msg("pkg_fini_lifo: cev_rt_init failed");
+    }
+
+    /* Subtest A: LIFO order [3, 2, 20(spawned by 2), 1] with strict per-pkg drain. */
+    atomic_store_explicit(&g_fini_len, 0, memory_order_seq_cst);
+    CevPkgFiniNode n1 = { NULL, (void *)(uintptr_t)fini_step_1, sizeof(CevFrameHdr) };
+    CevPkgFiniNode n2 = { NULL, (void *)(uintptr_t)fini_step_2_with_spawn, sizeof(CevFrameHdr) };
+    CevPkgFiniNode n3 = { NULL, (void *)(uintptr_t)fini_step_3, sizeof(CevFrameHdr) };
+    cev_rt_register_fini(&rt.workers[0], &n1);
+    cev_rt_register_fini(&rt.workers[0], &n2);
+    cev_rt_register_fini(&rt.workers[0], &n3);
+
+    int rc = cev_rt_run_fini_stack(&rt);
+    int len = atomic_load_explicit(&g_fini_len, memory_order_seq_cst);
+    int a0 = atomic_load_explicit(&g_fini_log[0], memory_order_seq_cst);
+    int a1 = atomic_load_explicit(&g_fini_log[1], memory_order_seq_cst);
+    int a2 = atomic_load_explicit(&g_fini_log[2], memory_order_seq_cst);
+    int a3 = atomic_load_explicit(&g_fini_log[3], memory_order_seq_cst);
+    if (rc != CEV_RT_OK || len != 4 || a0 != 3 || a1 != 2 || a2 != 20 || a3 != 1) {
+        fprintf(stderr, "pkg_fini_lifo: rc=%d len=%d log=[%d,%d,%d,%d]\n",
+                rc, len, a0, a1, a2, a3);
+        cev_rt_destroy(&rt);
+        return 1;
+    }
+
+    /* Subtest B: emergency shutdown during fini skips all remaining lower-level hooks. */
+    atomic_store_explicit(&g_fini_len, 0, memory_order_seq_cst);
+    CevPkgFiniNode na = { NULL, (void *)(uintptr_t)fini_step_1, sizeof(CevFrameHdr) };
+    CevPkgFiniNode nb = { NULL, (void *)(uintptr_t)fini_step_emerg_abort, sizeof(CevFrameHdr) };
+    cev_rt_register_fini(&rt.workers[0], &na);
+    cev_rt_register_fini(&rt.workers[0], &nb);
+    rc = cev_rt_run_fini_stack(&rt);
+    len = atomic_load_explicit(&g_fini_len, memory_order_seq_cst);
+    int b0 = atomic_load_explicit(&g_fini_log[0], memory_order_seq_cst);
+    int emerg = cev_rt_emergency_exit_code(&rt);
+    cev_rt_destroy(&rt);
+    if (rc != CEV_RT_OK || len != 1 || b0 != 99 || emerg != 143) {
+        fprintf(stderr, "pkg_fini_emerg: rc=%d len=%d b0=%d emerg=%d\n", rc, len, b0, emerg);
+        return 1;
+    }
+
+    printf("[PASS] pkg_fini_lifo_drain_and_emergency_skip (order=[3,2,20,1], emerg_skip=ok)\n");
+    return 0;
+}
+
 typedef struct {
     const char *name;
     int (*fn)(void);
@@ -1202,6 +1326,7 @@ static const RtTestCase k_rt_cases[] = {
     {"submit_rejects_resume_frm", case_submit_rejects_resume_frm},
     {"external_threads_alloc_abandon_stability", case_external_threads_alloc_abandon_stability},
     {"auto_cpu_workers_and_nested_blk_overflow", case_auto_cpu_workers_and_nested_blk_overflow},
+    {"pkg_fini_lifo_drain_and_emergency_skip", case_pkg_fini_lifo_drain_and_emergency_skip},
 };
 
 int main(int argc, char **argv) {

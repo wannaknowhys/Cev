@@ -456,6 +456,9 @@ typedef struct CevOsState {
     /* Non-zero emergency signal exit code (0 = normal shutdown). */
     int32_t emergency_exit_code;
 
+    /* Intrusive LIFO stack of initialized packages' fini() hooks (aux_lock). */
+    CevPkgFiniNode *fini_head;
+
     /* Orthogonal process-ownership & emergency grace configuration. */
     uint32_t install_signal_handlers;
     uint32_t emergency_grace_ms;
@@ -3302,6 +3305,61 @@ int cev_rt_run(CevRt *rt, CevCqe *out_root_cqe) {
         *out_root_cqe = rt->root_cqe;
     }
     return CEV_RT_OK;
+}
+
+void cev_rt_register_fini(CevWorker *w, CevPkgFiniNode *node) {
+    if (w == NULL || w->rt == NULL || w->rt->os_state == NULL ||
+        node == NULL || node->step_fn == NULL) {
+        return;
+    }
+    CevOsState *os = (CevOsState *)w->rt->os_state;
+    cev_mutex_lock(&os->aux_lock);
+    node->next = os->fini_head;
+    os->fini_head = node;
+    cev_mutex_unlock(&os->aux_lock);
+}
+
+int cev_rt_run_fini_stack(CevRt *rt) {
+    if (rt == NULL || rt->os_state == NULL) {
+        return CEV_RT_ERR_INVALID;
+    }
+    CevOsState *os = (CevOsState *)rt->os_state;
+    for (;;) {
+        if (cev_rt_emergency_exit_code(rt) != 0) {
+            return CEV_RT_OK;
+        }
+        cev_mutex_lock(&os->aux_lock);
+        CevPkgFiniNode *node = os->fini_head;
+        if (node != NULL) {
+            os->fini_head = node->next;
+            node->next = NULL;
+        }
+        cev_mutex_unlock(&os->aux_lock);
+        if (node == NULL) {
+            return CEV_RT_OK;
+        }
+        if (node->step_fn == NULL) {
+            continue;
+        }
+        CevSqe sqe;
+        memset(&sqe, 0, sizeof(sqe));
+        sqe.opcode = CEV_OP_CALL_FN;
+        sqe.flags = CEV_SQE_F_ROOT;
+        sqe.target = (uint64_t)(uintptr_t)node->step_fn;
+        sqe.aux = (node->frame_size >= (uint64_t)sizeof(CevFrameHdr))
+                      ? node->frame_size
+                      : (uint64_t)sizeof(CevFrameHdr);
+        int rc = cev_rt_submit(rt, &sqe);
+        if (rc != CEV_RT_OK) {
+            return rc;
+        }
+        CevCqe cqe;
+        memset(&cqe, 0, sizeof(cqe));
+        rc = cev_rt_run(rt, &cqe);
+        if (rc != CEV_RT_OK) {
+            return rc;
+        }
+    }
 }
 
 void cev_rt_get_stats(const CevRt *rt, CevRtStats *out_stats) {

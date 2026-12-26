@@ -233,10 +233,32 @@ typedef struct CevRtStats {
 /* Thunk executed on a dedicated blocking-pool OS thread (ccc). */
 typedef void (*CevOffloadThunkFn)(CevWorker *w_ded, void *args_ptr, CevCqe *out_cqe);
 
+/*
+ * Intrusive LIFO node for package-level fini() hooks registered at runtime
+ * when each package finishes initialization (static storage, zero heap alloc).
+ */
+typedef struct CevPkgFiniNode {
+    struct CevPkgFiniNode *next;
+    void *step_fn;       /* preserve_nonecc void (*)(CevWorker*, CevFrameHdr*) */
+    uint64_t frame_size; /* sizeof(%Frame_<pkg_fini>) >= sizeof(CevFrameHdr) */
+} CevPkgFiniNode;
+
 /* Host C ABI lifecycle API (ccc). */
 int cev_rt_init(CevRt *rt, const CevRtConfig *cfg);
 int cev_rt_submit(CevRt *rt, const CevSqe *sqe);
 int cev_rt_run(CevRt *rt, CevCqe *out_root_cqe);
+/*
+ * Register a package fini() node onto the runtime's intrusive LIFO stack (ccc).
+ * Safe to call from any worker or dedicated thread during package ensure_init.
+ */
+void cev_rt_register_fini(CevWorker *w, CevPkgFiniNode *node);
+/*
+ * Pop and execute all registered package fini() hooks in exact LIFO order (ccc).
+ * Each hook runs in its own cev_rt_run() phase so cleanup tasks spawned by a
+ * higher-level package drain (active_tasks == 0) before any lower-level
+ * dependency's fini() begins. Aborts immediately on emergency shutdown.
+ */
+int cev_rt_run_fini_stack(CevRt *rt);
 /*
  * Returns 0 if cev_rt_run() exited normally, or a non-zero emergency exit code
  * (128 + signal on POSIX; 130/143 on Windows console signals) if interrupted.
