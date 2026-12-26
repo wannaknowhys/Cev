@@ -767,12 +767,15 @@ bool cev_driver_compile_ll(const char *ll_path,
 
     char rt_c[1088];
     char rt_os[1088];
+    char rt_os_dir[1088];
     char rt_alloc[1088];
     int n1 = snprintf(rt_c, sizeof(rt_c), "%s/cev_rt.c", rt_dir);
     int n2 = snprintf(rt_os, sizeof(rt_os), "%s/cev_os.c", rt_dir);
+    int n2a = snprintf(rt_os_dir, sizeof(rt_os_dir), "%s/os", rt_dir);
     int n2b = snprintf(rt_alloc, sizeof(rt_alloc), "%s/cev_alloc.c", rt_dir);
     if (n1 < 0 || (size_t)n1 >= sizeof(rt_c) ||
         n2 < 0 || (size_t)n2 >= sizeof(rt_os) ||
+        n2a < 0 || (size_t)n2a >= sizeof(rt_os_dir) ||
         n2b < 0 || (size_t)n2b >= sizeof(rt_alloc)) {
         fprintf(stderr, "cevc: path too long\n");
         if (owns_td) cev_temp_dir_cleanup(&local_td);
@@ -869,7 +872,8 @@ bool cev_driver_compile_ll(const char *ll_path,
             cev_sha256_update_str(&s, rt_stats_enabled ? "-DCEV_RT_STATS=1" : "-DCEV_RT_STATS=0");
             cev_sha256_update_str(&s, rt_backend_define_flag(rt_backend));
             cev_sha256_update_str(&s, io_engine_define_flag(io_engine));
-            if (cev_sha256_update_file(&s, rt_os)) {
+            if (cev_sha256_update_file(&s, rt_os) &&
+                cev_sha256_update_dir_sources(&s, rt_os_dir)) {
                 cev_sha256_final_hex(&s, key_os);
                 have_key = true;
                 if (cev_cache_lookup(&cache, "rt-v1", key_os, ".o",

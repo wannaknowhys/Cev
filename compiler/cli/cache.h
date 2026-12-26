@@ -22,6 +22,8 @@ void cev_sha256_update_str(CevSha256 *ctx, const char *s);
 bool cev_sha256_update_file(CevSha256 *ctx, const char *path);
 /* Enumerate all *.h files directly in `dir`, sort by filename, and hash name + contents. */
 bool cev_sha256_update_dir_headers(CevSha256 *ctx, const char *dir);
+/* Enumerate all *.c and *.h files directly in `dir`, sort by filename, and hash name + contents. */
+bool cev_sha256_update_dir_sources(CevSha256 *ctx, const char *dir);
 /* Finalize into 64 lowercase hex characters + NUL terminator. */
 void cev_sha256_final_hex(CevSha256 *ctx, char out_hex[65]);
 

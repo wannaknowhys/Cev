@@ -301,7 +301,12 @@ static bool ends_with_h(const char *name) {
     return n > 2u && name[n - 2u] == '.' && name[n - 1u] == 'h';
 }
 
-bool cev_sha256_update_dir_headers(CevSha256 *ctx, const char *dir) {
+static bool ends_with_c_or_h(const char *name) {
+    size_t n = strlen(name);
+    return n > 2u && name[n - 2u] == '.' && (name[n - 1u] == 'h' || name[n - 1u] == 'c');
+}
+
+static bool sha256_update_dir_filtered(CevSha256 *ctx, const char *dir, bool include_c) {
     if (ctx == NULL || dir == NULL) return false;
     char **names = NULL;
     size_t count = 0u;
@@ -309,7 +314,15 @@ bool cev_sha256_update_dir_headers(CevSha256 *ctx, const char *dir) {
     bool ok = true;
 
 #if defined(_WIN32)
-    char *pat = join2_alloc(dir, "*.h");
+    wchar_t *wdir = utf8_to_wide_alloc(dir);
+    if (wdir == NULL) return false;
+    DWORD attr = GetFileAttributesW(wdir);
+    free(wdir);
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) == 0u) {
+        return false;
+    }
+
+    char *pat = join2_alloc(dir, include_c ? "*" : "*.h");
     if (pat == NULL) return false;
     wchar_t *wpat = utf8_to_wide_alloc(pat);
     free(pat);
@@ -325,7 +338,8 @@ bool cev_sha256_update_dir_headers(CevSha256 *ctx, const char *dir) {
                 ok = false;
                 break;
             }
-            if (!ends_with_h(u8)) {
+            bool match = include_c ? ends_with_c_or_h(u8) : ends_with_h(u8);
+            if (!match) {
                 free(u8);
                 continue;
             }
@@ -349,7 +363,9 @@ bool cev_sha256_update_dir_headers(CevSha256 *ctx, const char *dir) {
     if (dp == NULL) return false;
     struct dirent *de;
     while ((de = readdir(dp)) != NULL) {
-        if (de->d_name[0] == '.' || !ends_with_h(de->d_name)) continue;
+        if (de->d_name[0] == '.') continue;
+        bool match = include_c ? ends_with_c_or_h(de->d_name) : ends_with_h(de->d_name);
+        if (!match) continue;
         char *copy = dup_cstr(de->d_name);
         if (copy == NULL) {
             ok = false;
@@ -389,6 +405,14 @@ bool cev_sha256_update_dir_headers(CevSha256 *ctx, const char *dir) {
     }
     free(names);
     return ok;
+}
+
+bool cev_sha256_update_dir_headers(CevSha256 *ctx, const char *dir) {
+    return sha256_update_dir_filtered(ctx, dir, false);
+}
+
+bool cev_sha256_update_dir_sources(CevSha256 *ctx, const char *dir) {
+    return sha256_update_dir_filtered(ctx, dir, true);
 }
 
 /* ---- Cache Directory & Atomic Publish ---- */

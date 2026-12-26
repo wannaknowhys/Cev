@@ -816,10 +816,9 @@ def run_versioning_checks(cevc_path: Path, cc_path: str | None, repo_root: Path,
     total += 1
     space_root = out_dir / "space path test"
     space_rt = space_root / "rt dir with spaces"
-    space_rt.mkdir(parents=True, exist_ok=True)
-    for rt_file in (repo_root / "runtime").iterdir():
-        if rt_file.is_file():
-            shutil.copy2(rt_file, space_rt / rt_file.name)
+    if space_rt.exists():
+        shutil.rmtree(space_rt)
+    shutil.copytree(repo_root / "runtime", space_rt)
     space_src = space_root / "hello space.cev"
     shutil.copy2(sample_src, space_src)
     exe_suffix = ".exe" if os.name == "nt" else ""
@@ -1196,6 +1195,24 @@ def run_versioning_checks(cevc_path: Path, cc_path: str | None, repo_root: Path,
         if r_hdr.returncode != 0 or len(objs_after_hdr) <= len(objs_after_opt):
             cache_ok = False
             cache_err = f"header-invalidation rc={r_hdr.returncode} objs={len(objs_after_hdr)}"
+        else:
+            os_sub = rt_copy / "os" / "os_print.c"
+            os_sub.write_text(os_sub.read_text(encoding="utf-8") + "\n/* os subfile sentinel */\n", encoding="utf-8")
+            c_exe4b = cache_work / f"c4b{exe_suffix}"
+            c_cmd4b = [
+                str(cevc_path),
+                "--cache-dir", str(cache_root),
+                "--runtime-dir", str(rt_copy),
+                str(sample_src),
+                "-o", str(c_exe4b),
+            ]
+            if cc_path:
+                c_cmd4b += ["--cc", str(cc_path)]
+            r_os_sub = run_cmd(c_cmd4b)
+            objs_after_os_sub = _list_cached_objs(cache_root)
+            if r_os_sub.returncode != 0 or len(objs_after_os_sub) != len(objs_after_hdr) + 1:
+                cache_ok = False
+                cache_err = f"os-subfile-invalidation rc={r_os_sub.returncode} objs={len(objs_after_os_sub)} (expected {len(objs_after_hdr) + 1})"
 
     # 13c. --no-cache neither reads nor writes cache dir
     if cache_ok:
