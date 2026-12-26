@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -261,6 +262,18 @@ def run_c_layout_probe(clang_path: str) -> tuple[dict[str, tuple[int, dict[str, 
         c_file = td_path / "probe.c"
         exe_file = td_path / f"probe{exe_ext}"
         c_file.write_text(src, encoding="utf-8", newline="\n")
+        extra_link: list[str] = []
+        if sys.platform.startswith("linux"):
+            sibling_lld = Path(clang_path).parent / "ld.lld"
+            if sibling_lld.is_file() or shutil.which("ld.lld"):
+                extra_link.append("-fuse-ld=lld")
+            rt_probe = run_cmd(
+                [clang_path, "--rtlib=compiler-rt", "--print-libgcc-file-name"],
+                timeout_sec=10.0,
+            )
+            rt_lines = rt_probe.stdout.strip().splitlines() if rt_probe.returncode == 0 else []
+            if rt_lines and "clang_rt" in rt_lines[0] and Path(rt_lines[0]).is_file():
+                extra_link.extend(["--rtlib=compiler-rt", "--unwindlib=none"])
         comp = run_cmd(
             [
                 clang_path,
@@ -268,6 +281,7 @@ def run_c_layout_probe(clang_path: str) -> tuple[dict[str, tuple[int, dict[str, 
                 "-Wall",
                 "-Wextra",
                 "-Werror",
+                *extra_link,
                 f"-I{ROOT_DIR / 'runtime'}",
                 str(c_file),
                 "-o",
