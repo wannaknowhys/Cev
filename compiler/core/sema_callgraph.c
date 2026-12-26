@@ -763,6 +763,9 @@ void cev_sema_run_reachability_pass(CevProgram *prog,
         if (fn->pkg_id == 0u &&
             (cev_str_eq_cstr(fn->name, "main") || cev_str_eq_cstr(fn->name, "on_exit"))) {
             is_root = true;
+        } else if (fn->body != NULL &&
+                   (cev_str_eq_cstr(fn->name, "init") || cev_str_eq_cstr(fn->name, "fini"))) {
+            is_root = true;
         } else if (fn->is_extern && fn->body != NULL) {
             is_root = true;
         } else if (!prune_pub && fn->is_pub && fn->body != NULL) {

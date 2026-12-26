@@ -1,0 +1,3 @@
+// EXPECT-ERROR: lifecycle hook 'fini' cannot be declared 'pub'
+pub fn fini() {}
+fn main() i32 { return 0; }

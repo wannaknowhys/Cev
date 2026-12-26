@@ -1,0 +1,6 @@
+// EXPECT-ERROR: cannot call lifecycle hook 'init' explicitly
+fn init() {}
+fn main() i32 {
+    init();
+    return 0;
+}

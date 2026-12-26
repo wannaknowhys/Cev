@@ -1,0 +1,5 @@
+// EXPECT-ERROR: package lifecycle hook 'init' must have signature
+fn init(x: i32) {
+    _ = x;
+}
+fn main() i32 { return 0; }

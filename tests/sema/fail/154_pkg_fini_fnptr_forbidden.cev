@@ -1,0 +1,7 @@
+// EXPECT-ERROR: cannot reference lifecycle hook 'fini' as a value
+fn fini() {}
+fn main() i32 {
+    const f = fini;
+    _ = f;
+    return 0;
+}

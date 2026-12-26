@@ -555,6 +555,10 @@ static SemaVar *lookup_var(Sema *s, CevStr name) {
     return NULL;
 }
 
+static bool is_pkg_lifecycle_name(CevStr name) {
+    return cev_str_eq_cstr(name, "init") || cev_str_eq_cstr(name, "fini");
+}
+
 static CevStr pkg_display_name(const Sema *s, uint32_t pkg_id) {
     if (s->prog->pkgs != NULL && pkg_id < s->prog->pkg_count) {
         return s->prog->pkgs[pkg_id].name;
@@ -2326,8 +2330,11 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         }
         CevFnDecl *fn = lookup_fn(s, e->as.ident.name);
         if (fn != NULL) {
-            if (s->runtime_mode != CEV_RT_NONE && fn->pkg_id == 0u &&
-                (cev_str_eq_cstr(fn->name, "main") || cev_str_eq_cstr(fn->name, "on_exit"))) {
+            bool is_root_hook = (fn->pkg_id == 0u &&
+                                 (cev_str_eq_cstr(fn->name, "main") ||
+                                  cev_str_eq_cstr(fn->name, "on_exit")));
+            if (s->runtime_mode != CEV_RT_NONE &&
+                (is_root_hook || is_pkg_lifecycle_name(fn->name))) {
                 cev_diag_errorf(s->diags, e->span,
                                 "cannot reference %s '%.*s' as a value",
                                 cev_str_eq_cstr(fn->name, "main") ? "entry function" : "lifecycle hook",
@@ -2743,7 +2750,9 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                 CevFnDecl *fn = lookup_fn_in_pkg(s, target_pkg, e->as.field.field);
                 if (fn != NULL) {
                     if (target_pkg != s->cur_pkg_id &&
-                        (cev_str_eq_cstr(fn->name, "main") || cev_str_eq_cstr(fn->name, "on_exit"))) {
+                        (cev_str_eq_cstr(fn->name, "main") ||
+                         cev_str_eq_cstr(fn->name, "on_exit") ||
+                         is_pkg_lifecycle_name(fn->name))) {
                         cev_diag_errorf(s->diags, e->span,
                                         "cannot access %s '%.*s' from package '%.*s'",
                                         cev_str_eq_cstr(fn->name, "main") ? "entry function" : "lifecycle hook",
@@ -3092,7 +3101,9 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                 CevFnDecl *direct = lookup_fn_in_pkg(s, target_pkg, callee->as.field.field);
                 if (direct != NULL) {
                     if (target_pkg != s->cur_pkg_id &&
-                        (cev_str_eq_cstr(direct->name, "main") || cev_str_eq_cstr(direct->name, "on_exit"))) {
+                        (cev_str_eq_cstr(direct->name, "main") ||
+                         cev_str_eq_cstr(direct->name, "on_exit") ||
+                         is_pkg_lifecycle_name(direct->name))) {
                         CevStr pn = pkg_display_name(s, target_pkg);
                         cev_diag_errorf(s->diags, callee->span,
                                         "cannot call %s '%.*s' from package '%.*s'",
@@ -3120,9 +3131,11 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         if (ct == NULL && callee->kind == EXPR_IDENT && lookup_var(s, callee->as.ident.name) == NULL) {
             CevFnDecl *direct = lookup_fn(s, callee->as.ident.name);
             if (direct != NULL) {
-                if (s->runtime_mode != CEV_RT_NONE && direct->pkg_id == 0u &&
-                    (cev_str_eq_cstr(direct->name, "main") ||
-                     cev_str_eq_cstr(direct->name, "on_exit"))) {
+                bool is_root_hook = (direct->pkg_id == 0u &&
+                                     (cev_str_eq_cstr(direct->name, "main") ||
+                                      cev_str_eq_cstr(direct->name, "on_exit")));
+                if (s->runtime_mode != CEV_RT_NONE &&
+                    (is_root_hook || is_pkg_lifecycle_name(direct->name))) {
                     cev_diag_errorf(s->diags, e->span,
                                     "cannot call %s '%.*s' explicitly",
                                     cev_str_eq_cstr(direct->name, "main") ? "entry function" : "lifecycle hook",
@@ -4579,6 +4592,25 @@ bool cev_sema_check(CevProgram *prog,
     s.decl_types_ready = true;
 
     /* Pass 1: register all function signatures & check duplicate names */
+    if (prog->pkg_count == 0u) {
+        CevPkgInfo *pi = cev_arena_alloc(arena, sizeof(CevPkgInfo), sizeof(void *));
+        if (pi == NULL) {
+            diags->oom = true;
+            return false;
+        }
+        pi->pkg_id = 0u;
+        pi->name = cev_str_from("main", 4u);
+        pi->mangle_prefix = cev_str_from("", 0u);
+        prog->pkgs = pi;
+        prog->pkg_count = 1u;
+    } else {
+        for (size_t pi = 0u; pi < prog->pkg_count; pi++) {
+            prog->pkgs[pi].globals = NULL;
+            prog->pkgs[pi].global_count = 0u;
+            prog->pkgs[pi].init_fn = NULL;
+            prog->pkgs[pi].fini_fn = NULL;
+        }
+    }
     const CevFnDecl *main_fn = NULL;
     const CevFnDecl *on_exit_fn = NULL;
     for (size_t i = 0u; i < prog->fn_count; i++) {
@@ -4640,8 +4672,11 @@ bool cev_sema_check(CevProgram *prog,
                 }
             }
         }
-        if (cev_str_eq_cstr(fn->name, "main") || cev_str_eq_cstr(fn->name, "on_exit")) {
+        if (cev_str_eq_cstr(fn->name, "main") ||
+            cev_str_eq_cstr(fn->name, "on_exit") ||
+            is_pkg_lifecycle_name(fn->name)) {
             bool is_main_name = cev_str_eq_cstr(fn->name, "main");
+            bool is_on_exit_name = cev_str_eq_cstr(fn->name, "on_exit");
             if (fn->is_extern) {
                 cev_diag_errorf(diags, fn->span,
                                 "%s '%.*s' cannot be declared 'extern'",
@@ -4654,7 +4689,7 @@ bool cev_sema_check(CevProgram *prog,
                                 is_main_name ? "entry function" : "lifecycle hook",
                                 (int)fn->name.len, fn->name.ptr);
             }
-            if (!is_main_name && fn->pkg_id != 0u) {
+            if (is_on_exit_name && fn->pkg_id != 0u) {
                 cev_diag_errorf(diags, fn->span,
                                 "lifecycle hook 'on_exit' is only allowed in the root executable package");
             }
@@ -4666,10 +4701,30 @@ bool cev_sema_check(CevProgram *prog,
                     "async function '%.*s' is not allowed with '--runtime=none' / '--freestanding' (declare as 'sync fn')",
                     (int)fn->name.len, fn->name.ptr);
             }
-            if (cev_str_eq_cstr(fn->name, "on_exit")) {
+            if (cev_str_eq_cstr(fn->name, "on_exit") || is_pkg_lifecycle_name(fn->name)) {
                 cev_diag_errorf(
                     diags, fn->span,
-                    "lifecycle hook 'on_exit' is not allowed with '--runtime=none' / '--freestanding'");
+                    "lifecycle hook '%.*s' is not allowed with '--runtime=none' / '--freestanding'",
+                    (int)fn->name.len, fn->name.ptr);
+            }
+        } else if (is_pkg_lifecycle_name(fn->name)) {
+            bool sig_ok = (fn->param_count == 0u &&
+                           (fn->resolved_ret_type == NULL ||
+                            fn->resolved_ret_type->kind == STY_VOID));
+            if (!sig_ok) {
+                cev_diag_errorf(
+                    diags, fn->span,
+                    "package lifecycle hook '%.*s' must have signature 'fn %.*s()' or 'sync fn %.*s()'",
+                    (int)fn->name.len, fn->name.ptr,
+                    (int)fn->name.len, fn->name.ptr,
+                    (int)fn->name.len, fn->name.ptr);
+            }
+            if (fn->pkg_id < prog->pkg_count) {
+                if (cev_str_eq_cstr(fn->name, "init") && prog->pkgs[fn->pkg_id].init_fn == NULL) {
+                    prog->pkgs[fn->pkg_id].init_fn = fn;
+                } else if (cev_str_eq_cstr(fn->name, "fini") && prog->pkgs[fn->pkg_id].fini_fn == NULL) {
+                    prog->pkgs[fn->pkg_id].fini_fn = fn;
+                }
             }
         } else if (fn->pkg_id == 0u && cev_str_eq_cstr(fn->name, "main")) {
             main_fn = fn;
@@ -4709,6 +4764,17 @@ bool cev_sema_check(CevProgram *prog,
         cev_diag_errorf(
             diags, on_exit_fn->span,
             "lifecycle hook 'on_exit' requires an entry function 'main' in the same executable unit");
+    }
+    if (s.runtime_mode != CEV_RT_NONE) {
+        for (size_t pi = 0u; pi < prog->pkg_count; pi++) {
+            if (prog->pkgs[pi].fini_fn != NULL && prog->pkgs[pi].init_fn == NULL) {
+                CevStr pn = pkg_display_name(&s, (uint32_t)pi);
+                cev_diag_warningf(
+                    diags, prog->pkgs[pi].fini_fn->span,
+                    "package '%.*s' defines 'fini()' without 'init()'; an implicit no-op 'init()' is synthesized",
+                    (int)pn.len, pn.ptr);
+            }
+        }
     }
 
     /* Pass 1b: register and validate top-level global declarations */
@@ -4768,6 +4834,38 @@ bool cev_sema_check(CevProgram *prog,
             if (pt == NULL) return false;
             pt->as.ptr.inner = ann;
             gd->ptr_type = pt;
+        }
+    }
+
+    /* Aggregate per-package global declarations onto CevPkgInfo (Option B). */
+    if (prog->global_count > 0u && prog->pkg_count > 0u) {
+        for (size_t i = 0u; i < prog->global_count; i++) {
+            uint32_t pid = prog->globals[i]->pkg_id;
+            if (pid < prog->pkg_count) {
+                prog->pkgs[pid].global_count++;
+            }
+        }
+        size_t *pkg_gcur = cev_arena_alloc(arena, prog->pkg_count * sizeof(size_t), sizeof(size_t));
+        if (pkg_gcur == NULL) {
+            diags->oom = true;
+            return false;
+        }
+        for (size_t pi = 0u; pi < prog->pkg_count; pi++) {
+            size_t cnt = prog->pkgs[pi].global_count;
+            if (cnt > 0u) {
+                prog->pkgs[pi].globals = cev_arena_alloc(
+                    arena, cnt * sizeof(CevGlobalDecl *), sizeof(void *));
+                if (prog->pkgs[pi].globals == NULL) {
+                    diags->oom = true;
+                    return false;
+                }
+            }
+        }
+        for (size_t i = 0u; i < prog->global_count; i++) {
+            uint32_t pid = prog->globals[i]->pkg_id;
+            if (pid < prog->pkg_count) {
+                prog->pkgs[pid].globals[pkg_gcur[pid]++] = prog->globals[i];
+            }
         }
     }
 

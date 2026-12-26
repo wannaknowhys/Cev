@@ -482,6 +482,10 @@ typedef struct {
     uint32_t pkg_id;
     CevStr name;
     CevStr mangle_prefix;
+    CevGlobalDecl **globals;
+    size_t global_count;
+    CevFnDecl *init_fn;
+    CevFnDecl *fini_fn;
 } CevPkgInfo;
 
 typedef struct {
