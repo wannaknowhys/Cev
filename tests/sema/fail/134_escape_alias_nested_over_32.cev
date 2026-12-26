@@ -1,0 +1,15 @@
+// EXPECT-ERROR: cannot return pointer or slice referencing a local variable
+global var g_v: i32 = 0;
+
+fn bad() .* i32 {
+    var loc: i32 = 7;
+    var out: .* i32 = g_v.&;
+    const pp: .* .* i32 = out.&.@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32).@cast(.* .* i32);
+    pp.* = loc.&;
+    return out;
+}
+
+fn main() i32 {
+    _ = bad();
+    return 0;
+}

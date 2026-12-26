@@ -1,0 +1,20 @@
+// EXPECT-ERROR: cannot return pointer or slice referencing a local variable
+fn bad(c: bool) .* i32 {
+    var x: i32 = 42;
+    const p: .* i32 = blk: {
+        const _dummy: i32 = inner: {
+            if (c) {
+                break :blk x.&;
+            }
+            break :inner 1;
+        };
+        _ = _dummy;
+        break :blk null;
+    };
+    return p;
+}
+
+fn main() i32 {
+    _ = bad(true);
+    return 0;
+}

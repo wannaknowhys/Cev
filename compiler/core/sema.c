@@ -1197,73 +1197,291 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
     return NULL;
 }
 
-static bool check_c_abi_pointee(Sema *s,
-                                const SemaType *t,
-                                CevSpan span,
-                                const void **visited,
-                                size_t depth) {
-    if (t == NULL) return true;
-    switch (t->kind) {
-    case STY_VOID:
-    case STY_BOOL:
-    case STY_INT:
-    case STY_FLOAT:
-        return true;
-    case STY_STR:
-    case STY_SLICE:
-        cev_diag_errorf(
-            s->diags, span,
-            "C ABI 'extern' pointer cannot reference Cev fat-pointer type '%s'; pass '.ptr' and '.len' explicitly",
-            type_str(s, t));
-        return false;
-    case STY_PTR:
-        return check_c_abi_pointee(s, t->as.ptr.inner, span, visited, depth);
-    case STY_ARRAY:
-        return check_c_abi_pointee(s, t->as.array.elem, span, visited, depth);
-    case STY_FN:
-        if (!t->as.fn.is_extern) {
-            cev_diag_errorf(
-                s->diags, span,
-                "C ABI 'extern' pointer cannot reference internal Cev function pointer '%s'; use 'extern sync fn(...)'",
-                type_str(s, t));
+/* =========================================================================
+ * Lightweight allocator-backed small buffers (stack inline + heap spill)
+ * ========================================================================= */
+
+typedef struct {
+    const CevAllocator *alloc;
+    const void **items;
+    size_t count;
+    size_t cap;
+    bool oom;
+    const void *inline_buf[64];
+} SmallPtrVec;
+
+static void small_ptr_vec_init(SmallPtrVec *v, const CevAllocator *alloc) {
+    v->alloc = alloc;
+    v->items = v->inline_buf;
+    v->count = 0u;
+    v->cap = 64u;
+    v->oom = false;
+}
+
+static void small_ptr_vec_free(SmallPtrVec *v) {
+    if (v->items != NULL && v->items != v->inline_buf) {
+        v->alloc->free(v->alloc->ctx, (void *)v->items);
+    }
+    v->items = NULL;
+    v->count = 0u;
+    v->cap = 0u;
+}
+
+static bool small_ptr_vec_push(SmallPtrVec *v, const void *ptr) {
+    if (v->oom) return false;
+    if (v->count == v->cap) {
+        if (v->cap > (SIZE_MAX / 2u) / sizeof(const void *)) {
+            v->oom = true;
             return false;
         }
-        return true;
-    case STY_STRUCT: {
-        const CevStructDecl *sd = t->as.strct.decl;
-        if (sd == NULL) return true;
-        for (size_t i = 0u; i < depth; i++) {
-            if (visited[i] == sd) return true;
+        size_t new_cap = v->cap * 2u;
+        const void **nb = (const void **)v->alloc->alloc(v->alloc->ctx, new_cap * sizeof(const void *));
+        if (nb == NULL) {
+            v->oom = true;
+            return false;
         }
-        if (depth >= 64u) return true;
-        visited[depth] = sd;
-        for (size_t i = 0u; i < sd->field_count; i++) {
-            const SemaType *ft = sd->fields[i].resolved_type;
-            if (ft != NULL && !check_c_abi_pointee(s, ft, span, visited, depth + 1u)) {
-                return false;
+        memcpy((void *)nb, (const void *)v->items, v->count * sizeof(const void *));
+        if (v->items != v->inline_buf) {
+            v->alloc->free(v->alloc->ctx, (void *)v->items);
+        }
+        v->items = nb;
+        v->cap = new_cap;
+    }
+    v->items[v->count++] = ptr;
+    return true;
+}
+
+typedef struct {
+    const CevAllocator *alloc;
+    size_t *items;
+    size_t count;
+    size_t cap;
+    bool oom;
+    size_t inline_buf[64];
+} SmallIdVec;
+
+static void small_id_vec_init(SmallIdVec *v, const CevAllocator *alloc) {
+    v->alloc = alloc;
+    v->items = v->inline_buf;
+    v->count = 0u;
+    v->cap = 64u;
+    v->oom = false;
+}
+
+static void small_id_vec_free(SmallIdVec *v) {
+    if (v->items != NULL && v->items != v->inline_buf) {
+        v->alloc->free(v->alloc->ctx, v->items);
+    }
+    v->items = NULL;
+    v->count = 0u;
+    v->cap = 0u;
+}
+
+static bool small_id_vec_push_unique(SmallIdVec *v, size_t id) {
+    if (v->oom) return false;
+    for (size_t i = 0u; i < v->count; i++) {
+        if (v->items[i] == id) return true;
+    }
+    if (v->count == v->cap) {
+        if (v->cap > (SIZE_MAX / 2u) / sizeof(size_t)) {
+            v->oom = true;
+            return false;
+        }
+        size_t new_cap = v->cap * 2u;
+        size_t *nb = (size_t *)v->alloc->alloc(v->alloc->ctx, new_cap * sizeof(size_t));
+        if (nb == NULL) {
+            v->oom = true;
+            return false;
+        }
+        memcpy(nb, v->items, v->count * sizeof(size_t));
+        if (v->items != v->inline_buf) {
+            v->alloc->free(v->alloc->ctx, v->items);
+        }
+        v->items = nb;
+        v->cap = new_cap;
+    }
+    v->items[v->count++] = id;
+    return true;
+}
+
+typedef struct {
+    const CevAllocator *alloc;
+    const void **slots;
+    size_t count;
+    size_t cap;
+    bool oom;
+    const void *inline_slots[128];
+} PtrHashSet;
+
+static void ptr_hash_set_init(PtrHashSet *hs, const CevAllocator *alloc) {
+    hs->alloc = alloc;
+    hs->slots = hs->inline_slots;
+    hs->count = 0u;
+    hs->cap = 128u;
+    hs->oom = false;
+    memset((void *)hs->inline_slots, 0, sizeof(hs->inline_slots));
+}
+
+static void ptr_hash_set_free(PtrHashSet *hs) {
+    if (hs->slots != NULL && hs->slots != hs->inline_slots) {
+        hs->alloc->free(hs->alloc->ctx, (void *)hs->slots);
+    }
+    hs->slots = NULL;
+    hs->count = 0u;
+    hs->cap = 0u;
+}
+
+static size_t ptr_hash_slot(const void *p, size_t mask) {
+    uint64_t h = (uint64_t)(uintptr_t)p;
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return (size_t)(h & (uint64_t)mask);
+}
+
+/* Returns true if newly inserted, false if already present or OOM (check hs->oom). */
+static bool ptr_hash_set_insert(PtrHashSet *hs, const void *key) {
+    if (key == NULL || hs->oom) return false;
+    if ((hs->count + 1u) * 2u > hs->cap) {
+        if (hs->cap > (SIZE_MAX / 2u) / sizeof(const void *)) {
+            hs->oom = true;
+            return false;
+        }
+        size_t new_cap = hs->cap * 2u;
+        const void **ns = (const void **)hs->alloc->alloc(hs->alloc->ctx, new_cap * sizeof(const void *));
+        if (ns == NULL) {
+            hs->oom = true;
+            return false;
+        }
+        memset((void *)ns, 0, new_cap * sizeof(const void *));
+        size_t nmask = new_cap - 1u;
+        for (size_t i = 0u; i < hs->cap; i++) {
+            const void *k = hs->slots[i];
+            if (k == NULL) continue;
+            size_t idx = ptr_hash_slot(k, nmask);
+            while (ns[idx] != NULL) {
+                idx = (idx + 1u) & nmask;
             }
+            ns[idx] = k;
         }
-        return true;
+        if (hs->slots != hs->inline_slots) {
+            hs->alloc->free(hs->alloc->ctx, (void *)hs->slots);
+        }
+        hs->slots = ns;
+        hs->cap = new_cap;
     }
-    case STY_ENUM: {
-        const CevEnumDecl *ed = t->as.enm.decl;
-        if (ed == NULL || !ed->has_payload) return true;
-        for (size_t i = 0u; i < depth; i++) {
-            if (visited[i] == ed) return true;
-        }
-        if (depth >= 64u) return true;
-        visited[depth] = ed;
-        for (size_t i = 0u; i < ed->variant_count; i++) {
-            const SemaType *pt = ed->variants[i].resolved_payload;
-            if (pt != NULL && !check_c_abi_pointee(s, pt, span, visited, depth + 1u)) {
-                return false;
+    size_t mask = hs->cap - 1u;
+    size_t idx = ptr_hash_slot(key, mask);
+    while (hs->slots[idx] != NULL) {
+        if (hs->slots[idx] == key) return false;
+        idx = (idx + 1u) & mask;
+    }
+    hs->slots[idx] = key;
+    hs->count++;
+    return true;
+}
+
+static bool check_c_abi_pointee(Sema *s,
+                                const SemaType *root,
+                                CevSpan span) {
+    if (root == NULL) return true;
+    SmallPtrVec work;
+    PtrHashSet visited;
+    small_ptr_vec_init(&work, &s->arena->allocator);
+    ptr_hash_set_init(&visited, &s->arena->allocator);
+
+    bool ok = true;
+    if (!small_ptr_vec_push(&work, root)) {
+        s->diags->oom = true;
+        ok = false;
+    }
+
+    while (ok && work.count > 0u) {
+        const SemaType *t = (const SemaType *)work.items[--work.count];
+        if (t == NULL) continue;
+        switch (t->kind) {
+        case STY_VOID:
+        case STY_BOOL:
+        case STY_INT:
+        case STY_FLOAT:
+            break;
+        case STY_STR:
+        case STY_SLICE:
+            cev_diag_errorf(
+                s->diags, span,
+                "C ABI 'extern' pointer cannot reference Cev fat-pointer type '%s'; pass '.ptr' and '.len' explicitly",
+                type_str(s, t));
+            ok = false;
+            break;
+        case STY_PTR:
+            if (!small_ptr_vec_push(&work, t->as.ptr.inner)) {
+                s->diags->oom = true;
+                ok = false;
             }
+            break;
+        case STY_ARRAY:
+            if (!small_ptr_vec_push(&work, t->as.array.elem)) {
+                s->diags->oom = true;
+                ok = false;
+            }
+            break;
+        case STY_FN:
+            if (!t->as.fn.is_extern) {
+                cev_diag_errorf(
+                    s->diags, span,
+                    "C ABI 'extern' pointer cannot reference internal Cev function pointer '%s'; use 'extern sync fn(...)'",
+                    type_str(s, t));
+                ok = false;
+            }
+            break;
+        case STY_STRUCT: {
+            const CevStructDecl *sd = t->as.strct.decl;
+            if (sd == NULL) break;
+            if (!ptr_hash_set_insert(&visited, sd)) {
+                if (visited.oom) {
+                    s->diags->oom = true;
+                    ok = false;
+                }
+                break;
+            }
+            for (size_t i = 0u; i < sd->field_count; i++) {
+                const SemaType *ft = sd->fields[i].resolved_type;
+                if (ft != NULL && !small_ptr_vec_push(&work, ft)) {
+                    s->diags->oom = true;
+                    ok = false;
+                    break;
+                }
+            }
+            break;
         }
-        return true;
+        case STY_ENUM: {
+            const CevEnumDecl *ed = t->as.enm.decl;
+            if (ed == NULL || !ed->has_payload) break;
+            if (!ptr_hash_set_insert(&visited, ed)) {
+                if (visited.oom) {
+                    s->diags->oom = true;
+                    ok = false;
+                }
+                break;
+            }
+            for (size_t i = 0u; i < ed->variant_count; i++) {
+                const SemaType *pt = ed->variants[i].resolved_payload;
+                if (pt != NULL && !small_ptr_vec_push(&work, pt)) {
+                    s->diags->oom = true;
+                    ok = false;
+                    break;
+                }
+            }
+            break;
+        }
+        default:
+            break;
+        }
     }
-    default:
-        return true;
-    }
+
+    ptr_hash_set_free(&visited);
+    small_ptr_vec_free(&work);
+    return ok;
 }
 
 static bool check_c_abi_type(Sema *s, const SemaType *t, bool allow_void, CevSpan span) {
@@ -1279,10 +1497,8 @@ static bool check_c_abi_type(Sema *s, const SemaType *t, bool allow_void, CevSpa
     case STY_INT:
     case STY_FLOAT:
         return true;
-    case STY_PTR: {
-        const void *visited[64];
-        return check_c_abi_pointee(s, t->as.ptr.inner, span, visited, 0u);
-    }
+    case STY_PTR:
+        return check_c_abi_pointee(s, t->as.ptr.inner, span);
     case STY_ENUM:
         if (t->as.enm.decl->has_payload) {
             cev_diag_errorf(
@@ -2630,9 +2846,219 @@ static uint8_t get_local_ptr_taint(const Sema *s, size_t local_id) {
     return s->local_ptr_taint[local_id];
 }
 
-static uint8_t expr_ptr_taint(const Sema *s, const CevExpr *e);
+typedef struct {
+    bool is_stmt;
+    const void *node;
+} BlockWalkItem;
 
-static uint8_t expr_place_taint(const Sema *s, const CevExpr *e) {
+typedef struct {
+    const CevAllocator *alloc;
+    BlockWalkItem *items;
+    size_t count;
+    size_t cap;
+    bool oom;
+    BlockWalkItem inline_buf[64];
+} BlockWalkStack;
+
+static void block_walk_stack_init(BlockWalkStack *st, const CevAllocator *alloc) {
+    st->alloc = alloc;
+    st->items = st->inline_buf;
+    st->count = 0u;
+    st->cap = 64u;
+    st->oom = false;
+}
+
+static void block_walk_stack_free(BlockWalkStack *st) {
+    if (st->items != NULL && st->items != st->inline_buf) {
+        st->alloc->free(st->alloc->ctx, st->items);
+    }
+    st->items = NULL;
+    st->count = 0u;
+    st->cap = 0u;
+}
+
+static bool block_walk_push(BlockWalkStack *st, bool is_stmt, const void *node) {
+    if (node == NULL) return true;
+    if (st->oom) return false;
+    if (st->count == st->cap) {
+        if (st->cap > (SIZE_MAX / 2u) / sizeof(BlockWalkItem)) {
+            st->oom = true;
+            return false;
+        }
+        size_t new_cap = st->cap * 2u;
+        BlockWalkItem *nb = (BlockWalkItem *)st->alloc->alloc(st->alloc->ctx, new_cap * sizeof(BlockWalkItem));
+        if (nb == NULL) {
+            st->oom = true;
+            return false;
+        }
+        memcpy(nb, st->items, st->count * sizeof(BlockWalkItem));
+        if (st->items != st->inline_buf) {
+            st->alloc->free(st->alloc->ctx, st->items);
+        }
+        st->items = nb;
+        st->cap = new_cap;
+    }
+    st->items[st->count].is_stmt = is_stmt;
+    st->items[st->count].node = node;
+    st->count++;
+    return true;
+}
+
+/* Iteratively collect every 'break :blk <val>' expression targeting block_expr across all nested stmts/exprs. */
+static bool collect_block_break_values(Sema *s, const CevExpr *block_expr, SmallPtrVec *out_vals) {
+    if (block_expr == NULL || block_expr->kind != EXPR_BLOCK) return true;
+    size_t target_id = block_expr->as.block.codegen_id;
+    BlockWalkStack work;
+    block_walk_stack_init(&work, &s->arena->allocator);
+    bool ok = true;
+
+    for (size_t i = 0u; ok && i < block_expr->as.block.stmt_count; i++) {
+        if (!block_walk_push(&work, true, block_expr->as.block.stmts[i])) {
+            ok = false;
+        }
+    }
+
+    while (ok && work.count > 0u) {
+        BlockWalkItem it = work.items[--work.count];
+        if (it.is_stmt) {
+            const CevStmt *st = (const CevStmt *)it.node;
+            switch (st->kind) {
+            case STMT_BREAK:
+                if (st->as.brk.target_id == target_id && st->as.brk.value != NULL) {
+                    if (!small_ptr_vec_push(out_vals, st->as.brk.value)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok = block_walk_push(&work, false, st->as.brk.value);
+                break;
+            case STMT_VAR:
+                ok = block_walk_push(&work, false, st->as.var_decl.init);
+                break;
+            case STMT_DESTRUCT_VAR:
+                ok = block_walk_push(&work, false, st->as.destruct_var.init);
+                break;
+            case STMT_ASSIGN:
+                ok = block_walk_push(&work, false, st->as.assign.lhs) &&
+                     block_walk_push(&work, false, st->as.assign.rhs);
+                break;
+            case STMT_WHILE:
+                ok = block_walk_push(&work, false, st->as.while_stmt.cond) &&
+                     block_walk_push(&work, false, st->as.while_stmt.body);
+                break;
+            case STMT_DEFER:
+                ok = block_walk_push(&work, true, st->as.defer_stmt.stmt);
+                break;
+            case STMT_RETURN:
+                ok = block_walk_push(&work, false, st->as.ret.value);
+                break;
+            case STMT_SPAWN:
+                ok = block_walk_push(&work, false, st->as.spawn_stmt.call);
+                break;
+            case STMT_EXPR:
+                ok = block_walk_push(&work, false, st->as.expr_stmt.expr);
+                break;
+            case STMT_CONTINUE:
+                break;
+            }
+        } else {
+            const CevExpr *se = (const CevExpr *)it.node;
+            switch (se->kind) {
+            case EXPR_BLOCK:
+                for (size_t i = 0u; ok && i < se->as.block.stmt_count; i++) {
+                    ok = block_walk_push(&work, true, se->as.block.stmts[i]);
+                }
+                break;
+            case EXPR_IF:
+                ok = block_walk_push(&work, false, se->as.if_expr.cond) &&
+                     block_walk_push(&work, false, se->as.if_expr.then_branch) &&
+                     block_walk_push(&work, false, se->as.if_expr.else_branch);
+                break;
+            case EXPR_SWITCH:
+                ok = block_walk_push(&work, false, se->as.switch_expr.cond);
+                for (size_t i = 0u; ok && i < se->as.switch_expr.arm_count; i++) {
+                    ok = block_walk_push(&work, false, se->as.switch_expr.arms[i].body);
+                }
+                break;
+            case EXPR_BINARY:
+                ok = block_walk_push(&work, false, se->as.binary.lhs) &&
+                     block_walk_push(&work, false, se->as.binary.rhs);
+                break;
+            case EXPR_CALL:
+                ok = block_walk_push(&work, false, se->as.call.callee);
+                for (size_t i = 0u; ok && i < se->as.call.arg_count; i++) {
+                    ok = block_walk_push(&work, false, se->as.call.args[i]);
+                }
+                break;
+            case EXPR_BUILTIN_CALL:
+                for (size_t i = 0u; ok && i < se->as.builtin.arg_count; i++) {
+                    ok = block_walk_push(&work, false, se->as.builtin.args[i]);
+                }
+                break;
+            case EXPR_AWAIT_SINGLE:
+                ok = block_walk_push(&work, false, se->as.await_single.expr);
+                break;
+            case EXPR_AWAIT_ALL:
+            case EXPR_AWAIT_ANY:
+                for (size_t i = 0u; ok && i < se->as.await_group.call_count; i++) {
+                    ok = block_walk_push(&work, false, se->as.await_group.calls[i]);
+                }
+                break;
+            case EXPR_POSTFIX_DEREF:
+            case EXPR_POSTFIX_ADDR:
+            case EXPR_POSTFIX_UNWRAP:
+            case EXPR_RESULT_LIFT:
+            case EXPR_POSTFIX_SIZE:
+            case EXPR_POSTFIX_TAG:
+                ok = block_walk_push(&work, false, se->as.unary.target);
+                break;
+            case EXPR_POSTFIX_CAST:
+                ok = block_walk_push(&work, false, se->as.cast.target);
+                break;
+            case EXPR_POSTFIX_FIELD:
+                ok = block_walk_push(&work, false, se->as.field.target);
+                break;
+            case EXPR_POSTFIX_INDEX:
+                ok = block_walk_push(&work, false, se->as.index.target) &&
+                     block_walk_push(&work, false, se->as.index.index);
+                break;
+            case EXPR_POSTFIX_SLICE:
+                ok = block_walk_push(&work, false, se->as.slice.target) &&
+                     block_walk_push(&work, false, se->as.slice.lo) &&
+                     block_walk_push(&work, false, se->as.slice.hi);
+                break;
+            case EXPR_STRUCT_LIT:
+                for (size_t i = 0u; ok && i < se->as.struct_lit.field_count; i++) {
+                    ok = block_walk_push(&work, false, se->as.struct_lit.fields[i].value);
+                }
+                break;
+            case EXPR_ARRAY_LIT:
+                for (size_t i = 0u; ok && i < se->as.array_lit.elem_count; i++) {
+                    ok = block_walk_push(&work, false, se->as.array_lit.elems[i]);
+                }
+                break;
+            case EXPR_DOT_VARIANT:
+                if (se->as.dot_variant.has_arg) {
+                    ok = block_walk_push(&work, false, se->as.dot_variant.arg);
+                }
+                break;
+            default:
+                break;
+            }
+        }
+    }
+
+    if (!ok || work.oom || out_vals->oom) {
+        s->diags->oom = true;
+        ok = false;
+    }
+    block_walk_stack_free(&work);
+    return ok;
+}
+
+static uint8_t expr_ptr_taint(Sema *s, const CevExpr *e);
+
+static uint8_t expr_place_taint(Sema *s, const CevExpr *e) {
     if (e == NULL) return 0u;
     switch (e->kind) {
     case EXPR_IDENT:
@@ -2663,7 +3089,7 @@ static uint8_t expr_place_taint(const Sema *s, const CevExpr *e) {
     }
 }
 
-static uint8_t expr_ptr_taint(const Sema *s, const CevExpr *e) {
+static uint8_t expr_ptr_taint(Sema *s, const CevExpr *e) {
     if (e == NULL) return 0u;
     switch (e->kind) {
     case EXPR_IDENT:
@@ -2764,64 +3190,20 @@ static uint8_t expr_ptr_taint(const Sema *s, const CevExpr *e) {
                 t |= expr_ptr_taint(s, last->as.expr_stmt.expr);
             }
         }
-        size_t target_id = e->as.block.codegen_id;
-        const CevStmt *stack[128];
-        size_t sp = 0u;
-        for (size_t i = 0u; i < e->as.block.stmt_count && sp < 128u; i++) {
-            stack[sp++] = e->as.block.stmts[i];
+        SmallPtrVec bvals;
+        small_ptr_vec_init(&bvals, &s->arena->allocator);
+        if (!collect_block_break_values(s, e, &bvals)) {
+            small_ptr_vec_free(&bvals);
+            return (uint8_t)(CEV_TAINT_LOCAL | CEV_TAINT_PARAM);
         }
-        while (sp > 0u) {
-            const CevStmt *st = stack[--sp];
-            if (st == NULL) continue;
-            if (st->kind == STMT_BREAK && st->as.brk.target_id == target_id &&
-                st->as.brk.value != NULL) {
-                t |= expr_ptr_taint(s, st->as.brk.value);
-            } else if (st->kind == STMT_WHILE && st->as.while_stmt.body != NULL &&
-                       st->as.while_stmt.body->kind == EXPR_BLOCK) {
-                for (size_t i = 0u; i < st->as.while_stmt.body->as.block.stmt_count && sp < 128u; i++) {
-                    stack[sp++] = st->as.while_stmt.body->as.block.stmts[i];
-                }
-            } else if (st->kind == STMT_EXPR && st->as.expr_stmt.expr != NULL) {
-                const CevExpr *se = st->as.expr_stmt.expr;
-                if (se->kind == EXPR_BLOCK) {
-                    for (size_t i = 0u; i < se->as.block.stmt_count && sp < 128u; i++) {
-                        stack[sp++] = se->as.block.stmts[i];
-                    }
-                } else if (se->kind == EXPR_IF) {
-                    const CevExpr *branches[2] = {se->as.if_expr.then_branch, se->as.if_expr.else_branch};
-                    for (int bi = 0; bi < 2; bi++) {
-                        const CevExpr *br = branches[bi];
-                        while (br != NULL && br->kind == EXPR_IF) {
-                            if (br->as.if_expr.then_branch != NULL &&
-                                br->as.if_expr.then_branch->kind == EXPR_BLOCK) {
-                                for (size_t i = 0u; i < br->as.if_expr.then_branch->as.block.stmt_count && sp < 128u; i++) {
-                                    stack[sp++] = br->as.if_expr.then_branch->as.block.stmts[i];
-                                }
-                            }
-                            br = br->as.if_expr.else_branch;
-                        }
-                        if (br != NULL && br->kind == EXPR_BLOCK) {
-                            for (size_t i = 0u; i < br->as.block.stmt_count && sp < 128u; i++) {
-                                stack[sp++] = br->as.block.stmts[i];
-                            }
-                        }
-                    }
-                } else if (se->kind == EXPR_SWITCH) {
-                    for (size_t ai = 0u; ai < se->as.switch_expr.arm_count; ai++) {
-                        const CevExpr *ab = se->as.switch_expr.arms[ai].body;
-                        if (ab != NULL && ab->kind == EXPR_BLOCK) {
-                            for (size_t i = 0u; i < ab->as.block.stmt_count && sp < 128u; i++) {
-                                stack[sp++] = ab->as.block.stmts[i];
-                            }
-                        }
-                    }
-                }
-            }
+        for (size_t i = 0u; i < bvals.count; i++) {
+            t |= expr_ptr_taint(s, (const CevExpr *)bvals.items[i]);
         }
+        small_ptr_vec_free(&bvals);
         return t;
     }
     default:
-        return false;
+        return 0u;
     }
 }
 
@@ -5675,72 +6057,97 @@ static void run_sync_spawn_purity_pass(const CevProgram *prog,
 }
 
 
-static void collect_alias_add(size_t id, size_t *out, size_t *count, size_t max_out) {
-    for (size_t i = 0u; i < *count; i++) {
-        if (out[i] == id) return;
-    }
-    if (*count < max_out) {
-        out[(*count)++] = id;
-    }
-}
+static bool collect_expr_alias_targets(Sema *s,
+                                       const CevExpr *root,
+                                       SmallIdVec *out) {
+    if (root == NULL) return true;
+    SmallPtrVec work;
+    small_ptr_vec_init(&work, &s->arena->allocator);
+    bool ok = true;
 
-static void collect_expr_alias_targets_depth(const Sema *s,
-                                             const CevExpr *e,
-                                             size_t *out,
-                                             size_t *count,
-                                             size_t max_out,
-                                             int depth) {
-    if (e == NULL || depth > 32) return;
-    switch (e->kind) {
-    case EXPR_POSTFIX_ADDR: {
-        size_t rid = 0u;
-        if (find_root_local_id(e->as.unary.target, &rid)) {
-            collect_alias_add(rid, out, count, max_out);
-        }
-        return;
+    if (!small_ptr_vec_push(&work, root)) {
+        ok = false;
     }
-    case EXPR_IDENT:
-        if (e->as.ident.is_local &&
-            e->as.ident.local_id < s->local_aliases_cap &&
-            s->local_aliases != NULL) {
-            const LocalAliasList *al = &s->local_aliases[e->as.ident.local_id];
-            for (size_t i = 0u; i < al->count; i++) {
-                collect_alias_add(al->ids[i], out, count, max_out);
+
+    while (ok && work.count > 0u) {
+        const CevExpr *e = (const CevExpr *)work.items[--work.count];
+        if (e == NULL) continue;
+        switch (e->kind) {
+        case EXPR_POSTFIX_ADDR: {
+            size_t rid = 0u;
+            if (find_root_local_id(e->as.unary.target, &rid)) {
+                if (!small_id_vec_push_unique(out, rid)) {
+                    ok = false;
+                }
             }
+            break;
         }
-        return;
-    case EXPR_POSTFIX_CAST:
-        collect_expr_alias_targets_depth(s, e->as.cast.target, out, count, max_out, depth + 1);
-        return;
-    case EXPR_POSTFIX_UNWRAP:
-    case EXPR_RESULT_LIFT:
-        collect_expr_alias_targets_depth(s, e->as.unary.target, out, count, max_out, depth + 1);
-        return;
-    case EXPR_DOT_VARIANT:
-        if (e->as.dot_variant.has_arg) {
-            collect_expr_alias_targets_depth(s, e->as.dot_variant.arg, out, count, max_out, depth + 1);
-        }
-        return;
-    case EXPR_IF:
-        collect_expr_alias_targets_depth(s, e->as.if_expr.then_branch, out, count, max_out, depth + 1);
-        collect_expr_alias_targets_depth(s, e->as.if_expr.else_branch, out, count, max_out, depth + 1);
-        return;
-    case EXPR_SWITCH:
-        for (size_t i = 0u; i < e->as.switch_expr.arm_count; i++) {
-            collect_expr_alias_targets_depth(s, e->as.switch_expr.arms[i].body, out, count, max_out, depth + 1);
-        }
-        return;
-    case EXPR_BLOCK:
-        if (e->as.block.stmt_count > 0u) {
-            const CevStmt *last = e->as.block.stmts[e->as.block.stmt_count - 1u];
-            if (last->kind == STMT_EXPR) {
-                collect_expr_alias_targets_depth(s, last->as.expr_stmt.expr, out, count, max_out, depth + 1);
+        case EXPR_IDENT:
+            if (e->as.ident.is_local &&
+                e->as.ident.local_id < s->local_aliases_cap &&
+                s->local_aliases != NULL) {
+                const LocalAliasList *al = &s->local_aliases[e->as.ident.local_id];
+                for (size_t i = 0u; i < al->count; i++) {
+                    if (!small_id_vec_push_unique(out, al->ids[i])) {
+                        ok = false;
+                        break;
+                    }
+                }
             }
+            break;
+        case EXPR_POSTFIX_CAST:
+            ok = small_ptr_vec_push(&work, e->as.cast.target);
+            break;
+        case EXPR_POSTFIX_UNWRAP:
+        case EXPR_RESULT_LIFT:
+            ok = small_ptr_vec_push(&work, e->as.unary.target);
+            break;
+        case EXPR_DOT_VARIANT:
+            if (e->as.dot_variant.has_arg) {
+                ok = small_ptr_vec_push(&work, e->as.dot_variant.arg);
+            }
+            break;
+        case EXPR_IF:
+            ok = small_ptr_vec_push(&work, e->as.if_expr.then_branch) &&
+                 small_ptr_vec_push(&work, e->as.if_expr.else_branch);
+            break;
+        case EXPR_SWITCH:
+            for (size_t i = 0u; ok && i < e->as.switch_expr.arm_count; i++) {
+                ok = small_ptr_vec_push(&work, e->as.switch_expr.arms[i].body);
+            }
+            break;
+        case EXPR_BLOCK: {
+            if (e->as.block.stmt_count > 0u) {
+                const CevStmt *last = e->as.block.stmts[e->as.block.stmt_count - 1u];
+                if (last != NULL && last->kind == STMT_EXPR) {
+                    ok = small_ptr_vec_push(&work, last->as.expr_stmt.expr);
+                }
+            }
+            if (ok) {
+                SmallPtrVec bvals;
+                small_ptr_vec_init(&bvals, &s->arena->allocator);
+                if (!collect_block_break_values(s, e, &bvals)) {
+                    ok = false;
+                } else {
+                    for (size_t i = 0u; ok && i < bvals.count; i++) {
+                        ok = small_ptr_vec_push(&work, bvals.items[i]);
+                    }
+                }
+                small_ptr_vec_free(&bvals);
+            }
+            break;
         }
-        return;
-    default:
-        return;
+        default:
+            break;
+        }
     }
+
+    if (!ok || work.oom || out->oom) {
+        s->diags->oom = true;
+        ok = false;
+    }
+    small_ptr_vec_free(&work);
+    return ok;
 }
 
 static const CevExpr *find_deref_base_ptr(const CevExpr *lhs) {
@@ -5789,23 +6196,27 @@ static void propagate_expr_escapes(Sema *s, const CevExpr *e, bool *changed) {
     case EXPR_SWITCH: {
         const CevExpr *cond = e->as.switch_expr.cond;
         propagate_expr_escapes(s, cond, changed);
+        if (s->diags->oom) return;
         uint8_t cond_taint = expr_ptr_taint(s, cond);
         uint8_t cond_addr_taint = expr_place_taint(s, cond);
-        size_t cond_aliases[64];
-        size_t cond_alias_cnt = 0u;
-        collect_expr_alias_targets_depth(s, cond, cond_aliases, &cond_alias_cnt, 64u, 0);
+        SmallIdVec cond_aliases;
+        small_id_vec_init(&cond_aliases, &s->arena->allocator);
+        if (!collect_expr_alias_targets(s, cond, &cond_aliases)) {
+            small_id_vec_free(&cond_aliases);
+            return;
+        }
         size_t cond_root = 0u;
         bool cond_has_root = find_root_local_id(cond, &cond_root);
 
-        for (size_t i = 0u; i < e->as.switch_expr.arm_count; i++) {
+        for (size_t i = 0u; i < e->as.switch_expr.arm_count && !s->diags->oom; i++) {
             const CevSwitchArm *arm = &e->as.switch_expr.arms[i];
             if (arm->is_else && arm->else_has_bind &&
                 !(arm->else_bind_name.len == 1u && arm->else_bind_name.ptr[0] == '_')) {
                 if (mark_local_ptr_taint_changed(s, arm->else_local_id, cond_taint)) {
                     *changed = true;
                 }
-                for (size_t ai = 0u; ai < cond_alias_cnt; ai++) {
-                    if (add_local_alias_changed(s, arm->else_local_id, cond_aliases[ai])) {
+                for (size_t ai = 0u; ai < cond_aliases.count && !s->diags->oom; ai++) {
+                    if (add_local_alias_changed(s, arm->else_local_id, cond_aliases.items[ai])) {
                         *changed = true;
                     }
                 }
@@ -5815,8 +6226,8 @@ static void propagate_expr_escapes(Sema *s, const CevExpr *e, bool *changed) {
                     if (mark_local_ptr_taint_changed(s, pat->local_id, cond_taint)) {
                         *changed = true;
                     }
-                    for (size_t ai = 0u; ai < cond_alias_cnt; ai++) {
-                        if (add_local_alias_changed(s, pat->local_id, cond_aliases[ai])) {
+                    for (size_t ai = 0u; ai < cond_aliases.count && !s->diags->oom; ai++) {
+                        if (add_local_alias_changed(s, pat->local_id, cond_aliases.items[ai])) {
                             *changed = true;
                         }
                     }
@@ -5831,6 +6242,7 @@ static void propagate_expr_escapes(Sema *s, const CevExpr *e, bool *changed) {
             }
             propagate_expr_escapes(s, arm->body, changed);
         }
+        small_id_vec_free(&cond_aliases);
         return;
     }
     case EXPR_CALL:
@@ -5907,18 +6319,23 @@ static void propagate_stmt_escapes(Sema *s, const CevStmt *st, bool *changed) {
         if (st->as.var_decl.init != NULL) {
             const CevExpr *init = st->as.var_decl.init;
             propagate_expr_escapes(s, init, changed);
+            if (s->diags->oom) return;
             uint8_t taint = expr_ptr_taint(s, init);
             if (mark_local_ptr_taint_changed(s, st->as.var_decl.local_id, taint)) {
                 *changed = true;
             }
-            size_t aliases[64];
-            size_t acnt = 0u;
-            collect_expr_alias_targets_depth(s, init, aliases, &acnt, 64u, 0);
-            for (size_t i = 0u; i < acnt; i++) {
-                if (add_local_alias_changed(s, st->as.var_decl.local_id, aliases[i])) {
+            SmallIdVec aliases;
+            small_id_vec_init(&aliases, &s->arena->allocator);
+            if (!collect_expr_alias_targets(s, init, &aliases)) {
+                small_id_vec_free(&aliases);
+                return;
+            }
+            for (size_t i = 0u; i < aliases.count && !s->diags->oom; i++) {
+                if (add_local_alias_changed(s, st->as.var_decl.local_id, aliases.items[i])) {
                     *changed = true;
                 }
             }
+            small_id_vec_free(&aliases);
         }
         return;
     case STMT_DESTRUCT_VAR:
@@ -5926,8 +6343,9 @@ static void propagate_stmt_escapes(Sema *s, const CevStmt *st, bool *changed) {
             st->as.destruct_var.init->kind == EXPR_AWAIT_ALL) {
             const CevExpr *init = st->as.destruct_var.init;
             propagate_expr_escapes(s, init, changed);
+            if (s->diags->oom) return;
             for (size_t i = 0u; i < st->as.destruct_var.binding_count &&
-                                i < init->as.await_group.call_count; i++) {
+                                i < init->as.await_group.call_count && !s->diags->oom; i++) {
                 const CevExpr *call = init->as.await_group.calls[i];
                 size_t lid = st->as.destruct_var.bindings[i].local_id;
                 uint8_t taint = expr_ptr_taint(s, call);
@@ -5942,40 +6360,50 @@ static void propagate_stmt_escapes(Sema *s, const CevStmt *st, bool *changed) {
         const CevExpr *rhs = st->as.assign.rhs;
         propagate_expr_escapes(s, lhs, changed);
         propagate_expr_escapes(s, rhs, changed);
+        if (s->diags->oom) return;
         if (st->as.assign.op == TOK_ASSIGN) {
             uint8_t taint = expr_ptr_taint(s, rhs);
-            size_t rhs_aliases[64];
-            size_t rhs_acnt = 0u;
-            collect_expr_alias_targets_depth(s, rhs, rhs_aliases, &rhs_acnt, 64u, 0);
+            SmallIdVec rhs_aliases;
+            small_id_vec_init(&rhs_aliases, &s->arena->allocator);
+            if (!collect_expr_alias_targets(s, rhs, &rhs_aliases)) {
+                small_id_vec_free(&rhs_aliases);
+                return;
+            }
 
             size_t root_id = 0u;
             if (find_root_local_id(lhs, &root_id)) {
                 if (mark_local_ptr_taint_changed(s, root_id, taint)) {
                     *changed = true;
                 }
-                for (size_t i = 0u; i < rhs_acnt; i++) {
-                    if (add_local_alias_changed(s, root_id, rhs_aliases[i])) {
+                for (size_t i = 0u; i < rhs_aliases.count && !s->diags->oom; i++) {
+                    if (add_local_alias_changed(s, root_id, rhs_aliases.items[i])) {
                         *changed = true;
                     }
                 }
             } else {
                 const CevExpr *base_ptr = find_deref_base_ptr(lhs);
-                if (base_ptr != NULL && (taint != 0u || rhs_acnt > 0u)) {
-                    size_t dst_targets[64];
-                    size_t dst_cnt = 0u;
-                    collect_expr_alias_targets_depth(s, base_ptr, dst_targets, &dst_cnt, 64u, 0);
-                    for (size_t i = 0u; i < dst_cnt; i++) {
-                        if (taint != 0u && mark_local_ptr_taint_changed(s, dst_targets[i], taint)) {
+                if (base_ptr != NULL && (taint != 0u || rhs_aliases.count > 0u)) {
+                    SmallIdVec dst_targets;
+                    small_id_vec_init(&dst_targets, &s->arena->allocator);
+                    if (!collect_expr_alias_targets(s, base_ptr, &dst_targets)) {
+                        small_id_vec_free(&dst_targets);
+                        small_id_vec_free(&rhs_aliases);
+                        return;
+                    }
+                    for (size_t i = 0u; i < dst_targets.count && !s->diags->oom; i++) {
+                        if (taint != 0u && mark_local_ptr_taint_changed(s, dst_targets.items[i], taint)) {
                             *changed = true;
                         }
-                        for (size_t j = 0u; j < rhs_acnt; j++) {
-                            if (add_local_alias_changed(s, dst_targets[i], rhs_aliases[j])) {
+                        for (size_t j = 0u; j < rhs_aliases.count && !s->diags->oom; j++) {
+                            if (add_local_alias_changed(s, dst_targets.items[i], rhs_aliases.items[j])) {
                                 *changed = true;
                             }
                         }
                     }
+                    small_id_vec_free(&dst_targets);
                 }
             }
+            small_id_vec_free(&rhs_aliases);
         }
         return;
     }
@@ -6173,7 +6601,9 @@ static void run_fn_escape_fixpoint(Sema *s, const CevFnDecl *fn) {
         changed = false;
         propagate_expr_escapes(s, fn->body, &changed);
     } while (changed && !s->diags->oom);
-    verify_expr_escapes(s, fn->body);
+    if (!s->diags->oom) {
+        verify_expr_escapes(s, fn->body);
+    }
 }
 
 /* =========================================================================

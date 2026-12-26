@@ -1,0 +1,44 @@
+// EXPECT-ERROR: C ABI 'extern' pointer cannot reference Cev fat-pointer type
+struct D0 { s: str, }
+struct D1 { a: .* D0, b: .* D0, }
+struct D2 { a: .* D1, b: .* D1, }
+struct D3 { a: .* D2, b: .* D2, }
+struct D4 { a: .* D3, b: .* D3, }
+struct D5 { a: .* D4, b: .* D4, }
+struct D6 { a: .* D5, b: .* D5, }
+struct D7 { a: .* D6, b: .* D6, }
+struct D8 { a: .* D7, b: .* D7, }
+struct D9 { a: .* D8, b: .* D8, }
+struct D10 { a: .* D9, b: .* D9, }
+struct D11 { a: .* D10, b: .* D10, }
+struct D12 { a: .* D11, b: .* D11, }
+struct D13 { a: .* D12, b: .* D12, }
+struct D14 { a: .* D13, b: .* D13, }
+struct D15 { a: .* D14, b: .* D14, }
+struct D16 { a: .* D15, b: .* D15, }
+struct D17 { a: .* D16, b: .* D16, }
+struct D18 { a: .* D17, b: .* D17, }
+struct D19 { a: .* D18, b: .* D18, }
+struct D20 { a: .* D19, b: .* D19, }
+struct D21 { a: .* D20, b: .* D20, }
+struct D22 { a: .* D21, b: .* D21, }
+struct D23 { a: .* D22, b: .* D22, }
+struct D24 { a: .* D23, b: .* D23, }
+struct D25 { a: .* D24, b: .* D24, }
+struct D26 { a: .* D25, b: .* D25, }
+struct D27 { a: .* D26, b: .* D26, }
+struct D28 { a: .* D27, b: .* D27, }
+struct D29 { a: .* D28, b: .* D28, }
+struct D30 { a: .* D29, b: .* D29, }
+struct D31 { a: .* D30, b: .* D30, }
+struct D32 { a: .* D31, b: .* D31, }
+struct D33 { a: .* D32, b: .* D32, }
+struct D34 { a: .* D33, b: .* D33, }
+struct D35 { a: .* D34, b: .* D34, }
+struct D36 { a: .* D35, b: .* D35, }
+struct D37 { a: .* D36, b: .* D36, }
+struct D38 { a: .* D37, b: .* D37, }
+struct D39 { a: .* D38, b: .* D38, }
+struct D40 { a: .* D39, b: .* D39, }
+extern sync fn bad_dag(p: .* D40);
+fn main() i32 { return 0; }
