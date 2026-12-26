@@ -1,0 +1,4 @@
+// EXPECT-ERROR: must be a mutable pointer
+sync fn bad(dst: .* const u8, src: .* const u8) {
+    @memcpy(dst, src, 4);
+}

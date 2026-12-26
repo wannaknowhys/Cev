@@ -1,0 +1,4 @@
+// EXPECT-ERROR: expects 3 arguments (dst, src, len), got 2
+sync fn bad(dst: .* u8, src: .* const u8) {
+    @memmove(dst, src);
+}

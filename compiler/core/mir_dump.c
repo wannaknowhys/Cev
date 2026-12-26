@@ -136,6 +136,8 @@ static const char *builtin_name(MirBuiltinKind k) {
     case MIR_BUILTIN_ATOMIC_FETCH_SUB: return "@atomic_fetch_sub";
     case MIR_BUILTIN_ATOMIC_SWAP:      return "@atomic_swap";
     case MIR_BUILTIN_ATOMIC_CAS:       return "@atomic_cas";
+    case MIR_BUILTIN_MEMCPY:           return "@memcpy";
+    case MIR_BUILTIN_MEMMOVE:          return "@memmove";
     }
     return "@builtin";
 }

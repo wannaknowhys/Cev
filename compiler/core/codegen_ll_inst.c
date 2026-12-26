@@ -1278,6 +1278,65 @@ void cev_llcg_emit_mir_inst(LlCg *cg, const MirInst *in) {
             cev_llcg_emit_store_val(cg, cev_llcg_slot_ptr(cg, in->as.builtin.dst), dst_ty, ok8);
             break;
         }
+        case MIR_BUILTIN_MEMCPY:
+        case MIR_BUILTIN_MEMMOVE: {
+            bool is_memcpy = (in->as.builtin.kind == MIR_BUILTIN_MEMCPY);
+            const char *dst_p = cev_llcg_emit_mir_operand(cg, &in->as.builtin.args[0]);
+            const char *src_p = cev_llcg_emit_mir_operand(cg, &in->as.builtin.args[1]);
+            const char *len_v = cev_llcg_emit_mir_operand(cg, &in->as.builtin.args[2]);
+
+            /* Guard len == 0 (empty-slice sentinel) and dst == src (self-copy) in all opt modes. */
+            const char *is_zero = cev_llcg_fresh_tmp(cg);
+            const char *is_same = cev_llcg_fresh_tmp(cg);
+            const char *skip = cev_llcg_fresh_tmp(cg);
+            const char *work_bb = cev_llcg_fresh_lbl(cg, is_memcpy ? "memcpy_work" : "memmove_work");
+            const char *done_bb = cev_llcg_fresh_lbl(cg, is_memcpy ? "memcpy_done" : "memmove_done");
+            cev_ll_icmp(&cg->body_buf, is_zero, "eq", "i64", len_v, "0");
+            cev_ll_icmp(&cg->body_buf, is_same, "eq", "ptr", dst_p, src_p);
+            cev_ll_binop(&cg->body_buf, skip, "or", "i1", is_zero, is_same);
+            cev_llcg_emit_cond_br(cg, skip, done_bb, work_bb);
+
+            cev_llcg_emit_label(cg, work_bb);
+            if (is_memcpy && cg->safety_checks) {
+                /* O(1) overlap check: |dst - src| < len traps (adjacency |dst - src| == len is valid). */
+                const char *da = cev_llcg_fresh_tmp(cg);
+                const char *sa = cev_llcg_fresh_tmp(cg);
+                const char *d_gt_s = cev_llcg_fresh_tmp(cg);
+                const char *d_sub_s = cev_llcg_fresh_tmp(cg);
+                const char *s_sub_d = cev_llcg_fresh_tmp(cg);
+                const char *dist = cev_llcg_fresh_tmp(cg);
+                const char *ov = cev_llcg_fresh_tmp(cg);
+                const char *trap_bb = cev_llcg_fresh_lbl(cg, "memcpy_trap");
+                const char *copy_bb = cev_llcg_fresh_lbl(cg, "memcpy_copy");
+                cev_ll_cast(&cg->body_buf, da, "ptrtoint", "ptr", dst_p, "i64");
+                cev_ll_cast(&cg->body_buf, sa, "ptrtoint", "ptr", src_p, "i64");
+                cev_ll_icmp(&cg->body_buf, d_gt_s, "ugt", "i64", da, sa);
+                cev_ll_binop(&cg->body_buf, d_sub_s, "sub", "i64", da, sa);
+                cev_ll_binop(&cg->body_buf, s_sub_d, "sub", "i64", sa, da);
+                cev_buf_printf(&cg->body_buf,
+                               "  %s = select i1 %s, i64 %s, i64 %s\n",
+                               dist, d_gt_s, d_sub_s, s_sub_d);
+                cev_ll_icmp(&cg->body_buf, ov, "ult", "i64", dist, len_v);
+                cev_llcg_emit_cond_br(cg, ov, trap_bb, copy_bb);
+
+                cev_llcg_emit_label(cg, trap_bb);
+                cev_llcg_emit_trap_bb(cg, "@.trap.memcpy_alias");
+
+                cev_llcg_emit_label(cg, copy_bb);
+            }
+            if (is_memcpy) {
+                cev_buf_printf(&cg->body_buf,
+                               "  call void @llvm.memcpy.p0.p0.i64(ptr align 1 %s, ptr align 1 %s, i64 %s, i1 false)\n",
+                               dst_p, src_p, len_v);
+            } else {
+                cev_buf_printf(&cg->body_buf,
+                               "  call void @llvm.memmove.p0.p0.i64(ptr align 1 %s, ptr align 1 %s, i64 %s, i1 false)\n",
+                               dst_p, src_p, len_v);
+            }
+            cev_llcg_emit_br(cg, done_bb);
+            cev_llcg_emit_label(cg, done_bb);
+            break;
+        }
 
         }
         break;

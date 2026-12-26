@@ -323,6 +323,8 @@ static bool is_prefix_builtin(CevStr name) {
            cev_str_eq_cstr(name, "@atomic_fetch_sub") ||
            cev_str_eq_cstr(name, "@atomic_swap") ||
            cev_str_eq_cstr(name, "@atomic_cas") ||
+           cev_str_eq_cstr(name, "@memcpy") ||
+           cev_str_eq_cstr(name, "@memmove") ||
            cev_str_eq_cstr(name, "@offload") ||
            cev_str_eq_cstr(name, "@mode_require");
 }
@@ -344,7 +346,9 @@ static bool is_prefix_only_name(CevStr name) {
            cev_str_eq_cstr(name, "__io_submit") ||
            cev_str_eq_cstr(name, "__read_cycle_counter") ||
            cev_str_eq_cstr(name, "offload") ||
-           cev_str_eq_cstr(name, "mode_require");
+           cev_str_eq_cstr(name, "mode_require") ||
+           cev_str_eq_cstr(name, "memcpy") ||
+           cev_str_eq_cstr(name, "memmove");
 }
 
 static CevExpr **parse_arg_list(Parser *p, size_t *out_count, CevSpan *out_end_span) {

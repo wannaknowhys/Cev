@@ -3401,6 +3401,65 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             e->sema_type = s->ty_i64;
             return e->sema_type;
         }
+        if (cev_str_eq_cstr(name, "@memcpy") || cev_str_eq_cstr(name, "@memmove")) {
+            if (e->as.builtin.arg_count != 3u) {
+                cev_diag_errorf(s->diags, e->span,
+                                "builtin '%.*s' expects 3 arguments (dst, src, len), got %zu",
+                                (int)name.len, name.ptr, e->as.builtin.arg_count);
+                return NULL;
+            }
+            SemaType *at0 = check_expr(s, e->as.builtin.args[0]);
+            SemaType *at1 = check_expr(s, e->as.builtin.args[1]);
+            SemaType *at2 = check_expr(s, e->as.builtin.args[2]);
+            if (at0 == NULL || at1 == NULL || at2 == NULL) return NULL;
+
+            if (at0->kind != STY_PTR || at0->as.ptr.inner == NULL) {
+                cev_diag_errorf(s->diags, e->as.builtin.args[0]->span,
+                                "builtin '%.*s' arg 1 (dst) expects '.* u8' or '.* void', got '%s'",
+                                (int)name.len, name.ptr, type_str(s, at0));
+                return NULL;
+            }
+            if (at0->as.ptr.inner->is_const) {
+                cev_diag_errorf(s->diags, e->as.builtin.args[0]->span,
+                                "builtin '%.*s' arg 1 (dst) must be a mutable pointer, got '%s'",
+                                (int)name.len, name.ptr, type_str(s, at0));
+                return NULL;
+            }
+            const SemaType *d_in = at0->as.ptr.inner;
+            bool dst_ok = (d_in->kind == STY_VOID) ||
+                          (d_in->kind == STY_INT && !d_in->as.int_ty.is_signed &&
+                           !d_in->as.int_ty.is_size && d_in->as.int_ty.bits == 8u);
+            if (!dst_ok) {
+                cev_diag_errorf(s->diags, e->as.builtin.args[0]->span,
+                                "builtin '%.*s' arg 1 (dst) expects '.* u8' or '.* void', got '%s'",
+                                (int)name.len, name.ptr, type_str(s, at0));
+                return NULL;
+            }
+            if (at1->kind != STY_PTR || at1->as.ptr.inner == NULL) {
+                cev_diag_errorf(s->diags, e->as.builtin.args[1]->span,
+                                "builtin '%.*s' arg 2 (src) expects '.* u8', '.* const u8', or '.* void', got '%s'",
+                                (int)name.len, name.ptr, type_str(s, at1));
+                return NULL;
+            }
+            const SemaType *s_in = at1->as.ptr.inner;
+            bool src_ok = (s_in->kind == STY_VOID) ||
+                          (s_in->kind == STY_INT && !s_in->as.int_ty.is_signed &&
+                           !s_in->as.int_ty.is_size && s_in->as.int_ty.bits == 8u);
+            if (!src_ok) {
+                cev_diag_errorf(s->diags, e->as.builtin.args[1]->span,
+                                "builtin '%.*s' arg 2 (src) expects '.* u8', '.* const u8', or '.* void', got '%s'",
+                                (int)name.len, name.ptr, type_str(s, at1));
+                return NULL;
+            }
+            if (!coerce_expr(s, e->as.builtin.args[2], s->ty_usize)) {
+                cev_diag_errorf(s->diags, e->as.builtin.args[2]->span,
+                                "builtin '%.*s' arg 3 (len) expects 'usize'",
+                                (int)name.len, name.ptr);
+                return NULL;
+            }
+            e->sema_type = s->ty_void;
+            return e->sema_type;
+        }
         if (cev_str_eq_cstr(name, "@mode_require")) {
             if (s->runtime_mode == CEV_RT_NONE) {
                 cev_diag_errorf(

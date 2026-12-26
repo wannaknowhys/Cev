@@ -369,6 +369,7 @@ static void emit_runtime_preamble(LlCg *cg) {
     if (cg->runtime_mode == CEV_RT_NONE) {
         cev_buf_puts(&cg->globals_buf,
             "declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)\n"
+            "declare void @llvm.memmove.p0.p0.i64(ptr writeonly, ptr readonly, i64, i1 immarg)\n"
             "declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)\n"
             "declare void @llvm.trap()\n"
             "declare i64 @llvm.readcyclecounter()\n"
@@ -379,8 +380,10 @@ static void emit_runtime_preamble(LlCg *cg) {
             "@.trap.div = private unnamed_addr constant [24 x i8] c\"integer divide overflow\\00\", align 1\n"
             "@.trap.mod = private unnamed_addr constant [24 x i8] c\"integer modulo overflow\\00\", align 1\n"
             "@.trap.mode_offload = private unnamed_addr constant [34 x i8] c\"function requires '@offload' mode\\00\", align 1\n"
-            "@.trap.oob = private unnamed_addr constant [20 x i8] c\"index out of bounds\\00\", align 1\n\n"
+            "@.trap.oob = private unnamed_addr constant [20 x i8] c\"index out of bounds\\00\", align 1\n"
+            "@.trap.memcpy_alias = private unnamed_addr constant [13 x i8] c\"memcpy alias\\00\", align 1\n\n"
             "declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)\n"
+            "declare void @llvm.memmove.p0.p0.i64(ptr writeonly, ptr readonly, i64, i1 immarg)\n"
             "declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)\n"
             "declare i64 @llvm.readcyclecounter()\n"
             "declare i32 @cev_rt_init(ptr, ptr)\n"
