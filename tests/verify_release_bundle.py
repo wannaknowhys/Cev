@@ -144,7 +144,7 @@ def main() -> int:
             print(f"[FAIL] build arena.cev failed (rc={r_ab.returncode}): {r_ab.stderr.strip()!r}", file=sys.stderr)
             return 1
         r_ar = run_cmd([str(arena_exe)], timeout_sec=30.0, cwd=work_dir)
-        if r_ar.returncode != 42 or r_ar.stdout != "5050\n":
+        if r_ar.returncode != 0 or r_ar.stdout != "5050\n":
             print(f"[FAIL] run arena failed (rc={r_ar.returncode}, stdout={r_ar.stdout!r}, stderr={r_ar.stderr!r})", file=sys.stderr)
             return 1
         print("[PASS] arena.cev (std/mem) built & ran cleanly via PATH in spaced dir")

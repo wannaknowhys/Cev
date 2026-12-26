@@ -204,13 +204,9 @@ jobs:
             echo "$HELLO_OUT"
             test "$HELLO_OUT" = "Hello, Cev!"
             cevc /work/pkg/examples/arena.cev -o /work/arena
-            set +e
             ARENA_OUT="$(/work/arena)"
-            ARENA_RC=$?
-            set -e
-            echo "$ARENA_OUT (rc=$ARENA_RC)"
+            echo "$ARENA_OUT"
             test "$ARENA_OUT" = "5050"
-            test "$ARENA_RC" -eq 42
           '
 
   linux-asan-ubsan:

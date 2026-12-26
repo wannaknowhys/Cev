@@ -1,13 +1,14 @@
 // Demo: @offload runs the job on a dedicated OS thread; the job may
 // suspend (@sleep_ms) and resumes on that same thread (DESIGN 11.2).
-// Deterministic: prints 42, returns 42.
+// Deterministic: prints 42, returns 0.
 const time = import "std/time";
 fn job() i32 {
     time.sleep_ms(5);
     const inner: i32 = @offload(nested());
     time.sleep_ms(5);
     @println(inner);
-    return inner;
+    if (inner == 42) { return 0; }
+    return 1;
 }
 
 fn nested() i32 {

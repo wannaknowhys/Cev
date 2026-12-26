@@ -1,5 +1,5 @@
 // Demo: ArenaAllocator over a fixed buffer -- allocate, use, deinit once.
-// Deterministic: sum 1..=100 = 5050, prints 5050, returns 42.
+// Deterministic: sum 1..=100 = 5050, prints 5050, returns 0.
 const mem = import "std/mem";
 
 global var g_buf: [8192] u8;
@@ -29,6 +29,6 @@ fn main() i32 {
     const total: i64 = fill_and_sum(bytes);
     mem.arena_deinit(arena.&);
     @println(total);
-    if (total == 5050) { return 42; }
+    if (total == 5050) { return 0; }
     return 1;
 }
