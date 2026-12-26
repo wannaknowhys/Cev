@@ -254,7 +254,30 @@ static void print_usage(FILE *out) {
             "  cevc --version | -V\n");
 }
 
-int main(int argc, char **argv) {
+typedef struct {
+    const char **items;
+    size_t count;
+    size_t cap;
+} ExtraCSrcList;
+
+static bool extra_c_src_push(ExtraCSrcList *list, const char *path) {
+    if (list->count == list->cap) {
+        size_t next_cap = (list->cap == 0u) ? 16u : (list->cap * 2u);
+        if (next_cap <= list->cap || next_cap > ((size_t)-1) / sizeof(const char *)) {
+            return false;
+        }
+        const char **grown = (const char **)realloc((void *)list->items, next_cap * sizeof(const char *));
+        if (grown == NULL) {
+            return false;
+        }
+        list->items = grown;
+        list->cap = next_cap;
+    }
+    list->items[list->count++] = path;
+    return true;
+}
+
+static int run_cli(int argc, char **argv, ExtraCSrcList *extra_c_list) {
     CliMode mode = MODE_BUILD;
     CevOptMode opt_mode = CEV_OPT_DEBUG;
     CevRuntimeMode runtime_mode = CEV_RT_HOSTED;
@@ -267,8 +290,6 @@ int main(int argc, char **argv) {
     const char *target_triple = NULL;
     const char *runtime_dir_override = NULL;
     const char *std_dir_override = NULL;
-    const char *extra_c_srcs[16];
-    size_t extra_c_count = 0u;
     bool keep_ll = false;
     int rt_stats_override = -1; /* -1: auto by opt_mode, 0: force off, 1: force on */
     bool link_libc = false;
@@ -394,11 +415,10 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "cevc: missing argument after '--c-src'\n");
                 return 2;
             }
-            if (extra_c_count >= 16u) {
-                fprintf(stderr, "cevc: too many '--c-src' inputs (max 16)\n");
-                return 2;
+            if (!extra_c_src_push(extra_c_list, argv[++i])) {
+                fprintf(stderr, "cevc: out of memory recording '--c-src' input\n");
+                return 1;
             }
-            extra_c_srcs[extra_c_count++] = argv[++i];
         } else if (strcmp(argv[i], "--print-runtime-dir") == 0) {
             mode = MODE_PRINT_RUNTIME_DIR;
         } else if (strcmp(argv[i], "--print-std-dir") == 0) {
@@ -843,7 +863,7 @@ int main(int argc, char **argv) {
                                                        opt_mode, rt_backend, io_engine,
                                                        rt_stats_enabled, link_libc,
                                                        disable_lld, disable_compiler_rt,
-                                                       extra_c_srcs, extra_c_count,
+                                                       extra_c_list->items, extra_c_list->count,
                                                        &td)) {
                                 fprintf(stderr, "cevc: LLVM IR backend compilation failed\n");
                                 exit_code = 1;
@@ -863,4 +883,12 @@ int main(int argc, char **argv) {
     }
     free(single_src);
     return exit_code;
+}
+
+int main(int argc, char **argv) {
+    ExtraCSrcList extra_c_list;
+    memset(&extra_c_list, 0, sizeof(extra_c_list));
+    int rc = run_cli(argc, argv, &extra_c_list);
+    free((void *)extra_c_list.items);
+    return rc;
 }

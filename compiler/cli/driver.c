@@ -561,11 +561,6 @@ bool cev_driver_compile_ll(const char *ll_path,
 #endif
 #endif
 
-    if (extra_c_count > 16u) {
-        fprintf(stderr, "cevc: too many '--c-src' inputs (max 16)\n");
-        return false;
-    }
-
     const char *cc = resolve_compiler(cc_override, true);
     if (cc == NULL) {
         fprintf(stderr,
@@ -624,13 +619,27 @@ bool cev_driver_compile_ll(const char *ll_path,
 
     const char *opt_flag = opt_mode_cc_flag(opt_mode);
     const char *rt_opt_flag = rt_opt_cc_flag(opt_mode);
-    const char *extra_objs[16];
+    const char **extra_objs = NULL;
     size_t built_extras = 0u;
+    if (extra_c_count > 0u) {
+        if (extra_c_srcs == NULL) {
+            fprintf(stderr, "cevc: invalid '--c-src' list\n");
+            if (owns_td) cev_temp_dir_cleanup(&local_td);
+            return false;
+        }
+        extra_objs = (const char **)calloc(extra_c_count, sizeof(const char *));
+        if (extra_objs == NULL) {
+            fprintf(stderr, "cevc: out of memory allocating '--c-src' object list\n");
+            if (owns_td) cev_temp_dir_cleanup(&local_td);
+            return false;
+        }
+    }
 
     const char *rt_ll_input = rt_ll;
     if (!rt_stats_enabled) {
         const char *rt_ll_tmp = cev_temp_dir_add_file(td, "rt_nostats.ll");
         if (rt_ll_tmp == NULL || !write_rt_ll_nostats(rt_ll, rt_ll_tmp)) {
+            free((void *)extra_objs);
             if (owns_td) cev_temp_dir_cleanup(&local_td);
             return false;
         }
@@ -754,6 +763,7 @@ bool cev_driver_compile_ll(const char *ll_path,
         cev_argv_free(&argv);
     }
 
+    free((void *)extra_objs);
     if (owns_td) {
         cev_temp_dir_cleanup(&local_td);
     }

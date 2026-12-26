@@ -1118,6 +1118,48 @@ def run_versioning_checks(cevc_path: Path, cc_path: str | None, repo_root: Path,
     shutil.rmtree(bundle_dir, ignore_errors=True)
     shutil.rmtree(unrelated_cwd, ignore_errors=True)
 
+    # 12. More than 16 --c-src inputs (P2-06 dynamic array)
+    total += 1
+    csrc_dir = out_dir / "p206_many_csrc"
+    if csrc_dir.exists():
+        shutil.rmtree(csrc_dir)
+    csrc_dir.mkdir(parents=True, exist_ok=True)
+    c_files: list[Path] = []
+    extern_decls: list[str] = []
+    sum_lines: list[str] = []
+    n_csrcs = 20
+    for idx in range(n_csrcs):
+        cf = csrc_dir / f"part_{idx}.c"
+        cf.write_text(f"int cev_csrc_val_{idx}(void) {{ return {idx + 1}; }}\n", encoding="utf-8")
+        c_files.append(cf)
+        extern_decls.append(f"extern sync fn cev_csrc_val_{idx}() i32;")
+        sum_lines.append(f"    total += cev_csrc_val_{idx}();")
+    cev_many = csrc_dir / "main_many.cev"
+    cev_many.write_text(
+        "\n".join(extern_decls)
+        + "\nfn main() i32 {\n    var total: i32 = 0;\n"
+        + "\n".join(sum_lines)
+        + "\n    if (total != 210) { return 1; }\n    @println(\"MANY_CSRC_OK\");\n    return 0;\n}\n",
+        encoding="utf-8",
+    )
+    many_exe = csrc_dir / f"many_csrc{exe_suffix}"
+    many_cmd = [str(cevc_path), str(cev_many), "-o", str(many_exe)]
+    if cc_path:
+        many_cmd += ["--cc", str(cc_path)]
+    for cf in c_files:
+        many_cmd += ["--c-src", str(cf)]
+    many_build = run_cmd(many_cmd)
+    many_run = run_cmd([str(many_exe)]) if many_build.returncode == 0 and many_exe.is_file() else None
+    if many_build.returncode == 0 and many_run is not None and many_run.returncode == 0 and many_run.stdout.strip() == "MANY_CSRC_OK":
+        print("[PASS] driver_dynamic_c_src_over_16")
+    else:
+        print(
+            f"[FAIL] driver_dynamic_c_src_over_16 "
+            f"(build={many_build.returncode}:{many_build.stderr.strip()!r}, run={None if many_run is None else (many_run.returncode, many_run.stdout.strip())})"
+        )
+        failures += 1
+    shutil.rmtree(csrc_dir, ignore_errors=True)
+
     return total, failures
 
 
