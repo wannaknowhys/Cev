@@ -7,10 +7,19 @@
 #endif
 #include <windows.h>
 #else
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+#if !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
+#endif
+#if !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 700
+#endif
 #include <unistd.h>
 #endif
 
+#include "cache.h"
 #include "cev_version.h"
 #include "driver.h"
 #include "paths.h"
@@ -515,11 +524,169 @@ static void append_linux_llvm_link_flags(const char *cc,
 }
 #endif
 
+static char *resolve_cc_exe_canonical_alloc(const char *cc_spec) {
+    if (cc_spec == NULL || cc_spec[0] == '\0') return NULL;
+    CevArgv toks;
+    cev_argv_init(&toks);
+    if (!cev_argv_push_cc_spec(&toks, cc_spec) || toks.count == 0u) {
+        cev_argv_free(&toks);
+        return NULL;
+    }
+
+    const char *exe_tok = toks.items[0];
+    for (size_t i = 0u; i < toks.count && i < 3u; i++) {
+        const char *t = toks.items[i];
+        const char *base = t;
+        for (const char *p = t; *p != '\0'; p++) {
+            if (*p == '/' || *p == '\\') base = p + 1;
+        }
+        size_t blen = strlen(base);
+        if (blen >= 4u && base[blen - 4u] == '.' &&
+            (base[blen - 3u] == 'e' || base[blen - 3u] == 'E') &&
+            (base[blen - 2u] == 'x' || base[blen - 2u] == 'X') &&
+            (base[blen - 1u] == 'e' || base[blen - 1u] == 'E')) {
+            blen -= 4u;
+        }
+        if ((blen == 6u && memcmp(base, "ccache", 6u) == 0) ||
+            (blen == 7u && memcmp(base, "sccache", 7u) == 0) ||
+            (blen == 6u && memcmp(base, "distcc", 6u) == 0)) {
+            continue;
+        }
+        exe_tok = t;
+        break;
+    }
+
+    char *resolved = NULL;
+#if defined(_WIN32)
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, exe_tok, -1, NULL, 0);
+    if (wlen > 0) {
+        wchar_t *wexe = (wchar_t *)malloc((size_t)wlen * sizeof(wchar_t));
+        if (wexe != NULL) {
+            if (MultiByteToWideChar(CP_UTF8, 0, exe_tok, -1, wexe, wlen) > 0) {
+                wchar_t wfound[4096];
+                DWORD got = SearchPathW(NULL, wexe, L".exe", 4096u, wfound, NULL);
+                const wchar_t *src_w = (got > 0u && got < 4096u) ? wfound : wexe;
+                wchar_t wfull[4096];
+                DWORD flen = GetFullPathNameW(src_w, 4096u, wfull, NULL);
+                if (flen > 0u && flen < 4096u) {
+                    int ulen = WideCharToMultiByte(CP_UTF8, 0, wfull, -1, NULL, 0, NULL, NULL);
+                    if (ulen > 0) {
+                        resolved = (char *)malloc((size_t)ulen);
+                        if (resolved != NULL &&
+                            WideCharToMultiByte(CP_UTF8, 0, wfull, -1, resolved, ulen, NULL, NULL) <= 0) {
+                            free(resolved);
+                            resolved = NULL;
+                        }
+                    }
+                }
+            }
+            free(wexe);
+        }
+    }
+#else
+    if (strchr(exe_tok, '/') != NULL) {
+        resolved = realpath(exe_tok, NULL);
+    } else {
+        const char *path_env = getenv("PATH");
+        if (path_env != NULL) {
+            const char *p = path_env;
+            size_t elen = strlen(exe_tok);
+            while (*p != '\0' && resolved == NULL) {
+                const char *colon = strchr(p, ':');
+                size_t dlen = (colon != NULL) ? (size_t)(colon - p) : strlen(p);
+                size_t need = (dlen == 0u ? 1u : dlen) + 1u + elen + 1u;
+                char *cand = (char *)malloc(need);
+                if (cand != NULL) {
+                    if (dlen == 0u) {
+                        cand[0] = '.';
+                        cand[1] = '/';
+                        memcpy(cand + 2u, exe_tok, elen + 1u);
+                    } else {
+                        memcpy(cand, p, dlen);
+                        cand[dlen] = '/';
+                        memcpy(cand + dlen + 1u, exe_tok, elen + 1u);
+                    }
+                    if (access(cand, X_OK) == 0) {
+                        resolved = realpath(cand, NULL);
+                    }
+                    free(cand);
+                }
+                if (colon == NULL) break;
+                p = colon + 1;
+            }
+        }
+    }
+#endif
+    if (resolved == NULL) {
+        size_t n = strlen(exe_tok);
+        resolved = (char *)malloc(n + 1u);
+        if (resolved != NULL) {
+            memcpy(resolved, exe_tok, n + 1u);
+        }
+    }
+    cev_argv_free(&toks);
+    return resolved;
+}
+
+static bool capture_cc_flag_output(const char *cc, const char *flag, char *out, size_t out_cap) {
+    CevArgv argv;
+    cev_argv_init(&argv);
+    if (!cev_argv_push_cc_spec(&argv, cc) || !cev_argv_push(&argv, flag)) {
+        cev_argv_free(&argv);
+        return false;
+    }
+    bool ok = cev_proc_capture_stdout(&argv, out, out_cap);
+    cev_argv_free(&argv);
+    return ok;
+}
+
+static bool init_rt_cache_base_hash(CevSha256 *base_sha,
+                                    const char *cc,
+                                    const char *target_triple,
+                                    const char *rt_dir,
+                                    const char *rt_opt_flag) {
+    char cc_ver[2048];
+    if (!capture_cc_flag_output(cc, "--version", cc_ver, sizeof(cc_ver)) || cc_ver[0] == '\0') {
+        return false;
+    }
+    char cc_machine[256];
+    if (!capture_cc_flag_output(cc, "-dumpmachine", cc_machine, sizeof(cc_machine))) {
+        cc_machine[0] = '\0';
+    }
+    char *cc_canon = resolve_cc_exe_canonical_alloc(cc);
+
+    cev_sha256_init(base_sha);
+    cev_sha256_update_str(base_sha, "cev-rt-obj-v1");
+    cev_sha256_update_str(base_sha, CEV_VERSION_STR);
+    cev_sha256_update_u64(base_sha, (uint64_t)CEV_RT_ABI_VERSION);
+    cev_sha256_update_str(base_sha, cc);
+    cev_sha256_update_str(base_sha, cc_canon != NULL ? cc_canon : "");
+    cev_sha256_update_str(base_sha, cc_ver);
+    cev_sha256_update_str(base_sha, cc_machine);
+    cev_sha256_update_str(base_sha, target_triple != NULL ? target_triple : "");
+    cev_sha256_update_str(base_sha, rt_opt_flag);
+    cev_sha256_update_u64(base_sha, (uint64_t)sizeof(void *));
+#if defined(_WIN32)
+    cev_sha256_update_str(base_sha, "host-win32");
+#elif defined(__APPLE__)
+    cev_sha256_update_str(base_sha, "host-macos");
+#elif defined(__linux__)
+    cev_sha256_update_str(base_sha, "host-linux");
+#else
+    cev_sha256_update_str(base_sha, "host-other");
+#endif
+    free(cc_canon);
+
+    return cev_sha256_update_dir_headers(base_sha, rt_dir);
+}
+
 bool cev_driver_compile_ll(const char *ll_path,
                            const char *exe_path,
                            const char *cc_override,
                            const char *target_triple,
                            const char *runtime_dir_override,
+                           const char *cache_dir_override,
+                           bool disable_cache,
                            const char *argv0,
                            CevOptMode opt_mode,
                            CevRtBackend rt_backend,
@@ -635,33 +802,127 @@ bool cev_driver_compile_ll(const char *ll_path,
         }
     }
 
-    const char *rt_ll_input = rt_ll;
-    if (!rt_stats_enabled) {
-        const char *rt_ll_tmp = cev_temp_dir_add_file(td, "rt_nostats.ll");
-        if (rt_ll_tmp == NULL || !write_rt_ll_nostats(rt_ll, rt_ll_tmp)) {
-            free((void *)extra_objs);
-            if (owns_td) cev_temp_dir_cleanup(&local_td);
-            return false;
+    CevArtifactCache cache;
+    cev_cache_init(&cache, cache_dir_override, disable_cache);
+    CevSha256 rt_base_sha;
+    memset(&rt_base_sha, 0, sizeof(rt_base_sha));
+    bool cache_ready = cache.enabled &&
+                       init_rt_cache_base_hash(&rt_base_sha, cc, target_triple, rt_dir, rt_opt_flag);
+
+    char cached_rt_path[2200];
+    char cached_os_path[2200];
+    char cached_alloc_path[2200];
+    const char *link_obj_rt = obj_rt;
+    const char *link_obj_os = obj_os;
+    const char *link_obj_alloc = obj_alloc;
+
+    bool ok = compile_ll_obj(cc, target_triple, ll_path, obj_prog, opt_flag, td);
+
+    /* 1. runtime/cev_rt.ll -> rt.o (cached under rt-v1) */
+    if (ok) {
+        char key_rt[65];
+        bool have_key = false;
+        bool hit = false;
+        if (cache_ready) {
+            CevSha256 s = rt_base_sha;
+            cev_sha256_update_str(&s, "rt.ll");
+            cev_sha256_update_u64(&s, rt_stats_enabled ? 1u : 0u);
+            if (cev_sha256_update_file(&s, rt_ll)) {
+                cev_sha256_final_hex(&s, key_rt);
+                have_key = true;
+                if (cev_cache_lookup(&cache, "rt-v1", key_rt, ".o",
+                                     cached_rt_path, sizeof(cached_rt_path))) {
+                    link_obj_rt = cached_rt_path;
+                    hit = true;
+                }
+            }
         }
-        rt_ll_input = rt_ll_tmp;
+        if (!hit) {
+            const char *rt_ll_input = rt_ll;
+            if (!rt_stats_enabled) {
+                const char *rt_ll_tmp = cev_temp_dir_add_file(td, "rt_nostats.ll");
+                if (rt_ll_tmp == NULL || !write_rt_ll_nostats(rt_ll, rt_ll_tmp)) {
+                    ok = false;
+                } else {
+                    rt_ll_input = rt_ll_tmp;
+                }
+            }
+            if (ok) {
+                ok = compile_ll_obj(cc, target_triple, rt_ll_input, obj_rt, rt_opt_flag, td);
+                if (ok && have_key) {
+                    (void)cev_cache_publish(&cache, "rt-v1", key_rt, ".o", obj_rt);
+                }
+            }
+        }
     }
 
-    bool ok = compile_ll_obj(cc, target_triple, ll_path, obj_prog, opt_flag, td) &&
-              compile_ll_obj(cc, target_triple, rt_ll_input, obj_rt, rt_opt_flag, td) &&
-              compile_rt_os_obj(cc, target_triple, rt_dir, rt_os, obj_os, rt_opt_flag, rt_backend, io_engine, rt_stats_enabled);
+    /* 2. runtime/cev_os.c -> os.o (cached under rt-v1) */
+    if (ok) {
+        char key_os[65];
+        bool have_key = false;
+        bool hit = false;
+        if (cache_ready) {
+            CevSha256 s = rt_base_sha;
+            cev_sha256_update_str(&s, "os.c");
+            cev_sha256_update_str(&s, rt_stats_enabled ? "-DCEV_RT_STATS=1" : "-DCEV_RT_STATS=0");
+            cev_sha256_update_str(&s, rt_backend_define_flag(rt_backend));
+            cev_sha256_update_str(&s, io_engine_define_flag(io_engine));
+            if (cev_sha256_update_file(&s, rt_os)) {
+                cev_sha256_final_hex(&s, key_os);
+                have_key = true;
+                if (cev_cache_lookup(&cache, "rt-v1", key_os, ".o",
+                                     cached_os_path, sizeof(cached_os_path))) {
+                    link_obj_os = cached_os_path;
+                    hit = true;
+                }
+            }
+        }
+        if (!hit) {
+            ok = compile_rt_os_obj(cc, target_triple, rt_dir, rt_os, obj_os,
+                                   rt_opt_flag, rt_backend, io_engine, rt_stats_enabled);
+            if (ok && have_key) {
+                (void)cev_cache_publish(&cache, "rt-v1", key_os, ".o", obj_os);
+            }
+        }
+    }
 
+    /* 3. runtime/cev_alloc.c -> alloc.o (cached under rt-v1) */
     if (ok) {
 #ifdef _WIN32
         const char *alloc_extra = link_libc ? "-D_DLL" : "-fno-builtin";
 #else
         const char *alloc_extra = NULL;
 #endif
-        ok = compile_c_obj(cc, target_triple, rt_alloc, obj_alloc, rt_opt_flag, rt_dir, alloc_extra);
+        char key_alloc[65];
+        bool have_key = false;
+        bool hit = false;
+        if (cache_ready) {
+            CevSha256 s = rt_base_sha;
+            cev_sha256_update_str(&s, "alloc.c");
+            cev_sha256_update_str(&s, alloc_extra != NULL ? alloc_extra : "");
+            if (cev_sha256_update_file(&s, rt_alloc)) {
+                cev_sha256_final_hex(&s, key_alloc);
+                have_key = true;
+                if (cev_cache_lookup(&cache, "rt-v1", key_alloc, ".o",
+                                     cached_alloc_path, sizeof(cached_alloc_path))) {
+                    link_obj_alloc = cached_alloc_path;
+                    hit = true;
+                }
+            }
+        }
+        if (!hit) {
+            ok = compile_c_obj(cc, target_triple, rt_alloc, obj_alloc, rt_opt_flag, rt_dir, alloc_extra);
+            if (ok && have_key) {
+                (void)cev_cache_publish(&cache, "rt-v1", key_alloc, ".o", obj_alloc);
+            }
+        }
     }
 
 #ifdef _WIN32
     char rt_nostdlib[1088];
+    char cached_nostdlib_path[2200];
     const char *obj_nostdlib = NULL;
+    const char *link_obj_nostdlib = NULL;
     bool has_obj_nostdlib = false;
     if (ok && !link_libc) {
         int nn1 = snprintf(rt_nostdlib, sizeof(rt_nostdlib), "%s/cev_win_nostdlib.c", rt_dir);
@@ -670,9 +931,33 @@ bool cev_driver_compile_ll(const char *ll_path,
             fprintf(stderr, "cevc: path too long\n");
             ok = false;
         } else {
-            ok = compile_c_obj(cc, target_triple, rt_nostdlib, obj_nostdlib, rt_opt_flag, NULL, "-fno-builtin");
-            if (ok) {
-                has_obj_nostdlib = true;
+            char key_ns[65];
+            bool have_key = false;
+            bool hit = false;
+            if (cache_ready) {
+                CevSha256 s = rt_base_sha;
+                cev_sha256_update_str(&s, "win_nostdlib.c");
+                cev_sha256_update_str(&s, "-fno-builtin");
+                if (cev_sha256_update_file(&s, rt_nostdlib)) {
+                    cev_sha256_final_hex(&s, key_ns);
+                    have_key = true;
+                    if (cev_cache_lookup(&cache, "rt-v1", key_ns, ".o",
+                                         cached_nostdlib_path, sizeof(cached_nostdlib_path))) {
+                        link_obj_nostdlib = cached_nostdlib_path;
+                        has_obj_nostdlib = true;
+                        hit = true;
+                    }
+                }
+            }
+            if (!hit) {
+                ok = compile_c_obj(cc, target_triple, rt_nostdlib, obj_nostdlib, rt_opt_flag, NULL, "-fno-builtin");
+                if (ok) {
+                    link_obj_nostdlib = obj_nostdlib;
+                    has_obj_nostdlib = true;
+                    if (have_key) {
+                        (void)cev_cache_publish(&cache, "rt-v1", key_ns, ".o", obj_nostdlib);
+                    }
+                }
             }
         }
     }
@@ -724,12 +1009,12 @@ bool cev_driver_compile_ll(const char *ll_path,
 #endif
 #endif
         (void)cev_argv_push(&argv, obj_prog);
-        (void)cev_argv_push(&argv, obj_rt);
-        (void)cev_argv_push(&argv, obj_os);
-        (void)cev_argv_push(&argv, obj_alloc);
+        (void)cev_argv_push(&argv, link_obj_rt);
+        (void)cev_argv_push(&argv, link_obj_os);
+        (void)cev_argv_push(&argv, link_obj_alloc);
 #ifdef _WIN32
         if (has_obj_nostdlib) {
-            (void)cev_argv_push(&argv, obj_nostdlib);
+            (void)cev_argv_push(&argv, link_obj_nostdlib);
         }
 #endif
         for (size_t i = 0u; i < built_extras; i++) {
@@ -763,6 +1048,7 @@ bool cev_driver_compile_ll(const char *ll_path,
         cev_argv_free(&argv);
     }
 
+    cev_cache_destroy(&cache);
     free((void *)extra_objs);
     if (owns_td) {
         cev_temp_dir_cleanup(&local_td);

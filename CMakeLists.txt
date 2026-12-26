@@ -78,6 +78,7 @@ if(NOT CEV_GIT_SHA STREQUAL "")
 endif()
 
 add_executable(cevc
+    ${CEV_COMPILER_DIR}/cli/cache.c
     ${CEV_COMPILER_DIR}/cli/driver.c
     ${CEV_COMPILER_DIR}/cli/paths.c
     ${CEV_COMPILER_DIR}/cli/proc.c

@@ -242,7 +242,8 @@ static void print_usage(FILE *out) {
             "Usage:\n"
             "  cevc <file.cev|pkg_dir> [-o <output>] [-O Debug|ReleaseSafe|ReleaseFast|ReleaseSmall]\n"
             "       [--runtime=auto|posix|win32|none] [--io=auto|io_uring|iocp|offload]\n"
-            "       [--runtime-dir <dir>] [--std-dir <dir>] [--cc <compiler>] [--c-src <file.c>]\n"
+            "       [--runtime-dir <dir>] [--std-dir <dir>] [--cache-dir <dir>] [--no-cache]\n"
+            "       [--cc <compiler>] [--c-src <file.c>]\n"
             "       [--rt-stats | --no-rt-stats] [--link-libc | -lc] [--no-lld] [--no-compiler-rt] [--keep-ll]\n"
             "  cevc -c | --emit-obj <file.cev|pkg_dir> [-o <out.o>] [-O <mode>] [--target <triple>] [--freestanding | --runtime=...]\n"
             "  cevc --emit-ll <file.cev|pkg_dir> [-O <mode>] [--freestanding | --runtime=...] [-o <out.ll>]\n"
@@ -290,6 +291,8 @@ static int run_cli(int argc, char **argv, ExtraCSrcList *extra_c_list) {
     const char *target_triple = NULL;
     const char *runtime_dir_override = NULL;
     const char *std_dir_override = NULL;
+    const char *cache_dir_override = NULL;
+    bool disable_cache = false;
     bool keep_ll = false;
     int rt_stats_override = -1; /* -1: auto by opt_mode, 0: force off, 1: force on */
     bool link_libc = false;
@@ -386,6 +389,16 @@ static int run_cli(int argc, char **argv, ExtraCSrcList *extra_c_list) {
             disable_lld = true;
         } else if (strcmp(argv[i], "--no-compiler-rt") == 0) {
             disable_compiler_rt = true;
+        } else if (strcmp(argv[i], "--no-cache") == 0) {
+            disable_cache = true;
+        } else if (strncmp(argv[i], "--cache-dir=", 12) == 0) {
+            cache_dir_override = argv[i] + 12;
+        } else if (strcmp(argv[i], "--cache-dir") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "cevc: missing argument after '--cache-dir'\n");
+                return 2;
+            }
+            cache_dir_override = argv[++i];
         } else if (strcmp(argv[i], "--release") == 0) {
             fprintf(stderr,
                     "cevc: ambiguous '--release' is not supported; use '-O ReleaseSafe', '-O ReleaseFast', or '-O ReleaseSmall'\n");
@@ -859,7 +872,8 @@ static int run_cli(int argc, char **argv, ExtraCSrcList *extra_c_list) {
                                     ? (rt_stats_override != 0)
                                     : (opt_mode == CEV_OPT_DEBUG || opt_mode == CEV_OPT_RELEASE_SAFE);
                             if (!cev_driver_compile_ll(tmp_ll, exe_out, cc_override, target_triple,
-                                                       runtime_dir_override, argv[0],
+                                                       runtime_dir_override, cache_dir_override,
+                                                       disable_cache, argv[0],
                                                        opt_mode, rt_backend, io_engine,
                                                        rt_stats_enabled, link_libc,
                                                        disable_lld, disable_compiler_rt,

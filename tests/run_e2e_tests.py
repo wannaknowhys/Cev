@@ -1160,6 +1160,154 @@ def run_versioning_checks(cevc_path: Path, cc_path: str | None, repo_root: Path,
         failures += 1
     shutil.rmtree(csrc_dir, ignore_errors=True)
 
+    # 13. Content-addressed runtime object cache: cold/warm hit, key invalidation,
+    # --no-cache, concurrent cold publish, and unwritable cache graceful fallback (P2-06)
+    total += 1
+    cache_root = out_dir / "p206_rt_cache"
+    if cache_root.exists():
+        shutil.rmtree(cache_root)
+    cache_root.mkdir(parents=True, exist_ok=True)
+    cache_work = out_dir / "p206_cache_work"
+    if cache_work.exists():
+        shutil.rmtree(cache_work)
+    cache_work.mkdir(parents=True, exist_ok=True)
+
+    def _list_cached_objs(root: Path) -> dict[Path, int]:
+        rt_ns = root / "rt-v1"
+        if not rt_ns.is_dir():
+            return {}
+        return {p: p.stat().st_mtime_ns for p in rt_ns.rglob("*.o") if p.is_file()}
+
+    expected_rt_objs = 4 if os.name == "nt" else 3
+    cache_ok = True
+    cache_err = ""
+
+    # 13a. Cold build populates cache; warm build reuses exact files (mtime unchanged)
+    c_exe1 = cache_work / f"c1{exe_suffix}"
+    c_cmd1 = [str(cevc_path), "--cache-dir", str(cache_root), str(sample_src), "-o", str(c_exe1)]
+    if cc_path:
+        c_cmd1 += ["--cc", str(cc_path)]
+    r_cold = run_cmd(c_cmd1)
+    objs_after_cold = _list_cached_objs(cache_root)
+    if r_cold.returncode != 0 or len(objs_after_cold) != expected_rt_objs:
+        cache_ok = False
+        cache_err = f"cold rc={r_cold.returncode} objs={len(objs_after_cold)} (expected {expected_rt_objs}): {r_cold.stderr.strip()}"
+
+    if cache_ok:
+        c_exe2 = cache_work / f"c2{exe_suffix}"
+        c_cmd2 = [str(cevc_path), "--cache-dir", str(cache_root), str(sample_src), "-o", str(c_exe2)]
+        if cc_path:
+            c_cmd2 += ["--cc", str(cc_path)]
+        r_warm = run_cmd(c_cmd2)
+        objs_after_warm = _list_cached_objs(cache_root)
+        r_warm_run = run_cmd([str(c_exe2)]) if r_warm.returncode == 0 and c_exe2.is_file() else None
+        if (
+            r_warm.returncode != 0
+            or objs_after_warm != objs_after_cold
+            or r_warm_run is None
+            or r_warm_run.returncode != 0
+        ):
+            cache_ok = False
+            cache_err = f"warm rc={r_warm.returncode} same_objs={objs_after_warm == objs_after_cold}"
+
+    # 13b. Changing --no-rt-stats / -O ReleaseFast / runtime header content invalidates cache
+    if cache_ok:
+        c_exe3 = cache_work / f"c3{exe_suffix}"
+        c_cmd3 = [str(cevc_path), "--cache-dir", str(cache_root), "-O", "ReleaseFast", str(sample_src), "-o", str(c_exe3)]
+        if cc_path:
+            c_cmd3 += ["--cc", str(cc_path)]
+        r_opt = run_cmd(c_cmd3)
+        objs_after_opt = _list_cached_objs(cache_root)
+        if r_opt.returncode != 0 or len(objs_after_opt) <= len(objs_after_cold):
+            cache_ok = False
+            cache_err = f"opt-invalidation rc={r_opt.returncode} objs={len(objs_after_opt)}"
+
+    if cache_ok:
+        rt_copy = cache_work / "rt_copy"
+        shutil.copytree(repo_root / "runtime", rt_copy)
+        hdr = rt_copy / "cev_rt.h"
+        hdr.write_text(hdr.read_text(encoding="utf-8") + "\n/* cache invalidation sentinel */\n", encoding="utf-8")
+        c_exe4 = cache_work / f"c4{exe_suffix}"
+        c_cmd4 = [
+            str(cevc_path),
+            "--cache-dir", str(cache_root),
+            "--runtime-dir", str(rt_copy),
+            str(sample_src),
+            "-o", str(c_exe4),
+        ]
+        if cc_path:
+            c_cmd4 += ["--cc", str(cc_path)]
+        r_hdr = run_cmd(c_cmd4)
+        objs_after_hdr = _list_cached_objs(cache_root)
+        if r_hdr.returncode != 0 or len(objs_after_hdr) <= len(objs_after_opt):
+            cache_ok = False
+            cache_err = f"header-invalidation rc={r_hdr.returncode} objs={len(objs_after_hdr)}"
+
+    # 13c. --no-cache neither reads nor writes cache dir
+    if cache_ok:
+        nocache_dir = cache_work / "nocache_dir"
+        c_exe5 = cache_work / f"c5{exe_suffix}"
+        c_cmd5 = [str(cevc_path), "--cache-dir", str(nocache_dir), "--no-cache", str(sample_src), "-o", str(c_exe5)]
+        if cc_path:
+            c_cmd5 += ["--cc", str(cc_path)]
+        r_nc = run_cmd(c_cmd5)
+        if r_nc.returncode != 0 or nocache_dir.exists():
+            cache_ok = False
+            cache_err = f"--no-cache rc={r_nc.returncode} dir_created={nocache_dir.exists()}"
+
+    # 13d. 4-way concurrent cold publish into a shared empty cache dir
+    if cache_ok:
+        conc_cache = cache_work / "conc_cache"
+        conc_cache.mkdir(parents=True, exist_ok=True)
+        cc_results: list[tuple[int, CmdResult, Path]] = []
+        cc_lock = threading.Lock()
+
+        def _build_cached(idx: int) -> None:
+            oe = cache_work / f"cc_{idx}{exe_suffix}"
+            cmd = [str(cevc_path), "--cache-dir", str(conc_cache), str(sample_src), "-o", str(oe)]
+            if cc_path:
+                cmd += ["--cc", str(cc_path)]
+            res = run_cmd(cmd)
+            with cc_lock:
+                cc_results.append((idx, res, oe))
+
+        threads = [threading.Thread(target=_build_cached, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        leftover_tmps = [p.name for p in conc_cache.rglob("*.tmp.*")]
+        conc_objs = _list_cached_objs(conc_cache)
+        for _, res, oe in cc_results:
+            if res.returncode != 0 or not oe.is_file() or run_cmd([str(oe)]).returncode != 0:
+                cache_ok = False
+                cache_err = f"concurrent build failed: rc={res.returncode} {res.stderr.strip()}"
+                break
+        if cache_ok and (leftover_tmps or len(conc_objs) != expected_rt_objs):
+            cache_ok = False
+            cache_err = f"concurrent cache state bad: tmps={leftover_tmps} objs={len(conc_objs)}"
+
+    # 13e. Unwritable cache path (regular file as --cache-dir) degrades gracefully
+    if cache_ok:
+        blocker_file = cache_work / "not_a_dir"
+        blocker_file.write_text("blocker", encoding="utf-8")
+        c_exe6 = cache_work / f"c6{exe_suffix}"
+        c_cmd6 = [str(cevc_path), "--cache-dir", str(blocker_file), str(sample_src), "-o", str(c_exe6)]
+        if cc_path:
+            c_cmd6 += ["--cc", str(cc_path)]
+        r_ro = run_cmd(c_cmd6)
+        if r_ro.returncode != 0 or not c_exe6.is_file() or run_cmd([str(c_exe6)]).returncode != 0:
+            cache_ok = False
+            cache_err = f"unwritable-cache fallback failed: rc={r_ro.returncode} {r_ro.stderr.strip()}"
+
+    if cache_ok:
+        print("[PASS] driver_rt_object_cache")
+    else:
+        print(f"[FAIL] driver_rt_object_cache ({cache_err})")
+        failures += 1
+    shutil.rmtree(cache_root, ignore_errors=True)
+    shutil.rmtree(cache_work, ignore_errors=True)
+
     return total, failures
 
 
