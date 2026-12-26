@@ -2,17 +2,10 @@
 #define CEV_CLI_PKG_LOADER_H
 
 #include "cev_core.h"
+#include "target.h"
 
 #include <stdbool.h>
 #include <stddef.h>
-
-typedef enum {
-    CEV_TARGET_OS_NONE = 0,
-    CEV_TARGET_OS_WIN32,
-    CEV_TARGET_OS_LINUX,
-    CEV_TARGET_OS_MACOS,
-    CEV_TARGET_OS_UNKNOWN
-} CevTargetOs;
 
 typedef struct {
     char *filename;
@@ -36,8 +29,6 @@ typedef struct {
     CevPkgSourceFile *scratch_views;
 } CevPkgLoaderCtx;
 
-CevTargetOs cev_pkg_host_os(void);
-CevTargetOs cev_pkg_resolve_target_os(const char *target_triple, CevRuntimeMode runtime_mode);
 bool cev_pkg_file_matches_target(const char *path, CevTargetOs target_os);
 
 void cev_pkg_loader_init(CevPkgLoaderCtx *ctx,

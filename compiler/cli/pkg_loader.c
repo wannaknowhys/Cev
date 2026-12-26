@@ -248,63 +248,6 @@ bool cev_pkg_dirname(const char *path, char *out, size_t out_cap) {
     return true;
 }
 
-static bool contains_ci(const char *hay, const char *needle) {
-    size_t nlen = strlen(needle);
-    if (nlen == 0u) return true;
-    for (const char *p = hay; *p != '\0'; p++) {
-        size_t i = 0u;
-        while (i < nlen && p[i] != '\0' &&
-               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
-            i++;
-        }
-        if (i == nlen) return true;
-    }
-    return false;
-}
-
-CevTargetOs cev_pkg_host_os(void) {
-#if defined(_WIN32)
-    return CEV_TARGET_OS_WIN32;
-#elif defined(__linux__)
-    return CEV_TARGET_OS_LINUX;
-#elif defined(__APPLE__)
-    return CEV_TARGET_OS_MACOS;
-#else
-    return CEV_TARGET_OS_NONE;
-#endif
-}
-
-CevTargetOs cev_pkg_resolve_target_os(const char *target_triple, CevRuntimeMode runtime_mode) {
-    if (target_triple != NULL && target_triple[0] != '\0') {
-        if (contains_ci(target_triple, "windows") ||
-            contains_ci(target_triple, "win32") ||
-            contains_ci(target_triple, "mingw") ||
-            contains_ci(target_triple, "msvc")) {
-            return CEV_TARGET_OS_WIN32;
-        }
-        if (contains_ci(target_triple, "linux")) {
-            return CEV_TARGET_OS_LINUX;
-        }
-        if (contains_ci(target_triple, "darwin") ||
-            contains_ci(target_triple, "macos")) {
-            return CEV_TARGET_OS_MACOS;
-        }
-        if (contains_ci(target_triple, "none") ||
-            contains_ci(target_triple, "freestanding") ||
-            contains_ci(target_triple, "wasm") ||
-            contains_ci(target_triple, "uefi") ||
-            contains_ci(target_triple, "-elf") ||
-            contains_ci(target_triple, "-eabi")) {
-            return CEV_TARGET_OS_NONE;
-        }
-        return CEV_TARGET_OS_UNKNOWN;
-    }
-    if (runtime_mode == CEV_RT_NONE) {
-        return CEV_TARGET_OS_NONE;
-    }
-    return cev_pkg_host_os();
-}
-
 typedef enum {
     SUF_NONE = 0,
     SUF_WIN32,

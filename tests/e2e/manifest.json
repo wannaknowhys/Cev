@@ -1126,6 +1126,96 @@
       ],
       "expect_stderr_sub": "no 'main' entry function found",
       "platform": "any"
+    },
+    {
+      "name": "CLI guardrail: 32-bit Windows target rejected in --emit-ll (P2-03)",
+      "args": [
+        "--target",
+        "i686-pc-windows-msvc",
+        "--emit-ll",
+        "@repo/examples/hello.cev"
+      ],
+      "expect_stderr_sub": "32-bit target 'i686-pc-windows-msvc' is not supported",
+      "platform": "any"
+    },
+    {
+      "name": "CLI guardrail: 32-bit freestanding ARM target rejected (P2-03)",
+      "args": [
+        "--freestanding",
+        "--target",
+        "thumbv7m-none-eabi",
+        "--emit-ll",
+        "@repo/tests/e2e/compiler/18_freestanding_bare_metal.cev"
+      ],
+      "expect_stderr_sub": "32-bit target 'thumbv7m-none-eabi' is not supported",
+      "platform": "any"
+    },
+    {
+      "name": "CLI guardrail: 32-bit freestanding RISC-V target rejected (P2-03)",
+      "args": [
+        "--freestanding",
+        "--target",
+        "riscv32-unknown-none-elf",
+        "--emit-ll",
+        "@repo/tests/e2e/compiler/18_freestanding_bare_metal.cev"
+      ],
+      "expect_stderr_sub": "32-bit target 'riscv32-unknown-none-elf' is not supported",
+      "platform": "any"
+    },
+    {
+      "name": "CLI guardrail: wasm32 target rejected (P2-03)",
+      "args": [
+        "--target",
+        "wasm32-unknown-unknown",
+        "--emit-ll",
+        "@repo/tests/e2e/compiler/18_freestanding_bare_metal.cev"
+      ],
+      "expect_stderr_sub": "32-bit target 'wasm32-unknown-unknown' is not supported",
+      "platform": "any"
+    },
+    {
+      "name": "CLI guardrail: x32 ILP32 ABI target rejected (P2-03)",
+      "args": [
+        "--target",
+        "x86_64-unknown-linux-gnux32",
+        "--emit-ll",
+        "@repo/examples/hello.cev"
+      ],
+      "expect_stderr_sub": "32-bit target 'x86_64-unknown-linux-gnux32' is not supported",
+      "platform": "any"
+    },
+    {
+      "name": "CLI guardrail: 64-bit big-endian target rejected (P2-03)",
+      "args": [
+        "--target",
+        "s390x-unknown-linux-gnu",
+        "--emit-ll",
+        "@repo/examples/hello.cev"
+      ],
+      "expect_stderr_sub": "big-endian target 's390x-unknown-linux-gnu' is not supported",
+      "platform": "any"
+    },
+    {
+      "name": "CLI guardrail: unknown architecture rejected fail-closed (P2-03)",
+      "args": [
+        "--target",
+        "myarch64-unknown-linux-gnu",
+        "--emit-ll",
+        "@repo/examples/hello.cev"
+      ],
+      "expect_stderr_sub": "unsupported or unrecognized target architecture",
+      "platform": "any"
+    },
+    {
+      "name": "CLI guardrail: malformed target triple rejected (P2-03)",
+      "args": [
+        "--target",
+        "x86_64--linux-gnu",
+        "--emit-ll",
+        "@repo/examples/hello.cev"
+      ],
+      "expect_stderr_sub": "unsupported or unrecognized target triple",
+      "platform": "any"
     }
   ]
 }

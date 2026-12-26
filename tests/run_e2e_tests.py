@@ -996,6 +996,31 @@ def run_versioning_checks(cevc_path: Path, cc_path: str | None, repo_root: Path,
         print(f"[FAIL] float_underflow_warning_and_zero_clean (uf_rc={uf_res.returncode}, uf_err={uf_res.stderr.strip()!r}, z_rc={z_res.returncode}, z_err={z_res.stderr.strip()!r})")
         failures += 1
 
+    # 9. Valid 64-bit little-endian target triples accepted in --emit-ll (including x86_64h, arm64e, bare-metal)
+    total += 1
+    bm_src = repo_root / "tests" / "e2e" / "compiler" / "18_freestanding_bare_metal.cev"
+    valid_targets = [
+        ("x86_64h-apple-darwin", sample_src),
+        ("arm64e-apple-darwin", sample_src),
+        ("x86_64-w64-mingw32", sample_src),
+        ("loongarch64-unknown-linux-gnu", sample_src),
+        ("aarch64-unknown-none-elf", bm_src),
+        ("riscv64-unknown-none-elf", bm_src),
+    ]
+    tgt_ok = True
+    tgt_err = ""
+    for triple, src_file in valid_targets:
+        tr = run_cmd([str(cevc_path), "--target", triple, "--emit-ll", str(src_file)])
+        if tr.returncode != 0:
+            tgt_ok = False
+            tgt_err = f"{triple} rc={tr.returncode}: {tr.stderr.strip()}"
+            break
+    if tgt_ok:
+        print("[PASS] driver_valid_64bit_le_targets")
+    else:
+        print(f"[FAIL] driver_valid_64bit_le_targets ({tgt_err})")
+        failures += 1
+
     return total, failures
 
 

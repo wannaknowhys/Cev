@@ -454,23 +454,14 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    CevTargetOs target_os = cev_pkg_resolve_target_os(target_triple, runtime_mode);
-    if (target_os == CEV_TARGET_OS_UNKNOWN) {
-        fprintf(stderr,
-                "cevc: unsupported or unrecognized target triple '%s' "
-                "(supported OSes: windows/win32/msvc/mingw, linux, macos/darwin, or bare-metal 'none')\n",
-                target_triple != NULL ? target_triple : "");
+    CevTargetInfo target_info;
+    char target_err[512];
+    if (!cev_target_resolve(target_triple, runtime_mode, &target_info, target_err, sizeof(target_err))) {
+        fprintf(stderr, "cevc: %s\n", target_err);
         return 2;
     }
-
-    const char *os_name = "unknown";
-    switch (target_os) {
-        case CEV_TARGET_OS_WIN32:   os_name = "win32"; break;
-        case CEV_TARGET_OS_LINUX:   os_name = "linux"; break;
-        case CEV_TARGET_OS_MACOS:   os_name = "macos"; break;
-        case CEV_TARGET_OS_NONE:    os_name = "none";  break;
-        case CEV_TARGET_OS_UNKNOWN: os_name = "unknown"; break;
-    }
+    CevTargetOs target_os = target_info.os;
+    const char *os_name = cev_target_os_name(target_os);
 
     /* Bare-metal / none targets cannot use hosted runtimes; auto resolves to --runtime=none. */
     if (target_os == CEV_TARGET_OS_NONE) {
@@ -502,7 +493,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* Cross-validate --runtime, --io, and cross-linking against resolved target OS. */
+    /* Cross-validate --runtime, --io, and cross-linking against resolved target OS & arch. */
     if (runtime_mode != CEV_RT_NONE) {
         if (rt_backend == CEV_RT_BACKEND_WIN32 && target_os != CEV_TARGET_OS_WIN32) {
             fprintf(stderr,
@@ -519,21 +510,24 @@ int main(int argc, char **argv) {
             return 2;
         }
         if (mode == MODE_BUILD) {
-            CevTargetOs host_os = cev_pkg_host_os();
-            if (target_triple != NULL && target_triple[0] != '\0' && target_os != host_os) {
-                const char *host_name = "unknown";
-                switch (host_os) {
-                    case CEV_TARGET_OS_WIN32:   host_name = "win32"; break;
-                    case CEV_TARGET_OS_LINUX:   host_name = "linux"; break;
-                    case CEV_TARGET_OS_MACOS:   host_name = "macos"; break;
-                    case CEV_TARGET_OS_NONE:    host_name = "none";  break;
-                    case CEV_TARGET_OS_UNKNOWN: host_name = "unknown"; break;
+            CevTargetInfo host_info = cev_target_host_info();
+            if (target_triple != NULL && target_triple[0] != '\0') {
+                if (target_os != host_info.os) {
+                    fprintf(stderr,
+                            "cevc: cross-linking executable for '--target %s' (%s) on host OS '%s' is not yet supported; "
+                            "use '-c' to emit an object file or '--emit-ll' for LLVM IR\n",
+                            target_triple, os_name, cev_target_os_name(host_info.os));
+                    return 2;
                 }
-                fprintf(stderr,
-                        "cevc: cross-linking executable for '--target %s' (%s) on host OS '%s' is not yet supported; "
-                        "use '-c' to emit an object file or '--emit-ll' for LLVM IR\n",
-                        target_triple, os_name, host_name);
-                return 2;
+                if (target_info.arch != host_info.arch) {
+                    fprintf(stderr,
+                            "cevc: cross-linking executable for '--target %s' (%s) on host architecture '%s' is not yet supported; "
+                            "use '-c' to emit an object file or '--emit-ll' for LLVM IR\n",
+                            target_triple,
+                            cev_target_arch_name(target_info.arch),
+                            cev_target_arch_name(host_info.arch));
+                    return 2;
+                }
             }
             if (io_engine == CEV_IO_ENGINE_IO_URING) {
                 if (target_os != CEV_TARGET_OS_LINUX) {

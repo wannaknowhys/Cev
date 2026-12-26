@@ -78,6 +78,7 @@ endif()
 add_executable(cevc
     cli/driver.c
     cli/proc.c
+    cli/target.c
     cli/pkg_loader.c
     cli/main.c
 )
