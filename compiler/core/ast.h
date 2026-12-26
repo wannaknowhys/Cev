@@ -399,6 +399,10 @@ typedef struct {
     CevStructField *fields;
     size_t field_count;
     SemaType *resolved_type;
+    uint8_t layout_state; /* 0 = unvisited, 1 = visiting, 2 = done, 3 = failed */
+    uint8_t layout_err;
+    uint64_t layout_size;
+    uint64_t layout_align;
     CevSpan span;
 } CevStructDecl;
 
@@ -437,6 +441,10 @@ struct CevEnumDecl {
     SemaType *result_ok_type;    /* T (may be STY_VOID) */
     SemaType *result_err_type;   /* E (never STY_VOID) */
     SemaType *resolved_type;
+    uint8_t layout_state;        /* 0 = unvisited, 1 = visiting, 2 = done, 3 = failed */
+    uint8_t layout_err;
+    uint64_t layout_size;
+    uint64_t layout_align;
     CevSpan span;
 };
 

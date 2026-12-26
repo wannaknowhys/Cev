@@ -571,6 +571,16 @@
       "file": "tests/e2e/lang/50_std_time_and_cpu.cev",
       "expect_rc": 0,
       "expect_stdout": "STD_TIME_CPU_OK\n"
+    },
+    {
+      "name": "51_deep_type_layout_and_dag",
+      "file": "tests/e2e/compiler/51_deep_type_layout_and_dag.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "deep_layout_ok\n"
     }
   ],
   "ir_checks": [

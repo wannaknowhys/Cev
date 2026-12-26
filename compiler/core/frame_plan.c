@@ -1,5 +1,7 @@
 #include "frame_plan.h"
+#include "type_layout.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -72,85 +74,16 @@ CevFrameBudget cev_frame_budget_resolve(const CevFrameBudget *override_or_null) 
 }
 
 CevLlLayout cev_ll_type_layout(const SemaType *t) {
-    CevLlLayout lo = { 0u, 1u };
-    if (t == NULL) return lo;
-    switch (t->kind) {
-    case STY_VOID:
-        return lo;
-    case STY_BOOL:
-        lo.size = 1u;
-        lo.align = 1u;
-        return lo;
-    case STY_INT:
-        if (t->as.int_ty.is_size) {
-            lo.size = 8u;
-            lo.align = 8u;
-        } else {
-            lo.size = (uint64_t)(t->as.int_ty.bits / 8u);
-            lo.align = lo.size;
-        }
-        return lo;
-    case STY_FLOAT:
-        lo.size = (uint64_t)(t->as.float_ty.bits / 8u);
-        lo.align = lo.size;
-        return lo;
-    case STY_PTR:
-    case STY_FN:
-    case STY_NULL:
-    case STY_UNTYPED_DOT_VARIANT:
-        lo.size = 8u;
-        lo.align = 8u;
-        return lo;
-    case STY_STR:
-    case STY_SLICE:
-    case STY_UNTYPED_EMPTY_SLICE:
-        lo.size = 16u;
-        lo.align = 8u;
-        return lo;
-    case STY_ARRAY: {
-        CevLlLayout el = cev_ll_type_layout(t->as.array.elem);
-        lo.align = el.align;
-        lo.size = fp_align_up(el.size, el.align) * t->as.array.len;
-        return lo;
+    CevTypeLayout tl = { 0u, 1u };
+    CevLayoutStatus st = cev_type_layout(t, NULL, &tl);
+    if (st != CEV_LAYOUT_OK) {
+        fprintf(stderr, "cevc: internal error: type layout failed post-sema (%s)\n",
+                cev_layout_status_name(st));
+        abort();
     }
-    case STY_STRUCT: {
-        const CevStructDecl *sd = t->as.strct.decl;
-        uint64_t off = 0u;
-        uint64_t max_a = 1u;
-        for (size_t i = 0u; i < sd->field_count; i++) {
-            CevLlLayout fl = cev_ll_type_layout(sd->fields[i].resolved_type);
-            if (fl.align > max_a) max_a = fl.align;
-            off = fp_align_up(off, fl.align);
-            off += fl.size;
-        }
-        lo.align = max_a;
-        lo.size = (sd->field_count == 0u) ? 1u : fp_align_up(off, max_a);
-        return lo;
-    }
-    case STY_ENUM: {
-        const CevEnumDecl *ed = t->as.enm.decl;
-        CevLlLayout tl = cev_ll_type_layout(ed->resolved_tag_type);
-        if (!ed->has_payload) return tl;
-        uint64_t max_p = 1u;
-        uint64_t max_a = tl.align;
-        for (size_t i = 0u; i < ed->variant_count; i++) {
-            if (ed->variants[i].resolved_payload == NULL) continue;
-            CevLlLayout pl = cev_ll_type_layout(ed->variants[i].resolved_payload);
-            if (pl.size > max_p) max_p = pl.size;
-            if (pl.align > max_a) max_a = pl.align;
-        }
-        uint64_t pay_off = fp_align_up(tl.size, max_a);
-        lo.align = max_a;
-        lo.size = fp_align_up(pay_off + max_p, max_a);
-        return lo;
-    }
-    case STY_UNTYPED_INT:
-    case STY_UNTYPED_CHAR:
-    case STY_UNTYPED_FLOAT:
-        lo.size = 8u;
-        lo.align = 8u;
-        return lo;
-    }
+    CevLlLayout lo;
+    lo.size = tl.size;
+    lo.align = tl.align;
     return lo;
 }
 

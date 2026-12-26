@@ -1,0 +1,6 @@
+// EXPECT-ERROR: size overflows maximum object size
+enum BigE {
+    Huge: [2305843009213693951] u32,
+    Empty
+}
+fn main() i32 { return 0; }

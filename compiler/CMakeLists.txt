@@ -49,6 +49,7 @@ add_library(cev_core STATIC
     core/lexer.c
     core/ast.c
     core/parser.c
+    core/type_layout.c
     core/sema.c
     core/mir_lower.c
     core/mir_dump.c

@@ -1,0 +1,9 @@
+// EXPECT-ERROR: size overflows maximum object size
+enum SmallErr { Fail }
+struct NearMax {
+    data: [2305843009213693951] u32,
+}
+fn make() NearMax ! SmallErr {
+    return .Fail;
+}
+fn main() i32 { _ = make(); return 0; }

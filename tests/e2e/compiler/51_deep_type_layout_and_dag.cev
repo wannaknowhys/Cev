@@ -1,0 +1,135 @@
+// Language guarantee: Acyclic deep struct chains (>64) and diamond DAGs compute exact layout without truncation or exponential blowup.
+// Compiler implementation note: Verifies single-source iterative O(|V|+|E|) type_layout matches LLVM DataLayout .@size.
+struct Chain0 { v: u32, }
+struct Chain1 { inner: Chain0, b: u8, }
+struct Chain2 { inner: Chain1, b: u8, }
+struct Chain3 { inner: Chain2, b: u8, }
+struct Chain4 { inner: Chain3, b: u8, }
+struct Chain5 { inner: Chain4, b: u8, }
+struct Chain6 { inner: Chain5, b: u8, }
+struct Chain7 { inner: Chain6, b: u8, }
+struct Chain8 { inner: Chain7, b: u8, }
+struct Chain9 { inner: Chain8, b: u8, }
+struct Chain10 { inner: Chain9, b: u8, }
+struct Chain11 { inner: Chain10, b: u8, }
+struct Chain12 { inner: Chain11, b: u8, }
+struct Chain13 { inner: Chain12, b: u8, }
+struct Chain14 { inner: Chain13, b: u8, }
+struct Chain15 { inner: Chain14, b: u8, }
+struct Chain16 { inner: Chain15, b: u8, }
+struct Chain17 { inner: Chain16, b: u8, }
+struct Chain18 { inner: Chain17, b: u8, }
+struct Chain19 { inner: Chain18, b: u8, }
+struct Chain20 { inner: Chain19, b: u8, }
+struct Chain21 { inner: Chain20, b: u8, }
+struct Chain22 { inner: Chain21, b: u8, }
+struct Chain23 { inner: Chain22, b: u8, }
+struct Chain24 { inner: Chain23, b: u8, }
+struct Chain25 { inner: Chain24, b: u8, }
+struct Chain26 { inner: Chain25, b: u8, }
+struct Chain27 { inner: Chain26, b: u8, }
+struct Chain28 { inner: Chain27, b: u8, }
+struct Chain29 { inner: Chain28, b: u8, }
+struct Chain30 { inner: Chain29, b: u8, }
+struct Chain31 { inner: Chain30, b: u8, }
+struct Chain32 { inner: Chain31, b: u8, }
+struct Chain33 { inner: Chain32, b: u8, }
+struct Chain34 { inner: Chain33, b: u8, }
+struct Chain35 { inner: Chain34, b: u8, }
+struct Chain36 { inner: Chain35, b: u8, }
+struct Chain37 { inner: Chain36, b: u8, }
+struct Chain38 { inner: Chain37, b: u8, }
+struct Chain39 { inner: Chain38, b: u8, }
+struct Chain40 { inner: Chain39, b: u8, }
+struct Chain41 { inner: Chain40, b: u8, }
+struct Chain42 { inner: Chain41, b: u8, }
+struct Chain43 { inner: Chain42, b: u8, }
+struct Chain44 { inner: Chain43, b: u8, }
+struct Chain45 { inner: Chain44, b: u8, }
+struct Chain46 { inner: Chain45, b: u8, }
+struct Chain47 { inner: Chain46, b: u8, }
+struct Chain48 { inner: Chain47, b: u8, }
+struct Chain49 { inner: Chain48, b: u8, }
+struct Chain50 { inner: Chain49, b: u8, }
+struct Chain51 { inner: Chain50, b: u8, }
+struct Chain52 { inner: Chain51, b: u8, }
+struct Chain53 { inner: Chain52, b: u8, }
+struct Chain54 { inner: Chain53, b: u8, }
+struct Chain55 { inner: Chain54, b: u8, }
+struct Chain56 { inner: Chain55, b: u8, }
+struct Chain57 { inner: Chain56, b: u8, }
+struct Chain58 { inner: Chain57, b: u8, }
+struct Chain59 { inner: Chain58, b: u8, }
+struct Chain60 { inner: Chain59, b: u8, }
+struct Chain61 { inner: Chain60, b: u8, }
+struct Chain62 { inner: Chain61, b: u8, }
+struct Chain63 { inner: Chain62, b: u8, }
+struct Chain64 { inner: Chain63, b: u8, }
+struct Chain65 { inner: Chain64, b: u8, }
+struct Chain66 { inner: Chain65, b: u8, }
+struct Chain67 { inner: Chain66, b: u8, }
+struct Chain68 { inner: Chain67, b: u8, }
+struct Chain69 { inner: Chain68, b: u8, }
+struct Chain70 { inner: Chain69, b: u8, }
+struct Chain71 { inner: Chain70, b: u8, }
+struct Chain72 { inner: Chain71, b: u8, }
+struct Chain73 { inner: Chain72, b: u8, }
+struct Chain74 { inner: Chain73, b: u8, }
+struct Chain75 { inner: Chain74, b: u8, }
+struct Chain76 { inner: Chain75, b: u8, }
+struct Chain77 { inner: Chain76, b: u8, }
+struct Chain78 { inner: Chain77, b: u8, }
+struct Chain79 { inner: Chain78, b: u8, }
+struct Chain80 { inner: Chain79, b: u8, }
+struct Dag0 { b: u8, }
+struct Dag1 { l: Dag0, r: Dag0, }
+struct Dag2 { l: Dag1, r: Dag1, }
+struct Dag3 { l: Dag2, r: Dag2, }
+struct Dag4 { l: Dag3, r: Dag3, }
+struct Dag5 { l: Dag4, r: Dag4, }
+struct Dag6 { l: Dag5, r: Dag5, }
+struct Dag7 { l: Dag6, r: Dag6, }
+struct Dag8 { l: Dag7, r: Dag7, }
+struct Dag9 { l: Dag8, r: Dag8, }
+struct Dag10 { l: Dag9, r: Dag9, }
+struct Dag11 { l: Dag10, r: Dag10, }
+struct Dag12 { l: Dag11, r: Dag11, }
+struct Dag13 { l: Dag12, r: Dag12, }
+struct Dag14 { l: Dag13, r: Dag13, }
+struct Dag15 { l: Dag14, r: Dag14, }
+struct Dag16 { l: Dag15, r: Dag15, }
+struct Dag17 { l: Dag16, r: Dag16, }
+struct Dag18 { l: Dag17, r: Dag17, }
+struct Dag19 { l: Dag18, r: Dag18, }
+struct Dag20 { l: Dag19, r: Dag19, }
+struct Dag21 { l: Dag20, r: Dag20, }
+struct Dag22 { l: Dag21, r: Dag21, }
+struct Dag23 { l: Dag22, r: Dag22, }
+struct Dag24 { l: Dag23, r: Dag23, }
+struct Dag25 { l: Dag24, r: Dag24, }
+struct Dag26 { l: Dag25, r: Dag25, }
+struct Dag27 { l: Dag26, r: Dag26, }
+struct Dag28 { l: Dag27, r: Dag27, }
+struct Dag29 { l: Dag28, r: Dag28, }
+struct Dag30 { l: Dag29, r: Dag29, }
+struct Dag31 { l: Dag30, r: Dag30, }
+struct Dag32 { l: Dag31, r: Dag31, }
+struct Dag33 { l: Dag32, r: Dag32, }
+struct Dag34 { l: Dag33, r: Dag33, }
+struct Dag35 { l: Dag34, r: Dag34, }
+enum MyErr { A: u16, B: [5] u8 }
+fn main() i32 {
+    const p_chain: .* Chain80 = null;
+    const sz_chain: usize = p_chain.*.@size;
+    // Chain0=4 (align 4), each Chain_i adds u8 padded to align 4 => +4 => 4 + 80*4 = 324
+    if (sz_chain != 324) { return 1; }
+    const p_dag: .* Dag35 = null;
+    const sz_dag: usize = p_dag.*.@size;
+    // 2^35 = 34359738368
+    if (sz_dag != 34359738368) { return 2; }
+    const p_err: .* MyErr = null;
+    // tag u32 (4) + [3 x i16] (6) => 10 padded to align 4 => 12
+    if (p_err.*.@size != 12) { return 3; }
+    @println("deep_layout_ok");
+    return 0;
+}

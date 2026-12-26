@@ -1,4 +1,5 @@
 #include "sema.h"
+#include "type_layout.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -55,6 +56,7 @@ typedef struct {
     const CevExpr *allow_mode_require_expr;
     const CevExpr *allow_sync_spawn_call;
     uint8_t *typedef_state; /* 0 = unvisited, 1 = visiting, 2 = done */
+    bool decl_types_ready;  /* true once Pass 0 has resolved all struct/enum/typedef decls */
     uint8_t *local_ptr_taint;
     size_t local_ptr_taint_cap;
     struct LocalAliasList *local_aliases;
@@ -712,161 +714,6 @@ static bool is_builtin_type_name(CevStr n) {
            cev_str_eq_cstr(n, "str");
 }
 
-static bool checked_add_u64(uint64_t a, uint64_t b, uint64_t *out) {
-    if (a > (uint64_t)INT64_MAX || b > (uint64_t)INT64_MAX) return false;
-    if (a > (uint64_t)INT64_MAX - b) return false;
-    *out = a + b;
-    return true;
-}
-
-static bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t *out) {
-    if (a != 0u && b > (uint64_t)INT64_MAX / a) return false;
-    *out = a * b;
-    return true;
-}
-
-static bool checked_align_up_u64(uint64_t v, uint64_t a, uint64_t *out) {
-    if (a <= 1u) {
-        if (v > (uint64_t)INT64_MAX) return false;
-        *out = v;
-        return true;
-    }
-    uint64_t rem = v % a;
-    if (rem == 0u) {
-        if (v > (uint64_t)INT64_MAX) return false;
-        *out = v;
-        return true;
-    }
-    return checked_add_u64(v, a - rem, out);
-}
-
-static bool checked_type_layout_depth(const SemaType *t,
-                                      uint64_t *out_size,
-                                      uint64_t *out_align,
-                                      int depth) {
-    if (t == NULL || depth > 64) {
-        *out_size = 0u;
-        *out_align = 1u;
-        return true;
-    }
-    switch (t->kind) {
-    case STY_VOID:
-        *out_size = 0u;
-        *out_align = 1u;
-        return true;
-    case STY_BOOL:
-        *out_size = 1u;
-        *out_align = 1u;
-        return true;
-    case STY_INT: {
-        uint64_t sz = t->as.int_ty.is_size ? 8u : (uint64_t)(t->as.int_ty.bits / 8u);
-        if (sz == 0u) sz = 1u;
-        *out_size = sz;
-        *out_align = sz;
-        return true;
-    }
-    case STY_FLOAT: {
-        uint64_t sz = (t->as.float_ty.bits == 32u) ? 4u : 8u;
-        *out_size = sz;
-        *out_align = sz;
-        return true;
-    }
-    case STY_PTR:
-    case STY_FN:
-    case STY_NULL:
-    case STY_UNTYPED_DOT_VARIANT:
-    case STY_UNTYPED_INT:
-    case STY_UNTYPED_CHAR:
-    case STY_UNTYPED_FLOAT:
-        *out_size = 8u;
-        *out_align = 8u;
-        return true;
-    case STY_STR:
-    case STY_SLICE:
-    case STY_UNTYPED_EMPTY_SLICE:
-        *out_size = 16u;
-        *out_align = 8u;
-        return true;
-    case STY_ARRAY: {
-        uint64_t esz = 0u, eal = 1u, stride = 0u, total = 0u;
-        if (!checked_type_layout_depth(t->as.array.elem, &esz, &eal, depth + 1)) return false;
-        if (!checked_align_up_u64(esz, eal, &stride)) return false;
-        if (!checked_mul_u64(stride, t->as.array.len, &total)) return false;
-        *out_size = total;
-        *out_align = eal;
-        return true;
-    }
-    case STY_STRUCT: {
-        const CevStructDecl *sd = t->as.strct.decl;
-        if (sd == NULL) {
-            *out_size = 1u;
-            *out_align = 1u;
-            return true;
-        }
-        uint64_t off = 0u;
-        uint64_t max_a = 1u;
-        for (size_t i = 0u; i < sd->field_count; i++) {
-            if (sd->fields[i].resolved_type == NULL) continue;
-            uint64_t fsz = 0u, fal = 1u;
-            if (!checked_type_layout_depth(sd->fields[i].resolved_type, &fsz, &fal, depth + 1)) {
-                return false;
-            }
-            if (fal > max_a) max_a = fal;
-            if (!checked_align_up_u64(off, fal, &off)) return false;
-            if (!checked_add_u64(off, fsz, &off)) return false;
-        }
-        *out_align = max_a;
-        if (sd->field_count == 0u) {
-            *out_size = 1u;
-            return true;
-        }
-        return checked_align_up_u64(off, max_a, out_size);
-    }
-    case STY_ENUM: {
-        const CevEnumDecl *ed = t->as.enm.decl;
-        if (ed == NULL) {
-            *out_size = 4u;
-            *out_align = 4u;
-            return true;
-        }
-        uint64_t tsz = 4u, tal = 4u;
-        if (ed->resolved_tag_type != NULL) {
-            if (!checked_type_layout_depth(ed->resolved_tag_type, &tsz, &tal, depth + 1)) {
-                return false;
-            }
-        }
-        if (!ed->has_payload) {
-            *out_size = tsz;
-            *out_align = tal;
-            return true;
-        }
-        uint64_t max_p = 1u;
-        uint64_t max_a = tal;
-        for (size_t i = 0u; i < ed->variant_count; i++) {
-            if (ed->variants[i].resolved_payload == NULL) continue;
-            uint64_t psz = 0u, pal = 1u;
-            if (!checked_type_layout_depth(ed->variants[i].resolved_payload, &psz, &pal, depth + 1)) {
-                return false;
-            }
-            if (psz > max_p) max_p = psz;
-            if (pal > max_a) max_a = pal;
-        }
-        uint64_t pay_off = 0u, tot = 0u;
-        if (!checked_align_up_u64(tsz, max_a, &pay_off)) return false;
-        if (!checked_add_u64(pay_off, max_p, &tot)) return false;
-        *out_align = max_a;
-        return checked_align_up_u64(tot, max_a, out_size);
-    }
-    }
-    *out_size = 0u;
-    *out_align = 1u;
-    return true;
-}
-
-static bool checked_type_layout(const SemaType *t, uint64_t *out_size, uint64_t *out_align) {
-    return checked_type_layout_depth(t, out_size, out_align, 0);
-}
-
 static SemaType *resolve_type(Sema *s, const CevType *t);
 static bool check_c_abi_type(Sema *s, const SemaType *t, bool allow_void, CevSpan span);
 
@@ -1029,9 +876,14 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
         if (arr == NULL) return NULL;
         arr->as.array.len = len;
         arr->as.array.elem = elem;
-        {
-            uint64_t arr_sz = 0u, arr_al = 1u;
-            if (!checked_type_layout(arr, &arr_sz, &arr_al)) {
+        if (s->decl_types_ready) {
+            CevTypeLayout lo = { 0u, 1u };
+            CevLayoutStatus st = cev_type_layout(arr, &s->arena->allocator, &lo);
+            if (st == CEV_LAYOUT_ERR_OOM) {
+                s->diags->oom = true;
+                return NULL;
+            }
+            if (st != CEV_LAYOUT_OK) {
                 cev_diag_errorf(s->diags, t->span,
                                 "array type size overflows maximum object size");
                 return NULL;
@@ -1191,6 +1043,19 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
         next_enums[s->prog->enum_count] = ed;
         s->prog->enums = next_enums;
         s->prog->enum_count = new_count;
+        if (s->decl_types_ready) {
+            CevTypeLayout rlo = { 0u, 1u };
+            CevLayoutStatus rst = cev_type_layout(rt, &s->arena->allocator, &rlo);
+            if (rst == CEV_LAYOUT_ERR_OOM) {
+                s->diags->oom = true;
+                return NULL;
+            }
+            if (rst != CEV_LAYOUT_OK) {
+                cev_diag_errorf(s->diags, t->span,
+                                "result type size overflows maximum object size");
+                return NULL;
+            }
+        }
         return rt;
     }
     }
@@ -5133,51 +4998,6 @@ static bool block_always_returns(const CevExpr *block) {
     return false;
 }
 
-static bool contains_type_by_value(const SemaType *t,
-                                   SemaTypeKind target_kind,
-                                   const void *target_decl,
-                                   const void **stack,
-                                   size_t depth) {
-    if (t == NULL) return false;
-    if (t->kind == STY_ARRAY) {
-        return contains_type_by_value(t->as.array.elem, target_kind, target_decl, stack, depth);
-    }
-    if (t->kind == STY_STRUCT) {
-        const CevStructDecl *sd = t->as.strct.decl;
-        if (target_kind == STY_STRUCT && sd == target_decl) return true;
-        for (size_t i = 0u; i < depth; i++) {
-            if (stack[i] == sd) return false;
-        }
-        if (depth >= 64u) return false;
-        stack[depth] = sd;
-        for (size_t i = 0u; i < sd->field_count; i++) {
-            if (contains_type_by_value(sd->fields[i].resolved_type, target_kind, target_decl,
-                                       stack, depth + 1u)) {
-                return true;
-            }
-        }
-        return false;
-    }
-    if (t->kind == STY_ENUM) {
-        const CevEnumDecl *ed = t->as.enm.decl;
-        if (target_kind == STY_ENUM && ed == target_decl) return true;
-        for (size_t i = 0u; i < depth; i++) {
-            if (stack[i] == ed) return false;
-        }
-        if (depth >= 64u) return false;
-        stack[depth] = ed;
-        for (size_t i = 0u; i < ed->variant_count; i++) {
-            if (ed->variants[i].resolved_payload != NULL &&
-                contains_type_by_value(ed->variants[i].resolved_payload, target_kind, target_decl,
-                                       stack, depth + 1u)) {
-                return true;
-            }
-        }
-        return false;
-    }
-    return false;
-}
-
 static bool int_type_bounds(const SemaType *ty,
                             int64_t *out_min,
                             int64_t *out_max,
@@ -7084,61 +6904,95 @@ bool cev_sema_check(CevProgram *prog,
         }
     }
 
-    /* Check recursive value cycles across structs and enums */
-    for (size_t i = 0u; i < prog->struct_count; i++) {
+    /*
+     * Authoritative O(|V| + |E|) layout & value-recursion cycle validation
+     * across all structs, enums (including Pass 0 synthesized result enums),
+     * and typedefs. On valid acyclic programs this runs in a single linear pass.
+     */
+    for (size_t i = 0u; i < prog->struct_count && !diags->oom; i++) {
         CevStructDecl *sd = prog->structs[i];
-        const void *stack[64];
-        for (size_t j = 0u; j < sd->field_count; j++) {
-            if (contains_type_by_value(sd->fields[j].resolved_type, STY_STRUCT, sd, stack, 0u)) {
-                cev_diag_errorf(diags, sd->fields[j].span,
-                                "recursive struct '%.*s' by value is not allowed (use '.*')",
-                                (int)sd->name.len, sd->name.ptr);
+        SemaType tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        tmp.kind = STY_STRUCT;
+        tmp.as.strct.decl = sd;
+        CevTypeLayout lo = { 0u, 1u };
+        CevLayoutStatus st = cev_type_layout(&tmp, &arena->allocator, &lo);
+        if (st == CEV_LAYOUT_ERR_OOM) {
+            diags->oom = true;
+            break;
+        }
+        if (st == CEV_LAYOUT_ERR_CYCLE) {
+            for (size_t j = 0u; j < sd->field_count && !diags->oom; j++) {
+                bool oom = false;
+                if (cev_type_contains_by_value(sd->fields[j].resolved_type, STY_STRUCT, sd,
+                                               &arena->allocator, &oom)) {
+                    cev_diag_errorf(diags, sd->fields[j].span,
+                                    "recursive struct '%.*s' by value is not allowed (use '.*')",
+                                    (int)sd->name.len, sd->name.ptr);
+                }
+                if (oom) diags->oom = true;
             }
+        } else if (st == CEV_LAYOUT_ERR_OVERFLOW) {
+            cev_diag_errorf(diags, sd->span,
+                            "struct '%.*s' size overflows maximum object size",
+                            (int)sd->name.len, sd->name.ptr);
+        } else if (st == CEV_LAYOUT_ERR_INVALID && diags->count == 0u) {
+            cev_diag_errorf(diags, sd->span,
+                            "struct '%.*s' has an invalid or unresolved field type",
+                            (int)sd->name.len, sd->name.ptr);
         }
     }
-    for (size_t i = 0u; i < prog->enum_count; i++) {
+    for (size_t i = 0u; i < prog->enum_count && !diags->oom; i++) {
         CevEnumDecl *ed = prog->enums[i];
-        const void *stack[64];
-        for (size_t j = 0u; j < ed->variant_count; j++) {
-            if (ed->variants[j].resolved_payload != NULL &&
-                contains_type_by_value(ed->variants[j].resolved_payload, STY_ENUM, ed, stack, 0u)) {
-                cev_diag_errorf(diags, ed->variants[j].span,
-                                "recursive enum '%.*s' by value is not allowed (use '.*')",
-                                (int)ed->name.len, ed->name.ptr);
+        SemaType tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        tmp.kind = STY_ENUM;
+        tmp.as.enm.decl = ed;
+        CevTypeLayout lo = { 0u, 1u };
+        CevLayoutStatus st = cev_type_layout(&tmp, &arena->allocator, &lo);
+        if (st == CEV_LAYOUT_ERR_OOM) {
+            diags->oom = true;
+            break;
+        }
+        if (st == CEV_LAYOUT_ERR_CYCLE) {
+            for (size_t j = 0u; j < ed->variant_count && !diags->oom; j++) {
+                if (ed->variants[j].resolved_payload == NULL) continue;
+                bool oom = false;
+                if (cev_type_contains_by_value(ed->variants[j].resolved_payload, STY_ENUM, ed,
+                                               &arena->allocator, &oom)) {
+                    cev_diag_errorf(diags, ed->variants[j].span,
+                                    "recursive enum '%.*s' by value is not allowed (use '.*')",
+                                    (int)ed->name.len, ed->name.ptr);
+                }
+                if (oom) diags->oom = true;
             }
+        } else if (st == CEV_LAYOUT_ERR_OVERFLOW) {
+            cev_diag_errorf(diags, ed->span,
+                            "%s '%.*s' size overflows maximum object size",
+                            ed->is_result ? "result type" : "enum",
+                            (int)ed->name.len, ed->name.ptr);
+        } else if (st == CEV_LAYOUT_ERR_INVALID && diags->count == 0u) {
+            cev_diag_errorf(diags, ed->span,
+                            "enum '%.*s' has an invalid or unresolved payload/tag type",
+                            (int)ed->name.len, ed->name.ptr);
         }
     }
-
-    /* Validate cumulative byte-size layouts for all acyclic structs and enums (P1-6) */
-    if (diags->count == 0u) {
-        for (size_t i = 0u; i < prog->struct_count; i++) {
-            CevStructDecl *sd = prog->structs[i];
-            SemaType tmp;
-            memset(&tmp, 0, sizeof(tmp));
-            tmp.kind = STY_STRUCT;
-            tmp.as.strct.decl = sd;
-            uint64_t sz = 0u, al = 1u;
-            if (!checked_type_layout(&tmp, &sz, &al)) {
-                cev_diag_errorf(diags, sd->span,
-                                "struct '%.*s' size overflows maximum object size",
-                                (int)sd->name.len, sd->name.ptr);
-            }
+    for (size_t i = 0u; i < prog->typedef_count && !diags->oom; i++) {
+        CevTypedefDecl *td = prog->typedefs[i];
+        if (td->resolved_type == NULL) continue;
+        CevTypeLayout lo = { 0u, 1u };
+        CevLayoutStatus st = cev_type_layout(td->resolved_type, &arena->allocator, &lo);
+        if (st == CEV_LAYOUT_ERR_OOM) {
+            diags->oom = true;
+            break;
         }
-        for (size_t i = 0u; i < prog->enum_count; i++) {
-            CevEnumDecl *ed = prog->enums[i];
-            if (ed->is_result) continue;
-            SemaType tmp;
-            memset(&tmp, 0, sizeof(tmp));
-            tmp.kind = STY_ENUM;
-            tmp.as.enm.decl = ed;
-            uint64_t sz = 0u, al = 1u;
-            if (!checked_type_layout(&tmp, &sz, &al)) {
-                cev_diag_errorf(diags, ed->span,
-                                "enum '%.*s' size overflows maximum object size",
-                                (int)ed->name.len, ed->name.ptr);
-            }
+        if (st == CEV_LAYOUT_ERR_OVERFLOW && diags->count == 0u) {
+            cev_diag_errorf(diags, td->span,
+                            "typedef '%.*s' size overflows maximum object size",
+                            (int)td->name.len, td->name.ptr);
         }
     }
+    s.decl_types_ready = true;
 
     /* Pass 1: register all function signatures & check duplicate names */
     const CevFnDecl *main_fn = NULL;
@@ -7381,6 +7235,32 @@ bool cev_sema_check(CevProgram *prog,
         s.cur_fn = NULL;
     }
 
+    if (diags->error_count != 0u || diags->oom) {
+        return false;
+    }
+
+    /* Final safety check: ensure every synthesized enum/result has a validated layout before MIR/codegen. */
+    for (size_t i = 0u; i < prog->enum_count && !diags->oom; i++) {
+        CevEnumDecl *ed = prog->enums[i];
+        if (ed->layout_state == 2u) continue;
+        SemaType tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        tmp.kind = STY_ENUM;
+        tmp.as.enm.decl = ed;
+        CevTypeLayout lo = { 0u, 1u };
+        CevLayoutStatus st = cev_type_layout(&tmp, &arena->allocator, &lo);
+        if (st == CEV_LAYOUT_ERR_OOM) {
+            diags->oom = true;
+            break;
+        }
+        if (st != CEV_LAYOUT_OK) {
+            cev_diag_errorf(diags, ed->span,
+                            "%s '%.*s' layout failed (%s)",
+                            ed->is_result ? "result type" : "enum",
+                            (int)ed->name.len, ed->name.ptr,
+                            cev_layout_status_name(st));
+        }
+    }
     if (diags->error_count != 0u || diags->oom) {
         return false;
     }
