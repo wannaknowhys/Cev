@@ -43,6 +43,14 @@
 // 7. Alignment arithmetic:
 //    - align_forward() uses checked '+' (traps on overflow in Debug/ReleaseSafe).
 //    - align_forward_checked() returns usize ! AllocError (.InvalidAlign / .OutOfMemory).
+// 8. Byte-slice copy primitives:
+//    - copy(dst, src) -> usize copies n = min(dst.len, src.len) bytes via @memcpy
+//      (noalias): overlapping ranges trap ("memcpy alias") in Debug/ReleaseSafe and
+//      are contract UB in ReleaseFast/ReleaseSmall.
+//    - copy_overlapping(dst, src) -> usize copies n = min(dst.len, src.len) bytes
+//      via @memmove (always overlap-safe, equivalent to copying via a temp buffer).
+//    - Both treat n == 0 (including empty-slice sentinel pointers), dst.ptr == src.ptr
+//      self-copies, and exact-adjacent ranges (|dst - src| == n) as valid.
 
 pub enum AllocError {
     OutOfMemory,
@@ -142,14 +150,20 @@ pub sync fn zero(buf: [] u8) {
     }
 }
 
-pub sync fn copy(dst: [] u8, src: [] const u8) {
+pub sync fn copy(dst: [] u8, src: [] const u8) usize {
     var n: usize = dst.len;
     if (src.len < n) {
         n = src.len;
     }
-    var i: usize = 0;
-    while (i < n) {
-        dst[i] = src[i];
-        i += 1;
+    @memcpy(dst.ptr, src.ptr, n);
+    return n;
+}
+
+pub sync fn copy_overlapping(dst: [] u8, src: [] const u8) usize {
+    var n: usize = dst.len;
+    if (src.len < n) {
+        n = src.len;
     }
+    @memmove(dst.ptr, src.ptr, n);
+    return n;
 }

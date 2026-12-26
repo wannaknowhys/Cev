@@ -203,8 +203,8 @@ fn test_arena() i32 {
     // Copy helper check
     var dst: [4] u8 = [0, 0, 0, 0];
     const src: [4] u8 = [7, 8, 9, 10];
-    mem.copy(dst[0..4], src[0..4]);
-    if ((dst[0] != 7) || (dst[3] != 10)) { return 45; }
+    const copied: usize = mem.copy(dst[0..4], src[0..4]);
+    if ((copied != 4) || (dst[0] != 7) || (dst[3] != 10)) { return 45; }
 
     // Reset frees older chunks, retains newest chunk
     if (cnt.alloc_count < 2) { return 46; }

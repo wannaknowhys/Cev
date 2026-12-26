@@ -1,0 +1,132 @@
+// End-to-end test for @memcpy/@memmove and std/mem.copy / copy_overlapping across all 4 opt modes:
+//  - disjoint copy & truncation return values (dst shorter, src shorter)
+//  - exact adjacency (dst == src + n and src == dst + n)
+//  - self-copy (dst == src with n > 0)
+//  - zero-length copies including empty-slice dangling sentinel pointers
+//  - overlapping left-shift & right-shift via mem.copy_overlapping
+//  - direct @memcpy / @memmove with .* void pointers
+
+const mem = import "std/mem";
+
+global var g_scratch: [64] u8;
+
+sync fn test_disjoint_and_trunc() i32 {
+    var dst: [8] u8 = [99, 99, 99, 99, 99, 99, 99, 99];
+    const src: [5] u8 = [10, 20, 30, 40, 50];
+
+    // src shorter than dst
+    const n1: usize = mem.copy(dst[0..8], src[0..5]);
+    if (n1 != 5) { return 1; }
+    if ((dst[0] != 10) || (dst[4] != 50) || (dst[5] != 99)) { return 2; }
+
+    // dst shorter than src
+    var small: [3] u8 = [0, 0, 0];
+    const n2: usize = mem.copy(small[0..3], src[0..5]);
+    if (n2 != 3) { return 3; }
+    if ((small[0] != 10) || (small[1] != 20) || (small[2] != 30)) { return 4; }
+
+    // copy_overlapping truncation both ways
+    var dst2: [6] u8 = [77, 77, 77, 77, 77, 77];
+    const n3: usize = mem.copy_overlapping(dst2[0..6], src[0..5]);
+    if ((n3 != 5) || (dst2[0] != 10) || (dst2[4] != 50) || (dst2[5] != 77)) { return 5; }
+    const n4: usize = mem.copy_overlapping(small[0..2], src[0..5]);
+    if ((n4 != 2) || (small[0] != 10) || (small[1] != 20) || (small[2] != 30)) { return 6; }
+
+    return 0;
+}
+
+sync fn test_adjacent_and_self_copy() i32 {
+    // Exact right-adjacent: dst == src + n
+    var buf: [8] u8 = [1, 2, 3, 4, 0, 0, 0, 0];
+    const n1: usize = mem.copy(buf[4..8], buf[0..4]);
+    if (n1 != 4) { return 10; }
+    if ((buf[4] != 1) || (buf[5] != 2) || (buf[6] != 3) || (buf[7] != 4)) { return 11; }
+
+    // Exact left-adjacent: src == dst + n
+    var buf2: [8] u8 = [0, 0, 0, 0, 5, 6, 7, 8];
+    const n2: usize = mem.copy(buf2[0..4], buf2[4..8]);
+    if (n2 != 4) { return 12; }
+    if ((buf2[0] != 5) || (buf2[1] != 6) || (buf2[2] != 7) || (buf2[3] != 8)) { return 13; }
+
+    // Self-copy (dst == src, n > 0) explicitly legal for both copy and copy_overlapping
+    const n3: usize = mem.copy(buf2[1..5], buf2[1..5]);
+    if (n3 != 4) { return 14; }
+    if ((buf2[1] != 6) || (buf2[2] != 7) || (buf2[3] != 8) || (buf2[4] != 5)) { return 15; }
+
+    const n4: usize = mem.copy_overlapping(buf2[1..5], buf2[1..5]);
+    if (n4 != 4) { return 16; }
+    if ((buf2[1] != 6) || (buf2[2] != 7) || (buf2[3] != 8) || (buf2[4] != 5)) { return 17; }
+
+    return 0;
+}
+
+sync fn test_zero_len_and_sentinels() i32 {
+    var fba: mem.FixedBufferAllocator = mem.fixed_buffer_init(g_scratch[0..64]);
+    const a: mem.Allocator = mem.fixed_buffer_allocator(fba.&);
+    const empty_alloc_res: [] u8 ! mem.AllocError = mem.alloc(a, 0, 16);
+    var empty_alloc: [] u8 = [];
+    switch (empty_alloc_res) {
+        case .Ok(v): { empty_alloc = v; }
+        else: { return 20; }
+    }
+    var empty_lit: [] u8 = [];
+    const empty_const: [] const u8 = [];
+    var non_empty: [4] u8 = [1, 2, 3, 4];
+
+    // Sentinel pointers must never be dereferenced or passed to llvm.memcpy/memmove
+    if (mem.copy(empty_alloc, non_empty[0..4]) != 0) { return 21; }
+    if (mem.copy(non_empty[0..4], empty_alloc) != 0) { return 22; }
+    if (mem.copy(empty_lit, empty_const) != 0) { return 23; }
+    if (mem.copy(empty_alloc, empty_alloc) != 0) { return 24; }
+    if (mem.copy_overlapping(empty_alloc, non_empty[0..4]) != 0) { return 25; }
+    if (mem.copy_overlapping(non_empty[0..4], empty_const) != 0) { return 26; }
+    if (mem.copy_overlapping(empty_lit, empty_alloc) != 0) { return 27; }
+    if ((non_empty[0] != 1) || (non_empty[3] != 4)) { return 28; }
+
+    return 0;
+}
+
+sync fn test_overlapping_shifts() i32 {
+    // Left-shift overlap: dst < src
+    var left: [8] u8 = [1, 2, 3, 4, 5, 6, 7, 8];
+    const nl: usize = mem.copy_overlapping(left[0..6], left[2..8]);
+    if (nl != 6) { return 30; }
+    if ((left[0] != 3) || (left[1] != 4) || (left[2] != 5) ||
+        (left[3] != 6) || (left[4] != 7) || (left[5] != 8) ||
+        (left[6] != 7) || (left[7] != 8)) {
+        return 31;
+    }
+
+    // Right-shift overlap: dst > src (must NOT smear like a naive forward loop)
+    var right: [8] u8 = [1, 2, 3, 4, 5, 6, 7, 8];
+    const nr: usize = mem.copy_overlapping(right[2..8], right[0..6]);
+    if (nr != 6) { return 32; }
+    if ((right[0] != 1) || (right[1] != 2) || (right[2] != 1) ||
+        (right[3] != 2) || (right[4] != 3) || (right[5] != 4) ||
+        (right[6] != 5) || (right[7] != 6)) {
+        return 33;
+    }
+
+    // Direct @memcpy / @memmove via .* void and .* const u8
+    var vd: [4] u8 = [0, 0, 0, 0];
+    const vs: [4] u8 = [41, 42, 43, 44];
+    @memcpy(vd.ptr.@cast(.* void), vs.ptr, 4);
+    if ((vd[0] != 41) || (vd[3] != 44)) { return 34; }
+    @memmove(vd[1..4].ptr.@cast(.* void), vd[0..3].ptr.@cast(.* void), 3);
+    if ((vd[0] != 41) || (vd[1] != 41) || (vd[2] != 42) || (vd[3] != 43)) { return 35; }
+
+    return 0;
+}
+
+fn main() i32 {
+    const r1: i32 = test_disjoint_and_trunc();
+    if (r1 != 0) { @println("FAIL r1:", r1); return r1; }
+    const r2: i32 = test_adjacent_and_self_copy();
+    if (r2 != 0) { @println("FAIL r2:", r2); return r2; }
+    const r3: i32 = test_zero_len_and_sentinels();
+    if (r3 != 0) { @println("FAIL r3:", r3); return r3; }
+    const r4: i32 = test_overlapping_shifts();
+    if (r4 != 0) { @println("FAIL r4:", r4); return r4; }
+    @println("mem_copy_ok");
+    return 0;
+}

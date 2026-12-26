@@ -679,6 +679,38 @@
       ],
       "expect_rc": 0,
       "expect_stdout": "frame_plan_complex_cfg_ok\n"
+    },
+    {
+      "name": "55_mem_copy_and_aliasing",
+      "file": "tests/e2e/compiler/55_mem_copy_and_aliasing.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "mem_copy_ok\n"
+    },
+    {
+      "name": "56_memcpy_overlap_trap_right",
+      "file": "tests/e2e/compiler/56_memcpy_overlap_trap_right.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe"
+      ],
+      "expect_nonzero": true,
+      "expect_stderr_sub": "memcpy alias"
+    },
+    {
+      "name": "57_memcpy_overlap_trap_left",
+      "file": "tests/e2e/compiler/57_memcpy_overlap_trap_left.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe"
+      ],
+      "expect_nonzero": true,
+      "expect_stderr_sub": "memcpy alias"
     }
   ],
   "ir_checks": [
@@ -962,6 +994,47 @@
         "atomicrmw sub ptr ",
         "atomicrmw xchg ptr ",
         "cmpxchg ptr "
+      ]
+    },
+    {
+      "name": "IR mem.copy Debug: emits @.trap.memcpy_alias overlap guard and @llvm.memcpy",
+      "file": "tests/e2e/compiler/55_mem_copy_and_aliasing.cev",
+      "within": {
+        "start": "define preserve_nonecc i64 @cev_fn_p1_mem__copy(",
+        "end": "\n}\n"
+      },
+      "contains": [
+        "@.trap.memcpy_alias",
+        "call void @llvm.memcpy.p0.p0.i64(ptr align 1 "
+      ]
+    },
+    {
+      "name": "IR mem.copy ReleaseFast: lowers directly to @llvm.memcpy with no overlap trap",
+      "file": "tests/e2e/compiler/55_mem_copy_and_aliasing.cev",
+      "extra_args": [
+        "-O",
+        "ReleaseFast"
+      ],
+      "within": {
+        "start": "define preserve_nonecc i64 @cev_fn_p1_mem__copy(",
+        "end": "\n}\n"
+      },
+      "contains": [
+        "call void @llvm.memcpy.p0.p0.i64(ptr align 1 "
+      ],
+      "not_contains": [
+        "@.trap.memcpy_alias"
+      ]
+    },
+    {
+      "name": "IR mem.copy_overlapping: lowers to @llvm.memmove",
+      "file": "tests/e2e/compiler/55_mem_copy_and_aliasing.cev",
+      "within": {
+        "start": "define preserve_nonecc i64 @cev_fn_p1_mem__copy_overlapping(",
+        "end": "\n}\n"
+      },
+      "contains": [
+        "call void @llvm.memmove.p0.p0.i64(ptr align 1 "
       ]
     }
   ],
