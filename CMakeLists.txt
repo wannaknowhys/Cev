@@ -62,6 +62,8 @@ add_library(cev_core STATIC
     ${CEV_COMPILER_DIR}/core/mir_dump.c
     ${CEV_COMPILER_DIR}/core/frame_plan.c
     ${CEV_COMPILER_DIR}/core/ll_emit.c
+    ${CEV_COMPILER_DIR}/core/codegen_ll_inst.c
+    ${CEV_COMPILER_DIR}/core/codegen_ll_async.c
     ${CEV_COMPILER_DIR}/core/codegen_ll.c
     ${CEV_COMPILER_DIR}/core/unit.c
 )
