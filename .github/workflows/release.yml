@@ -154,17 +154,7 @@ jobs:
           if [ "${{ matrix.fmt }}" = "tar.gz" ]; then
             tar -C stage -czf "$ARCHIVE" "$PKG_DIR"
           else
-            "$PY" -c '
-import pathlib, sys, zipfile
-stage_dir = pathlib.Path(sys.argv[1])
-pkg_dir = sys.argv[2]
-archive_path = pathlib.Path(sys.argv[3])
-root = stage_dir / pkg_dir
-with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-    for p in sorted(root.rglob("*")):
-        if p.is_file():
-            zf.write(p, p.relative_to(stage_dir).as_posix())
-' stage "$PKG_DIR" "$ARCHIVE"
+            "$PY" -c 'import shutil, sys; shutil.make_archive(sys.argv[1], "zip", root_dir="stage", base_dir=sys.argv[2])' "dist/${PKG_DIR}" "$PKG_DIR"
           fi
           ls -lh "$ARCHIVE"
 
