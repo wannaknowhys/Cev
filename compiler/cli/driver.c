@@ -295,14 +295,11 @@ static bool check_runtime_abi_version(const char *rt_dir) {
 /* On-failure capability probe: zero overhead on the happy path, no version-string guessing. */
 static void diagnose_llvm_capability_on_failure(const char *cc,
                                                 const char *target_triple,
-                                                const char *tmp_base) {
-    if (cc == NULL || tmp_base == NULL) return;
-    char probe_ll[1120];
-    char probe_obj[1120];
-    int n1 = snprintf(probe_ll, sizeof(probe_ll), "%s.cev_probe.ll", tmp_base);
-    int n2 = snprintf(probe_obj, sizeof(probe_obj), "%s.cev_probe.o", tmp_base);
-    if (n1 < 0 || (size_t)n1 >= sizeof(probe_ll) ||
-        n2 < 0 || (size_t)n2 >= sizeof(probe_obj)) {
+                                                CevTempDir *td) {
+    if (cc == NULL || td == NULL || !td->active) return;
+    const char *probe_ll = cev_temp_dir_add_file(td, "llvm_probe.ll");
+    const char *probe_obj = cev_temp_dir_add_file(td, "llvm_probe.o");
+    if (probe_ll == NULL || probe_obj == NULL) {
         return;
     }
     FILE *fp = fopen(probe_ll, "wb");
@@ -315,7 +312,6 @@ static void diagnose_llvm_capability_on_failure(const char *cc,
     bool wrote = fwrite(k_probe_ir, 1u, sizeof(k_probe_ir) - 1u, fp) == sizeof(k_probe_ir) - 1u;
     fclose(fp);
     if (!wrote) {
-        remove(probe_ll);
         return;
     }
 
@@ -334,8 +330,6 @@ static void diagnose_llvm_capability_on_failure(const char *cc,
     CevProcOpts opts = { .quiet = true };
     bool supported = !argv.oom && cev_proc_run(&argv, &opts);
     cev_argv_free(&argv);
-    remove(probe_ll);
-    remove(probe_obj);
     if (!supported) {
         fprintf(stderr,
                 "cevc: backend compiler '%s' failed the minimal LLVM %u+ IR probe (preserve_nonecc + opaque ptr)\n"
@@ -348,7 +342,8 @@ static bool compile_ll_obj(const char *cc,
                            const char *target_triple,
                            const char *ll_path,
                            const char *obj_path,
-                           const char *opt_flag) {
+                           const char *opt_flag,
+                           CevTempDir *td) {
     CevArgv argv;
     cev_argv_init(&argv);
     (void)cev_argv_push_cc_spec(&argv, cc);
@@ -369,7 +364,7 @@ static bool compile_ll_obj(const char *cc,
     bool ok = cev_proc_run(&argv, NULL);
     cev_argv_free(&argv);
     if (!ok) {
-        diagnose_llvm_capability_on_failure(cc, target_triple, obj_path);
+        diagnose_llvm_capability_on_failure(cc, target_triple, td);
         return false;
     }
     return true;
@@ -631,7 +626,8 @@ bool cev_driver_compile_ll(const char *ll_path,
                            bool disable_lld,
                            bool disable_compiler_rt,
                            const char *const *extra_c_srcs,
-                           size_t extra_c_count) {
+                           size_t extra_c_count,
+                           CevTempDir *td_in) {
     if (ll_path == NULL || exe_path == NULL) {
         return false;
     }
@@ -662,6 +658,11 @@ bool cev_driver_compile_ll(const char *ll_path,
 #endif
 #endif
 
+    if (extra_c_count > 16u) {
+        fprintf(stderr, "cevc: too many '--c-src' inputs (max 16)\n");
+        return false;
+    }
+
     const char *cc = resolve_compiler(cc_override, true);
     if (cc == NULL) {
         fprintf(stderr,
@@ -677,63 +678,61 @@ bool cev_driver_compile_ll(const char *ll_path,
         return false;
     }
 
+    CevTempDir local_td;
+    cev_temp_dir_init(&local_td);
+    CevTempDir *td = td_in;
+    bool owns_td = false;
+    if (td == NULL || !td->active) {
+        if (!cev_temp_dir_create(&local_td, "cevc")) {
+            fprintf(stderr, "cevc: failed to create temporary build directory\n");
+            return false;
+        }
+        td = &local_td;
+        owns_td = true;
+    }
+
     char rt_ll[1088];
     char rt_os[1088];
     char rt_alloc[1088];
-    char obj_prog[1088];
-    char obj_rt[1088];
-    char obj_os[1088];
-    char obj_alloc[1088];
-
     int n1 = snprintf(rt_ll, sizeof(rt_ll), "%s/cev_rt.ll", rt_dir);
     int n2 = snprintf(rt_os, sizeof(rt_os), "%s/cev_os.c", rt_dir);
     int n2b = snprintf(rt_alloc, sizeof(rt_alloc), "%s/cev_alloc.c", rt_dir);
-    int n3 = snprintf(obj_prog, sizeof(obj_prog), "%s.prog.tmp.o", exe_path);
-    int n4 = snprintf(obj_rt, sizeof(obj_rt), "%s.rt.tmp.o", exe_path);
-    int n5 = snprintf(obj_os, sizeof(obj_os), "%s.os.tmp.o", exe_path);
-    int n5b = snprintf(obj_alloc, sizeof(obj_alloc), "%s.alloc.tmp.o", exe_path);
     if (n1 < 0 || (size_t)n1 >= sizeof(rt_ll) ||
         n2 < 0 || (size_t)n2 >= sizeof(rt_os) ||
-        n2b < 0 || (size_t)n2b >= sizeof(rt_alloc) ||
-        n3 < 0 || (size_t)n3 >= sizeof(obj_prog) ||
-        n4 < 0 || (size_t)n4 >= sizeof(obj_rt) ||
-        n5 < 0 || (size_t)n5 >= sizeof(obj_os) ||
-        n5b < 0 || (size_t)n5b >= sizeof(obj_alloc)) {
+        n2b < 0 || (size_t)n2b >= sizeof(rt_alloc)) {
         fprintf(stderr, "cevc: path too long\n");
+        if (owns_td) cev_temp_dir_cleanup(&local_td);
+        return false;
+    }
+
+    const char *obj_prog = cev_temp_dir_add_file(td, "prog.o");
+    const char *obj_rt = cev_temp_dir_add_file(td, "rt.o");
+    const char *obj_os = cev_temp_dir_add_file(td, "os.o");
+    const char *obj_alloc = cev_temp_dir_add_file(td, "alloc.o");
+    if (obj_prog == NULL || obj_rt == NULL || obj_os == NULL || obj_alloc == NULL) {
+        fprintf(stderr, "cevc: out of memory allocating temporary paths\n");
+        if (owns_td) cev_temp_dir_cleanup(&local_td);
         return false;
     }
 
     const char *opt_flag = opt_mode_cc_flag(opt_mode);
     const char *rt_opt_flag = rt_opt_cc_flag(opt_mode);
-    char extra_objs[16][1088];
-    if (extra_c_count > 16u) {
-        fprintf(stderr, "cevc: too many '--c-src' inputs (max 16)\n");
-        return false;
-    }
+    const char *extra_objs[16];
     size_t built_extras = 0u;
 
-    char rt_ll_tmp[1088];
     const char *rt_ll_input = rt_ll;
-    bool has_rt_ll_tmp = false;
     if (!rt_stats_enabled) {
-        int nt = snprintf(rt_ll_tmp, sizeof(rt_ll_tmp), "%s.rt.tmp.ll", exe_path);
-        if (nt < 0 || (size_t)nt >= sizeof(rt_ll_tmp)) {
-            fprintf(stderr, "cevc: path too long\n");
-            return false;
-        }
-        if (!write_rt_ll_nostats(rt_ll, rt_ll_tmp)) {
+        const char *rt_ll_tmp = cev_temp_dir_add_file(td, "rt_nostats.ll");
+        if (rt_ll_tmp == NULL || !write_rt_ll_nostats(rt_ll, rt_ll_tmp)) {
+            if (owns_td) cev_temp_dir_cleanup(&local_td);
             return false;
         }
         rt_ll_input = rt_ll_tmp;
-        has_rt_ll_tmp = true;
     }
 
-    bool ok = compile_ll_obj(cc, target_triple, ll_path, obj_prog, opt_flag) &&
-              compile_ll_obj(cc, target_triple, rt_ll_input, obj_rt, rt_opt_flag) &&
+    bool ok = compile_ll_obj(cc, target_triple, ll_path, obj_prog, opt_flag, td) &&
+              compile_ll_obj(cc, target_triple, rt_ll_input, obj_rt, rt_opt_flag, td) &&
               compile_rt_os_obj(cc, target_triple, rt_dir, rt_os, obj_os, rt_opt_flag, rt_backend, io_engine, rt_stats_enabled);
-    if (has_rt_ll_tmp) {
-        remove(rt_ll_tmp);
-    }
 
     if (ok) {
 #ifdef _WIN32
@@ -746,21 +745,18 @@ bool cev_driver_compile_ll(const char *ll_path,
 
 #ifdef _WIN32
     char rt_nostdlib[1088];
-    char obj_nostdlib[1088];
+    const char *obj_nostdlib = NULL;
     bool has_obj_nostdlib = false;
     if (ok && !link_libc) {
         int nn1 = snprintf(rt_nostdlib, sizeof(rt_nostdlib), "%s/cev_win_nostdlib.c", rt_dir);
-        int nn2 = snprintf(obj_nostdlib, sizeof(obj_nostdlib), "%s.nostdlib.tmp.o", exe_path);
-        if (nn1 < 0 || (size_t)nn1 >= sizeof(rt_nostdlib) ||
-            nn2 < 0 || (size_t)nn2 >= sizeof(obj_nostdlib)) {
+        obj_nostdlib = cev_temp_dir_add_file(td, "nostdlib.o");
+        if (nn1 < 0 || (size_t)nn1 >= sizeof(rt_nostdlib) || obj_nostdlib == NULL) {
             fprintf(stderr, "cevc: path too long\n");
             ok = false;
         } else {
             ok = compile_c_obj(cc, target_triple, rt_nostdlib, obj_nostdlib, rt_opt_flag, NULL, "-fno-builtin");
             if (ok) {
                 has_obj_nostdlib = true;
-            } else {
-                remove(obj_nostdlib);
             }
         }
     }
@@ -771,18 +767,17 @@ bool cev_driver_compile_ll(const char *ll_path,
 #endif
 
     for (size_t i = 0u; ok && i < extra_c_count; i++) {
-        int ne = snprintf(extra_objs[i], sizeof(extra_objs[i]),
-                          "%s.csrc.%zu.tmp.o", exe_path, i);
-        if (ne < 0 || (size_t)ne >= sizeof(extra_objs[i])) {
-            fprintf(stderr, "cevc: path too long\n");
+        char ename[32];
+        snprintf(ename, sizeof(ename), "csrc_%zu.o", i);
+        extra_objs[i] = cev_temp_dir_add_file(td, ename);
+        if (extra_objs[i] == NULL) {
+            fprintf(stderr, "cevc: out of memory allocating temporary paths\n");
             ok = false;
             break;
         }
         ok = compile_c_obj(cc, target_triple, extra_c_srcs[i], extra_objs[i], opt_flag, NULL, c_extra_flags);
         if (ok) {
             built_extras = i + 1u;
-        } else {
-            remove(extra_objs[i]);
         }
     }
 
@@ -852,18 +847,9 @@ bool cev_driver_compile_ll(const char *ll_path,
         cev_argv_free(&argv);
     }
 
-    for (size_t i = 0u; i < built_extras; i++) {
-        remove(extra_objs[i]);
+    if (owns_td) {
+        cev_temp_dir_cleanup(&local_td);
     }
-#ifdef _WIN32
-    if (has_obj_nostdlib) {
-        remove(obj_nostdlib);
-    }
-#endif
-    remove(obj_prog);
-    remove(obj_rt);
-    remove(obj_os);
-    remove(obj_alloc);
     return ok;
 }
 
@@ -872,7 +858,8 @@ bool cev_driver_compile_ll_obj(const char *ll_path,
                                const char *cc_override,
                                const char *target_triple,
                                CevOptMode opt_mode,
-                               bool freestanding) {
+                               bool freestanding,
+                               CevTempDir *td_in) {
     if (ll_path == NULL || obj_path == NULL) {
         return false;
     }
@@ -881,6 +868,17 @@ bool cev_driver_compile_ll_obj(const char *ll_path,
         fprintf(stderr, "cevc: no Clang compiler found for LLVM IR backend (pass --cc clang)\n");
         return false;
     }
+    CevTempDir local_td;
+    cev_temp_dir_init(&local_td);
+    CevTempDir *td = td_in;
+    bool owns_td = false;
+    if (td == NULL || !td->active) {
+        if (cev_temp_dir_create(&local_td, "cevc")) {
+            td = &local_td;
+            owns_td = true;
+        }
+    }
+
     const char *opt_flag = opt_mode_cc_flag(opt_mode);
     CevArgv argv;
     cev_argv_init(&argv);
@@ -901,13 +899,18 @@ bool cev_driver_compile_ll_obj(const char *ll_path,
     if (argv.oom) {
         cev_argv_free(&argv);
         fprintf(stderr, "cevc: out of memory building compiler argv\n");
+        if (owns_td) cev_temp_dir_cleanup(&local_td);
         return false;
     }
     bool ok = cev_proc_run(&argv, NULL);
     cev_argv_free(&argv);
     if (!ok) {
-        diagnose_llvm_capability_on_failure(cc, target_triple, obj_path);
+        diagnose_llvm_capability_on_failure(cc, target_triple, td);
+        if (owns_td) cev_temp_dir_cleanup(&local_td);
         return false;
+    }
+    if (owns_td) {
+        cev_temp_dir_cleanup(&local_td);
     }
     return true;
 }

@@ -725,28 +725,42 @@ int main(int argc, char **argv) {
                 print_diagnostics(unit, input_path, src, src_len, stderr);
             }
             const char *obj_out = output_path != NULL ? output_path : "a.o";
-            size_t tmp_len = strlen(obj_out) + 10u;
-            char *tmp_ll = malloc(tmp_len);
-            if (tmp_ll == NULL) {
-                fprintf(stderr, "cevc: out of memory\n");
+            CevTempDir td;
+            cev_temp_dir_init(&td);
+            if (!cev_temp_dir_create(&td, "cevc")) {
+                fprintf(stderr, "cevc: failed to create temporary build directory\n");
                 exit_code = 1;
             } else {
-                snprintf(tmp_ll, tmp_len, "%s.tmp.ll", obj_out);
-                if (!write_entire_file(tmp_ll, ll_src)) {
-                    fprintf(stderr, "cevc: failed to write temporary LLVM IR file '%s'\n", tmp_ll);
+                const char *tmp_ll = cev_temp_dir_add_file(&td, "prog.ll");
+                if (tmp_ll == NULL || !write_entire_file(tmp_ll, ll_src)) {
+                    fprintf(stderr, "cevc: failed to write temporary LLVM IR file\n");
                     exit_code = 1;
                 } else {
-                    if (!cev_driver_compile_ll_obj(tmp_ll, obj_out, cc_override,
+                    if (keep_ll) {
+                        size_t klen = strlen(obj_out) + 10u;
+                        char *keep_path = (char *)malloc(klen);
+                        if (keep_path == NULL) {
+                            fprintf(stderr, "cevc: out of memory\n");
+                            exit_code = 1;
+                        } else {
+                            snprintf(keep_path, klen, "%s.tmp.ll", obj_out);
+                            if (!cev_proc_copy_file_utf8(tmp_ll, keep_path)) {
+                                fprintf(stderr, "cevc: failed to copy kept LLVM IR to '%s'\n", keep_path);
+                                exit_code = 1;
+                            }
+                            free(keep_path);
+                        }
+                    }
+                    if (exit_code == 0 &&
+                        !cev_driver_compile_ll_obj(tmp_ll, obj_out, cc_override,
                                                    target_triple, opt_mode,
-                                                   runtime_mode == CEV_RT_NONE)) {
+                                                   runtime_mode == CEV_RT_NONE,
+                                                   &td)) {
                         fprintf(stderr, "cevc: object compilation failed\n");
                         exit_code = 1;
                     }
-                    if (!keep_ll) {
-                        remove(tmp_ll);
-                    }
                 }
-                free(tmp_ll);
+                cev_temp_dir_cleanup(&td);
             }
         }
     } else if (runtime_mode == CEV_RT_NONE) {
@@ -767,39 +781,56 @@ int main(int argc, char **argv) {
 #else
             const char *exe_out = output_path != NULL ? output_path : "a.out";
 #endif
-            size_t tmp_len = strlen(exe_out) + 10u;
-            char *tmp_ll = malloc(tmp_len);
-            if (tmp_ll == NULL) {
-                fprintf(stderr, "cevc: out of memory\n");
+            if (runtime_mode != CEV_RT_NONE && !cev_unit_has_entry_main(unit)) {
+                fprintf(stderr,
+                        "cevc: cannot build executable: no 'main' entry function found (use '-c' or '--emit-ll' for library packages)\n");
                 exit_code = 1;
             } else {
-                snprintf(tmp_ll, tmp_len, "%s.tmp.ll", exe_out);
-                if (!write_entire_file(tmp_ll, ll_src)) {
-                    fprintf(stderr, "cevc: failed to write temporary LLVM IR file '%s'\n", tmp_ll);
+                CevTempDir td;
+                cev_temp_dir_init(&td);
+                if (!cev_temp_dir_create(&td, "cevc")) {
+                    fprintf(stderr, "cevc: failed to create temporary build directory\n");
                     exit_code = 1;
                 } else {
-                    bool rt_stats_enabled =
-                        (rt_stats_override >= 0)
-                            ? (rt_stats_override != 0)
-                            : (opt_mode == CEV_OPT_DEBUG || opt_mode == CEV_OPT_RELEASE_SAFE);
-        if (runtime_mode != CEV_RT_NONE && !cev_unit_has_entry_main(unit)) {
-            fprintf(stderr,
-                    "cevc: cannot build executable: no 'main' entry function found (use '-c' or '--emit-ll' for library packages)\n");
-            exit_code = 1;
-        } else             if (!cev_driver_compile_ll(tmp_ll, exe_out, cc_override, target_triple,
-                                               runtime_dir_override, argv[0],
-                                               opt_mode, rt_backend, io_engine,
-                                               rt_stats_enabled, link_libc,
-                                               disable_lld, disable_compiler_rt,
-                                               extra_c_srcs, extra_c_count)) {
-                        fprintf(stderr, "cevc: LLVM IR backend compilation failed\n");
+                    const char *tmp_ll = cev_temp_dir_add_file(&td, "prog.ll");
+                    if (tmp_ll == NULL || !write_entire_file(tmp_ll, ll_src)) {
+                        fprintf(stderr, "cevc: failed to write temporary LLVM IR file\n");
                         exit_code = 1;
+                    } else {
+                        if (keep_ll) {
+                            size_t klen = strlen(exe_out) + 10u;
+                            char *keep_path = (char *)malloc(klen);
+                            if (keep_path == NULL) {
+                                fprintf(stderr, "cevc: out of memory\n");
+                                exit_code = 1;
+                            } else {
+                                snprintf(keep_path, klen, "%s.tmp.ll", exe_out);
+                                if (!cev_proc_copy_file_utf8(tmp_ll, keep_path)) {
+                                    fprintf(stderr, "cevc: failed to copy kept LLVM IR to '%s'\n", keep_path);
+                                    exit_code = 1;
+                                }
+                                free(keep_path);
+                            }
+                        }
+                        if (exit_code == 0) {
+                            bool rt_stats_enabled =
+                                (rt_stats_override >= 0)
+                                    ? (rt_stats_override != 0)
+                                    : (opt_mode == CEV_OPT_DEBUG || opt_mode == CEV_OPT_RELEASE_SAFE);
+                            if (!cev_driver_compile_ll(tmp_ll, exe_out, cc_override, target_triple,
+                                                       runtime_dir_override, argv[0],
+                                                       opt_mode, rt_backend, io_engine,
+                                                       rt_stats_enabled, link_libc,
+                                                       disable_lld, disable_compiler_rt,
+                                                       extra_c_srcs, extra_c_count,
+                                                       &td)) {
+                                fprintf(stderr, "cevc: LLVM IR backend compilation failed\n");
+                                exit_code = 1;
+                            }
+                        }
                     }
-                    if (!keep_ll) {
-                        remove(tmp_ll);
-                    }
+                    cev_temp_dir_cleanup(&td);
                 }
-                free(tmp_ll);
             }
         }
     }

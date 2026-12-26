@@ -896,6 +896,46 @@ def run_versioning_checks(cevc_path: Path, cc_path: str | None, repo_root: Path,
         print(f"[FAIL] driver_paths_with_spaces (build rc={p_sp_build.returncode}, stderr={p_sp_build.stderr.strip()!r})")
         failures += 1
 
+    # 6. Concurrent same-directory compilation to distinct outputs leaves zero temp artifacts
+    total += 1
+    conc_dir = out_dir / "concurrent_tmp_isolation"
+    if conc_dir.exists():
+        shutil.rmtree(conc_dir)
+    conc_dir.mkdir(parents=True, exist_ok=True)
+    conc_results: list[tuple[int, CmdResult, Path]] = []
+    conc_lock = threading.Lock()
+
+    def _build_one(idx: int) -> None:
+        out_exe = conc_dir / f"worker_{idx}{exe_suffix}"
+        cmd = [str(cevc_path), str(sample_src), "-o", str(out_exe)]
+        if cc_path:
+            cmd += ["--cc", str(cc_path)]
+        res = run_cmd(cmd)
+        with conc_lock:
+            conc_results.append((idx, res, out_exe))
+
+    threads = [threading.Thread(target=_build_one, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    conc_ok = len(conc_results) == 4
+    for _, res, out_exe in conc_results:
+        if res.returncode != 0 or not out_exe.is_file():
+            conc_ok = False
+        else:
+            r_exec = run_cmd([str(out_exe)])
+            if r_exec.returncode != 0:
+                conc_ok = False
+    leftover_tmps = [p.name for p in conc_dir.iterdir() if ".tmp." in p.name or p.is_dir()]
+    if conc_ok and not leftover_tmps:
+        print("[PASS] driver_concurrent_temp_isolation")
+    else:
+        print(f"[FAIL] driver_concurrent_temp_isolation (conc_ok={conc_ok}, leftovers={leftover_tmps})")
+        failures += 1
+    shutil.rmtree(conc_dir, ignore_errors=True)
+
     return total, failures
 
 

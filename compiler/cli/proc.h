@@ -15,6 +15,14 @@ typedef struct CevProcOpts {
     bool quiet; /* Redirect stdout and stderr to NUL / /dev/null. */
 } CevProcOpts;
 
+typedef struct CevTempDir {
+    char *dir_path;
+    char **files;
+    size_t file_count;
+    size_t file_cap;
+    bool active;
+} CevTempDir;
+
 void cev_argv_init(CevArgv *v);
 void cev_argv_free(CevArgv *v);
 bool cev_argv_push(CevArgv *v, const char *arg);
@@ -23,6 +31,12 @@ bool cev_argv_push_join(CevArgv *v, const char *a, const char *b);
 bool cev_argv_push_cc_spec(CevArgv *v, const char *cc_spec);
 
 bool cev_proc_file_exists_utf8(const char *path);
+bool cev_proc_copy_file_utf8(const char *src_path, const char *dst_path);
+
+void cev_temp_dir_init(CevTempDir *td);
+bool cev_temp_dir_create(CevTempDir *td, const char *prefix);
+const char *cev_temp_dir_add_file(CevTempDir *td, const char *filename);
+void cev_temp_dir_cleanup(CevTempDir *td);
 
 /* Execute argv directly without invoking a shell.
  * Returns true iff the child spawned, exited normally, and exited with code 0. */

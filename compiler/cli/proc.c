@@ -19,6 +19,8 @@ extern char **environ;
 
 #include "proc.h"
 
+#include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -168,6 +170,240 @@ bool cev_proc_file_exists_utf8(const char *path) {
     struct stat st;
     return stat(path, &st) == 0 && S_ISREG(st.st_mode);
 #endif
+}
+
+bool cev_proc_copy_file_utf8(const char *src_path, const char *dst_path) {
+    if (src_path == NULL || dst_path == NULL) {
+        return false;
+    }
+#if defined(_WIN32)
+    wchar_t *wsrc = utf8_to_wide(src_path);
+    wchar_t *wdst = utf8_to_wide(dst_path);
+    if (wsrc == NULL || wdst == NULL) {
+        free(wsrc);
+        free(wdst);
+        return false;
+    }
+    BOOL ok = CopyFileW(wsrc, wdst, FALSE);
+    free(wsrc);
+    free(wdst);
+    return ok != 0;
+#else
+    FILE *in = fopen(src_path, "rb");
+    if (in == NULL) {
+        return false;
+    }
+    FILE *out = fopen(dst_path, "wb");
+    if (out == NULL) {
+        fclose(in);
+        return false;
+    }
+    char buf[8192];
+    bool ok = true;
+    for (;;) {
+        size_t n = fread(buf, 1u, sizeof(buf), in);
+        if (n > 0u && fwrite(buf, 1u, n, out) != n) {
+            ok = false;
+            break;
+        }
+        if (n < sizeof(buf)) {
+            if (ferror(in)) {
+                ok = false;
+            }
+            break;
+        }
+    }
+    if (fclose(out) != 0) {
+        ok = false;
+    }
+    fclose(in);
+    return ok;
+#endif
+}
+
+void cev_temp_dir_init(CevTempDir *td) {
+    if (td == NULL) return;
+    td->dir_path = NULL;
+    td->files = NULL;
+    td->file_count = 0u;
+    td->file_cap = 0u;
+    td->active = false;
+}
+
+bool cev_temp_dir_create(CevTempDir *td, const char *prefix) {
+    if (td == NULL) return false;
+    cev_temp_dir_init(td);
+    const char *pfx = (prefix != NULL && prefix[0] != '\0') ? prefix : "cevc";
+#if defined(_WIN32)
+    wchar_t wbase[MAX_PATH + 1];
+    DWORD wlen = GetTempPathW(MAX_PATH, wbase);
+    if (wlen == 0u || wlen > MAX_PATH) {
+        return false;
+    }
+    while (wlen > 0u && (wbase[wlen - 1u] == L'\\' || wbase[wlen - 1u] == L'/')) {
+        wbase[--wlen] = L'\0';
+    }
+    int ulen = WideCharToMultiByte(CP_UTF8, 0, wbase, -1, NULL, 0, NULL, NULL);
+    if (ulen <= 0) {
+        return false;
+    }
+    char *base = (char *)malloc((size_t)ulen);
+    if (base == NULL) {
+        return false;
+    }
+    if (WideCharToMultiByte(CP_UTF8, 0, wbase, -1, base, ulen, NULL, NULL) <= 0) {
+        free(base);
+        return false;
+    }
+
+    static uint32_t s_seq = 0u;
+    DWORD pid = GetCurrentProcessId();
+    ULONGLONG tick = GetTickCount64();
+    size_t cand_cap = (size_t)ulen + strlen(pfx) + 64u;
+    char *cand = (char *)malloc(cand_cap);
+    if (cand == NULL) {
+        free(base);
+        return false;
+    }
+    for (uint32_t attempt = 0u; attempt < 256u; attempt++) {
+        uint32_t seq = s_seq++;
+        int n = snprintf(cand, cand_cap, "%s\\%s_%lu_%llu_%u",
+                         base, pfx, (unsigned long)pid, (unsigned long long)tick, (unsigned)seq);
+        if (n < 0 || (size_t)n >= cand_cap) {
+            break;
+        }
+        wchar_t *wcand = utf8_to_wide(cand);
+        if (wcand == NULL) {
+            break;
+        }
+        BOOL created = CreateDirectoryW(wcand, NULL);
+        DWORD err = created ? ERROR_SUCCESS : GetLastError();
+        free(wcand);
+        if (created) {
+            free(base);
+            td->dir_path = cand;
+            td->active = true;
+            return true;
+        }
+        if (err != ERROR_ALREADY_EXISTS) {
+            break;
+        }
+    }
+    free(cand);
+    free(base);
+    return false;
+#else
+    const char *base = getenv("TMPDIR");
+    if (base == NULL || base[0] == '\0') {
+        base = "/tmp";
+    }
+    size_t blen = strlen(base);
+    while (blen > 1u && base[blen - 1u] == '/') {
+        blen--;
+    }
+    size_t plen = strlen(pfx);
+    size_t tmpl_cap = blen + 1u + plen + 8u;
+    char *tmpl = (char *)malloc(tmpl_cap);
+    if (tmpl == NULL) {
+        return false;
+    }
+    memcpy(tmpl, base, blen);
+    size_t pos = blen;
+    if (blen == 0u || base[blen - 1u] != '/') {
+        tmpl[pos++] = '/';
+    }
+    memcpy(tmpl + pos, pfx, plen);
+    pos += plen;
+    memcpy(tmpl + pos, "_XXXXXX", 8u);
+    if (mkdtemp(tmpl) == NULL) {
+        free(tmpl);
+        return false;
+    }
+    td->dir_path = tmpl;
+    td->active = true;
+    return true;
+#endif
+}
+
+const char *cev_temp_dir_add_file(CevTempDir *td, const char *filename) {
+    if (td == NULL || !td->active || td->dir_path == NULL ||
+        filename == NULL || filename[0] == '\0') {
+        return NULL;
+    }
+    for (const char *p = filename; *p != '\0'; p++) {
+        if (*p == '/' || *p == '\\') {
+            return NULL;
+        }
+    }
+    if (strcmp(filename, ".") == 0 || strcmp(filename, "..") == 0) {
+        return NULL;
+    }
+
+    size_t dlen = strlen(td->dir_path);
+    size_t flen = strlen(filename);
+    size_t full_cap = dlen + 1u + flen + 1u;
+    char *full = (char *)malloc(full_cap);
+    if (full == NULL) {
+        return NULL;
+    }
+    memcpy(full, td->dir_path, dlen);
+#if defined(_WIN32)
+    full[dlen] = '\\';
+#else
+    full[dlen] = '/';
+#endif
+    memcpy(full + dlen + 1u, filename, flen + 1u);
+
+    for (size_t i = 0u; i < td->file_count; i++) {
+        if (strcmp(td->files[i], full) == 0) {
+            free(full);
+            return td->files[i];
+        }
+    }
+    if (td->file_count == td->file_cap) {
+        size_t next_cap = td->file_cap == 0u ? 16u : td->file_cap * 2u;
+        char **nf = (char **)realloc(td->files, next_cap * sizeof(char *));
+        if (nf == NULL) {
+            free(full);
+            return NULL;
+        }
+        td->files = nf;
+        td->file_cap = next_cap;
+    }
+    td->files[td->file_count++] = full;
+    return full;
+}
+
+void cev_temp_dir_cleanup(CevTempDir *td) {
+    if (td == NULL) return;
+    for (size_t i = 0u; i < td->file_count; i++) {
+        if (td->files[i] != NULL) {
+#if defined(_WIN32)
+            wchar_t *wpath = utf8_to_wide(td->files[i]);
+            if (wpath != NULL) {
+                (void)DeleteFileW(wpath);
+                free(wpath);
+            }
+#else
+            (void)unlink(td->files[i]);
+#endif
+            free(td->files[i]);
+        }
+    }
+    free(td->files);
+    if (td->active && td->dir_path != NULL) {
+#if defined(_WIN32)
+        wchar_t *wdir = utf8_to_wide(td->dir_path);
+        if (wdir != NULL) {
+            (void)RemoveDirectoryW(wdir);
+            free(wdir);
+        }
+#else
+        (void)rmdir(td->dir_path);
+#endif
+    }
+    free(td->dir_path);
+    cev_temp_dir_init(td);
 }
 
 static bool cc_spec_is_existing_exe(const char *spec) {

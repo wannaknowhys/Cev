@@ -2,6 +2,7 @@
 #define CEV_CLI_DRIVER_H
 
 #include "cev_core.h"
+#include "proc.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -24,7 +25,8 @@ typedef enum {
 /*
  * Compile a textual LLVM IR file `ll_path` and link it with the Cev baseline
  * runtime (`runtime/cev_rt.ll` and `runtime/cev_os.c`) and optional C sources
- * into `exe_path`.
+ * into `exe_path`. Intermediate objects and probe files are placed inside `td`
+ * (or a local temporary directory if `td == NULL`).
  */
 bool cev_driver_compile_ll(const char *ll_path,
                            const char *exe_path,
@@ -40,7 +42,8 @@ bool cev_driver_compile_ll(const char *ll_path,
                            bool disable_lld,
                            bool disable_compiler_rt,
                            const char *const *extra_c_srcs,
-                           size_t extra_c_count);
+                           size_t extra_c_count,
+                           CevTempDir *td);
 
 /*
  * Compile a textual LLVM IR file `ll_path` into a relocatable object file
@@ -51,6 +54,7 @@ bool cev_driver_compile_ll_obj(const char *ll_path,
                                const char *cc_override,
                                const char *target_triple,
                                CevOptMode opt_mode,
-                               bool freestanding);
+                               bool freestanding,
+                               CevTempDir *td);
 
 #endif /* CEV_CLI_DRIVER_H */
