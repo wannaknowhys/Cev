@@ -32,22 +32,60 @@ static void emit_shadow_reload_one(LlCg *cg, size_t u) {
     }
 }
 
-static void emit_cut_spills(LlCg *cg, size_t cut_idx) {
-    if (!cg->is_frame_fn || cg->terminated) return;
-    for (size_t u = 0u; u < cg->frame_plan.local_count; u++) {
-        if (cev_frame_plan_should_spill(&cg->frame_plan, cut_idx, u)) {
-            emit_shadow_spill_one(cg, u);
+static void emit_shadow_bitset_spills(LlCg *cg, const uint64_t *bits) {
+    if (bits == NULL) return;
+    size_t lc = cg->frame_plan.local_count;
+    size_t wc = cg->frame_plan.word_count;
+    for (size_t w = 0u; w < wc; w++) {
+        uint64_t word = bits[w];
+        if (word == 0u) continue;
+        size_t base = w * 64u;
+        size_t limit = (base + 64u < lc) ? 64u : (lc - base);
+        for (size_t bit = 0u; bit < limit; bit++) {
+            if ((word & (UINT64_C(1) << bit)) != 0u) {
+                emit_shadow_spill_one(cg, base + bit);
+            }
         }
     }
 }
 
-static void emit_cut_reloads(LlCg *cg, size_t cut_idx) {
-    if (!cg->is_frame_fn) return;
-    for (size_t u = 0u; u < cg->frame_plan.local_count; u++) {
-        if (cev_frame_plan_should_reload(&cg->frame_plan, cut_idx, u)) {
-            emit_shadow_reload_one(cg, u);
+static void emit_shadow_bitset_reloads(LlCg *cg, const uint64_t *bits) {
+    if (bits == NULL) return;
+    size_t lc = cg->frame_plan.local_count;
+    size_t wc = cg->frame_plan.word_count;
+    for (size_t w = 0u; w < wc; w++) {
+        uint64_t word = bits[w];
+        if (word == 0u) continue;
+        size_t base = w * 64u;
+        size_t limit = (base + 64u < lc) ? 64u : (lc - base);
+        for (size_t bit = 0u; bit < limit; bit++) {
+            if ((word & (UINT64_C(1) << bit)) != 0u) {
+                emit_shadow_reload_one(cg, base + bit);
+            }
         }
     }
+}
+
+static bool bitset_any(const uint64_t *bits, size_t wc) {
+    if (bits == NULL) return false;
+    for (size_t w = 0u; w < wc; w++) {
+        if (bits[w] != 0u) return true;
+    }
+    return false;
+}
+
+static void emit_cut_spills(LlCg *cg, size_t cut_idx) {
+    if (!cg->is_frame_fn || cg->terminated) return;
+    if (cg->frame_plan.spill_bits == NULL || cut_idx >= cg->frame_plan.cut_count) return;
+    emit_shadow_bitset_spills(
+        cg, &cg->frame_plan.spill_bits[cut_idx * cg->frame_plan.word_count]);
+}
+
+static void emit_cut_reloads(LlCg *cg, size_t cut_idx) {
+    if (!cg->is_frame_fn) return;
+    if (cg->frame_plan.reload_bits == NULL || cut_idx >= cg->frame_plan.cut_count) return;
+    emit_shadow_bitset_reloads(
+        cg, &cg->frame_plan.reload_bits[cut_idx * cg->frame_plan.word_count]);
 }
 
 /*
@@ -60,15 +98,10 @@ static const char *emit_edge_target(LlCg *cg, MirBlockId from_bb, MirBlockId to_
     if (!cg->is_frame_fn) {
         return cev_llcg_mir_bb_lbl(cg, to_bb);
     }
-    bool any = false;
-    for (size_t u = 0u; u < cg->frame_plan.local_count; u++) {
-        if (cev_frame_plan_edge_should_spill(&cg->frame_plan, from_bb, to_bb, u) ||
-            cev_frame_plan_edge_should_reload(&cg->frame_plan, from_bb, to_bb, u)) {
-            any = true;
-            break;
-        }
-    }
-    if (!any) {
+    const uint64_t *sp_bits = cev_frame_plan_edge_spill_bits(&cg->frame_plan, from_bb, to_bb);
+    const uint64_t *rl_bits = cev_frame_plan_edge_reload_bits(&cg->frame_plan, from_bb, to_bb);
+    if (!bitset_any(sp_bits, cg->frame_plan.word_count) &&
+        !bitset_any(rl_bits, cg->frame_plan.word_count)) {
         return cev_llcg_mir_bb_lbl(cg, to_bb);
     }
 
@@ -82,16 +115,8 @@ static const char *emit_edge_target(LlCg *cg, MirBlockId from_bb, MirBlockId to_
     cg->terminated = false;
 
     cev_llcg_emit_label(cg, tramp);
-    for (size_t u = 0u; u < cg->frame_plan.local_count; u++) {
-        if (cev_frame_plan_edge_should_spill(&cg->frame_plan, from_bb, to_bb, u)) {
-            emit_shadow_spill_one(cg, u);
-        }
-    }
-    for (size_t u = 0u; u < cg->frame_plan.local_count; u++) {
-        if (cev_frame_plan_edge_should_reload(&cg->frame_plan, from_bb, to_bb, u)) {
-            emit_shadow_reload_one(cg, u);
-        }
-    }
+    emit_shadow_bitset_spills(cg, sp_bits);
+    emit_shadow_bitset_reloads(cg, rl_bits);
     cev_llcg_emit_br(cg, cev_llcg_mir_bb_lbl(cg, to_bb));
 
     cg->edge_buf = cg->body_buf;

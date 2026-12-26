@@ -49,7 +49,7 @@ typedef struct {
     size_t local_count;
     size_t word_count;
     size_t cut_count;
-    size_t loop_count;
+    size_t loop_count; /* Populated only when cut_count > 0 and at least one SHADOW local exists. */
     CevFrameBudget resolved_budget;
     uint64_t alloca_only_bytes;
     CevLocalSlotKind *local_kinds;   /* [local_count] */
@@ -61,7 +61,7 @@ typedef struct {
     uint64_t *loop_pre_spill_bits;   /* [loop_count * word_count] */
     uint64_t *loop_exit_reload_bits; /* [loop_count * word_count] */
 
-    /* Exact CFG edge actions for MIR-driven codegen (covers labeled break/continue). */
+    /* Exact CFG edge actions for MIR-driven codegen (sorted by (from_bb, to_bb)). */
     CevEdgeAction *edge_spills;
     size_t edge_spill_count;
     CevEdgeAction *edge_reloads;
@@ -106,6 +106,8 @@ bool cev_frame_plan_should_spill(const CevFramePlan *plan, size_t cut_idx, size_
 bool cev_frame_plan_should_reload(const CevFramePlan *plan, size_t cut_idx, size_t local_id);
 bool cev_frame_plan_should_loop_pre_spill(const CevFramePlan *plan, size_t loop_idx, size_t local_id);
 bool cev_frame_plan_should_loop_exit_reload(const CevFramePlan *plan, size_t loop_idx, size_t local_id);
+const uint64_t *cev_frame_plan_edge_spill_bits(const CevFramePlan *plan, MirBlockId from_bb, MirBlockId to_bb);
+const uint64_t *cev_frame_plan_edge_reload_bits(const CevFramePlan *plan, MirBlockId from_bb, MirBlockId to_bb);
 bool cev_frame_plan_edge_should_spill(const CevFramePlan *plan, MirBlockId from_bb, MirBlockId to_bb, size_t local_id);
 bool cev_frame_plan_edge_should_reload(const CevFramePlan *plan, MirBlockId from_bb, MirBlockId to_bb, size_t local_id);
 
