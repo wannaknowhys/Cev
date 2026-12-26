@@ -31,14 +31,29 @@ fn main() i32 {
         return 4;
     }
 
-    // 2. Instant monotonic clock + sleep_ms / sleep.
+    // 1b. Ceiling ns -> ms conversion (P2-08: non-integer ms and near-MAX_U64 overflow safety).
+    if (time.as_ms_ceil(time.from_ns(0)) != 0 ||
+        time.as_ms_ceil(time.from_ns(1)) != 1 ||
+        time.as_ms_ceil(time.from_ns(999999)) != 1 ||
+        time.as_ms_ceil(time.from_ns(1000000)) != 1 ||
+        time.as_ms_ceil(time.from_ns(1000001)) != 2 ||
+        time.as_ms_ceil(time.from_ns(1900000)) != 2 ||
+        time.as_ms_ceil(time.from_ns(18446744073709000000)) != 18446744073709 ||
+        time.as_ms_ceil(time.from_ns(18446744073709000001)) != 18446744073710 ||
+        time.as_ms_ceil(time.from_ns(18446744073709551615)) != 18446744073710) {
+        @println("FAIL as_ms_ceil");
+        return 11;
+    }
+
+    // 2. Instant monotonic clock + sleep_ms / sleep (including non-integer ms duration).
     const t0: time.Instant = time.now();
-    time.sleep(time.from_ms(15));
+    time.sleep(time.from_ns(15900000));
     const el: time.Duration = time.elapsed(t0);
     if (time.as_ms(el) < 10) {
         @println("FAIL monotonic elapsed");
         return 5;
     }
+    time.sleep(time.from_ns(1900000));
 
     // 3. Direct await.any timeout idiom with time.sleep_ms (DESIGN.md section 5).
     const t_race: time.Instant = time.now();

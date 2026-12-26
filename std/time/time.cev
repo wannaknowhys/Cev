@@ -59,6 +59,14 @@ pub sync fn as_ms(d: Duration) u64 {
     return d.ns / NS_PER_MS;
 }
 
+// Overflow-safe ceiling conversion from nanoseconds to milliseconds across the full u64 range.
+pub sync fn as_ms_ceil(d: Duration) u64 {
+    if (d.ns == 0) {
+        return 0;
+    }
+    return ((d.ns - 1) / NS_PER_MS) + 1;
+}
+
 pub sync fn as_secs(d: Duration) u64 {
     return d.ns / NS_PER_S;
 }
@@ -139,9 +147,5 @@ pub fn sleep_ms(ms: u64) {
 }
 
 pub fn sleep(d: Duration) {
-    var ms: u64 = d.ns / NS_PER_MS;
-    if ((ms == 0) && (d.ns > 0)) {
-        ms = 1;
-    }
-    @__sleep_ms(ms);
+    @__sleep_ms(as_ms_ceil(d));
 }
