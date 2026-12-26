@@ -150,6 +150,38 @@ def generate_frame_plan_stress_cev(dst: Path, diamonds: int = 450) -> int:
     return diamonds * 3 + 10
 
 
+def generate_frame_plan_loopless_cev(dst: Path, diamonds: int = 2000) -> int:
+    """Generate a deterministic loopless Track 2 DAG function with ~3*diamonds+10
+    basic blocks and periodic @yield() cut-points across 16 live locals."""
+    lines = [
+        "// Synthetic loopless frame_plan DAG/liveness stress fixture.",
+        "fn stress_loopless(seed: i64) i64 {",
+    ]
+    for v in range(16):
+        lines.append(f"    var v{v}: i64 = seed +% {v + 1};")
+    for d in range(diamonds):
+        a = d % 16
+        b = (d + 5) % 16
+        c = (d + 11) % 16
+        lines.append(f"    if (v{a} == {d}) {{")
+        lines.append(f"        v{b} = v{c};")
+        if d % 100 == 0:
+            lines.append("        @yield();")
+        lines.append("    } else {")
+        lines.append(f"        v{c} = v{a};")
+        lines.append("    }")
+    sum_expr = " +% ".join(f"v{v}" for v in range(16))
+    lines.append(f"    return {sum_expr};")
+    lines.append("}")
+    lines.append("fn main() i32 {")
+    lines.append("    const r: i64 = stress_loopless(7);")
+    lines.append("    if (r == 0) { return 1; }")
+    lines.append("    return 0;")
+    lines.append("}")
+    dst.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    return diamonds * 3 + 10
+
+
 def bench_compile_case(
     name: str,
     cmd: list[str],
@@ -232,8 +264,8 @@ def bench_runtime_suite(cevc: Path, runs: int, tmp_dir: Path) -> dict[str, dict[
 
 
 def print_results(results: dict[str, dict[str, object]], baseline: dict[str, dict[str, object]] | None) -> None:
-    print(f"{'Benchmark':28s} {'Metric':>16s} {'Peak RSS':>10s} {'Delta vs Base':>16s}")
-    print("-" * 74)
+    print(f"{'Benchmark':34s} {'Metric':>16s} {'Peak RSS':>10s} {'Delta vs Base':>16s}")
+    print("-" * 80)
     for name, rec in results.items():
         if rec["kind"] == "compile":
             metric = f"{rec['median_ms']:.2f} ms"
@@ -253,7 +285,7 @@ def print_results(results: dict[str, dict[str, object]], baseline: dict[str, dic
                 cval = float(rec["ns_per_op"])
                 pct = ((cval - bval) / bval * 100.0) if bval > 0 else 0.0
                 delta_s = f"{pct:+.1f}% ns/op"
-        print(f"{name:28s} {metric:>16s} {rss_s:>10s} {delta_s:>16s}")
+        print(f"{name:34s} {metric:>16s} {rss_s:>10s} {delta_s:>16s}")
 
 
 def main() -> int:
@@ -284,6 +316,10 @@ def main() -> int:
         tmp_dir = Path(td)
         stress_cev = tmp_dir / "frame_plan_stress.cev"
         est_bbs = generate_frame_plan_stress_cev(stress_cev, diamonds=450)
+        stress_loop_6k = tmp_dir / "frame_plan_stress_6k_loop.cev"
+        est_bbs_6k_loop = generate_frame_plan_stress_cev(stress_loop_6k, diamonds=2000)
+        stress_dag_6k = tmp_dir / "frame_plan_stress_6k_loopless.cev"
+        est_bbs_6k_dag = generate_frame_plan_loopless_cev(stress_dag_6k, diamonds=2000)
         out_ll = tmp_dir / "out.ll"
         out_exe = tmp_dir / f"hello_bench{exe_ext}"
 
@@ -291,6 +327,8 @@ def main() -> int:
             ("compile_hello_emit_ll", [str(cevc), "--emit-ll", "examples/hello.cev", "-o", str(out_ll)], True),
             ("compile_arena_emit_ll", [str(cevc), "--emit-ll", "examples/arena.cev", "-o", str(out_ll)], True),
             (f"compile_frame_plan_{est_bbs}bb", [str(cevc), "--emit-ll", "-O", "ReleaseFast", str(stress_cev), "-o", str(out_ll)], True),
+            (f"compile_frame_plan_{est_bbs_6k_loop}bb_loop", [str(cevc), "--emit-ll", "-O", "ReleaseFast", str(stress_loop_6k), "-o", str(out_ll)], True),
+            (f"compile_frame_plan_{est_bbs_6k_dag}bb_loopless", [str(cevc), "--emit-ll", "-O", "ReleaseFast", str(stress_dag_6k), "-o", str(out_ll)], True),
             ("compile_hello_full_warm", [str(cevc), "-O", "ReleaseFast", "examples/hello.cev", "-o", str(out_exe)], True),
             ("compile_hello_full_nocache", [str(cevc), "-O", "ReleaseFast", "--no-cache", "examples/hello.cev", "-o", str(out_exe)], False),
         ]

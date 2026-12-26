@@ -1,0 +1,179 @@
+// Compiler regression test for sparse frame_plan (6.1):
+//  - Nested natural loops with invariant spill hoisting, pure-cold reload sinking,
+//    cross-level labeled break/continue, and conditional preheader dirty state
+//  - Acyclic (loopless) multi-diamond + switch CFG with cut-points (DAG bypass)
+//  - await.all inside and outside loops alongside cold/invariant shadow locals
+//  - Switch inside loop with multiple distinct loop exit edges (sorted edge lookup)
+
+fn nested_loop_hoist_sink_break(flag: i32, limit: i64) i64 {
+    const cold_outer: i64 = 70000;
+    const inv_stride: i64 = 13;
+    var cond_var: i64 = 100;
+    if (flag != 0) {
+        cond_var = 250;
+    }
+    var acc: i64 = 0;
+    var i: i64 = 0;
+    outer: while (i < limit) {
+        var j: i64 = 0;
+        mid: while (j < 3) {
+            var k: i64 = 0;
+            while (k < 3) {
+                @yield();
+                const tmp_step: i64 = (inv_stride + i * 2 + k) ^ 0;
+                acc = acc + tmp_step;
+                if (i == 1 && j == 1 && k == 1) {
+                    break :mid;
+                }
+                if (i == 2 && j == 0 && k == 2) {
+                    break :outer;
+                }
+                k = k + 1;
+            }
+            j = j + 1;
+            if (i == 0 && j == 2) {
+                i = i + 1;
+                continue :outer;
+            }
+        }
+        i = i + 1;
+    }
+    return acc + cold_outer + cond_var;
+}
+
+fn loopless_diamond_cuts(x: i64) i64 {
+    var a: i64 = 10;
+    var b: i64 = 20;
+    var c: i64 = 30;
+    if ((x & 1) != 0) {
+        @yield();
+        a = a + x;
+    } else {
+        b = b + x * 2;
+    }
+    switch (x) {
+        case 0: { c = c + 1; }
+        case 1: { @yield(); c = c + 5; }
+        case 2, 4: { c = c + 9; }
+        else: { @yield(); c = c + 17; }
+    }
+    if (a > 10) {
+        @yield();
+        b = b + a;
+    } else {
+        a = a + b;
+    }
+    return a * 100 + b * 10 + c;
+}
+
+fn leaf_add(v: i64) i64 {
+    @yield();
+    return v * 3 + 1;
+}
+
+fn await_all_in_loop(n: i64) i64 {
+    const cold_tag: i64 = 5000;
+    const inv_bias: i64 = 7;
+    var total: i64 = 0;
+    var i: i64 = 0;
+    while (i < n) {
+        const res: [2]i64 = await.all(
+            leaf_add(i + inv_bias),
+            leaf_add(i * 2 + 1)
+        );
+        total = total + res[0] + res[1];
+        i = i + 1;
+    }
+    const tail: [2]i64 = await.all(
+        leaf_add(10),
+        leaf_add(20)
+    );
+    return total + tail[0] + tail[1] + cold_tag;
+}
+
+fn switch_multi_exit_loop(mode: i32) i64 {
+    const cold_exit: i64 = 9000;
+    const inv_k: i64 = 11;
+    var sum: i64 = 0;
+    var i: i64 = 0;
+    sw_loop: while (i < 10) {
+        @yield();
+        sum = sum + inv_k + i;
+        switch (i) {
+            case 1: {
+                if (mode == 1) {
+                    break :sw_loop;
+                }
+            }
+            case 3: {
+                if (mode == 2) {
+                    break :sw_loop;
+                }
+            }
+            case 5: {
+                i = i + 2;
+                continue :sw_loop;
+            }
+            case 7: {
+                break :sw_loop;
+            }
+            else: {}
+        }
+        i = i + 1;
+    }
+    return sum + cold_exit;
+}
+
+fn main() i32 {
+    // 1. Nested loop:
+    // i=0: j=0 (k=0..2: 13+14+15=42), j=1 (k=0..2: 42) -> j=2, i=1, continue :outer
+    // i=1: j=0 (k=0..2: 15+16+17=48), j=1 (k=0: 15, k=1: 16 -> break :mid) -> i=2
+    // i=2: j=0 (k=0: 17, k=1: 18, k=2: 19 -> break :outer)
+    // acc = 42 + 42 + 48 + 31 + 54 = 217; + 70000 + 250 = 70467
+    const r1: i64 = nested_loop_hoist_sink_break(1, 5);
+    if (r1 != 70467) {
+        @println("FAIL r1:", r1);
+        return 1;
+    }
+    const r1b: i64 = nested_loop_hoist_sink_break(0, 0);
+    if (r1b != 70100) {
+        @println("FAIL r1b:", r1b);
+        return 2;
+    }
+
+    // 2. Loopless diamond + switch:
+    // x=1: a=11, b=20, c=35; a>10 -> b=31 -> 11*100 + 31*10 + 35 = 1445
+    // x=2: a=10, b=24, c=39; a<=10 -> a=34 -> 34*100 + 24*10 + 39 = 3679
+    const r2a: i64 = loopless_diamond_cuts(1);
+    const r2b: i64 = loopless_diamond_cuts(2);
+    if (r2a != 1445 || r2b != 3679) {
+        @println("FAIL r2:", r2a, r2b);
+        return 3;
+    }
+
+    // 3. await.all inside loop:
+    // i=0: leaf(7)=22, leaf(1)=4 -> 26
+    // i=1: leaf(8)=25, leaf(3)=10 -> 35
+    // i=2: leaf(9)=28, leaf(5)=16 -> 44
+    // total = 105; tail = leaf(10)=31 + leaf(20)=61 = 92; + 5000 = 5197
+    const r3: i64 = await_all_in_loop(3);
+    if (r3 != 5197) {
+        @println("FAIL r3:", r3);
+        return 4;
+    }
+
+    // 4. Switch multi-exit loop:
+    // mode=1: i=0 (11), i=1 (12, break) -> 23 + 9000 = 9023
+    // mode=2: i=0..3 (11+12+13+14=50, break) -> 9050
+    // mode=0: i=0..5 (11+12+13+14+15+16=81, i->7 continue), i=7 (18, break) -> 99 + 9000 = 9099
+    const r4a: i64 = switch_multi_exit_loop(1);
+    const r4b: i64 = switch_multi_exit_loop(2);
+    const r4c: i64 = switch_multi_exit_loop(0);
+    if (r4a != 9023 || r4b != 9050 || r4c != 9099) {
+        @println("FAIL r4:", r4a, r4b, r4c);
+        return 5;
+    }
+
+    @println("frame_plan_complex_cfg_ok");
+    return 0;
+}

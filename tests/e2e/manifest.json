@@ -669,6 +669,16 @@
       ],
       "expect_rc": 0,
       "expect_stdout": "float_literals_ok\n"
+    },
+    {
+      "name": "54_frame_plan_complex_cfg",
+      "file": "tests/e2e/compiler/54_frame_plan_complex_cfg.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "frame_plan_complex_cfg_ok\n"
     }
   ],
   "ir_checks": [
