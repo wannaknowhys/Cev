@@ -26,8 +26,8 @@ Cev 是一门静态类型系统编程语言，具有显式的 `sync`/`async` 函
 
 已验证工具链：
 - **Windows (x86_64)**：Clang 22.1.8（`x86_64-pc-windows-msvc`）、MSVC、CMake 4.2.1、Python 3.12
-- **Linux (glibc, x86_64)**：Debian/Ubuntu、GCC + Clang 19–23、`io_uring`、Python 3
-- **Linux (musl, x86_64)**：Alpine Linux、Clang + `lld` + `compiler-rt`、`io_uring`、Python 3
+- **Linux (glibc, x86_64)**：Debian/Ubuntu、GCC + Clang 19–22、`io_uring`、Python 3
+- **Linux (musl, x86_64)**：Alpine Linux、Clang 23 + `lld` + `compiler-rt`、`io_uring`、Python 3
 - **macOS (arm64)**：Xcode Command Line Tools + Homebrew LLVM >= 19、Python 3
 
 ## 构建

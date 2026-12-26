@@ -10,6 +10,9 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   linux-llvm-matrix:
     name: Linux (GCC + LLVM ${{ matrix.llvm_major }})
@@ -19,7 +22,7 @@ jobs:
       matrix:
         llvm_major: [19, 20, 21, 22]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install GCC, CMake, and LLVM ${{ matrix.llvm_major }}
         shell: bash
@@ -86,7 +89,7 @@ jobs:
     name: Windows (Clang + MSVC IR diff)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Verify toolchain
         shell: pwsh
@@ -145,7 +148,7 @@ jobs:
     name: macOS arm64 (Homebrew LLVM)
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install Homebrew LLVM
         shell: bash
@@ -165,7 +168,7 @@ jobs:
     name: Linux Alpine (floating latest, LLVM/Clang + musl static)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Build static musl cevc and run out-of-repo smoke
         shell: bash
@@ -213,7 +216,7 @@ jobs:
     name: Linux ASan+UBSan (LLVM 22 full scope)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install LLVM 22
         shell: bash
