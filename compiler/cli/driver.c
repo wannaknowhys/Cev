@@ -935,12 +935,20 @@ bool cev_driver_compile_ll(const char *ll_path,
             fprintf(stderr, "cevc: path too long\n");
             ok = false;
         } else {
+            /*
+             * Floor Windows zero-CRT memory primitives to -O2 under ReleaseSmall:
+             * -Os degrades memcpy/memmove/memset into 1-byte scalar loops (~20x slower)
+             * for ~870 B of .text savings.
+             */
+            const char *nostdlib_opt_flag =
+                (opt_mode == CEV_OPT_RELEASE_SMALL) ? "-O2" : rt_opt_flag;
             char key_ns[65];
             bool have_key = false;
             bool hit = false;
             if (cache_ready) {
                 CevSha256 s = rt_base_sha;
                 cev_sha256_update_str(&s, "win_nostdlib.c");
+                cev_sha256_update_str(&s, nostdlib_opt_flag);
                 cev_sha256_update_str(&s, "-fno-builtin");
                 if (cev_sha256_update_file(&s, rt_nostdlib)) {
                     cev_sha256_final_hex(&s, key_ns);
@@ -954,8 +962,8 @@ bool cev_driver_compile_ll(const char *ll_path,
                 }
             }
             if (!hit) {
-                ok = compile_c_obj(cc, target_triple, rt_nostdlib, obj_nostdlib, rt_opt_flag, NULL,
-                                   "-fno-builtin", NULL);
+                ok = compile_c_obj(cc, target_triple, rt_nostdlib, obj_nostdlib,
+                                   nostdlib_opt_flag, NULL, "-fno-builtin", NULL);
                 if (ok) {
                     link_obj_nostdlib = obj_nostdlib;
                     has_obj_nostdlib = true;

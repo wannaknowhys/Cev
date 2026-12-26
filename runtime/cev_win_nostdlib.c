@@ -52,9 +52,9 @@ __attribute__((naked)) void __chkstk(void) {
 }
 #endif
 
-void *memcpy(void *dst, const void *src, size_t n) {
-    unsigned char *d = (unsigned char *)dst;
-    const unsigned char *s = (const unsigned char *)src;
+void *memcpy(void *restrict dst, const void *restrict src, size_t n) {
+    unsigned char *restrict d = (unsigned char *restrict)dst;
+    const unsigned char *restrict s = (const unsigned char *restrict)src;
     for (size_t i = 0u; i < n; ++i) {
         d[i] = s[i];
     }
