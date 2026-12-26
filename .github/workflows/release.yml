@@ -233,8 +233,13 @@ jobs:
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" dist/* --clobber
           else
+            PRE_ARGS=()
+            case "$TAG_NAME" in
+              *-*) PRE_ARGS+=(--prerelease) ;;
+            esac
             gh release create "$TAG_NAME" dist/* \
               --title "$TAG_NAME" \
               --notes-file /tmp/release_notes.md \
-              --generate-notes
+              --generate-notes \
+              "${PRE_ARGS[@]}"
           fi
