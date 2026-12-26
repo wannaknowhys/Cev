@@ -1,0 +1,6 @@
+// EXPECT-ERROR: float literal out of range for 'f32'
+fn main() i32 {
+    // 2^128 fits in f64 but overflows IEEE-754 f32.
+    var x: f32 = 340282366920938463463374607431768211456.0;
+    return 0;
+}

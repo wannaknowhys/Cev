@@ -977,6 +977,25 @@ def run_versioning_checks(cevc_path: Path, cc_path: str | None, repo_root: Path,
         failures += 1
     shutil.rmtree(utf8_root, ignore_errors=True)
 
+    # 8. Float non-zero underflow emits warning while succeeding; pure zero emits no warning
+    total += 1
+    uf_src = repo_root / "tests" / "e2e" / "compiler" / "53_float_literals_long_and_underflow.cev"
+    uf_res = run_cmd([str(cevc_path), "--emit-ll", str(uf_src)])
+    zero_src = out_dir / "pure_zero_float.cev"
+    zero_src.write_text("fn main() i32 { var a: f32 = 0.0; var b: f64 = -0.0; if (a != 0.0 || b != 0.0) return 1; return 0; }\n", encoding="utf-8")
+    z_res = run_cmd([str(cevc_path), "--emit-ll", str(zero_src)])
+    uf_ok = (
+        uf_res.returncode == 0
+        and "warning: float literal underflows to zero for 'f32'" in uf_res.stderr
+        and z_res.returncode == 0
+        and "warning:" not in z_res.stderr
+    )
+    if uf_ok:
+        print("[PASS] float_underflow_warning_and_zero_clean")
+    else:
+        print(f"[FAIL] float_underflow_warning_and_zero_clean (uf_rc={uf_res.returncode}, uf_err={uf_res.stderr.strip()!r}, z_rc={z_res.returncode}, z_err={z_res.stderr.strip()!r})")
+        failures += 1
+
     return total, failures
 
 

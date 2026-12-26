@@ -1,4 +1,5 @@
 #include "sema.h"
+#include "num_lit.h"
 #include "type_layout.h"
 
 #include <limits.h>
@@ -309,37 +310,7 @@ static bool same_base_type(const SemaType *a, const SemaType *b, bool check_cons
 }
 
 static bool parse_u64_literal(CevStr text, uint64_t *out_val) {
-    uint64_t base = 10u;
-    size_t i = 0u;
-    if (text.len >= 2u && text.ptr[0] == '0') {
-        if (text.ptr[1] == 'x' || text.ptr[1] == 'X') {
-            base = 16u;
-            i = 2u;
-        } else if (text.ptr[1] == 'b' || text.ptr[1] == 'B') {
-            base = 2u;
-            i = 2u;
-        } else if (text.ptr[1] == 'o' || text.ptr[1] == 'O') {
-            base = 8u;
-            i = 2u;
-        }
-    }
-    uint64_t val = 0u;
-    for (; i < text.len; i++) {
-        char c = text.ptr[i];
-        if (c == '_') continue;
-        uint64_t d = 0u;
-        if (c >= '0' && c <= '9') d = (uint64_t)(c - '0');
-        else if (c >= 'a' && c <= 'f') d = (uint64_t)(c - 'a' + 10);
-        else if (c >= 'A' && c <= 'F') d = (uint64_t)(c - 'A' + 10);
-        else return false;
-
-        if (d >= base || val > (UINT64_MAX - d) / base) {
-            return false;
-        }
-        val = val * base + d;
-    }
-    *out_val = val;
-    return true;
+    return cev_parse_u64_literal(text, out_val);
 }
 
 static bool uint64_fits_int(uint64_t mag, bool is_neg, const SemaType *target) {
@@ -1741,8 +1712,36 @@ static bool coerce_expr(Sema *s, CevExpr *e, SemaType *target) {
 
     if (e->sema_type->kind == STY_UNTYPED_FLOAT) {
         if (target->kind == STY_FLOAT) {
-            e->sema_type = target;
-            if (e->kind == EXPR_BINARY) {
+            if (e->kind == EXPR_FLOAT) {
+                double dv = 0.0;
+                CevFloatParseStatus st = cev_parse_float_literal(
+                    e->as.num_lit.text,
+                    e->as.num_lit.is_neg,
+                    target->as.float_ty.bits,
+                    &s->arena->allocator,
+                    &dv);
+                if (st == CEV_FLOAT_OOM) {
+                    s->diags->oom = true;
+                    return false;
+                }
+                if (st == CEV_FLOAT_OVERFLOW) {
+                    cev_diag_errorf(s->diags, e->span,
+                                    "float literal out of range for '%s'",
+                                    type_str(s, target));
+                    return false;
+                }
+                if (st == CEV_FLOAT_INVALID) {
+                    cev_diag_errorf(s->diags, e->span,
+                                    "invalid float literal for '%s'",
+                                    type_str(s, target));
+                    return false;
+                }
+                if (st == CEV_FLOAT_UNDERFLOW) {
+                    cev_diag_warningf(s->diags, e->span,
+                                      "float literal underflows to zero for '%s'",
+                                      type_str(s, target));
+                }
+            } else if (e->kind == EXPR_BINARY) {
                 if (!coerce_expr(s, e->as.binary.lhs, target) ||
                     !coerce_expr(s, e->as.binary.rhs, target)) {
                     return false;
@@ -1769,6 +1768,7 @@ static bool coerce_expr(Sema *s, CevExpr *e, SemaType *target) {
                     }
                 }
             }
+            e->sema_type = target;
             return true;
         }
         cev_diag_errorf(s->diags, e->span, "cannot assign float literal to '%s'",

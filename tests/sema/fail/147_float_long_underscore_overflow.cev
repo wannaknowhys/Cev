@@ -1,0 +1,7 @@
+// EXPECT-ERROR: float literal out of range for 'f32'
+fn main() i32 {
+    // >160 chars with leading zeros + underscores before an f32-overflowing suffix.
+    // A fixed 128-byte buffer would silently truncate this to 0.0.
+    var x: f32 = 0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_340282366920938463463374607431768211456.0;
+    return 0;
+}

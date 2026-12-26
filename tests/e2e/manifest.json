@@ -591,6 +591,16 @@
       ],
       "expect_rc": 0,
       "expect_stdout": "int_to_float_neg_ok\n"
+    },
+    {
+      "name": "53_float_literals_long_and_underflow",
+      "file": "tests/e2e/compiler/53_float_literals_long_and_underflow.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "float_literals_ok\n"
     }
   ],
   "ir_checks": [

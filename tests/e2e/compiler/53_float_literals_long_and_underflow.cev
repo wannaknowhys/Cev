@@ -1,0 +1,39 @@
+// Regression test (P2-07): >128-char float literals without truncation,
+// f32/f64 precision boundaries, and non-zero underflow rounding to 0.0 (warning only).
+
+fn main() i32 {
+    // >180 chars with leading zeros and underscores: must parse as exact 42.5, not truncate to 0.0.
+    var long_exact: f64 = 0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_42.500_000_000_000_000_000_000_000_000_000_000;
+    if (long_exact != 42.5) {
+        return 1;
+    }
+
+    // >160 chars high-precision decimal literal.
+    var pi_long: f64 = 3.14159265358979323846264338327950288419716939937510582097494459230781640628620899862803482534211706798214808651328230664709384460955058223172535940812848111745028410270193852110555964462294895493038196;
+    if (pi_long < 3.14159265358979 || pi_long > 3.14159265358980) {
+        return 2;
+    }
+
+    // Valid f32 near FLT_MAX.
+    var f32_big: f32 = 340282346638528859811704183484516925440.0;
+    if (f32_big <= 0.0) {
+        return 3;
+    }
+
+    // Pure zero literals (must never warn or fail).
+    var z0: f64 = 0.0;
+    var z1: f64 = -0.0;
+    var z2: f32 = 0_000.000_0;
+    if (z0 != 0.0 || z1 != 0.0 || z2 != 0.0) {
+        return 4;
+    }
+
+    // Non-zero f32 underflow (10^-50 < min subnormal f32): allowed with warning, rounds to 0.0.
+    var tiny32: f32 = 0.00000000000000000000000000000000000000000000000001;
+    if (tiny32 != 0.0) {
+        return 5;
+    }
+
+    @println("float_literals_ok");
+    return 0;
+}

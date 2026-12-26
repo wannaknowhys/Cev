@@ -3,6 +3,7 @@
 #include <inttypes.h>
 #include "frame_plan.h"
 #include "mir.h"
+#include "num_lit.h"
 #include "sema.h"
 
 #include <limits.h>
@@ -489,15 +490,21 @@ static const char *format_double_hex(LlCg *cg, double dv, bool is_f32) {
 }
 
 static const char *emit_float_hex(LlCg *cg, CevStr text, bool is_neg, bool is_f32) {
-    char cleaned[128];
-    size_t pos = 0u;
-    if (is_neg && pos + 1u < sizeof(cleaned)) cleaned[pos++] = '-';
-    for (size_t i = 0u; i < text.len && pos + 1u < sizeof(cleaned); i++) {
-        if (text.ptr[i] != '_') cleaned[pos++] = text.ptr[i];
+    double dv = 0.0;
+    CevFloatParseStatus st = cev_parse_float_literal(
+        text,
+        is_neg,
+        is_f32 ? 32u : 64u,
+        &cg->arena->allocator,
+        &dv);
+    if (st == CEV_FLOAT_OOM) {
+        cg->diags->oom = true;
+        return "0x0000000000000000";
     }
-    cleaned[pos] = '\0';
-
-    double dv = strtod(cleaned, NULL);
+    if (st != CEV_FLOAT_OK && st != CEV_FLOAT_UNDERFLOW) {
+        fprintf(stderr, "cevc internal error: unvalidated float literal reached codegen\n");
+        abort();
+    }
     return format_double_hex(cg, dv, is_f32);
 }
 
@@ -3601,46 +3608,15 @@ static void emit_c_main_trampoline(LlCg *cg, const CevFnDecl *main_fn,
 
 static uint64_t parse_const_u64_text(CevStr text) {
     uint64_t v = 0u;
-    uint64_t base = 10u;
-    size_t i = 0u;
-    if (text.len >= 2u && text.ptr[0] == '0') {
-        if (text.ptr[1] == 'x' || text.ptr[1] == 'X') { base = 16u; i = 2u; }
-        else if (text.ptr[1] == 'b' || text.ptr[1] == 'B') { base = 2u; i = 2u; }
-        else if (text.ptr[1] == 'o' || text.ptr[1] == 'O') { base = 8u; i = 2u; }
-    }
-    for (; i < text.len; i++) {
-        char c = text.ptr[i];
-        if (c == '_') continue;
-        uint64_t d = 0u;
-        if (c >= '0' && c <= '9') d = (uint64_t)(c - '0');
-        else if (c >= 'a' && c <= 'f') d = 10u + (uint64_t)(c - 'a');
-        else if (c >= 'A' && c <= 'F') d = 10u + (uint64_t)(c - 'A');
-        else break;
-        v = v * base + d;
+    if (!cev_parse_u64_literal(text, &v)) {
+        fprintf(stderr, "cevc internal error: unvalidated integer literal reached codegen\n");
+        abort();
     }
     return v;
 }
 
 static uint64_t parse_u64_lit_ll(CevStr text) {
-    uint64_t base = 10u;
-    size_t i = 0u;
-    if (text.len >= 2u && text.ptr[0] == '0') {
-        if (text.ptr[1] == 'x' || text.ptr[1] == 'X') { base = 16u; i = 2u; }
-        else if (text.ptr[1] == 'b' || text.ptr[1] == 'B') { base = 2u; i = 2u; }
-        else if (text.ptr[1] == 'o' || text.ptr[1] == 'O') { base = 8u; i = 2u; }
-    }
-    uint64_t val = 0u;
-    for (; i < text.len; i++) {
-        char c = text.ptr[i];
-        if (c == '_') continue;
-        uint64_t d = 0u;
-        if (c >= '0' && c <= '9') d = (uint64_t)(c - '0');
-        else if (c >= 'a' && c <= 'f') d = (uint64_t)(c - 'a' + 10);
-        else if (c >= 'A' && c <= 'F') d = (uint64_t)(c - 'A' + 10);
-        else break;
-        val = val * base + d;
-    }
-    return val;
+    return parse_const_u64_text(text);
 }
 
 static const char *emit_ll_const_init(LlCg *cg, const CevExpr *e, const SemaType *ty) {

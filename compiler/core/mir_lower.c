@@ -1,4 +1,5 @@
 #include "mir.h"
+#include "num_lit.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -225,30 +226,9 @@ static MirLocalId emit_addr_of_place(MirBuilder *b, MirPlace p, const SemaType *
 }
 
 static uint64_t parse_u64_lit(CevStr text) {
-    uint64_t base = 10u;
-    size_t i = 0u;
-    if (text.len >= 2u && text.ptr[0] == '0') {
-        if (text.ptr[1] == 'x' || text.ptr[1] == 'X') {
-            base = 16u;
-            i = 2u;
-        } else if (text.ptr[1] == 'b' || text.ptr[1] == 'B') {
-            base = 2u;
-            i = 2u;
-        } else if (text.ptr[1] == 'o' || text.ptr[1] == 'O') {
-            base = 8u;
-            i = 2u;
-        }
-    }
     uint64_t val = 0u;
-    for (; i < text.len; i++) {
-        char c = text.ptr[i];
-        if (c == '_') continue;
-        uint64_t d = 0u;
-        if (c >= '0' && c <= '9') d = (uint64_t)(c - '0');
-        else if (c >= 'a' && c <= 'f') d = (uint64_t)(c - 'a' + 10);
-        else if (c >= 'A' && c <= 'F') d = (uint64_t)(c - 'A' + 10);
-        else break;
-        val = val * base + d;
+    if (!cev_parse_u64_literal(text, &val)) {
+        abort();
     }
     return val;
 }

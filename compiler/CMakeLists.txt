@@ -47,6 +47,7 @@ add_library(cev_core STATIC
     core/buf.c
     core/diag.c
     core/lexer.c
+    core/num_lit.c
     core/ast.c
     core/parser.c
     core/type_layout.c
