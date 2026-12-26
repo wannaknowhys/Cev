@@ -5,7 +5,7 @@
 #include "cev_core.h"
 
 /*
- * Emit platform-independent textual LLVM IR targeting runtime/cev_rt.ll.
+ * Emit platform-independent textual LLVM IR targeting runtime/cev_rt.c.
  * - Track 1 (!fn->lower_as_frame): sync fn & bounded cost<=K promoted fn ->
  *   preserve_nonecc direct register/scratch-stack call/ret.
  * - Track 2 (fn->lower_as_frame): main, loops, recursion, @yield(), @offload(),

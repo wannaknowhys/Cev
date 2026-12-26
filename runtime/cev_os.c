@@ -176,7 +176,7 @@ _Static_assert(sizeof(CevIoUringCqe) == 16, "CevIoUringCqe must be 16 bytes");
 #include <stdint.h>
 #include <string.h>
 
-/* Verify ABI struct sizes and offsets match runtime/cev_rt.ll byte-for-byte. */
+/* Verify ABI struct sizes and offsets match compiler/core/rt_abi.h byte-for-byte. */
 _Static_assert(sizeof(void *) == 8, "cev_rt baseline requires 64-bit pointers");
 _Static_assert(sizeof(CevSqe) == 64, "CevSqe must be 64 bytes");
 _Static_assert(offsetof(CevSqe, target) == 8, "CevSqe.target offset");
@@ -955,7 +955,7 @@ static int cev_ring_has_readable(const CevRing *ring) {
     return ((int64_t)(seq - (deq + 1u))) >= 0;
 }
 
-/* Slow-path slab refill invoked from cev_rt.ll when a worker freelist is empty. */
+/* Slow-path slab refill invoked from cev_rt.c when a worker freelist is empty. */
 void *cev_os_slab_refill(CevWorker *w, int32_t cls) {
     if (w == NULL || w->rt == NULL || w->rt->os_state == NULL ||
         cls < 0 || (uint32_t)cls >= CEV_SLAB_CLASSES) {

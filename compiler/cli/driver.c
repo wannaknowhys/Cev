@@ -295,56 +295,6 @@ static const char *rt_opt_cc_flag(CevOptMode opt_mode) {
     }
 }
 
-static bool write_rt_ll_nostats(const char *src_path, const char *dst_path) {
-    FILE *in = cev_proc_fopen_utf8(src_path, "rb");
-    if (in == NULL) {
-        fprintf(stderr, "cevc: failed to open runtime IR '%s'\n", src_path);
-        return false;
-    }
-    if (fseek(in, 0, SEEK_END) != 0) {
-        fclose(in);
-        return false;
-    }
-    long sz = ftell(in);
-    if (sz < 0 || fseek(in, 0, SEEK_SET) != 0) {
-        fclose(in);
-        return false;
-    }
-    char *buf = (char *)malloc((size_t)sz + 1u);
-    if (buf == NULL) {
-        fclose(in);
-        return false;
-    }
-    size_t rd = fread(buf, 1u, (size_t)sz, in);
-    fclose(in);
-    buf[rd] = '\0';
-
-    static const char k_needle[] = "@cev_rt_stats_compiled = internal constant i1 true";
-    static const char k_repl[] = "@cev_rt_stats_compiled = internal constant i1 false";
-    char *hit = strstr(buf, k_needle);
-    if (hit == NULL) {
-        free(buf);
-        fprintf(stderr, "cevc: stats toggle marker not found in '%s'\n", src_path);
-        return false;
-    }
-
-    FILE *out = cev_proc_fopen_utf8(dst_path, "wb");
-    if (out == NULL) {
-        free(buf);
-        fprintf(stderr, "cevc: failed to write temporary runtime IR '%s'\n", dst_path);
-        return false;
-    }
-    size_t prefix = (size_t)(hit - buf);
-    size_t suffix_off = prefix + sizeof(k_needle) - 1u;
-    size_t suffix_len = rd - suffix_off;
-    bool ok = (fwrite(buf, 1u, prefix, out) == prefix) &&
-              (fwrite(k_repl, 1u, sizeof(k_repl) - 1u, out) == sizeof(k_repl) - 1u) &&
-              (fwrite(buf + suffix_off, 1u, suffix_len, out) == suffix_len);
-    fclose(out);
-    free(buf);
-    return ok;
-}
-
 static const char *rt_backend_define_flag(CevRtBackend rt_backend) {
     switch (rt_backend) {
         case CEV_RT_BACKEND_POSIX: return "-DCEV_RT_BACKEND=CEV_RT_BACKEND_POSIX";
@@ -373,6 +323,43 @@ static void append_sanitize_flags(CevArgv *argv, const char *sanitize_spec, bool
         (void)cev_argv_push(argv, "-fno-omit-frame-pointer");
         (void)cev_argv_push(argv, "-fno-sanitize-recover=all");
     }
+}
+
+static bool compile_rt_core_obj(const char *cc,
+                                const char *target_triple,
+                                const char *rt_dir,
+                                const char *rt_c_path,
+                                const char *obj_path,
+                                const char *rt_opt_flag,
+                                bool rt_stats_enabled,
+                                const char *extra_flag,
+                                const char *sanitize_spec) {
+    CevArgv argv;
+    cev_argv_init(&argv);
+    (void)cev_argv_push_cc_spec(&argv, cc);
+    if (target_triple != NULL && target_triple[0] != '\0') {
+        (void)cev_argv_push_join(&argv, "--target=", target_triple);
+    }
+    (void)cev_argv_push(&argv, "-c");
+    (void)cev_argv_push(&argv, "-std=c11");
+    (void)cev_argv_push(&argv, rt_opt_flag);
+    append_sanitize_flags(&argv, sanitize_spec, true);
+    (void)cev_argv_push(&argv, rt_stats_enabled ? "-DCEV_RT_STATS=1" : "-DCEV_RT_STATS=0");
+    (void)cev_argv_push_join(&argv, "-I", rt_dir);
+    if (extra_flag != NULL && extra_flag[0] != '\0') {
+        (void)cev_argv_push(&argv, extra_flag);
+    }
+    (void)cev_argv_push(&argv, rt_c_path);
+    (void)cev_argv_push(&argv, "-o");
+    (void)cev_argv_push(&argv, obj_path);
+    if (argv.oom) {
+        cev_argv_free(&argv);
+        fprintf(stderr, "cevc: out of memory building compiler argv\n");
+        return false;
+    }
+    bool ok = cev_proc_run(&argv, NULL);
+    cev_argv_free(&argv);
+    return ok;
 }
 
 static bool compile_rt_os_obj(const char *cc,
@@ -778,13 +765,13 @@ bool cev_driver_compile_ll(const char *ll_path,
         owns_td = true;
     }
 
-    char rt_ll[1088];
+    char rt_c[1088];
     char rt_os[1088];
     char rt_alloc[1088];
-    int n1 = snprintf(rt_ll, sizeof(rt_ll), "%s/cev_rt.ll", rt_dir);
+    int n1 = snprintf(rt_c, sizeof(rt_c), "%s/cev_rt.c", rt_dir);
     int n2 = snprintf(rt_os, sizeof(rt_os), "%s/cev_os.c", rt_dir);
     int n2b = snprintf(rt_alloc, sizeof(rt_alloc), "%s/cev_alloc.c", rt_dir);
-    if (n1 < 0 || (size_t)n1 >= sizeof(rt_ll) ||
+    if (n1 < 0 || (size_t)n1 >= sizeof(rt_c) ||
         n2 < 0 || (size_t)n2 >= sizeof(rt_os) ||
         n2b < 0 || (size_t)n2b >= sizeof(rt_alloc)) {
         fprintf(stderr, "cevc: path too long\n");
@@ -837,16 +824,22 @@ bool cev_driver_compile_ll(const char *ll_path,
 
     bool ok = compile_ll_obj(cc, target_triple, ll_path, obj_prog, opt_flag, td);
 
-    /* 1. runtime/cev_rt.ll -> rt.o (cached under rt-v1) */
+    /* 1. runtime/cev_rt.c -> rt.o (cached under rt-v1) */
     if (ok) {
+#ifdef _WIN32
+        const char *rt_extra = link_libc ? "-D_DLL" : "-fno-builtin";
+#else
+        const char *rt_extra = NULL;
+#endif
         char key_rt[65];
         bool have_key = false;
         bool hit = false;
         if (cache_ready) {
             CevSha256 s = rt_base_sha;
-            cev_sha256_update_str(&s, "rt.ll");
-            cev_sha256_update_u64(&s, rt_stats_enabled ? 1u : 0u);
-            if (cev_sha256_update_file(&s, rt_ll)) {
+            cev_sha256_update_str(&s, "rt.c");
+            cev_sha256_update_str(&s, rt_stats_enabled ? "-DCEV_RT_STATS=1" : "-DCEV_RT_STATS=0");
+            cev_sha256_update_str(&s, rt_extra != NULL ? rt_extra : "");
+            if (cev_sha256_update_file(&s, rt_c)) {
                 cev_sha256_final_hex(&s, key_rt);
                 have_key = true;
                 if (cev_cache_lookup(&cache, "rt-v1", key_rt, ".o",
@@ -857,20 +850,10 @@ bool cev_driver_compile_ll(const char *ll_path,
             }
         }
         if (!hit) {
-            const char *rt_ll_input = rt_ll;
-            if (!rt_stats_enabled) {
-                const char *rt_ll_tmp = cev_temp_dir_add_file(td, "rt_nostats.ll");
-                if (rt_ll_tmp == NULL || !write_rt_ll_nostats(rt_ll, rt_ll_tmp)) {
-                    ok = false;
-                } else {
-                    rt_ll_input = rt_ll_tmp;
-                }
-            }
-            if (ok) {
-                ok = compile_ll_obj(cc, target_triple, rt_ll_input, obj_rt, rt_opt_flag, td);
-                if (ok && have_key) {
-                    (void)cev_cache_publish(&cache, "rt-v1", key_rt, ".o", obj_rt);
-                }
+            ok = compile_rt_core_obj(cc, target_triple, rt_dir, rt_c, obj_rt,
+                                     rt_opt_flag, rt_stats_enabled, rt_extra, sanitize_spec);
+            if (ok && have_key) {
+                (void)cev_cache_publish(&cache, "rt-v1", key_rt, ".o", obj_rt);
             }
         }
     }

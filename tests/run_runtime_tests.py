@@ -81,7 +81,7 @@ def main() -> int:
     steps = [
         ("compile cev_os.c", [clang, *c_flags, str(rt_dir / "cev_os.c"), "-o", str(obj_os)]),
         ("compile cev_alloc.c", [clang, *c_flags, str(rt_dir / "cev_alloc.c"), "-o", str(obj_alloc)]),
-        ("compile cev_rt.ll", [clang, *ll_flags, str(rt_dir / "cev_rt.ll"), "-o", str(obj_rt)]),
+        ("compile cev_rt.c", [clang, *c_flags, str(rt_dir / "cev_rt.c"), "-o", str(obj_rt)]),
         ("compile test_tasks.ll", [clang, *ll_flags, str(test_dir / "test_tasks.ll"), "-o", str(obj_tasks)]),
         ("compile test_rt_mpmc.c", [clang, *c_flags, str(test_dir / "test_rt_mpmc.c"), "-o", str(obj_test)]),
     ]

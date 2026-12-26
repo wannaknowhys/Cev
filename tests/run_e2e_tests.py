@@ -776,7 +776,7 @@ def run_versioning_checks(cevc_path: Path, cc_path: str | None, repo_root: Path,
     total += 1
     bad_rt = out_dir / "bad_runtime_abi"
     bad_rt.mkdir(parents=True, exist_ok=True)
-    (bad_rt / "cev_rt.ll").write_text("; dummy\n", encoding="utf-8")
+    (bad_rt / "cev_rt.c").write_text("/* dummy */\n", encoding="utf-8")
     (bad_rt / "cev_os.c").write_text("/* dummy */\n", encoding="utf-8")
     (bad_rt / "cev_rt.h").write_text("#define CEV_RT_ABI_VERSION 999u\n", encoding="utf-8")
     abi_cmd = [str(cevc_path), "--runtime-dir", str(bad_rt)]
@@ -976,7 +976,7 @@ def run_versioning_checks(cevc_path: Path, cc_path: str | None, repo_root: Path,
     p205_basic_ok = (
         pr_rt.returncode == 0
         and Path(pr_rt.stdout.strip()).is_dir()
-        and (Path(pr_rt.stdout.strip()) / "cev_rt.ll").is_file()
+        and (Path(pr_rt.stdout.strip()) / "cev_rt.c").is_file()
         and pr_std.returncode == 0
         and Path(pr_std.stdout.strip()).is_dir()
         and (Path(pr_std.stdout.strip()) / "time" / "cev.pkg").is_file()

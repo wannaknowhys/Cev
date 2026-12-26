@@ -269,7 +269,7 @@ void cev_rt_request_emergency_shutdown(CevRt *rt, int exit_code);
 void cev_rt_get_stats(const CevRt *rt, CevRtStats *out_stats);
 void cev_rt_destroy(CevRt *rt);
 
-/* Bridge entrypoints implemented in runtime/cev_rt.ll (ccc). */
+/* Bridge entrypoints implemented in runtime/cev_rt.c (ccc). */
 void cev_rt_worker_enter(CevWorker *w);
 int32_t cev_rt_host_try_push_sq(CevRt *rt, const CevSqe *sqe);
 void cev_rt_dedicated_run_sqe(CevWorker *w_ded, const CevSqe *sqe);
@@ -284,14 +284,14 @@ void cev_rt_timer_fire(CevWorker *w_timer, void *frame);
  * ===========================================================================
  * rt-machine Contract (Dependency Inversion Boundary)
  * ===========================================================================
- * Platform-agnostic rt-core (runtime/cev_rt.ll) depends ONLY on these
+ * Platform-agnostic rt-core (runtime/cev_rt.c) depends ONLY on these
  * cev_os_* hooks provided by a target rt-machine backend (e.g. runtime/cev_os.c
  * for hosted OS targets, or a user-supplied bare-metal rt-machine).
  * Pure --freestanding / --runtime=none programs emit zero references to any
  * rt-core or rt-machine symbols.
  */
 
-/* Required rt-machine hooks called by rt-core (runtime/cev_rt.ll) (ccc). */
+/* Required rt-machine hooks called by rt-core (runtime/cev_rt.c) (ccc). */
 void *cev_os_slab_refill(CevWorker *w, int32_t cls);
 void *cev_os_oversize_alloc(CevWorker *w, int64_t bytes);
 void cev_os_oversize_free(CevWorker *w, void *frame);

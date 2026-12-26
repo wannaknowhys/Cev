@@ -145,15 +145,15 @@ static char *canonical_path_alloc(const char *path) {
 
 static bool has_runtime_files(const char *dir) {
     if (!is_dir_utf8(dir)) return false;
-    char *rt_ll = join2_alloc(dir, "cev_rt.ll");
+    char *rt_c = join2_alloc(dir, "cev_rt.c");
     char *rt_os = join2_alloc(dir, "cev_os.c");
-    if (rt_ll == NULL || rt_os == NULL) {
-        free(rt_ll);
+    if (rt_c == NULL || rt_os == NULL) {
+        free(rt_c);
         free(rt_os);
         return false;
     }
-    bool ok = cev_proc_file_exists_utf8(rt_ll) && cev_proc_file_exists_utf8(rt_os);
-    free(rt_ll);
+    bool ok = cev_proc_file_exists_utf8(rt_c) && cev_proc_file_exists_utf8(rt_os);
+    free(rt_c);
     free(rt_os);
     return ok;
 }
@@ -442,7 +442,7 @@ bool cev_paths_resolve_runtime_dir(const char *override,
         }
         if (err_buf != NULL && err_cap > 0u) {
             snprintf(err_buf, err_cap,
-                     "runtime files (cev_rt.ll, cev_os.c) not found in '%s'",
+                     "runtime files (cev_rt.c, cev_os.c) not found in '%s'",
                      override);
         }
         return false;

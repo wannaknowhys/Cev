@@ -8,7 +8,7 @@
  * Returns a heap-allocated UTF-8 string (caller frees) or NULL on failure. */
 char *cev_paths_get_self_exe_alloc(const char *argv0);
 
-/* Resolve the Cev runtime directory (`cev_rt.ll` + `cev_os.c`).
+/* Resolve the Cev runtime directory (`cev_rt.c` + `cev_os.c`).
  * Resolution order:
  *   1. Explicit CLI `--runtime-dir` override (fail-closed; never falls back).
  *   2. Executable-relative install locations (walking ancestors of self_exe,

@@ -178,6 +178,7 @@ jobs:
             apk info -e musl
             cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release
             cmake --build build
+            python3 tests/check_rt_abi.py
             python3 tests/run_syntax_tests.py build/cevc
             python3 tests/run_sema_tests.py build/cevc
             python3 tests/run_ir_lint.py build/cevc

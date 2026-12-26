@@ -24,9 +24,9 @@ typedef enum {
 
 /*
  * Compile a textual LLVM IR file `ll_path` and link it with the Cev baseline
- * runtime (`runtime/cev_rt.ll` and `runtime/cev_os.c`) and optional C sources
- * into `exe_path`. Intermediate objects and probe files are placed inside `td`
- * (or a local temporary directory if `td == NULL`).
+ * runtime (`runtime/cev_rt.c`, `runtime/cev_os.c`, and `runtime/cev_alloc.c`)
+ * and optional C sources into `exe_path`. Intermediate objects and probe files
+ * are placed inside `td` (or a local temporary directory if `td == NULL`).
  */
 bool cev_driver_compile_ll(const char *ll_path,
                            const char *exe_path,

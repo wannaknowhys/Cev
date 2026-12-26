@@ -4,7 +4,7 @@
 /*
  * Named Runtime ABI LLVM IR type definitions and GEP field indices shared
  * across codegen_ll.c. Cross-verified against runtime/cev_rt.h and
- * runtime/cev_rt.ll by tests/check_rt_abi.py in CI.
+ * runtime/cev_rt.c by tests/check_rt_abi.py in CI.
  */
 
 #define CEV_ABI_STR_(x) #x
