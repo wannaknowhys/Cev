@@ -13,5 +13,5 @@ Please include:
 
 - Before submitting a large change, open an issue to align on scope and design against [`DESIGN.md`](DESIGN.md).
 - Keep compiler core code in pure ISO C11 with zero third-party dependencies (`-Wall -Wextra -Wpedantic -Werror`).
-- Write code comments in English and ensure all four test suites (`syntax`, `sema`, `runtime`, `e2e`) and IR lint pass.
+- Write code comments in English and ensure all test suites (`check_rt_abi`, `syntax`, `sema`, `ir_lint`, `runtime`, and `e2e`) pass.
 - **AI-assisted contributions**: AI tools are used in Cev's own development, so AI-assisted PRs are not rejected on principle—however, you are responsible for understanding, verifying, and testing every line you submit, and for ensuring no third-party code is copied without attribution.

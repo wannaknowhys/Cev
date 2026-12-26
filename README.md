@@ -1,3 +1,5 @@
+[English](README.md) | [简体中文](README.zh-CN.md)
+
 # Cev
 
 > **Experimental**: Cev is under active development. Language syntax, standard library APIs, runtime internals, and CLI flags have no stability guarantees.
@@ -19,16 +21,18 @@ Because of stage 2, **Clang/LLVM is a runtime dependency of `cevc`, not only a b
 
 - **CMake >= 3.16** (with a C11 compiler and generator such as Ninja, Make, or MSVC)
 - **Clang/LLVM >= 19** in `PATH` (hard minimum: `preserve_nonecc` first shipped in LLVM 19.1, alongside opaque `ptr` and `musttail` lowering)
+  - On **macOS**, Apple Clang does not ship upstream `preserve_nonecc`; install Xcode Command Line Tools (`xcode-select --install`) and Homebrew LLVM (`brew install llvm`), then put `$(brew --prefix llvm)/bin` ahead of `/usr/bin` in `PATH`.
 - **Python 3** in `PATH` (only required to run the test suites)
 
 Verified toolchains:
-- **Windows**: Clang 22.1.8 (`x86_64-pc-windows-msvc`), CMake 4.2.1, Python 3.12
-- **Linux (musl)**: Alpine Linux (kernel 7.3, `io_uring`), GCC + Clang 23.1.8, Python 3
-- **Linux (glibc)**: Debian 12 (glibc 2.36, kernel 6.12, `io_uring`), GCC 12.2 + Clang 19.1.7 / 22.1.8, Python 3
+- **Windows (x86_64)**: Clang 22.1.8 (`x86_64-pc-windows-msvc`), MSVC, CMake 4.2.1, Python 3.12
+- **Linux (glibc, x86_64)**: Debian/Ubuntu, GCC + Clang 19–23, `io_uring`, Python 3
+- **Linux (musl, x86_64)**: Alpine Linux, Clang + `lld` + `compiler-rt`, `io_uring`, Python 3
+- **macOS (arm64)**: Xcode Command Line Tools + Homebrew LLVM >= 19, Python 3
 
 ## Build
 
-The root scripts `build.bat` (Windows) and `build.sh` (Linux) are the standard entry points. They default to `Release` (`--debug` switches to `Debug`) and output to `build/`.
+The root scripts `build.bat` (Windows) and `build.sh` (Linux / macOS) are the standard entry points. They default to `Release` (`--debug` switches to `Debug`) and output to `build/`.
 
 ### Windows
 
@@ -39,6 +43,13 @@ build.bat
 ### Linux
 
 ```sh
+./build.sh
+```
+
+### macOS
+
+```sh
+export PATH="$(brew --prefix llvm)/bin:$PATH"
 ./build.sh
 ```
 
@@ -65,7 +76,7 @@ build\hello.exe
 
 *(If using a multi-config MSVC generator, the compiler binary is at `build\Release\cevc.exe`.)*
 
-### Linux
+### Linux / macOS
 
 ```sh
 ./build/cevc examples/hello.cev -o build/hello
@@ -95,7 +106,7 @@ Run all test suites (RT ABI, syntax, sema, IR lint+verify, runtime, e2e) via the
 build.bat test
 ```
 
-### Linux
+### Linux / macOS
 
 ```sh
 ./build.sh test
@@ -116,7 +127,7 @@ Note: On Linux containers with `seccomp` blocking `io_uring_setup`, the `io_urin
 
 ## Current Status
 
-- **Completed**: Phase B async I/O and `std/fs` are closed end-to-end across Linux (`io_uring` + offload fallback) and Windows (`IOCP` + offload fallback), along with the initial `std/mem` allocator foundation and P0 compiler/runtime safety fixes.
+- **Completed**: Async I/O and `std/fs` work end-to-end across Linux (`io_uring` + offload fallback), Windows (`IOCP` + offload fallback), and macOS (POSIX offload), along with the initial `std/mem` allocator foundation, C11 freestanding runtime core (`runtime/cev_rt.c`), and P0/P1 compiler and runtime safety fixes.
 - **Known limitations**: Escape checking is scoped to Route A obvious local/parameter escapes (not a full borrow checker); on POSIX hosts the runtime still links against the host `libc` (`pthread`/syscalls), while Windows pure Cev executables default to `-nostdlib` (`kernel32.dll` only); `std/` covers core `mem`, `fs`, `time`, and `cpu` so far.
 
 ## Documentation
