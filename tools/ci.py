@@ -568,40 +568,63 @@ def build_compiler(spec: dict[str, Any], work_dir: Path, timeout_s: float) -> Bu
     return BuildResult(name, None, False, 0.0, f"unknown build driver: {driver}")
 
 
-def collect_ir_corpus() -> list[tuple[str, list[str]]]:
-    items: list[tuple[str, list[str]]] = []
+NEG_PKG_DIRS = {
+    "empty_pkg",
+    "plat_macos_conflict",
+    "std_user",
+    "std_root",
+}
+
+
+def is_crash_rc(returncode: int) -> bool:
+    if returncode < 0:
+        return True
+    if is_windows():
+        return returncode >= 0x80000000 or returncode == 3
+    return returncode >= 128
+
+
+def collect_ir_corpus() -> list[tuple[str, list[str], bool]]:
+    """Return (target, extra_flags, expect_ok) tuples for Stage 1 IR differential checks."""
+    items: list[tuple[str, list[str], bool]] = []
 
     for p in sorted((ROOT_DIR / "tests" / "e2e" / "lang").glob("*.cev")):
-        items.append((p.relative_to(ROOT_DIR).as_posix(), []))
+        items.append((p.relative_to(ROOT_DIR).as_posix(), [], True))
 
     for p in sorted((ROOT_DIR / "tests" / "e2e" / "compiler").glob("*.cev")):
         extra = ["--freestanding"] if "freestanding" in p.name else []
-        items.append((p.relative_to(ROOT_DIR).as_posix(), extra))
+        items.append((p.relative_to(ROOT_DIR).as_posix(), extra, True))
 
     for p in sorted((ROOT_DIR / "tests" / "e2e" / "pkg").iterdir()):
         if p.is_dir():
-            items.append((p.relative_to(ROOT_DIR).as_posix(), []))
+            expect_ok = p.name not in NEG_PKG_DIRS
+            items.append((p.relative_to(ROOT_DIR).as_posix(), [], expect_ok))
 
     for p in sorted((ROOT_DIR / "examples").glob("*.cev")):
-        items.append((p.relative_to(ROOT_DIR).as_posix(), []))
+        items.append((p.relative_to(ROOT_DIR).as_posix(), [], True))
 
     std_dir = ROOT_DIR / "std"
     if std_dir.exists():
         for pkg in sorted(std_dir.iterdir()):
             if pkg.is_dir() and (pkg / "cev.pkg").exists():
-                items.append((pkg.relative_to(ROOT_DIR).as_posix(), []))
+                items.append((pkg.relative_to(ROOT_DIR).as_posix(), [], True))
 
     return items
 
 
-def collect_diag_corpus() -> list[tuple[str, list[str]]]:
-    items: list[tuple[str, list[str]]] = []
+def collect_diag_corpus() -> list[tuple[str, list[str], bool]]:
+    """Return (target, flags, expect_ok) tuples for Stage 1 AST/diagnostic differential checks."""
+    items: list[tuple[str, list[str], bool]] = []
     for p in sorted((ROOT_DIR / "tests" / "syntax" / "pass").glob("*.cev")):
-        items.append((p.relative_to(ROOT_DIR).as_posix(), ["--dump-ast"]))
+        items.append((p.relative_to(ROOT_DIR).as_posix(), ["--dump-ast"], True))
     for p in sorted((ROOT_DIR / "tests" / "syntax" / "fail").glob("*.cev")):
-        items.append((p.relative_to(ROOT_DIR).as_posix(), ["--dump-ast"]))
+        items.append((p.relative_to(ROOT_DIR).as_posix(), ["--dump-ast"], False))
+    sema_pass = ROOT_DIR / "tests" / "sema" / "pass"
+    if sema_pass.is_dir():
+        for p in sorted(sema_pass.glob("*.cev")):
+            items.append((p.relative_to(ROOT_DIR).as_posix(), ["--emit-ll"], True))
     for p in sorted((ROOT_DIR / "tests" / "sema" / "fail").glob("*.cev")):
-        items.append((p.relative_to(ROOT_DIR).as_posix(), ["--emit-ll"]))
+        items.append((p.relative_to(ROOT_DIR).as_posix(), ["--emit-ll"], False))
     return items
 
 
@@ -627,6 +650,16 @@ def run_diag_one(cevc_bin: Path, target: str, flags: list[str], timeout_s: float
     return r.returncode, norm_text(r.stdout), norm_text(r.stderr), r.timed_out
 
 
+def _check_expected_rc(compiler_name: str, rc: int, expect_ok: bool) -> str | None:
+    if is_crash_rc(rc):
+        return f"{compiler_name} crashed (rc={rc})"
+    if expect_ok and rc != 0:
+        return f"{compiler_name} unexpectedly failed positive case (rc={rc})"
+    if not expect_ok and rc != 1:
+        return f"{compiler_name} returned unexpected rc={rc} on negative case (expected 1)"
+    return None
+
+
 def run_stage1_diff(
     ref: BuildResult, others: list[BuildResult], opt_modes: list[str], jobs: int, timeout_s: float
 ) -> Stage1Summary:
@@ -642,7 +675,9 @@ def run_stage1_diff(
     with tempfile.TemporaryDirectory(prefix="cev_ci_diff_") as tmp:
         tmp_path = Path(tmp)
 
-        def check_ir_item(idx: int, target: str, extra: list[str], mode: str) -> tuple[int, list[DiffFailure]]:
+        def check_ir_item(
+            idx: int, target: str, extra: list[str], expect_ok: bool, mode: str
+        ) -> tuple[int, list[DiffFailure]]:
             fails: list[DiffFailure] = []
             ref_rc, ref_ll, ref_err, ref_to = run_ir_one(ref.bin_path, target, extra, mode, tmp_path, f"r_{idx}", timeout_s)
             comps = 0
@@ -654,6 +689,12 @@ def run_stage1_diff(
                         f"{target} [-O {mode}]", ref.name, oth.name,
                         ref_err if ref_to else oth_err,
                     ))
+                    continue
+                ref_bad = _check_expected_rc(ref.name, ref_rc, expect_ok)
+                oth_bad = _check_expected_rc(oth.name, oth_rc, expect_ok)
+                if ref_bad or oth_bad:
+                    detail = "; ".join(x for x in (ref_bad, oth_bad) if x)
+                    fails.append(DiffFailure(f"{target} [-O {mode}]", ref.name, oth.name, detail))
                 elif ref_rc != oth_rc:
                     fails.append(DiffFailure(
                         f"{target} [-O {mode}]", ref.name, oth.name,
@@ -677,7 +718,7 @@ def run_stage1_diff(
                     ))
             return comps, fails
 
-        def check_diag_item(target: str, flags: list[str]) -> tuple[int, list[DiffFailure]]:
+        def check_diag_item(target: str, flags: list[str], expect_ok: bool) -> tuple[int, list[DiffFailure]]:
             fails: list[DiffFailure] = []
             ref_rc, ref_out, ref_err, ref_to = run_diag_one(ref.bin_path, target, flags, timeout_s)
             comps = 0
@@ -689,6 +730,12 @@ def run_stage1_diff(
                         f"{target} ({' '.join(flags)})", ref.name, oth.name,
                         ref_err if ref_to else oth_err,
                     ))
+                    continue
+                ref_bad = _check_expected_rc(ref.name, ref_rc, expect_ok)
+                oth_bad = _check_expected_rc(oth.name, oth_rc, expect_ok)
+                if ref_bad or oth_bad:
+                    detail = "; ".join(x for x in (ref_bad, oth_bad) if x)
+                    fails.append(DiffFailure(f"{target} ({' '.join(flags)})", ref.name, oth.name, detail))
                 elif ref_rc != oth_rc or ref_err != oth_err or (ref_rc == 0 and ref_out != oth_out):
                     fails.append(DiffFailure(
                         f"{target} ({' '.join(flags)})", ref.name, oth.name,
@@ -699,11 +746,11 @@ def run_stage1_diff(
         with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
             ir_futs = []
             idx = 0
-            for target, extra in ir_corpus:
+            for target, extra, expect_ok in ir_corpus:
                 for mode in opt_modes:
-                    ir_futs.append(pool.submit(check_ir_item, idx, target, extra, mode))
+                    ir_futs.append(pool.submit(check_ir_item, idx, target, extra, expect_ok, mode))
                     idx += 1
-            diag_futs = [pool.submit(check_diag_item, t, fl) for t, fl in diag_corpus]
+            diag_futs = [pool.submit(check_diag_item, t, fl, exp) for t, fl, exp in diag_corpus]
 
             for fut in ir_futs:
                 c, fl = fut.result()
@@ -718,10 +765,13 @@ def run_stage1_diff(
     return summary
 
 
-def run_ir_lint(cevc_bin: Path, timeout_s: float) -> SuiteResult:
+def run_ir_lint(cevc_bin: Path, timeout_s: float, clang_cc: str | None = None) -> SuiteResult:
     py = sys.executable
     t0 = time.monotonic()
-    r = run_cmd([py, "tests/run_ir_lint.py", str(cevc_bin)], cwd=ROOT_DIR, timeout_s=timeout_s)
+    cmd = [py, "tests/run_ir_lint.py", str(cevc_bin)]
+    if clang_cc:
+        cmd += ["--cc", clang_cc]
+    r = run_cmd(cmd, cwd=ROOT_DIR, timeout_s=timeout_s)
     out = (r.stdout + ("\n" + r.stderr if r.stderr else "")).strip()
     summary_line = ""
     if r.timed_out:
@@ -932,6 +982,7 @@ def run_local(
     ir_only: bool,
     jobs: int,
     require_io_uring: bool = False,
+    json_out: Path | None = None,
 ) -> tuple[bool, str]:
     t0 = time.monotonic()
     lines: list[str] = []
@@ -968,8 +1019,11 @@ def run_local(
     ref_br = built_by_name[ref_spec["name"]]
     other_brs = [built_by_name[s["name"]] for s in compilers if not s["baseline"]]
 
+    llvm_backends = cfg.get("llvm_backends") or []
+    ir_lint_cc = llvm_backends[0]["cc"] if llvm_backends else None
+
     all_suite_rows: list[tuple[str, SuiteResult]] = []
-    lint_res = run_ir_lint(ref_br.bin_path, timeouts["suite_s"])
+    lint_res = run_ir_lint(ref_br.bin_path, timeouts["suite_s"], clang_cc=ir_lint_cc)
     all_suite_rows.append((f"{ref_br.name}/ir_lint", lint_res))
     lint_st = "TIMEOUT" if lint_res.timed_out else ("PASS" if lint_res.ok else "FAIL")
     lines.append(f"  [IR LINT {lint_st}] {lint_res.summary_line} ({lint_res.elapsed_s:.1f}s)")
@@ -1015,6 +1069,35 @@ def run_local(
                     lines.append(sr.output[-1200:])
 
     append_github_step_summary(host_label, all_suite_rows, all_ok)
+    if json_out is not None:
+        json_out.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "host": host_label,
+            "ok": all_ok,
+            "elapsed_s": round(time.monotonic() - t0, 3),
+            "builds": [
+                {"name": b.name, "ok": b.ok, "timed_out": b.timed_out, "elapsed_s": round(b.elapsed_s, 3)}
+                for b in built_by_name.values()
+            ],
+            "stage1": {
+                "ir_comparisons": s1.ir_comparisons,
+                "diag_comparisons": s1.neg_comparisons,
+                "diffs": len(s1.failures),
+                "elapsed_s": round(s1.elapsed_s, 3),
+            },
+            "suites": [
+                {
+                    "label": lbl,
+                    "ok": sr.ok,
+                    "timed_out": sr.timed_out,
+                    "summary": sr.summary_line,
+                    "skipped": sr.skipped_line,
+                    "elapsed_s": round(sr.elapsed_s, 3),
+                }
+                for lbl, sr in all_suite_rows
+            ],
+        }
+        json_out.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     verdict = "PASSED" if all_ok else "FAILED"
     lines.append(f"=== LOCAL CI {verdict} ({time.monotonic() - t0:.1f}s) ===")
     return all_ok, "\n".join(lines)
@@ -1029,6 +1112,7 @@ def main() -> int:
     ap.add_argument("--ir-only", action="store_true", help="Run only builds + Stage 1 IR/diag diff (skip Stage 2 E2E)")
     ap.add_argument("--require-io-uring", action="store_true", help="Fail e2e tests instead of skipping if io_uring is unavailable")
     ap.add_argument("--adopt-remote", action="store_true", help="Explicitly write .cev-ci-remote into an existing non-empty remote_dir once")
+    ap.add_argument("--json-out", type=Path, default=None, help="Optional path to write machine-readable local CI JSON summary")
     ap.add_argument("--jobs", type=int, default=max(2, min(8, os.cpu_count() or 4)), help="Parallel jobs for Stage 1 diff")
     args = ap.parse_args()
 
@@ -1049,7 +1133,14 @@ def main() -> int:
         overall_ok = True
 
         if not targets:
-            ok, report = run_local(cfg, cfg_src, args.ir_only, args.jobs, require_io_uring=args.require_io_uring)
+            ok, report = run_local(
+                cfg,
+                cfg_src,
+                args.ir_only,
+                args.jobs,
+                require_io_uring=args.require_io_uring,
+                json_out=args.json_out,
+            )
             print(report)
             return 0 if ok else 1
 

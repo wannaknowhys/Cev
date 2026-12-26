@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Static LLVM IR hygiene lint for Cev.
+"""Static LLVM IR hygiene lint + LLVM ModuleVerifier check for Cev.
 
-Enforces the entry-block alloca invariant across:
+Enforces two invariants across:
   1. Hand-written runtime/test IR files (runtime/*.ll, tests/runtime/*.ll).
   2. Generated IR from `cevc --emit-ll` across all 4 optimization modes
      (Debug, ReleaseSafe, ReleaseFast, ReleaseSmall) on:
@@ -11,26 +11,37 @@ Enforces the entry-block alloca invariant across:
        - examples/*.cev
        - std/* packages
 
-Rules checked inside every `define ... @fn(...) { ... }` function:
-  - No `alloca` instruction in any basic block other than the function's entry block.
-  - All `alloca` instructions in the entry block must appear at the top, before any
-    non-alloca instruction.
+Checks performed on every IR file:
+  - Entry-block alloca hygiene:
+      * No `alloca` instruction in any basic block other than the function's entry block.
+      * All `alloca` instructions in the entry block appear before any non-alloca instruction.
+  - Full LLVM IR verification (unless `--no-verify` is explicitly passed):
+      * Runs `clang -x ir -emit-llvm -c -Wno-override-module <file.ll> -o <devnull>`,
+        which invokes LLVM's LLParser + ModuleVerifier without backend codegen.
 """
 
 from __future__ import annotations
 
+import argparse
 import concurrent.futures
 import os
 import re
-import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
+
+from _test_common import (
+    DEFAULT_TIMEOUT_SEC,
+    detect_clang,
+    is_crash_rc,
+    run_cmd,
+    write_json_report,
+)
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
 OPT_MODES = ("Debug", "ReleaseSafe", "ReleaseFast", "ReleaseSmall")
-PER_CALL_TIMEOUT_S = 30.0
 
 # Guardrail / special-env fixture packages not directly compilable standalone.
 SKIP_PKG_DIRS = {
@@ -45,7 +56,7 @@ ALLOCA_RE = re.compile(r"^\s*(?:%[^\s=]+\s*=\s*)?alloca\b")
 
 
 def lint_ir_text(text: str, label: str) -> list[str]:
-    """Return a list of violation strings for a single LLVM IR text."""
+    """Return a list of entry-block alloca violation strings for a single LLVM IR text."""
     errors: list[str] = []
     in_fn = False
     fn_name = ""
@@ -101,6 +112,36 @@ def lint_ir_text(text: str, label: str) -> list[str]:
     return errors
 
 
+def verify_ir_file(
+    clang_path: str,
+    ll_path: Path,
+    label: str,
+    timeout_sec: float,
+) -> tuple[str, list[str]]:
+    """Verify LLVM IR via clang -x ir -emit-llvm -c -o <devnull>. Returns (status, errors)."""
+    cmd = [
+        clang_path,
+        "-x",
+        "ir",
+        "-emit-llvm",
+        "-c",
+        "-Wno-override-module",
+        str(ll_path),
+        "-o",
+        os.devnull,
+    ]
+    res = run_cmd(cmd, timeout_sec=timeout_sec)
+    if res.timed_out:
+        return "timeout", [f"{label}: LLVM IR verifier timed out after {timeout_sec:.0f}s"]
+    if is_crash_rc(res.returncode, res.stderr):
+        err_lines = (res.stderr or res.stdout).strip().splitlines()[:4]
+        return "crash", [f"{label}: LLVM IR verifier crashed (rc={res.returncode}): {' | '.join(err_lines)}"]
+    if res.returncode != 0:
+        err_lines = (res.stderr or res.stdout).strip().splitlines()[:6]
+        return "fail", [f"{label}: LLVM IR verifier failed (rc={res.returncode}): {' | '.join(err_lines)}"]
+    return "pass", []
+
+
 def discover_static_ll_files() -> list[Path]:
     files: list[Path] = []
     for rel_dir in ("runtime", "tests/runtime"):
@@ -144,87 +185,166 @@ def discover_ir_targets() -> list[tuple[str, list[str]]]:
     return items
 
 
+def check_static_ll(
+    ll_path: Path,
+    clang_path: str | None,
+    timeout_sec: float,
+) -> tuple[str, str, list[str]]:
+    rel = ll_path.relative_to(ROOT_DIR).as_posix()
+    text = ll_path.read_text(encoding="utf-8", errors="replace")
+    errs = lint_ir_text(text, rel)
+    if errs:
+        return rel, "fail", errs
+    if clang_path is not None:
+        st, verrs = verify_ir_file(clang_path, ll_path, rel, timeout_sec)
+        if st != "pass":
+            return rel, st, verrs
+    return rel, "pass", []
+
+
 def check_target_mode(
-    cevc_bin: Path, target: str, extra: list[str], opt_mode: str, tmp_dir: Path
-) -> tuple[str, list[str]]:
+    cevc_bin: Path,
+    target: str,
+    extra: list[str],
+    opt_mode: str,
+    tmp_dir: Path,
+    clang_path: str | None,
+    timeout_sec: float,
+) -> tuple[str, str, list[str]]:
     label = f"{target} [{opt_mode}]"
     safe_name = target.replace("/", "__").replace("\\", "__")
     out_ll = tmp_dir / f"{safe_name}__{opt_mode}.ll"
     cmd = [str(cevc_bin), "--emit-ll", *extra, "-O", opt_mode, target, "-o", str(out_ll)]
-    try:
-        res = subprocess.run(
-            cmd,
-            cwd=ROOT_DIR,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=PER_CALL_TIMEOUT_S,
-        )
-    except subprocess.TimeoutExpired:
-        return label, [f"{label}: cevc --emit-ll timed out after {PER_CALL_TIMEOUT_S:.0f}s"]
+    res = run_cmd(cmd, timeout_sec=timeout_sec, cwd=ROOT_DIR)
+    if res.timed_out:
+        return label, "timeout", [f"{label}: cevc --emit-ll timed out after {timeout_sec:.0f}s"]
+    if is_crash_rc(res.returncode, res.stderr):
+        err = (res.stderr or res.stdout).strip().splitlines()[:4]
+        return label, "crash", [f"{label}: cevc --emit-ll crashed (rc={res.returncode}): {' | '.join(err)}"]
     if res.returncode != 0:
         err = (res.stderr or res.stdout).strip().splitlines()[:3]
-        return label, [f"{label}: cevc --emit-ll failed (rc={res.returncode}): {' | '.join(err)}"]
+        return label, "fail", [f"{label}: cevc --emit-ll failed (rc={res.returncode}): {' | '.join(err)}"]
+
     text = out_ll.read_text(encoding="utf-8", errors="replace")
-    return label, lint_ir_text(text, label)
+    errs = lint_ir_text(text, label)
+    if errs:
+        return label, "fail", errs
+    if clang_path is not None:
+        st, verrs = verify_ir_file(clang_path, out_ll, label, timeout_sec)
+        if st != "pass":
+            return label, st, verrs
+    return label, "pass", []
 
 
 def main() -> int:
-    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
-        print("Usage: run_ir_lint.py <path-to-cevc|--ll-only>", file=sys.stderr)
+    ap = argparse.ArgumentParser(description="Static LLVM IR hygiene lint + LLVM verifier for Cev.")
+    ap.add_argument("target", help="Path to cevc executable, or '--ll-only' to check static .ll files only")
+    ap.add_argument("--cc", default=None, help="Path to clang executable for LLVM IR verification")
+    ap.add_argument("--no-verify", action="store_true", help="Skip clang LLVM IR verifier (run alloca lint only)")
+    ap.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SEC, help="Per-invocation timeout in seconds")
+    ap.add_argument("--json-out", type=Path, default=None, help="Optional path to write JSON report")
+    args = ap.parse_args()
+
+    if args.timeout <= 0:
+        print("--timeout must be > 0", file=sys.stderr)
         return 2
 
-    ll_only = sys.argv[1] == "--ll-only"
+    ll_only = args.target == "--ll-only"
     cevc_bin: Path | None = None
     if not ll_only:
-        cevc_bin = Path(sys.argv[1])
+        cevc_bin = Path(args.target)
         if not cevc_bin.is_file():
             print(f"cevc executable not found: {cevc_bin}", file=sys.stderr)
             return 2
 
+    clang_path: str | None = None
+    if not args.no_verify:
+        clang_path = detect_clang(args.cc)
+        if not clang_path:
+            print(
+                "error: clang not found for LLVM IR verification; pass --cc <clang> or explicitly pass --no-verify",
+                file=sys.stderr,
+            )
+            return 2
+
+    t0 = time.monotonic()
     total = 0
     passed = 0
-    all_failures: list[str] = []
+    failed = 0
+    crashed = 0
+    timed_out = 0
+    records: list[dict[str, object]] = []
+    jobs = max(2, min(8, os.cpu_count() or 4))
 
-    # 1. Static hand-written .ll files
-    for ll_path in discover_static_ll_files():
+    def _record(label: str, st: str, errs: list[str]) -> None:
+        nonlocal total, passed, failed, crashed, timed_out
         total += 1
-        rel = ll_path.relative_to(ROOT_DIR).as_posix()
-        errs = lint_ir_text(ll_path.read_text(encoding="utf-8", errors="replace"), rel)
-        if errs:
-            print(f"[FAIL] {rel}")
+        if st == "pass":
+            passed += 1
+        else:
+            tag = "TIMEOUT" if st == "timeout" else ("CRASH" if st == "crash" else "FAIL")
+            print(f"[{tag}] {label}")
             for e in errs:
                 print(f"  {e}")
-            all_failures.extend(errs)
-        else:
-            passed += 1
+            if st == "timeout":
+                timed_out += 1
+            elif st == "crash":
+                crashed += 1
+            else:
+                failed += 1
+        records.append({"name": label, "status": st})
 
-    # 2. Generated IR across full positive corpus x all 4 opt modes
-    if cevc_bin is not None:
-        targets = discover_ir_targets()
-        jobs = max(2, min(8, os.cpu_count() or 4))
-        with tempfile.TemporaryDirectory(prefix="cev_ir_lint_") as td:
-            tmp_dir = Path(td)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-                futs = [
-                    pool.submit(check_target_mode, cevc_bin, tgt, extra, mode, tmp_dir)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+        static_futs = [
+            pool.submit(check_static_ll, ll_path, clang_path, args.timeout)
+            for ll_path in discover_static_ll_files()
+        ]
+        for fut in static_futs:
+            _record(*fut.result())
+
+        if cevc_bin is not None:
+            targets = discover_ir_targets()
+            with tempfile.TemporaryDirectory(prefix="cev_ir_lint_") as td:
+                tmp_dir = Path(td)
+                gen_futs = [
+                    pool.submit(
+                        check_target_mode,
+                        cevc_bin,
+                        tgt,
+                        extra,
+                        mode,
+                        tmp_dir,
+                        clang_path,
+                        args.timeout,
+                    )
                     for tgt, extra in targets
                     for mode in OPT_MODES
                 ]
-                for fut in futs:
-                    total += 1
-                    label, errs = fut.result()
-                    if errs:
-                        print(f"[FAIL] {label}")
-                        for e in errs:
-                            print(f"  {e}")
-                        all_failures.extend(errs)
-                    else:
-                        passed += 1
+                for fut in gen_futs:
+                    _record(*fut.result())
 
-    print(f"\nSummary: {passed}/{total} IR lint checks passed")
-    return 0 if not all_failures else 1
+    mode_str = "IR lint+verify" if clang_path is not None else "IR lint"
+    bad = failed + crashed + timed_out
+    print(
+        f"\nSummary: {passed}/{total} {mode_str} checks passed "
+        f"({failed} failed, {crashed} crashed, {timed_out} timed_out)"
+    )
+    write_json_report(
+        args.json_out,
+        {
+            "suite": "ir_lint",
+            "verify_enabled": clang_path is not None,
+            "clang": clang_path,
+            "total": total,
+            "passed": passed,
+            "failed": failed,
+            "crashed": crashed,
+            "timed_out": timed_out,
+            "elapsed_s": round(time.monotonic() - t0, 3),
+            "cases": records,
+        },
+    )
+    return 0 if bad == 0 else 1
 
 
 if __name__ == "__main__":

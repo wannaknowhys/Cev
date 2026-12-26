@@ -18,89 +18,22 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from _test_common import (
+    CmdResult,
+    DEFAULT_TIMEOUT_SEC as DEFAULT_CASE_TIMEOUT_SEC,
+    detect_clang as detect_cc_path,
+    find_highest_versioned_tool as _find_highest_versioned_tool,
+    is_crash_rc,
+    is_expected_diag_exit,
+    run_cmd,
+    write_json_report,
+)
+
 
 def resolve_arg(arg: str, repo_root: Path) -> str:
     if arg.startswith("@repo/"):
         return str(repo_root / arg[len("@repo/"):])
     return arg
-
-
-def _is_llvm_ir_cc(cc_spec: str) -> bool:
-    try:
-        tokens = [t.strip('"').strip("'") for t in shlex.split(cc_spec, posix=(os.name != "nt"))]
-    except ValueError:
-        tokens = cc_spec.strip().split()
-    while tokens and Path(tokens[0]).stem.lower() in ("ccache", "sccache", "distcc"):
-        tokens = tokens[1:]
-    if not tokens:
-        return False
-    stem = Path(tokens[0]).stem.lower()
-    if stem == "clang" or re.fullmatch(r"clang-\d+", stem):
-        return True
-    if stem == "zig" and len(tokens) >= 2 and tokens[1] == "cc":
-        return True
-    return False
-
-
-def _find_highest_versioned_tool(prefix: str) -> str | None:
-    pattern = re.compile(rf"^{re.escape(prefix)}-(\d+)(\.exe)?$", re.IGNORECASE)
-    best_ver = -1
-    best_path: str | None = None
-    seen_dirs: set[str] = set()
-    for raw_dir in os.environ.get("PATH", "").split(os.pathsep):
-        if not raw_dir or raw_dir in seen_dirs:
-            continue
-        seen_dirs.add(raw_dir)
-        d = Path(raw_dir)
-        if not d.is_dir():
-            continue
-        try:
-            entries = list(d.iterdir())
-        except OSError:
-            continue
-        for entry in entries:
-            m = pattern.fullmatch(entry.name)
-            if not m:
-                continue
-            if os.name == "nt" and not entry.name.lower().endswith(".exe"):
-                continue
-            if not entry.is_file() or not os.access(entry, os.X_OK):
-                continue
-            ver = int(m.group(1))
-            if ver > best_ver:
-                best_ver = ver
-                best_path = str(entry)
-    return best_path
-
-
-def detect_cc_path(explicit_cc: str | None) -> str | None:
-    if explicit_cc:
-        return explicit_cc
-    env_cc = os.environ.get("CC")
-    if env_cc and _is_llvm_ir_cc(env_cc):
-        return env_cc
-    found_clang = shutil.which("clang")
-    if found_clang:
-        return found_clang
-    ver_clang = _find_highest_versioned_tool("clang")
-    if ver_clang:
-        return ver_clang
-    candidates = (
-        [
-            Path(r"C:\Program Files\LLVM\bin\clang.exe"),
-            Path(r"C:\LLVM\bin\clang.exe"),
-        ]
-        if os.name == "nt"
-        else [
-            Path("/usr/bin/clang"),
-            Path("/usr/local/bin/clang"),
-            Path("/opt/homebrew/opt/llvm/bin/clang"),
-        ]
-    )
-    for cand in candidates:
-        if cand.is_file():
-            return str(cand)
-    return None
 
 
 def find_llvm_nm(cc_path: str | None) -> str:
@@ -142,83 +75,6 @@ def find_llvm_nm(cc_path: str | None) -> str:
     if fallback_nm:
         return fallback_nm
     return "llvm-nm"
-
-
-DEFAULT_CASE_TIMEOUT_SEC = 30.0
-
-
-@dataclass
-class CmdResult:
-    returncode: int
-    stdout: str
-    stderr: str
-    timed_out: bool = False
-
-
-def _kill_process_tree(proc: subprocess.Popen[Any]) -> None:
-    try:
-        if os.name == "nt":
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5.0,
-            )
-        else:
-            os.killpg(proc.pid, signal.SIGKILL)
-    except Exception:
-        try:
-            proc.kill()
-        except Exception:
-            pass
-
-
-def run_cmd(
-    cmd: list[str],
-    timeout_sec: float | None = DEFAULT_CASE_TIMEOUT_SEC,
-    env: dict[str, str] | None = None,
-    cwd: Path | str | None = None,
-) -> CmdResult:
-    popen_kwargs: dict[str, Any] = {
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
-    }
-    if env is not None:
-        popen_kwargs["env"] = env
-    if cwd is not None:
-        popen_kwargs["cwd"] = str(cwd)
-    if os.name == "nt":
-        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        popen_kwargs["start_new_session"] = True
-    try:
-        proc = subprocess.Popen(cmd, **popen_kwargs)
-    except OSError as exc:
-        return CmdResult(127, "", f"failed to launch {cmd[0]!r}: {exc}", False)
-    try:
-        out_b, err_b = proc.communicate(timeout=timeout_sec)
-        return CmdResult(
-            proc.returncode if proc.returncode is not None else 1,
-            out_b.decode("utf-8", errors="replace").replace("\r\n", "\n"),
-            err_b.decode("utf-8", errors="replace").replace("\r\n", "\n"),
-            False,
-        )
-    except subprocess.TimeoutExpired:
-        _kill_process_tree(proc)
-        try:
-            out_b, err_b = proc.communicate(timeout=5.0)
-        except Exception:
-            out_b, err_b = b"", b""
-        err_text = err_b.decode("utf-8", errors="replace").replace("\r\n", "\n")
-        note = f"timed out after {timeout_sec:.1f}s" if timeout_sec is not None else "timed out"
-        err_text = f"{err_text.rstrip()}\n{note}" if err_text.strip() else note
-        return CmdResult(
-            124,
-            out_b.decode("utf-8", errors="replace").replace("\r\n", "\n"),
-            err_text,
-            True,
-        )
 
 
 PROBE_AVAILABLE = "available"
@@ -540,10 +396,14 @@ def run_freestanding_checks(
 
     neg = cfg["negative_guardrail"]
     neg_proc = run_cmd([str(cevc_path), "--freestanding", "--emit-ll", str(repo_root / neg["file"])])
-    if neg_proc.returncode != 0 and neg["expect_stderr_sub"] in neg_proc.stderr:
+    neg_ok_exit, neg_kind = is_expected_diag_exit(neg_proc, allowed_rcs=(1, 2))
+    if neg_ok_exit and neg["expect_stderr_sub"] in neg_proc.stderr:
         print("[PASS] Freestanding guardrail: rejects async fn / @println under --freestanding")
     else:
-        print(f"[FAIL] Freestanding negative guardrail failed (rc={neg_proc.returncode}, stderr={neg_proc.stderr.strip()!r})")
+        print(
+            f"[FAIL] Freestanding negative guardrail failed "
+            f"(kind={neg_kind}, rc={neg_proc.returncode}, stderr={neg_proc.stderr.strip()!r})"
+        )
         failures += 1
 
     extra_checks = 0
@@ -551,10 +411,14 @@ def run_freestanding_checks(
         extra_checks += 1
         onx = cfg["on_exit_negative_guardrail"]
         onx_proc = run_cmd([str(cevc_path), "--freestanding", "--emit-ll", str(repo_root / onx["file"])])
-        if onx_proc.returncode != 0 and onx["expect_stderr_sub"] in onx_proc.stderr:
+        onx_ok_exit, onx_kind = is_expected_diag_exit(onx_proc, allowed_rcs=(1, 2))
+        if onx_ok_exit and onx["expect_stderr_sub"] in onx_proc.stderr:
             print("[PASS] Freestanding guardrail: rejects lifecycle hook on_exit under --freestanding")
         else:
-            print(f"[FAIL] Freestanding on_exit guardrail failed (rc={onx_proc.returncode}, stderr={onx_proc.stderr.strip()!r})")
+            print(
+                f"[FAIL] Freestanding on_exit guardrail failed "
+                f"(kind={onx_kind}, rc={onx_proc.returncode}, stderr={onx_proc.stderr.strip()!r})"
+            )
             failures += 1
 
     harness_c = repo_root / cfg["harness_c"]
@@ -722,12 +586,13 @@ def main() -> int:
     args = sys.argv[1:]
     case_timeout_sec = DEFAULT_CASE_TIMEOUT_SEC
     require_io_uring = False
+    json_out: Path | None = None
     positional: list[str] = []
     i = 0
     while i < len(args):
         if args[i] == "--timeout":
             if i + 1 >= len(args):
-                print("Usage: run_e2e_tests.py <path-to-cevc> [cc-path] [--timeout <sec>] [--require-io-uring]", file=sys.stderr)
+                print("Usage: run_e2e_tests.py <path-to-cevc> [cc-path] [--timeout <sec>] [--require-io-uring] [--json-out <path>]", file=sys.stderr)
                 return 2
             try:
                 case_timeout_sec = float(args[i + 1])
@@ -741,14 +606,21 @@ def main() -> int:
         elif args[i] == "--require-io-uring":
             require_io_uring = True
             i += 1
+        elif args[i] == "--json-out":
+            if i + 1 >= len(args):
+                print("Usage: run_e2e_tests.py <path-to-cevc> [cc-path] [--timeout <sec>] [--require-io-uring] [--json-out <path>]", file=sys.stderr)
+                return 2
+            json_out = Path(args[i + 1])
+            i += 2
         else:
             positional.append(args[i])
             i += 1
 
     if len(positional) < 1 or len(positional) > 2:
-        print("Usage: run_e2e_tests.py <path-to-cevc> [cc-path] [--timeout <sec>] [--require-io-uring]", file=sys.stderr)
+        print("Usage: run_e2e_tests.py <path-to-cevc> [cc-path] [--timeout <sec>] [--require-io-uring] [--json-out <path>]", file=sys.stderr)
         return 2
 
+    t0 = time.monotonic()
     cevc_path = Path(positional[0]).resolve()
     cc_path = detect_cc_path(positional[1] if len(positional) == 2 else None)
     if not cevc_path.is_file():
@@ -790,11 +662,13 @@ def main() -> int:
                 str(out_dir / a[len("@out/"):]) if a.startswith("@out/") else resolve_arg(a, repo_root)
                 for a in g["args"]
             ]
-            g_proc = run_cmd([str(cevc_path)] + g_args)
-            if g_proc.returncode != 0 and g["expect_stderr_sub"] in g_proc.stderr:
+            g_proc = run_cmd([str(cevc_path)] + g_args, timeout_sec=case_timeout_sec)
+            g_ok_exit, g_kind = is_expected_diag_exit(g_proc, allowed_rcs=(1, 2))
+            if g_ok_exit and g["expect_stderr_sub"] in g_proc.stderr:
                 print(f"[PASS] {g['name']}")
             else:
-                print(f"[FAIL] {g['name']} (rc={g_proc.returncode}, stderr={g_proc.stderr.strip()!r})")
+                tag = "TIMEOUT" if g_kind == "timeout" else ("CRASH" if g_kind == "crash" else "FAIL")
+                print(f"[{tag}] {g['name']} (kind={g_kind}, rc={g_proc.returncode}, stderr={g_proc.stderr.strip()!r})")
                 f5 += 1
 
     n6, f6 = run_versioning_checks(cevc_path, cc_path, repo_root, out_dir)
@@ -808,6 +682,18 @@ def main() -> int:
     if skipped_items:
         detail = "; ".join(f"{name} ({reason})" for name, reason in skipped_items)
         print(f"Skipped: {detail}")
+    write_json_report(
+        json_out,
+        {
+            "suite": "e2e",
+            "total": total,
+            "passed": total - failures,
+            "failed": failures,
+            "skipped": skipped_count,
+            "skipped_items": [{"name": n, "reason": r} for n, r in skipped_items],
+            "elapsed_s": round(time.monotonic() - t0, 3),
+        },
+    )
     return 0 if failures == 0 else 1
 
 

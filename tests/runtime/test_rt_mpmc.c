@@ -1180,29 +1180,64 @@ static int case_auto_cpu_workers_and_nested_blk_overflow(void) {
     return 0;
 }
 
-int main(void) {
+typedef struct {
+    const char *name;
+    int (*fn)(void);
+} RtTestCase;
+
+static const RtTestCase k_rt_cases[] = {
+    {"single_worker_fact", case_single_worker_fact},
+    {"multi_worker_fact_and_spawns", case_multi_worker_fact_and_spawns},
+    {"cqe32_dual_u64_and_error_tag", case_cqe32_dual_u64_and_error_tag},
+    {"saturation_overflow_stress", case_saturation_overflow_stress},
+    {"multi_instance_isolation", case_multi_instance_isolation},
+    {"fast_path_scratch_fib", case_fast_path_scratch_fib},
+    {"timeslice_preemption_fast_fib", case_timeslice_preemption_fast_fib},
+    {"fast_yield_cooperative_loop", case_fast_yield_cooperative_loop},
+    {"lazy_blocking_pool_sqe_and_thunk", case_lazy_blocking_pool_sqe_and_thunk},
+    {"reentrant_mailbox_fanin_all", case_reentrant_mailbox_fanin_all},
+    {"reentrant_any_early_return_and_loser_drain", case_reentrant_any_early_return_and_loser_drain},
+    {"embedded_concurrent_and_signal_isolation", case_embedded_concurrent_and_signal_isolation},
+    {"offload_suspend_affinity_and_1000_stress", case_offload_suspend_affinity_and_1000_stress},
+    {"submit_rejects_resume_frm", case_submit_rejects_resume_frm},
+    {"external_threads_alloc_abandon_stability", case_external_threads_alloc_abandon_stability},
+    {"auto_cpu_workers_and_nested_blk_overflow", case_auto_cpu_workers_and_nested_blk_overflow},
+};
+
+int main(int argc, char **argv) {
+    const size_t ncases = sizeof(k_rt_cases) / sizeof(k_rt_cases[0]);
+
+    if (argc == 2 && strcmp(argv[1], "--list") == 0) {
+        for (size_t i = 0; i < ncases; ++i) {
+            printf("%s\n", k_rt_cases[i].name);
+        }
+        return 0;
+    }
+
+    if (argc == 3 && strcmp(argv[1], "--case") == 0) {
+        for (size_t i = 0; i < ncases; ++i) {
+            if (strcmp(argv[2], k_rt_cases[i].name) == 0) {
+                return k_rt_cases[i].fn() == 0 ? 0 : 1;
+            }
+        }
+        fprintf(stderr, "unknown runtime test case: %s\n", argv[2]);
+        return 2;
+    }
+
+    if (argc != 1) {
+        fprintf(stderr, "Usage: %s [--list | --case <name>]\n", argv[0]);
+        return 2;
+    }
+
     int fails = 0;
-    fails += case_single_worker_fact();
-    fails += case_multi_worker_fact_and_spawns();
-    fails += case_cqe32_dual_u64_and_error_tag();
-    fails += case_saturation_overflow_stress();
-    fails += case_multi_instance_isolation();
-    fails += case_fast_path_scratch_fib();
-    fails += case_timeslice_preemption_fast_fib();
-    fails += case_fast_yield_cooperative_loop();
-    fails += case_lazy_blocking_pool_sqe_and_thunk();
-    fails += case_reentrant_mailbox_fanin_all();
-    fails += case_reentrant_any_early_return_and_loser_drain();
-    fails += case_embedded_concurrent_and_signal_isolation();
-    fails += case_offload_suspend_affinity_and_1000_stress();
-    fails += case_submit_rejects_resume_frm();
-    fails += case_external_threads_alloc_abandon_stability();
-    fails += case_auto_cpu_workers_and_nested_blk_overflow();
+    for (size_t i = 0; i < ncases; ++i) {
+        fails += k_rt_cases[i].fn();
+    }
 
     if (fails != 0) {
         fprintf(stderr, "\nSummary: %d runtime test case(s) failed\n", fails);
         return 1;
     }
-    printf("\nSummary: 16/16 runtime tests passed\n");
+    printf("\nSummary: %zu/%zu runtime tests passed\n", ncases, ncases);
     return 0;
 }
