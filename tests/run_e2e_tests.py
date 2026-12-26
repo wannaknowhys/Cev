@@ -178,6 +178,7 @@ def run_cmd(
     cmd: list[str],
     timeout_sec: float | None = DEFAULT_CASE_TIMEOUT_SEC,
     env: dict[str, str] | None = None,
+    cwd: Path | str | None = None,
 ) -> CmdResult:
     popen_kwargs: dict[str, Any] = {
         "stdout": subprocess.PIPE,
@@ -185,6 +186,8 @@ def run_cmd(
     }
     if env is not None:
         popen_kwargs["env"] = env
+    if cwd is not None:
+        popen_kwargs["cwd"] = str(cwd)
     if os.name == "nt":
         popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
@@ -982,7 +985,7 @@ def run_versioning_checks(cevc_path: Path, cc_path: str | None, repo_root: Path,
     uf_src = repo_root / "tests" / "e2e" / "compiler" / "53_float_literals_long_and_underflow.cev"
     uf_res = run_cmd([str(cevc_path), "--emit-ll", str(uf_src)])
     zero_src = out_dir / "pure_zero_float.cev"
-    zero_src.write_text("fn main() i32 { var a: f32 = 0.0; var b: f64 = -0.0; if (a != 0.0 || b != 0.0) return 1; return 0; }\n", encoding="utf-8")
+    zero_src.write_text("fn main() i32 { var a: f32 = 0.0; var b: f64 = -0.0; if (a != 0.0 || b != 0.0) { return 1; } return 0; }\n", encoding="utf-8")
     z_res = run_cmd([str(cevc_path), "--emit-ll", str(zero_src)])
     uf_ok = (
         uf_res.returncode == 0
@@ -1020,6 +1023,100 @@ def run_versioning_checks(cevc_path: Path, cc_path: str | None, repo_root: Path,
     else:
         print(f"[FAIL] driver_valid_64bit_le_targets ({tgt_err})")
         failures += 1
+
+    # 10. --print-runtime-dir / --print-std-dir + fail-closed overrides (P2-05)
+    total += 1
+    pr_rt = run_cmd([str(cevc_path), "--print-runtime-dir"])
+    pr_std = run_cmd([str(cevc_path), "--print-std-dir"])
+    empty_std = out_dir / "empty_std_override"
+    empty_std.mkdir(parents=True, exist_ok=True)
+    time_import_src = out_dir / "std_override_check.cev"
+    time_import_src.write_text(
+        'const time = import "std/time";\nfn main() i32 { const d: time.Duration = time.from_ms(1); if (time.as_ms(d) == 1) { return 0; } return 1; }\n',
+        encoding="utf-8",
+    )
+    bad_rt_pr = run_cmd([str(cevc_path), "--print-runtime-dir", "--runtime-dir", str(empty_std)])
+    bad_std_pr = run_cmd([str(cevc_path), "--print-std-dir", "--std-dir", str(out_dir / "no_such_std_dir")])
+    no_fb_std = run_cmd([str(cevc_path), "--std-dir", str(empty_std), "--emit-ll", str(time_import_src)], cwd=repo_root)
+    p205_basic_ok = (
+        pr_rt.returncode == 0
+        and Path(pr_rt.stdout.strip()).is_dir()
+        and (Path(pr_rt.stdout.strip()) / "cev_rt.ll").is_file()
+        and pr_std.returncode == 0
+        and Path(pr_std.stdout.strip()).is_dir()
+        and (Path(pr_std.stdout.strip()) / "time" / "cev.pkg").is_file()
+        and bad_rt_pr.returncode != 0
+        and bad_std_pr.returncode != 0
+        and no_fb_std.returncode != 0
+        and "not found" in no_fb_std.stderr
+    )
+    if p205_basic_ok:
+        print("[PASS] paths_print_dirs_and_fail_closed_overrides")
+    else:
+        print(
+            f"[FAIL] paths_print_dirs_and_fail_closed_overrides "
+            f"(rt={pr_rt.returncode}:{pr_rt.stdout.strip()!r}, std={pr_std.returncode}:{pr_std.stdout.strip()!r}, "
+            f"bad_rt={bad_rt_pr.returncode}, bad_std={bad_std_pr.returncode}, no_fb={no_fb_std.returncode}:{no_fb_std.stderr.strip()!r})"
+        )
+        failures += 1
+
+    # 11. Unpacked release-bundle invocation via bare 'cevc' on PATH from an unrelated CWD (P2-05)
+    total += 1
+    bundle_dir = out_dir / "p205_bundle"
+    unrelated_cwd = out_dir / "p205_unrelated_cwd"
+    if bundle_dir.exists():
+        shutil.rmtree(bundle_dir)
+    if unrelated_cwd.exists():
+        shutil.rmtree(unrelated_cwd)
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    unrelated_cwd.mkdir(parents=True, exist_ok=True)
+    bundle_cevc = bundle_dir / f"cevc{exe_suffix}"
+    shutil.copy2(cevc_path, bundle_cevc)
+    shutil.copytree(repo_root / "runtime", bundle_dir / "runtime")
+    shutil.copytree(repo_root / "std", bundle_dir / "std")
+    path_env = os.environ.copy()
+    path_env["PATH"] = str(bundle_dir) + os.pathsep + path_env.get("PATH", "")
+    path_src = unrelated_cwd / "use_std_time.cev"
+    path_src.write_text(
+        'const time = import "std/time";\n'
+        'fn main() i32 {\n'
+        '    const ms: u64 = time.as_ms_ceil(time.from_ns(1900000));\n'
+        '    if (ms != 2) { return 1; }\n'
+        '    @println("PATH_BUNDLE_OK");\n'
+        '    return 0;\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    path_exe = unrelated_cwd / f"use_std_time{exe_suffix}"
+    cevc_path_prefix = ["cmd", "/c", "cevc"] if os.name == "nt" else ["cevc"]
+    b_rt = run_cmd(cevc_path_prefix + ["--print-runtime-dir"], cwd=unrelated_cwd, env=path_env)
+    b_std = run_cmd(cevc_path_prefix + ["--print-std-dir"], cwd=unrelated_cwd, env=path_env)
+    b_cmd = cevc_path_prefix + [str(path_src), "-o", str(path_exe)]
+    if cc_path:
+        b_cmd += ["--cc", str(cc_path)]
+    b_build = run_cmd(b_cmd, cwd=unrelated_cwd, env=path_env)
+    b_run = run_cmd([str(path_exe)], cwd=unrelated_cwd) if b_build.returncode == 0 and path_exe.is_file() else None
+    p205_path_ok = (
+        b_rt.returncode == 0
+        and Path(b_rt.stdout.strip()).resolve() == (bundle_dir / "runtime").resolve()
+        and b_std.returncode == 0
+        and Path(b_std.stdout.strip()).resolve() == (bundle_dir / "std").resolve()
+        and b_build.returncode == 0
+        and b_run is not None
+        and b_run.returncode == 0
+        and b_run.stdout.strip() == "PATH_BUNDLE_OK"
+    )
+    if p205_path_ok:
+        print("[PASS] paths_bundle_invocation_via_PATH")
+    else:
+        print(
+            f"[FAIL] paths_bundle_invocation_via_PATH "
+            f"(rt={b_rt.returncode}:{b_rt.stdout.strip()!r}, std={b_std.returncode}:{b_std.stdout.strip()!r}, "
+            f"build={b_build.returncode}:{b_build.stderr.strip()!r}, run={None if b_run is None else (b_run.returncode, b_run.stdout.strip())})"
+        )
+        failures += 1
+    shutil.rmtree(bundle_dir, ignore_errors=True)
+    shutil.rmtree(unrelated_cwd, ignore_errors=True)
 
     return total, failures
 

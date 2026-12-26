@@ -8,6 +8,7 @@
 #endif
 
 #include "pkg_loader.h"
+#include "paths.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -41,18 +42,6 @@ static char *join_path2(const char *a, const char *b) {
     memcpy(out, a, la);
     out[la] = '/';
     memcpy(out + la + 1u, b, lb + 1u);
-    return out;
-}
-
-static char *join_path3(const char *a, const char *b, const char *c) {
-    size_t la = strlen(a);
-    size_t lb = strlen(b);
-    size_t lc = strlen(c);
-    char *out = malloc(la + lb + lc + 1u);
-    if (out == NULL) return NULL;
-    memcpy(out, a, la);
-    memcpy(out + la, b, lb);
-    memcpy(out + la + lb, c, lc + 1u);
     return out;
 }
 
@@ -951,45 +940,30 @@ bool cev_pkg_loader_cb(void *vctx,
         target_dir = join_path2(from_dir, spec_cstr);
     } else if (strncmp(spec_cstr, "std/", 4u) == 0) {
         const char *sub = spec_cstr + 4;
-        if (ctx->std_dir_override != NULL && ctx->std_dir_override[0] != '\0') {
-            char *cand = join_path2(ctx->std_dir_override, sub);
-            if (cand != NULL && cev_pkg_is_dir(cand)) {
-                target_dir = cand;
-            } else {
-                free(cand);
-            }
-        }
-        if (target_dir == NULL) {
-            char *cand = join_path2("std", sub);
-            if (cand != NULL && cev_pkg_is_dir(cand)) {
-                target_dir = cand;
-            } else {
-                free(cand);
-            }
-        }
-        if (target_dir == NULL && ctx->argv0 != NULL && ctx->argv0[0] != '\0') {
-            char *exe_dir = dirname_alloc(ctx->argv0);
-            if (exe_dir != NULL) {
-                char *cand1 = join_path3(exe_dir, "/../std/", sub);
-                if (cand1 != NULL && cev_pkg_is_dir(cand1)) {
-                    target_dir = cand1;
-                } else {
-                    free(cand1);
-                    char *cand2 = join_path3(exe_dir, "/std/", sub);
-                    if (cand2 != NULL && cev_pkg_is_dir(cand2)) {
-                        target_dir = cand2;
-                    } else {
-                        free(cand2);
-                    }
-                }
-                free(exe_dir);
-            }
-        }
-        if (target_dir == NULL) {
-            snprintf(err_buf, err_cap, "standard library package '%s' not found", spec_cstr);
+        char std_root[4096];
+        char std_err[512];
+        if (!cev_paths_resolve_std_dir(ctx->std_dir_override, ctx->argv0,
+                                       std_root, sizeof(std_root),
+                                       std_err, sizeof(std_err))) {
+            snprintf(err_buf, err_cap, "%s", std_err);
             free(spec_cstr);
             return false;
         }
+        char *cand = join_path2(std_root, sub);
+        if (cand == NULL) {
+            snprintf(err_buf, err_cap, "out of memory");
+            free(spec_cstr);
+            return false;
+        }
+        if (!cev_pkg_is_dir(cand)) {
+            snprintf(err_buf, err_cap,
+                     "standard library package '%s' not found in '%s'",
+                     spec_cstr, std_root);
+            free(cand);
+            free(spec_cstr);
+            return false;
+        }
+        target_dir = cand;
     } else {
         snprintf(err_buf, err_cap,
                  "unsupported import specifier '%s' (expected './...', '../...', or 'std/...')",

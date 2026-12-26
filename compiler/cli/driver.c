@@ -13,6 +13,7 @@
 
 #include "cev_version.h"
 #include "driver.h"
+#include "paths.h"
 #include "proc.h"
 
 #include <stdio.h>
@@ -124,100 +125,6 @@ static const char *resolve_compiler(const char *cc_override, bool prefer_clang) 
         }
     }
     return NULL;
-}
-
-static bool has_runtime_files(const char *dir) {
-    char rt_ll[1024];
-    char rt_os[1024];
-    int n1 = snprintf(rt_ll, sizeof(rt_ll), "%s/cev_rt.ll", dir);
-    int n2 = snprintf(rt_os, sizeof(rt_os), "%s/cev_os.c", dir);
-    if (n1 < 0 || (size_t)n1 >= sizeof(rt_ll) || n2 < 0 || (size_t)n2 >= sizeof(rt_os)) {
-        return false;
-    }
-    return cev_proc_file_exists_utf8(rt_ll) && cev_proc_file_exists_utf8(rt_os);
-}
-
-static bool get_self_exe_path(const char *argv0, char *out, size_t cap) {
-#ifdef _WIN32
-    (void)argv0;
-    wchar_t wbuf[1024];
-    DWORD len = GetModuleFileNameW(NULL, wbuf, 1024);
-    if (len == 0 || len >= 1024) {
-        return false;
-    }
-    int n = WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, out, (int)cap, NULL, NULL);
-    return n > 0;
-#else
-    ssize_t len = readlink("/proc/self/exe", out, cap - 1u);
-    if (len > 0) {
-        out[len] = '\0';
-        return true;
-    }
-    if (argv0 != NULL && argv0[0] != '\0') {
-        int n = snprintf(out, cap, "%s", argv0);
-        return n > 0 && (size_t)n < cap;
-    }
-    return false;
-#endif
-}
-
-static bool strip_last_sep(char *path) {
-    size_t len = strlen(path);
-    while (len > 0u && (path[len - 1u] == '/' || path[len - 1u] == '\\')) {
-        path[--len] = '\0';
-    }
-    while (len > 0u) {
-        if (path[len - 1u] == '/' || path[len - 1u] == '\\') {
-            path[len - 1u] = '\0';
-            return true;
-        }
-        len--;
-    }
-    return false;
-}
-
-static bool resolve_runtime_dir(const char *override,
-                                const char *argv0,
-                                char *out,
-                                size_t cap) {
-    if (override != NULL && override[0] != '\0') {
-        if (has_runtime_files(override)) {
-            int n = snprintf(out, cap, "%s", override);
-            return n > 0 && (size_t)n < cap;
-        }
-        fprintf(stderr, "cevc: runtime files (cev_rt.ll, cev_os.c) not found in '%s'\n", override);
-        return false;
-    }
-
-    const char *env_rt = getenv("CEV_RUNTIME_DIR");
-    if (env_rt != NULL && env_rt[0] != '\0' && has_runtime_files(env_rt)) {
-        int n = snprintf(out, cap, "%s", env_rt);
-        return n > 0 && (size_t)n < cap;
-    }
-
-    if (has_runtime_files("runtime")) {
-        int n = snprintf(out, cap, "runtime");
-        return n > 0 && (size_t)n < cap;
-    }
-
-    char probe[1024];
-    if (get_self_exe_path(argv0, probe, sizeof(probe))) {
-        for (int depth = 0; depth < 5; depth++) {
-            if (!strip_last_sep(probe)) {
-                break;
-            }
-            char cand[1024];
-            int n = snprintf(cand, sizeof(cand), "%s/runtime", probe);
-            if (n > 0 && (size_t)n < sizeof(cand) && has_runtime_files(cand)) {
-                int m = snprintf(out, cap, "%s", cand);
-                return m > 0 && (size_t)m < cap;
-            }
-        }
-    }
-
-    fprintf(stderr,
-            "cevc: failed to locate runtime/ (pass --runtime-dir or set CEV_RUNTIME_DIR)\n");
-    return false;
 }
 
 static const char *opt_mode_cc_flag(CevOptMode mode) {
@@ -667,7 +574,11 @@ bool cev_driver_compile_ll(const char *ll_path,
     }
 
     char rt_dir[1024];
-    if (!resolve_runtime_dir(runtime_dir_override, argv0, rt_dir, sizeof(rt_dir))) {
+    char rt_err[512];
+    if (!cev_paths_resolve_runtime_dir(runtime_dir_override, argv0,
+                                       rt_dir, sizeof(rt_dir),
+                                       rt_err, sizeof(rt_err))) {
+        fprintf(stderr, "cevc: %s\n", rt_err);
         return false;
     }
     if (!check_runtime_abi_version(rt_dir)) {

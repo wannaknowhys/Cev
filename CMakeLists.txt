@@ -79,6 +79,7 @@ endif()
 
 add_executable(cevc
     ${CEV_COMPILER_DIR}/cli/driver.c
+    ${CEV_COMPILER_DIR}/cli/paths.c
     ${CEV_COMPILER_DIR}/cli/proc.c
     ${CEV_COMPILER_DIR}/cli/target.c
     ${CEV_COMPILER_DIR}/cli/pkg_loader.c

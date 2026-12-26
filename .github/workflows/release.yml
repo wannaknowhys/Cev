@@ -179,11 +179,14 @@ jobs:
           echo "$VER_OUT" | grep -q "cevc ${REL_VER}+${GIT_SHA} ("
           docker run --rm -e PKG="cevc-${TAG_NAME}-linux-x86_64" -v "$TMP_CHECK:/work" -w /work alpine:latest sh -eu -c '
             apk add --no-cache clang lld compiler-rt musl-dev >/dev/null
-            "/work/${PKG}/cevc" "/work/${PKG}/examples/hello.cev" -o /work/hello
+            export PATH="/work/${PKG}:$PATH"
+            test "$(cevc --print-runtime-dir)" = "/work/${PKG}/runtime"
+            test "$(cevc --print-std-dir)" = "/work/${PKG}/std"
+            cevc "/work/${PKG}/examples/hello.cev" -o /work/hello
             HELLO_OUT="$(/work/hello)"
             echo "$HELLO_OUT"
             test "$HELLO_OUT" = "Hello, Cev!"
-            "/work/${PKG}/cevc" "/work/${PKG}/examples/arena.cev" -o /work/arena
+            cevc "/work/${PKG}/examples/arena.cev" -o /work/arena
             set +e
             ARENA_OUT="$(/work/arena)"
             ARENA_RC=$?

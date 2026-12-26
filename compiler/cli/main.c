@@ -11,6 +11,7 @@
 #include "cev_core.h"
 #include "cev_version.h"
 #include "driver.h"
+#include "paths.h"
 #include "pkg_loader.h"
 
 #include <ctype.h>
@@ -25,7 +26,9 @@ typedef enum {
     MODE_DUMP_AST,
     MODE_DUMP_MIR,
     MODE_EMIT_LL,
-    MODE_EMIT_OBJ
+    MODE_EMIT_OBJ,
+    MODE_PRINT_RUNTIME_DIR,
+    MODE_PRINT_STD_DIR
 } CliMode;
 
 static char *read_entire_file(const char *path, size_t *out_len) {
@@ -246,6 +249,8 @@ static void print_usage(FILE *out) {
             "  cevc --dump-ast <file.cev|pkg_dir>\n"
             "  cevc --dump-mir <file.cev|pkg_dir>\n"
             "  cevc --dump-tokens <file.cev|pkg_dir>\n"
+            "  cevc --print-runtime-dir [--runtime-dir <dir>]\n"
+            "  cevc --print-std-dir [--std-dir <dir>]\n"
             "  cevc --version | -V\n");
 }
 
@@ -394,6 +399,12 @@ int main(int argc, char **argv) {
                 return 2;
             }
             extra_c_srcs[extra_c_count++] = argv[++i];
+        } else if (strcmp(argv[i], "--print-runtime-dir") == 0) {
+            mode = MODE_PRINT_RUNTIME_DIR;
+        } else if (strcmp(argv[i], "--print-std-dir") == 0) {
+            mode = MODE_PRINT_STD_DIR;
+        } else if (strncmp(argv[i], "--runtime-dir=", 14) == 0) {
+            runtime_dir_override = argv[i] + 14;
         } else if (strcmp(argv[i], "--runtime-dir") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "cevc: missing argument after '--runtime-dir'\n");
@@ -441,6 +452,31 @@ int main(int argc, char **argv) {
             fprintf(stderr, "cevc: unexpected extra argument '%s'\n", argv[i]);
             return 2;
         }
+    }
+
+    if (mode == MODE_PRINT_RUNTIME_DIR) {
+        char dir_buf[4096];
+        char err_buf[512];
+        if (!cev_paths_resolve_runtime_dir(runtime_dir_override, argv[0],
+                                           dir_buf, sizeof(dir_buf),
+                                           err_buf, sizeof(err_buf))) {
+            fprintf(stderr, "cevc: %s\n", err_buf);
+            return 1;
+        }
+        printf("%s\n", dir_buf);
+        return 0;
+    }
+    if (mode == MODE_PRINT_STD_DIR) {
+        char dir_buf[4096];
+        char err_buf[512];
+        if (!cev_paths_resolve_std_dir(std_dir_override, argv[0],
+                                       dir_buf, sizeof(dir_buf),
+                                       err_buf, sizeof(err_buf))) {
+            fprintf(stderr, "cevc: %s\n", err_buf);
+            return 1;
+        }
+        printf("%s\n", dir_buf);
+        return 0;
     }
 
     if (input_path == NULL) {
