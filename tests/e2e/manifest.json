@@ -420,6 +420,67 @@
       "expect_stdout": "std_fs_ok\n"
     },
     {
+      "name": "50_io_engine_offload_posix",
+      "file": "tests/e2e/compiler/50_io_engine_verify.cev",
+      "platform": "posix",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "extra_args": [
+        "--io=offload",
+        "--rt-stats"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "engine=1 offload=1 uring=0 iocp=0\n"
+    },
+    {
+      "name": "50_io_engine_io_uring_linux",
+      "file": "tests/e2e/compiler/50_io_engine_verify.cev",
+      "platform": "linux",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "extra_args": [
+        "--io=io_uring",
+        "--rt-stats"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "engine=2 offload=0 uring=1 iocp=0\n",
+      "requires": "io_uring"
+    },
+    {
+      "name": "50_io_engine_iocp_win32",
+      "file": "tests/e2e/compiler/50_io_engine_verify.cev",
+      "platform": "win32",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "extra_args": [
+        "--io=iocp",
+        "--rt-stats"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "engine=3 offload=0 uring=0 iocp=1\n"
+    },
+    {
+      "name": "50_io_engine_offload_win32",
+      "file": "tests/e2e/compiler/50_io_engine_verify.cev",
+      "platform": "win32",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "extra_args": [
+        "--io=offload",
+        "--rt-stats"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "engine=1 offload=1 uring=0 iocp=0\n"
+    },
+    {
       "name": "43_indirect_async_large_frame",
       "file": "tests/e2e/lang/43_indirect_async_large_frame.cev",
       "opt_modes": [

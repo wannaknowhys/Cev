@@ -212,15 +212,19 @@ def run_cmd(cmd: list[str], timeout_sec: float | None = DEFAULT_CASE_TIMEOUT_SEC
         )
 
 
-_IO_URING_PROBE_CACHE: tuple[bool, str] | None = None
+PROBE_AVAILABLE = "available"
+PROBE_UNAVAILABLE_ENV = "unavailable_env"
+PROBE_ERROR = "probe_error"
+
+_IO_URING_PROBE_CACHE: tuple[str, str] | None = None
 
 
-def probe_io_uring_available() -> tuple[bool, str]:
+def probe_io_uring_available() -> tuple[str, str]:
     global _IO_URING_PROBE_CACHE
     if _IO_URING_PROBE_CACHE is not None:
         return _IO_URING_PROBE_CACHE
     if not sys.platform.startswith("linux"):
-        _IO_URING_PROBE_CACHE = (False, "non-linux platform")
+        _IO_URING_PROBE_CACHE = (PROBE_UNAVAILABLE_ENV, "non-linux platform")
         return _IO_URING_PROBE_CACHE
     try:
         libc = ctypes.CDLL(None, use_errno=True)
@@ -232,17 +236,26 @@ def probe_io_uring_available() -> tuple[bool, str]:
         fd = syscall_fn(ctypes.c_long(425), ctypes.c_uint(1), ctypes.byref(params))
         if fd >= 0:
             os.close(int(fd))
-            _IO_URING_PROBE_CACHE = (True, "")
+            _IO_URING_PROBE_CACHE = (PROBE_AVAILABLE, "")
         else:
             e = ctypes.get_errno()
-            _IO_URING_PROBE_CACHE = (False, f"io_uring_setup errno={e} ({errno.errorcode.get(e, 'UNKNOWN')})")
+            ename = errno.errorcode.get(e, "UNKNOWN")
+            if e in (errno.ENOSYS, errno.EPERM, errno.EACCES):
+                _IO_URING_PROBE_CACHE = (PROBE_UNAVAILABLE_ENV, f"io_uring_setup errno={e} ({ename})")
+            else:
+                _IO_URING_PROBE_CACHE = (PROBE_ERROR, f"unexpected io_uring_setup errno={e} ({ename})")
     except Exception as ex:
-        _IO_URING_PROBE_CACHE = (False, f"probe error: {ex}")
+        _IO_URING_PROBE_CACHE = (PROBE_ERROR, f"probe error: {ex}")
     return _IO_URING_PROBE_CACHE
 
 
-def expand_run_cases(raw_cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def expand_run_cases(
+    raw_cases: list[dict[str, Any]],
+    require_io_uring: bool = False,
+) -> tuple[list[dict[str, Any]], list[tuple[str, str]], int]:
     expanded: list[dict[str, Any]] = []
+    skipped: list[tuple[str, str]] = []
+    probe_failures = 0
     is_win = (os.name == "nt")
     is_linux = sys.platform.startswith("linux")
     for entry in raw_cases:
@@ -253,23 +266,41 @@ def expand_run_cases(raw_cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
             continue
         if plat == "linux" and not is_linux:
             continue
-        if entry.get("requires") == "io_uring":
-            ok, reason = probe_io_uring_available()
-            if not ok:
-                print(f"[SKIP] {entry.get('name', entry['file'])} ({reason})")
-                continue
+
         opt_modes = entry.get("opt_modes")
         if not opt_modes:
-            expanded.append(dict(entry))
-            continue
-        base_name = entry.get("name", Path(entry["file"]).stem)
-        base_extra = list(entry.get("extra_args", []))
-        for mode in opt_modes:
-            item = dict(entry)
-            item["name"] = f"{base_name} ({mode})"
-            item["extra_args"] = ["-O", mode] + base_extra
-            expanded.append(item)
-    return expanded
+            variants = [dict(entry)]
+        else:
+            base_name = entry.get("name", Path(entry["file"]).stem)
+            base_extra = list(entry.get("extra_args", []))
+            variants = []
+            for mode in opt_modes:
+                item = dict(entry)
+                item["name"] = f"{base_name} ({mode})"
+                item["extra_args"] = ["-O", mode] + base_extra
+                variants.append(item)
+
+        if entry.get("requires") == "io_uring":
+            status, reason = probe_io_uring_available()
+            if status == PROBE_ERROR:
+                for item in variants:
+                    print(f"[FAIL] {item.get('name', item['file'])} (io_uring probe failure: {reason})")
+                    probe_failures += 1
+                continue
+            if status == PROBE_UNAVAILABLE_ENV:
+                if require_io_uring:
+                    for item in variants:
+                        print(f"[FAIL] {item.get('name', item['file'])} (--require-io-uring set, but {reason})")
+                        probe_failures += 1
+                else:
+                    for item in variants:
+                        label = item.get("name", item["file"])
+                        print(f"[SKIP] {label} ({reason})")
+                        skipped.append((label, reason))
+                continue
+
+        expanded.extend(variants)
+    return expanded, skipped, probe_failures
 
 
 def run_compile_and_exec_cases(
@@ -280,9 +311,10 @@ def run_compile_and_exec_cases(
     exe_ext: str,
     raw_cases: list[dict[str, Any]],
     case_timeout_sec: float = DEFAULT_CASE_TIMEOUT_SEC,
-) -> tuple[int, int]:
-    cases = expand_run_cases(raw_cases)
-    failures = 0
+    require_io_uring: bool = False,
+) -> tuple[int, int, list[tuple[str, str]]]:
+    cases, skipped, probe_failures = expand_run_cases(raw_cases, require_io_uring=require_io_uring)
+    failures = probe_failures
 
     for idx, c in enumerate(cases):
         src_file = repo_root / c["file"]
@@ -352,7 +384,7 @@ def run_compile_and_exec_cases(
         else:
             print(f"[PASS] {label}")
 
-    return len(cases), failures
+    return len(cases) + probe_failures, failures, skipped
 
 
 def extract_between(text: str, start_anchor: str, end_anchor: str, pos: int = 0) -> tuple[str, int]:
@@ -680,12 +712,13 @@ def main() -> int:
 
     args = sys.argv[1:]
     case_timeout_sec = DEFAULT_CASE_TIMEOUT_SEC
+    require_io_uring = False
     positional: list[str] = []
     i = 0
     while i < len(args):
         if args[i] == "--timeout":
             if i + 1 >= len(args):
-                print("Usage: run_e2e_tests.py <path-to-cevc> [cc-path] [--timeout <sec>]", file=sys.stderr)
+                print("Usage: run_e2e_tests.py <path-to-cevc> [cc-path] [--timeout <sec>] [--require-io-uring]", file=sys.stderr)
                 return 2
             try:
                 case_timeout_sec = float(args[i + 1])
@@ -696,12 +729,15 @@ def main() -> int:
                 print("--timeout must be > 0", file=sys.stderr)
                 return 2
             i += 2
+        elif args[i] == "--require-io-uring":
+            require_io_uring = True
+            i += 1
         else:
             positional.append(args[i])
             i += 1
 
     if len(positional) < 1 or len(positional) > 2:
-        print("Usage: run_e2e_tests.py <path-to-cevc> [cc-path] [--timeout <sec>]", file=sys.stderr)
+        print("Usage: run_e2e_tests.py <path-to-cevc> [cc-path] [--timeout <sec>] [--require-io-uring]", file=sys.stderr)
         return 2
 
     cevc_path = Path(positional[0]).resolve()
@@ -718,8 +754,15 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     exe_ext = ".exe" if os.name == "nt" else ""
 
-    n1, f1 = run_compile_and_exec_cases(
-        cevc_path, cc_path, repo_root, out_dir, exe_ext, manifest["run_cases"], case_timeout_sec
+    n1, f1, skipped_items = run_compile_and_exec_cases(
+        cevc_path,
+        cc_path,
+        repo_root,
+        out_dir,
+        exe_ext,
+        manifest["run_cases"],
+        case_timeout_sec,
+        require_io_uring=require_io_uring,
     )
     n2, f2 = run_ir_checks(cevc_path, repo_root, manifest["ir_checks"])
     n3, f3 = run_freestanding_checks(cevc_path, cc_path, repo_root, out_dir, exe_ext, manifest["freestanding"])
@@ -750,7 +793,11 @@ def main() -> int:
 
     total = n1 + n2 + n3 + n4 + n5 + n6 + n7
     failures = f1 + f2 + f3 + f4 + f5 + f6 + f7
-    print(f"\nSummary: {total - failures}/{total} e2e tests passed")
+    skipped_count = len(skipped_items)
+    print(f"\nSummary: {total - failures}/{total} e2e tests passed ({failures} failed, {skipped_count} skipped)")
+    if skipped_items:
+        detail = "; ".join(f"{name} ({reason})" for name, reason in skipped_items)
+        print(f"Skipped: {detail}")
     return 0 if failures == 0 else 1
 
 

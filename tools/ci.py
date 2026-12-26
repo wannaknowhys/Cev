@@ -121,6 +121,7 @@ class SuiteResult:
     elapsed_s: float
     output: str = ""
     timed_out: bool = False
+    skipped_line: str = ""
 
 
 def is_windows() -> bool:
@@ -738,8 +739,10 @@ def run_stage2_suites(
     cevc_bin: Path,
     suite_timeout_s: float,
     llvm_backends: list[dict[str, Any]] | None = None,
+    require_io_uring: bool = False,
 ) -> list[SuiteResult]:
     py = sys.executable
+    e2e_extra = ["--require-io-uring"] if require_io_uring else []
     suites: list[tuple[str, list[str]]] = [
         ("syntax", [py, "tests/run_syntax_tests.py", str(cevc_bin)]),
         ("sema", [py, "tests/run_sema_tests.py", str(cevc_bin)]),
@@ -749,22 +752,27 @@ def run_stage2_suites(
             bname = be["name"]
             bcc = be["cc"]
             suites.append((f"runtime[{bname}]", [py, "tests/run_runtime_tests.py", bcc]))
-            suites.append((f"e2e[{bname}]", [py, "tests/run_e2e_tests.py", str(cevc_bin), bcc]))
+            suites.append((f"e2e[{bname}]", [py, "tests/run_e2e_tests.py", str(cevc_bin), bcc, *e2e_extra]))
     else:
         suites.append(("runtime", [py, "tests/run_runtime_tests.py"]))
-        suites.append(("e2e", [py, "tests/run_e2e_tests.py", str(cevc_bin)]))
+        suites.append(("e2e", [py, "tests/run_e2e_tests.py", str(cevc_bin), *e2e_extra]))
     results: list[SuiteResult] = []
     for name, cmd in suites:
         t0 = time.monotonic()
         r = run_cmd(cmd, cwd=ROOT_DIR, timeout_s=suite_timeout_s)
         out = (r.stdout + ("\n" + r.stderr if r.stderr else "")).strip()
         summary_line = ""
+        skipped_line = ""
         if r.timed_out:
             summary_line = f"[TIMEOUT] exceeded {suite_timeout_s}s"
         else:
             for line in reversed(out.splitlines()):
-                if "Summary:" in line:
-                    summary_line = line.strip()
+                stripped = line.strip()
+                if not skipped_line and stripped.startswith("Skipped:"):
+                    skipped_line = stripped
+                if not summary_line and "Summary:" in stripped:
+                    summary_line = stripped
+                if summary_line and skipped_line:
                     break
             if not summary_line:
                 summary_line = f"rc={r.returncode}"
@@ -775,6 +783,7 @@ def run_stage2_suites(
             elapsed_s=time.monotonic() - t0,
             output=out if (r.returncode != 0 or r.timed_out) else "",
             timed_out=r.timed_out,
+            skipped_line=skipped_line,
         ))
     return results
 
@@ -798,7 +807,11 @@ def build_sync_tar() -> bytes:
 
 
 def run_remote_target(
-    target: dict[str, Any], tar_bytes: bytes, ir_only: bool, remote_timeout_s: float
+    target: dict[str, Any],
+    tar_bytes: bytes,
+    ir_only: bool,
+    remote_timeout_s: float,
+    require_io_uring: bool = False,
 ) -> tuple[str, bool, str, float]:
     name = target["name"]
     ssh_host = target["ssh"]
@@ -806,7 +819,7 @@ def run_remote_target(
     py = target.get("python", "python3")
     t0 = time.monotonic()
 
-    flags = "--local-only" + (" --ir-only" if ir_only else "")
+    flags = "--local-only" + (" --ir-only" if ir_only else "") + (" --require-io-uring" if require_io_uring else "")
     q_dir = shlex.quote(remote_dir)
     q_py = shlex.quote(py)
     clean_dirs = " ".join(SYNC_CLEAN_DIRS)
@@ -852,7 +865,40 @@ def run_remote_target(
     return name, (last_res.returncode == 0), out, time.monotonic() - t0
 
 
-def run_local(cfg: dict[str, Any], cfg_src: str, ir_only: bool, jobs: int) -> tuple[bool, str]:
+def append_github_step_summary(
+    host_label: str,
+    suite_rows: list[tuple[str, SuiteResult]],
+    all_ok: bool,
+) -> None:
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not summary_path:
+        return
+    try:
+        md_lines = [
+            f"### Cev CI Summary ({host_label}) — {'PASSED' if all_ok else 'FAILED'}",
+            "",
+            "| Compiler / Suite | Status | Summary | Skipped | Time |",
+            "| :--- | :--- | :--- | :--- | ---: |",
+        ]
+        for label, sr in suite_rows:
+            st = "TIMEOUT" if sr.timed_out else ("PASS" if sr.ok else "FAIL")
+            s_cell = sr.summary_line.replace("|", "\\|")
+            sk_cell = sr.skipped_line[len("Skipped:"):].strip().replace("|", "\\|") if sr.skipped_line else "-"
+            md_lines.append(f"| `{label}` | {st} | {s_cell} | {sk_cell} | {sr.elapsed_s:.1f}s |")
+        md_lines.append("")
+        with open(summary_path, "a", encoding="utf-8", newline="\n") as fp:
+            fp.write("\n".join(md_lines))
+    except OSError as exc:
+        print(f"warning: failed to append GITHUB_STEP_SUMMARY ({summary_path}): {exc}", file=sys.stderr)
+
+
+def run_local(
+    cfg: dict[str, Any],
+    cfg_src: str,
+    ir_only: bool,
+    jobs: int,
+    require_io_uring: bool = False,
+) -> tuple[bool, str]:
     t0 = time.monotonic()
     lines: list[str] = []
     host_label = f"{platform.system()} ({platform.machine()})"
@@ -888,7 +934,9 @@ def run_local(cfg: dict[str, Any], cfg_src: str, ir_only: bool, jobs: int) -> tu
     ref_br = built_by_name[ref_spec["name"]]
     other_brs = [built_by_name[s["name"]] for s in compilers if not s["baseline"]]
 
+    all_suite_rows: list[tuple[str, SuiteResult]] = []
     lint_res = run_ir_lint(ref_br.bin_path, timeouts["suite_s"])
+    all_suite_rows.append((f"{ref_br.name}/ir_lint", lint_res))
     lint_st = "TIMEOUT" if lint_res.timed_out else ("PASS" if lint_res.ok else "FAIL")
     lines.append(f"  [IR LINT {lint_st}] {lint_res.summary_line} ({lint_res.elapsed_s:.1f}s)")
     if not lint_res.ok:
@@ -917,13 +965,22 @@ def run_local(cfg: dict[str, Any], cfg_src: str, ir_only: bool, jobs: int) -> tu
                 continue
             br = built_by_name[spec["name"]]
             lines.append(f"  [STAGE2] running full suites with cevc({br.name})")
-            for sr in run_stage2_suites(br.bin_path, timeouts["suite_s"], cfg.get("llvm_backends")):
+            for sr in run_stage2_suites(
+                br.bin_path,
+                timeouts["suite_s"],
+                cfg.get("llvm_backends"),
+                require_io_uring=require_io_uring,
+            ):
+                all_suite_rows.append((f"{br.name}/{sr.name}", sr))
                 st = "TIMEOUT" if sr.timed_out else ("PASS" if sr.ok else "FAIL")
                 lines.append(f"    [{st}] {sr.name:18s} {sr.summary_line} ({sr.elapsed_s:.1f}s)")
+                if sr.skipped_line:
+                    lines.append(f"           {sr.skipped_line}")
                 if not sr.ok:
                     all_ok = False
                     lines.append(sr.output[-1200:])
 
+    append_github_step_summary(host_label, all_suite_rows, all_ok)
     verdict = "PASSED" if all_ok else "FAILED"
     lines.append(f"=== LOCAL CI {verdict} ({time.monotonic() - t0:.1f}s) ===")
     return all_ok, "\n".join(lines)
@@ -936,6 +993,7 @@ def main() -> int:
     ap.add_argument("--config", type=Path, default=None, help="Path to CI JSON config (default: tools/ci-local/ci.json)")
     ap.add_argument("--local-only", action="store_true", help="Run only on the local machine (ignore targets[])")
     ap.add_argument("--ir-only", action="store_true", help="Run only builds + Stage 1 IR/diag diff (skip Stage 2 E2E)")
+    ap.add_argument("--require-io-uring", action="store_true", help="Fail e2e tests instead of skipping if io_uring is unavailable")
     ap.add_argument("--jobs", type=int, default=max(2, min(8, os.cpu_count() or 4)), help="Parallel jobs for Stage 1 diff")
     args = ap.parse_args()
 
@@ -956,16 +1014,16 @@ def main() -> int:
         overall_ok = True
 
         if not targets:
-            ok, report = run_local(cfg, cfg_src, args.ir_only, args.jobs)
+            ok, report = run_local(cfg, cfg_src, args.ir_only, args.jobs, require_io_uring=args.require_io_uring)
             print(report)
             return 0 if ok else 1
 
         tar_bytes = build_sync_tar()
         remote_timeout_s = cfg["timeouts"]["remote_s"]
         with concurrent.futures.ThreadPoolExecutor(max_workers=1 + len(targets)) as pool:
-            local_fut = pool.submit(run_local, cfg, cfg_src, args.ir_only, args.jobs)
+            local_fut = pool.submit(run_local, cfg, cfg_src, args.ir_only, args.jobs, args.require_io_uring)
             remote_futs = [
-                pool.submit(run_remote_target, tgt, tar_bytes, args.ir_only, remote_timeout_s)
+                pool.submit(run_remote_target, tgt, tar_bytes, args.ir_only, remote_timeout_s, args.require_io_uring)
                 for tgt in targets
             ]
 
