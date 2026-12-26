@@ -237,7 +237,7 @@ static bool check_runtime_abi_version(const char *rt_dir) {
         fprintf(stderr, "cevc: runtime header path too long\n");
         return false;
     }
-    FILE *fp = fopen(hdr_path, "rb");
+    FILE *fp = cev_proc_fopen_utf8(hdr_path, "rb");
     if (fp == NULL) {
         fprintf(stderr,
                 "cevc: failed to open '%s' for runtime ABI handshake (expected ABI v%u)\n",
@@ -302,16 +302,12 @@ static void diagnose_llvm_capability_on_failure(const char *cc,
     if (probe_ll == NULL || probe_obj == NULL) {
         return;
     }
-    FILE *fp = fopen(probe_ll, "wb");
-    if (fp == NULL) return;
     static const char k_probe_ir[] =
         "define preserve_nonecc void @__cev_llvm_probe(ptr %p) {\n"
         "entry:\n"
         "  ret void\n"
         "}\n";
-    bool wrote = fwrite(k_probe_ir, 1u, sizeof(k_probe_ir) - 1u, fp) == sizeof(k_probe_ir) - 1u;
-    fclose(fp);
-    if (!wrote) {
+    if (!cev_proc_write_file_utf8(probe_ll, k_probe_ir, sizeof(k_probe_ir) - 1u)) {
         return;
     }
 
@@ -384,7 +380,7 @@ static const char *rt_opt_cc_flag(CevOptMode opt_mode) {
 }
 
 static bool write_rt_ll_nostats(const char *src_path, const char *dst_path) {
-    FILE *in = fopen(src_path, "rb");
+    FILE *in = cev_proc_fopen_utf8(src_path, "rb");
     if (in == NULL) {
         fprintf(stderr, "cevc: failed to open runtime IR '%s'\n", src_path);
         return false;
@@ -416,7 +412,7 @@ static bool write_rt_ll_nostats(const char *src_path, const char *dst_path) {
         return false;
     }
 
-    FILE *out = fopen(dst_path, "wb");
+    FILE *out = cev_proc_fopen_utf8(dst_path, "wb");
     if (out == NULL) {
         free(buf);
         fprintf(stderr, "cevc: failed to write temporary runtime IR '%s'\n", dst_path);

@@ -29,7 +29,7 @@ typedef enum {
 } CliMode;
 
 static char *read_entire_file(const char *path, size_t *out_len) {
-    FILE *fp = fopen(path, "rb");
+    FILE *fp = cev_proc_fopen_utf8(path, "rb");
     if (fp == NULL) {
         return NULL;
     }
@@ -66,16 +66,7 @@ static char *read_entire_file(const char *path, size_t *out_len) {
 }
 
 static bool write_entire_file(const char *path, CevStr data) {
-    FILE *fp = fopen(path, "wb");
-    if (fp == NULL) {
-        return false;
-    }
-    size_t written = data.len > 0u ? fwrite(data.ptr, 1u, data.len, fp) : 0u;
-    bool ok = (written == data.len) && !ferror(fp);
-    if (fclose(fp) != 0) {
-        ok = false;
-    }
-    return ok;
+    return cev_proc_write_file_utf8(path, data.ptr, data.len);
 }
 
 static void render_snippet(const char *src,

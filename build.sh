@@ -37,6 +37,13 @@ die() {
 resolve_path() {
     target="$1"
     [ -n "$target" ] || return 1
+    while [ "$target" != "/" ]; do
+        case "$target" in
+            */) target="${target%/}" ;;
+            *) break ;;
+        esac
+    done
+    [ -n "$target" ] || target="/"
     if [ -d "$target" ]; then
         (CDPATH= cd -- "$target" 2>/dev/null && pwd -P)
         return $?
@@ -49,15 +56,23 @@ resolve_path() {
         if [ "$parent" = "$cur" ]; then
             return 1
         fi
-        if [ -z "$rem" ]; then
-            rem="$base"
-        else
-            rem="$base/$rem"
+        # Refuse '..' after any non-existent path segment (blocks $ROOT_DIR/nope/.. bypasses).
+        if [ "$base" = ".." ]; then
+            return 1
+        fi
+        if [ "$base" != "." ]; then
+            if [ -z "$rem" ]; then
+                rem="$base"
+            else
+                rem="$base/$rem"
+            fi
         fi
         cur="$parent"
     done
     base_real=$(CDPATH= cd -- "$cur" 2>/dev/null && pwd -P) || return 1
-    if [ "$base_real" = "/" ]; then
+    if [ -z "$rem" ]; then
+        printf '%s\n' "$base_real"
+    elif [ "$base_real" = "/" ]; then
         printf '/%s\n' "$rem"
     else
         printf '%s/%s\n' "$base_real" "$rem"
@@ -106,6 +121,7 @@ is_legacy_cev_default_build() {
     [ "$dir" = "$ROOT_DIR/build" ] || return 1
     cache="$dir/CMakeCache.txt"
     [ -f "$cache" ] || return 1
+    [ ! -L "$cache" ] || return 1
     expected="CMAKE_HOME_DIRECTORY:INTERNAL=$ROOT_DIR/compiler"
     grep -Fx -- "$expected" "$cache" >/dev/null 2>&1
 }
@@ -117,7 +133,22 @@ dir_is_empty() {
 
 write_marker() {
     dir="$1"
-    printf 'cev-build-dir-v1\nsource_root=%s\n' "$ROOT_DIR" > "$dir/$MARKER_FILE"
+    mfile="$dir/$MARKER_FILE"
+    if [ -L "$mfile" ] || [ -d "$mfile" ]; then
+        die "refusing to overwrite symlink or directory marker: $mfile"
+    fi
+    tmpfile="$dir/$MARKER_FILE.tmp.$$"
+    if [ -L "$tmpfile" ] || [ -e "$tmpfile" ]; then
+        die "refusing to overwrite existing temporary marker: $tmpfile"
+    fi
+    (
+        set -C
+        printf 'cev-build-dir-v1\nsource_root=%s\n' "$ROOT_DIR" > "$tmpfile"
+    ) || die "failed to write temporary marker: $tmpfile"
+    mv -f -- "$tmpfile" "$mfile" || {
+        rm -f -- "$tmpfile"
+        die "failed to install marker: $mfile"
+    }
 }
 
 check_cmake() {
@@ -187,7 +218,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-REAL_BUILD_DIR=$(resolve_path "$BUILD_DIR") || die "could not resolve build directory: $BUILD_DIR"
+REAL_BUILD_DIR=$(resolve_path "$BUILD_DIR") || die "invalid or unresolvable build directory (refusing '..' after non-existent path): $BUILD_DIR"
 check_safe_build_dir "$BUILD_DIR" "$REAL_BUILD_DIR"
 
 if [ "$CMD" = "clean" ]; then

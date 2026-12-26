@@ -838,11 +838,18 @@ def run_remote_target(
     # Exit 99 if another ci.py instance holds the remote flock.
     verify_script = (
         f"d={q_dir}; "
+        f"write_m() {{ "
+        f"if [ -L \"$d/.cev-ci-remote\" ] || [ -d \"$d/.cev-ci-remote\" ]; then exit 98; fi; "
+        f"t=\"$d/.cev-ci-remote.tmp.$$\"; "
+        f"if [ -L \"$t\" ] || [ -e \"$t\" ]; then exit 98; fi; "
+        f"( set -C; printf 'cev-ci-remote-v1\\n' > \"$t\" ) && mv -f -- \"$t\" \"$d/.cev-ci-remote\"; "
+        f"}}; "
         f"if [ -L \"$d\" ] || [ \"$d\" = \"/\" ] || [ \"$d\" = \"${{HOME:-}}\" ]; then exit 98; fi; "
-        f"if [ ! -e \"$d\" ]; then mkdir -p \"$d\" && printf 'cev-ci-remote-v1\\n' > \"$d/.cev-ci-remote\"; "
+        f"if [ ! -e \"$d\" ]; then mkdir -p \"$d\" && write_m; "
         f"elif [ ! -d \"$d\" ]; then exit 98; "
-        f"elif [ -f \"$d/.cev-ci-remote\" ] && [ ! -L \"$d/.cev-ci-remote\" ]; then :; "
-        f"elif [ -z \"$(ls -A \"$d\" 2>/dev/null)\" ] || [ {adopt_flag} = 1 ]; then printf 'cev-ci-remote-v1\\n' > \"$d/.cev-ci-remote\"; "
+        f"elif [ -L \"$d/.cev-ci-remote\" ] || [ -d \"$d/.cev-ci-remote\" ]; then exit 98; "
+        f"elif [ -f \"$d/.cev-ci-remote\" ]; then :; "
+        f"elif [ -z \"$(ls -A \"$d\" 2>/dev/null)\" ] || [ {adopt_flag} = 1 ]; then write_m; "
         f"else exit 98; fi"
     )
     inner_script = (

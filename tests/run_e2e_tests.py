@@ -174,11 +174,17 @@ def _kill_process_tree(proc: subprocess.Popen[Any]) -> None:
             pass
 
 
-def run_cmd(cmd: list[str], timeout_sec: float | None = DEFAULT_CASE_TIMEOUT_SEC) -> CmdResult:
+def run_cmd(
+    cmd: list[str],
+    timeout_sec: float | None = DEFAULT_CASE_TIMEOUT_SEC,
+    env: dict[str, str] | None = None,
+) -> CmdResult:
     popen_kwargs: dict[str, Any] = {
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
     }
+    if env is not None:
+        popen_kwargs["env"] = env
     if os.name == "nt":
         popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
@@ -936,6 +942,41 @@ def run_versioning_checks(cevc_path: Path, cc_path: str | None, repo_root: Path,
         failures += 1
     shutil.rmtree(conc_dir, ignore_errors=True)
 
+    # 7. Non-ASCII UTF-8 TEMP/TMPDIR compiles cleanly in Debug and ReleaseFast (covers prog.ll + rt_nostats.ll)
+    total += 1
+    utf8_root = out_dir / "utf8_tmp_测试_目录"
+    if utf8_root.exists():
+        shutil.rmtree(utf8_root)
+    utf8_root.mkdir(parents=True, exist_ok=True)
+    utf8_env = os.environ.copy()
+    utf8_env["TEMP"] = str(utf8_root)
+    utf8_env["TMP"] = str(utf8_root)
+    utf8_env["TMPDIR"] = str(utf8_root)
+    utf8_ok = True
+    utf8_err = ""
+    for mode_tag in ("Debug", "ReleaseFast"):
+        u_exe = out_dir / f"utf8_tmp_out_{mode_tag}{exe_suffix}"
+        u_cmd = [str(cevc_path), "-O", mode_tag, str(sample_src), "-o", str(u_exe)]
+        if cc_path:
+            u_cmd += ["--cc", str(cc_path)]
+        u_build = run_cmd(u_cmd, env=utf8_env)
+        if u_build.returncode != 0 or not u_exe.is_file():
+            utf8_ok = False
+            utf8_err = f"{mode_tag} build rc={u_build.returncode}: {u_build.stderr.strip()}"
+            break
+        u_run = run_cmd([str(u_exe)])
+        if u_run.returncode != 0:
+            utf8_ok = False
+            utf8_err = f"{mode_tag} run rc={u_run.returncode}"
+            break
+    utf8_leftovers = [p.name for p in utf8_root.iterdir()]
+    if utf8_ok and not utf8_leftovers:
+        print("[PASS] driver_non_ascii_temp_dir")
+    else:
+        print(f"[FAIL] driver_non_ascii_temp_dir ({utf8_err}, leftovers={utf8_leftovers})")
+        failures += 1
+    shutil.rmtree(utf8_root, ignore_errors=True)
+
     return total, failures
 
 
@@ -1217,59 +1258,117 @@ def run_build_script_guard_checks(repo_root: Path, out_dir: Path) -> tuple[int, 
         shutil.rmtree(guard_dir)
     guard_dir.mkdir(parents=True, exist_ok=True)
 
-    def run_clean(target_dir: str) -> subprocess.CompletedProcess[str]:
+    def run_build_script(action: str, target_dir: str) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         env["CEV_BUILD_DIR"] = target_dir
         if os.name == "nt":
-            cmd = ["cmd", "/c", str(repo_root / "build.bat"), "clean"]
+            cmd = ["cmd", "/c", str(repo_root / "build.bat"), action]
         else:
-            cmd = ["sh", str(repo_root / "build.sh"), "clean"]
+            cmd = ["sh", str(repo_root / "build.sh"), action]
         return subprocess.run(cmd, cwd=str(repo_root), env=env, capture_output=True, text=True, timeout=15.0)
 
     # 1. Refuse cleaning repository root
     total += 1
-    r1 = run_clean(str(repo_root))
+    r1 = run_build_script("clean", str(repo_root))
     if r1.returncode != 0:
         print("[PASS] build_guard_refuses_repo_root")
     else:
         print(f"[FAIL] build_guard_refuses_repo_root (rc={r1.returncode})")
         failures += 1
 
-    # 2. Refuse cleaning unmarked non-empty directory and preserve its contents
+    # 2. Refuse '..' after non-existent path segment on both build and clean
+    total += 1
+    ghost_dir = repo_root / "nonexistent_p111_guard_probe"
+    if ghost_dir.exists():
+        shutil.rmtree(ghost_dir)
+    sep = "\\" if os.name == "nt" else "/"
+    ghost_up1 = f"{ghost_dir}{sep}.."
+    ghost_up2 = f"{ghost_dir}{sep}..{sep}.."
+    r_gc1 = run_build_script("clean", ghost_up1)
+    r_gb1 = run_build_script("build", ghost_up1)
+    r_gc2 = run_build_script("clean", ghost_up2)
+    r_gb2 = run_build_script("build", ghost_up2)
+    if (
+        r_gc1.returncode != 0
+        and r_gb1.returncode != 0
+        and r_gc2.returncode != 0
+        and r_gb2.returncode != 0
+        and not ghost_dir.exists()
+        and not (repo_root / ".cev-build-dir").exists()
+    ):
+        print("[PASS] build_guard_refuses_nonexistent_dotdot")
+    else:
+        print(
+            f"[FAIL] build_guard_refuses_nonexistent_dotdot "
+            f"(rcs={r_gc1.returncode},{r_gb1.returncode},{r_gc2.returncode},{r_gb2.returncode}, "
+            f"ghost={ghost_dir.exists()})"
+        )
+        failures += 1
+
+    # 3. Refuse cleaning unmarked non-empty directory and preserve its contents
     total += 1
     unmarked = guard_dir / "unmarked"
     unmarked.mkdir(parents=True, exist_ok=True)
     sentinel = unmarked / "keep.txt"
     sentinel.write_text("do not delete\n", encoding="utf-8")
-    r2 = run_clean(str(unmarked))
+    r2 = run_build_script("clean", str(unmarked))
     if r2.returncode != 0 and sentinel.is_file():
         print("[PASS] build_guard_refuses_unmarked_dir")
     else:
         print(f"[FAIL] build_guard_refuses_unmarked_dir (rc={r2.returncode}, exists={sentinel.is_file()})")
         failures += 1
 
-    # 3. Refuse cleaning directory whose marker belongs to another source root
+    # 4. Refuse cleaning directory whose marker belongs to another source root
     total += 1
     wrong = guard_dir / "wrong_root"
     wrong.mkdir(parents=True, exist_ok=True)
     (wrong / ".cev-build-dir").write_text("cev-build-dir-v1\nsource_root=/nonexistent/other/repo\n", encoding="utf-8")
     keep2 = wrong / "keep.txt"
     keep2.write_text("keep\n", encoding="utf-8")
-    r3 = run_clean(str(wrong))
+    r3 = run_build_script("clean", str(wrong))
     if r3.returncode != 0 and keep2.is_file():
         print("[PASS] build_guard_refuses_foreign_marker")
     else:
         print(f"[FAIL] build_guard_refuses_foreign_marker (rc={r3.returncode}, exists={keep2.is_file()})")
         failures += 1
 
-    # 4. Accept cleaning directory carrying valid marker bound to this repo root
+    # 5. Refuse symlink marker (never follow/truncate target on build or clean)
+    sym_case = guard_dir / "symlink_marker"
+    sym_case.mkdir(parents=True, exist_ok=True)
+    victim = guard_dir / "victim.txt"
+    victim.write_text("UNTOUCHED\n", encoding="utf-8")
+    sym_link = sym_case / ".cev-build-dir"
+    created_symlink = False
+    try:
+        os.symlink(str(victim), str(sym_link))
+        created_symlink = True
+    except OSError:
+        created_symlink = False
+    if created_symlink:
+        total += 1
+        rs_clean = run_build_script("clean", str(sym_case))
+        rs_build = run_build_script("build", str(sym_case))
+        if (
+            rs_clean.returncode != 0
+            and rs_build.returncode != 0
+            and victim.read_text(encoding="utf-8") == "UNTOUCHED\n"
+        ):
+            print("[PASS] build_guard_refuses_symlink_marker")
+        else:
+            print(
+                f"[FAIL] build_guard_refuses_symlink_marker "
+                f"(clean_rc={rs_clean.returncode}, build_rc={rs_build.returncode}, victim={victim.read_text(encoding='utf-8')!r})"
+            )
+            failures += 1
+
+    # 6. Accept cleaning directory carrying valid marker bound to this repo root
     total += 1
     valid = guard_dir / "valid_marker"
     valid.mkdir(parents=True, exist_ok=True)
     real_root = str(repo_root.resolve())
     (valid / ".cev-build-dir").write_text(f"cev-build-dir-v1\nsource_root={real_root}\n", encoding="utf-8")
     (valid / "artifact.o").write_text("dummy\n", encoding="utf-8")
-    r4 = run_clean(str(valid))
+    r4 = run_build_script("clean", str(valid))
     if r4.returncode == 0 and not valid.exists():
         print("[PASS] build_guard_accepts_valid_marker")
     else:

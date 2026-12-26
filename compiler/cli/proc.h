@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdio.h>
 
 typedef struct CevArgv {
     char **items;
@@ -31,6 +32,8 @@ bool cev_argv_push_join(CevArgv *v, const char *a, const char *b);
 bool cev_argv_push_cc_spec(CevArgv *v, const char *cc_spec);
 
 bool cev_proc_file_exists_utf8(const char *path);
+FILE *cev_proc_fopen_utf8(const char *path, const char *mode);
+bool cev_proc_write_file_utf8(const char *path, const void *data, size_t len);
 bool cev_proc_copy_file_utf8(const char *src_path, const char *dst_path);
 
 void cev_temp_dir_init(CevTempDir *td);

@@ -119,12 +119,34 @@ mkdir "!BUILD_DIR!"
 if errorlevel 1 exit /b 1
 
 :write_marker_now
+if exist "!BUILD_DIR!\!MARKER_NAME!" (
+    for %%I in ("!BUILD_DIR!\!MARKER_NAME!") do set "_WMATTR=%%~aI"
+    if not "!_WMATTR:l=!"=="!_WMATTR!" (
+        echo error: refusing to overwrite symlink marker "!BUILD_DIR!\!MARKER_NAME!". 1>&2
+        exit /b 1
+    )
+    if not "!_WMATTR:d=!"=="!_WMATTR!" (
+        echo error: refusing to overwrite directory marker "!BUILD_DIR!\!MARKER_NAME!". 1>&2
+        exit /b 1
+    )
+)
+set "_TMP_MARKER=!BUILD_DIR!\!MARKER_NAME!.tmp.!RANDOM!"
+if exist "!_TMP_MARKER!" (
+    echo error: refusing to overwrite existing temporary marker "!_TMP_MARKER!". 1>&2
+    exit /b 1
+)
 (
     echo cev-build-dir-v1
     echo source_root=!ROOT_DIR!
-) > "!BUILD_DIR!\!MARKER_NAME!"
+) > "!_TMP_MARKER!"
 if errorlevel 1 (
-    echo error: failed to write "!BUILD_DIR!\!MARKER_NAME!". 1>&2
+    echo error: failed to write "!_TMP_MARKER!". 1>&2
+    exit /b 1
+)
+move /Y "!_TMP_MARKER!" "!BUILD_DIR!\!MARKER_NAME!" >nul
+if errorlevel 1 (
+    del /F /Q "!_TMP_MARKER!" >nul 2>nul
+    echo error: failed to install "!BUILD_DIR!\!MARKER_NAME!". 1>&2
     exit /b 1
 )
 
@@ -260,13 +282,16 @@ if exist "!BUILD_DIR!\!MARKER_NAME!" (
         )
     )
 )
-rem 2. Legacy default <ROOT_DIR>\build with CMakeCache.txt pointing to this repo's compiler\
+rem 2. Legacy default <ROOT_DIR>\build with non-symlink CMakeCache.txt pointing to this repo's compiler\
 set "_DEF_BUILD=!ROOT_DIR!\build"
 if /I "!BUILD_DIR!"=="!_DEF_BUILD!" (
     if exist "!BUILD_DIR!\CMakeCache.txt" (
-        set "_ROOT_FWD=!ROOT_DIR:\=/!"
-        findstr /I /X /C:"CMAKE_HOME_DIRECTORY:INTERNAL=!_ROOT_FWD!/compiler" "!BUILD_DIR!\CMakeCache.txt" >nul 2>nul
-        if not errorlevel 1 exit /b 0
+        for %%I in ("!BUILD_DIR!\CMakeCache.txt") do set "_CATTR=%%~aI"
+        if "!_CATTR:l=!"=="!_CATTR!" (
+            set "_ROOT_FWD=!ROOT_DIR:\=/!"
+            findstr /I /X /C:"CMAKE_HOME_DIRECTORY:INTERNAL=!_ROOT_FWD!/compiler" "!BUILD_DIR!\CMakeCache.txt" >nul 2>nul
+            if not errorlevel 1 exit /b 0
+        )
     )
 )
 exit /b 1

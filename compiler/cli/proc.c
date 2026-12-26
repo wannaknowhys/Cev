@@ -175,6 +175,40 @@ bool cev_proc_file_exists_utf8(const char *path) {
 #endif
 }
 
+FILE *cev_proc_fopen_utf8(const char *path, const char *mode) {
+    if (path == NULL || mode == NULL) {
+        return NULL;
+    }
+#if defined(_WIN32)
+    wchar_t *wpath = utf8_to_wide(path);
+    wchar_t *wmode = utf8_to_wide(mode);
+    if (wpath == NULL || wmode == NULL) {
+        free(wpath);
+        free(wmode);
+        return NULL;
+    }
+    FILE *fp = _wfopen(wpath, wmode);
+    free(wpath);
+    free(wmode);
+    return fp;
+#else
+    return fopen(path, mode);
+#endif
+}
+
+bool cev_proc_write_file_utf8(const char *path, const void *data, size_t len) {
+    FILE *fp = cev_proc_fopen_utf8(path, "wb");
+    if (fp == NULL) {
+        return false;
+    }
+    size_t written = (len > 0u && data != NULL) ? fwrite(data, 1u, len, fp) : 0u;
+    bool ok = (written == len) && !ferror(fp);
+    if (fclose(fp) != 0) {
+        ok = false;
+    }
+    return ok;
+}
+
 bool cev_proc_copy_file_utf8(const char *src_path, const char *dst_path) {
     if (src_path == NULL || dst_path == NULL) {
         return false;
@@ -238,9 +272,17 @@ bool cev_temp_dir_create(CevTempDir *td, const char *prefix) {
     cev_temp_dir_init(td);
     const char *pfx = (prefix != NULL && prefix[0] != '\0') ? prefix : "cevc";
 #if defined(_WIN32)
-    wchar_t wbase[MAX_PATH + 1];
-    DWORD wlen = GetTempPathW(MAX_PATH, wbase);
-    if (wlen == 0u || wlen > MAX_PATH) {
+    DWORD need = GetTempPathW(0u, NULL);
+    if (need == 0u) {
+        return false;
+    }
+    wchar_t *wbase = (wchar_t *)malloc(((size_t)need + 1u) * sizeof(wchar_t));
+    if (wbase == NULL) {
+        return false;
+    }
+    DWORD wlen = GetTempPathW(need + 1u, wbase);
+    if (wlen == 0u || wlen > need) {
+        free(wbase);
         return false;
     }
     while (wlen > 0u && (wbase[wlen - 1u] == L'\\' || wbase[wlen - 1u] == L'/')) {
@@ -248,16 +290,20 @@ bool cev_temp_dir_create(CevTempDir *td, const char *prefix) {
     }
     int ulen = WideCharToMultiByte(CP_UTF8, 0, wbase, -1, NULL, 0, NULL, NULL);
     if (ulen <= 0) {
+        free(wbase);
         return false;
     }
     char *base = (char *)malloc((size_t)ulen);
     if (base == NULL) {
+        free(wbase);
         return false;
     }
     if (WideCharToMultiByte(CP_UTF8, 0, wbase, -1, base, ulen, NULL, NULL) <= 0) {
         free(base);
+        free(wbase);
         return false;
     }
+    free(wbase);
 
     static uint32_t s_seq = 0u;
     DWORD pid = GetCurrentProcessId();
