@@ -211,3 +211,43 @@ jobs:
             test "$ARENA_OUT" = "5050"
             test "$ARENA_RC" -eq 42
           '
+
+  linux-asan-ubsan:
+    name: Linux ASan+UBSan (LLVM 22 full scope)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install LLVM 22
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq wget lsb-release software-properties-common gnupg
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+          CODENAME=$(lsb_release -cs)
+          echo "deb http://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-22 main" | sudo tee /etc/apt/sources.list.d/llvm-22.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-22 llvm-22 lld-22
+          /usr/lib/llvm-22/bin/clang --version
+
+      - name: Build ASan+UBSan cevc and run full sanitizer suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="/usr/lib/llvm-22/bin:$PATH"
+          export ASAN_OPTIONS="detect_leaks=1:halt_on_error=1:exitcode=42"
+          export UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1"
+          mkdir -p temp/asan
+          /usr/lib/llvm-22/bin/clang \
+            -std=c11 -Wall -Wextra -Wpedantic -Werror -O1 -g \
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all \
+            -Icompiler/include -Icompiler/core -Icompiler/cli \
+            compiler/core/*.c compiler/cli/*.c \
+            -o temp/asan/cevc
+          python3 tests/check_rt_abi.py --cc /usr/lib/llvm-22/bin/clang
+          python3 tests/run_syntax_tests.py temp/asan/cevc
+          python3 tests/run_sema_tests.py temp/asan/cevc
+          python3 tests/run_ir_lint.py temp/asan/cevc --cc /usr/lib/llvm-22/bin/clang
+          python3 tests/run_runtime_tests.py /usr/lib/llvm-22/bin/clang --sanitize address,undefined
+          python3 tests/run_e2e_tests.py temp/asan/cevc /usr/lib/llvm-22/bin/clang --sanitize address,undefined

@@ -168,6 +168,19 @@ def expand_run_cases(
     return expanded, skipped, probe_failures
 
 
+def _merge_asan_options(base_env: dict[str, str], extra_opts: list[str]) -> dict[str, str]:
+    env = dict(base_env)
+    cur = env.get("ASAN_OPTIONS", "").strip()
+    parts = [p for p in cur.split(":") if p]
+    for opt in extra_opts:
+        key = opt.split("=", 1)[0]
+        parts = [p for p in parts if p.split("=", 1)[0] != key]
+        parts.append(opt)
+    env["ASAN_OPTIONS"] = ":".join(parts)
+    env.setdefault("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
+    return env
+
+
 def run_compile_and_exec_cases(
     cevc_path: Path,
     cc_path: str | None,
@@ -177,6 +190,7 @@ def run_compile_and_exec_cases(
     raw_cases: list[dict[str, Any]],
     case_timeout_sec: float = DEFAULT_CASE_TIMEOUT_SEC,
     require_io_uring: bool = False,
+    sanitize: str | None = None,
 ) -> tuple[int, int, list[tuple[str, str]]]:
     cases, skipped, probe_failures = expand_run_cases(raw_cases, require_io_uring=require_io_uring)
     failures = probe_failures
@@ -187,7 +201,12 @@ def run_compile_and_exec_cases(
         exe_file = out_dir / f"{idx:02d}_{src_file.stem}{exe_ext}"
 
         cmd = [str(cevc_path), str(src_file), "-o", str(exe_file)]
-        cmd += [resolve_arg(a, repo_root) for a in c.get("extra_args", [])]
+        extra_args = [resolve_arg(a, repo_root) for a in c.get("extra_args", [])]
+        cmd += extra_args
+        if sanitize:
+            cmd += [f"--sanitize={sanitize}"]
+            if os.name == "nt" and "--link-libc" not in extra_args and "-lc" not in extra_args:
+                cmd += ["--link-libc"]
         if cc_path:
             cmd += ["--cc", cc_path]
 
@@ -204,7 +223,13 @@ def run_compile_and_exec_cases(
             failures += 1
             continue
 
-        run = run_cmd([str(exe_file)], timeout_sec=timeout_s)
+        run_env: dict[str, str] | None = None
+        if sanitize:
+            if c.get("expect_nonzero"):
+                run_env = _merge_asan_options(os.environ, ["detect_leaks=0", "halt_on_error=1", "exitcode=42"])
+            else:
+                run_env = _merge_asan_options(os.environ, ["halt_on_error=1", "exitcode=42"])
+        run = run_cmd([str(exe_file)], timeout_sec=timeout_s, env=run_env)
         if run.timed_out:
             print(f"[FAIL] runtime {label} [TIMEOUT after {timeout_s:.1f}s]")
             failures += 1
@@ -482,11 +507,16 @@ def run_emergency_signal_check(
     out_dir: Path,
     exe_ext: str,
     cfg: dict[str, Any],
+    sanitize: str | None = None,
 ) -> tuple[int, int]:
     name = cfg["name"]
     src = repo_root / cfg["file"]
     out_exe = out_dir / f"27_emergency_exit_skips_on_exit{exe_ext}"
     cmd = [str(cevc_path), "-O", "Debug", str(src), "-o", str(out_exe)]
+    if sanitize:
+        cmd += [f"--sanitize={sanitize}"]
+        if os.name == "nt":
+            cmd += ["--link-libc"]
     if cc_path:
         cmd += ["--cc", cc_path]
     comp = run_cmd(cmd)
@@ -511,6 +541,11 @@ def run_emergency_signal_check(
             "encoding": "utf-8",
             "errors": "replace",
         }
+        if sanitize:
+            popen_kwargs["env"] = _merge_asan_options(
+                os.environ,
+                ["handle_sigint=0", "handle_sigterm=0", "detect_leaks=0", "halt_on_error=1", "exitcode=42"],
+            )
         if os.name == "nt":
             popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         else:
@@ -586,13 +621,14 @@ def main() -> int:
     args = sys.argv[1:]
     case_timeout_sec = DEFAULT_CASE_TIMEOUT_SEC
     require_io_uring = False
+    sanitize: str | None = None
     json_out: Path | None = None
     positional: list[str] = []
     i = 0
     while i < len(args):
         if args[i] == "--timeout":
             if i + 1 >= len(args):
-                print("Usage: run_e2e_tests.py <path-to-cevc> [cc-path] [--timeout <sec>] [--require-io-uring] [--json-out <path>]", file=sys.stderr)
+                print("Usage: run_e2e_tests.py <path-to-cevc> [cc-path] [--timeout <sec>] [--require-io-uring] [--sanitize <list>] [--json-out <path>]", file=sys.stderr)
                 return 2
             try:
                 case_timeout_sec = float(args[i + 1])
@@ -606,9 +642,18 @@ def main() -> int:
         elif args[i] == "--require-io-uring":
             require_io_uring = True
             i += 1
+        elif args[i] == "--sanitize":
+            if i + 1 >= len(args):
+                print("Usage: run_e2e_tests.py <path-to-cevc> [cc-path] [--timeout <sec>] [--require-io-uring] [--sanitize <list>] [--json-out <path>]", file=sys.stderr)
+                return 2
+            sanitize = args[i + 1]
+            i += 2
+        elif args[i].startswith("--sanitize="):
+            sanitize = args[i][len("--sanitize="):]
+            i += 1
         elif args[i] == "--json-out":
             if i + 1 >= len(args):
-                print("Usage: run_e2e_tests.py <path-to-cevc> [cc-path] [--timeout <sec>] [--require-io-uring] [--json-out <path>]", file=sys.stderr)
+                print("Usage: run_e2e_tests.py <path-to-cevc> [cc-path] [--timeout <sec>] [--require-io-uring] [--sanitize <list>] [--json-out <path>]", file=sys.stderr)
                 return 2
             json_out = Path(args[i + 1])
             i += 2
@@ -617,7 +662,7 @@ def main() -> int:
             i += 1
 
     if len(positional) < 1 or len(positional) > 2:
-        print("Usage: run_e2e_tests.py <path-to-cevc> [cc-path] [--timeout <sec>] [--require-io-uring] [--json-out <path>]", file=sys.stderr)
+        print("Usage: run_e2e_tests.py <path-to-cevc> [cc-path] [--timeout <sec>] [--require-io-uring] [--sanitize <list>] [--json-out <path>]", file=sys.stderr)
         return 2
 
     t0 = time.monotonic()
@@ -644,12 +689,16 @@ def main() -> int:
         manifest["run_cases"],
         case_timeout_sec,
         require_io_uring=require_io_uring,
+        sanitize=sanitize,
     )
     n2, f2 = run_ir_checks(cevc_path, repo_root, manifest["ir_checks"])
     n3, f3 = run_freestanding_checks(cevc_path, cc_path, repo_root, out_dir, exe_ext, manifest["freestanding"])
     n4, f4 = (0, 0)
     if "emergency_signal" in manifest:
-        n4, f4 = run_emergency_signal_check(cevc_path, cc_path, repo_root, out_dir, exe_ext, manifest["emergency_signal"])
+        n4, f4 = run_emergency_signal_check(
+            cevc_path, cc_path, repo_root, out_dir, exe_ext, manifest["emergency_signal"],
+            sanitize=sanitize,
+        )
 
     n5, f5 = (0, 0)
     if "cli_guardrails" in manifest:

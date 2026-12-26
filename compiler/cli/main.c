@@ -211,6 +211,37 @@ static bool parse_io_arg(const char *s, CevIoEngine *out_engine) {
     return false;
 }
 
+static bool validate_sanitize_arg(const char *s) {
+    if (s == NULL || s[0] == '\0') {
+        return false;
+    }
+    const char *p = s;
+    while (*p != '\0') {
+        const char *comma = strchr(p, ',');
+        size_t len = (comma != NULL) ? (size_t)(comma - p) : strlen(p);
+        if (len == 0u) {
+            return false;
+        }
+        bool known =
+            (len == 7u && memcmp(p, "address", 7u) == 0) ||
+            (len == 9u && memcmp(p, "undefined", 9u) == 0) ||
+            (len == 6u && memcmp(p, "thread", 6u) == 0) ||
+            (len == 6u && memcmp(p, "memory", 6u) == 0) ||
+            (len == 4u && memcmp(p, "leak", 4u) == 0);
+        if (!known) {
+            return false;
+        }
+        if (comma == NULL) {
+            break;
+        }
+        p = comma + 1;
+        if (*p == '\0') {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool same_source_file(const char *a, const char *b) {
     if (a == NULL || b == NULL) return false;
 #ifdef _WIN32
@@ -243,7 +274,7 @@ static void print_usage(FILE *out) {
             "  cevc <file.cev|pkg_dir> [-o <output>] [-O Debug|ReleaseSafe|ReleaseFast|ReleaseSmall]\n"
             "       [--runtime=auto|posix|win32|none] [--io=auto|io_uring|iocp|offload]\n"
             "       [--runtime-dir <dir>] [--std-dir <dir>] [--cache-dir <dir>] [--no-cache]\n"
-            "       [--cc <compiler>] [--c-src <file.c>]\n"
+            "       [--cc <compiler>] [--c-src <file.c>] [--sanitize=<list>]\n"
             "       [--rt-stats | --no-rt-stats] [--link-libc | -lc] [--no-lld] [--no-compiler-rt] [--keep-ll]\n"
             "  cevc -c | --emit-obj <file.cev|pkg_dir> [-o <out.o>] [-O <mode>] [--target <triple>] [--freestanding | --runtime=...]\n"
             "  cevc --emit-ll <file.cev|pkg_dir> [-O <mode>] [--freestanding | --runtime=...] [-o <out.ll>]\n"
@@ -298,6 +329,7 @@ static int run_cli(int argc, char **argv, ExtraCSrcList *extra_c_list) {
     bool link_libc = false;
     bool disable_lld = false;
     bool disable_compiler_rt = false;
+    const char *sanitize_spec = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "-V") == 0) {
@@ -389,6 +421,28 @@ static int run_cli(int argc, char **argv, ExtraCSrcList *extra_c_list) {
             disable_lld = true;
         } else if (strcmp(argv[i], "--no-compiler-rt") == 0) {
             disable_compiler_rt = true;
+        } else if (strncmp(argv[i], "--sanitize=", 11) == 0) {
+            const char *spec = argv[i] + 11;
+            if (!validate_sanitize_arg(spec)) {
+                fprintf(stderr,
+                        "cevc: invalid '--sanitize=%s' (expected comma-separated list of address,undefined,thread,memory,leak)\n",
+                        spec);
+                return 2;
+            }
+            sanitize_spec = spec;
+        } else if (strcmp(argv[i], "--sanitize") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "cevc: missing argument after '--sanitize'\n");
+                return 2;
+            }
+            const char *spec = argv[++i];
+            if (!validate_sanitize_arg(spec)) {
+                fprintf(stderr,
+                        "cevc: invalid '--sanitize %s' (expected comma-separated list of address,undefined,thread,memory,leak)\n",
+                        spec);
+                return 2;
+            }
+            sanitize_spec = spec;
         } else if (strcmp(argv[i], "--no-cache") == 0) {
             disable_cache = true;
         } else if (strncmp(argv[i], "--cache-dir=", 12) == 0) {
@@ -523,6 +577,12 @@ static int run_cli(int argc, char **argv, ExtraCSrcList *extra_c_list) {
         return 2;
     }
 
+    if (sanitize_spec != NULL && (runtime_mode == CEV_RT_NONE || mode != MODE_BUILD)) {
+        fprintf(stderr,
+                "cevc: '--sanitize' cannot be used with '--runtime=none' / '--freestanding' or non-linking modes (requires hosted runtime link)\n");
+        return 2;
+    }
+
     CevTargetInfo target_info;
     char target_err[512];
     if (!cev_target_resolve(target_triple, runtime_mode, &target_info, target_err, sizeof(target_err))) {
@@ -564,6 +624,11 @@ static int run_cli(int argc, char **argv, ExtraCSrcList *extra_c_list) {
 
     /* Cross-validate --runtime, --io, and cross-linking against resolved target OS & arch. */
     if (runtime_mode != CEV_RT_NONE) {
+        if (sanitize_spec != NULL && target_os == CEV_TARGET_OS_WIN32 && !link_libc) {
+            fprintf(stderr,
+                    "cevc: '--sanitize' on Windows requires '--link-libc' (default zero-CRT -nostdlib cannot link sanitizer runtimes)\n");
+            return 2;
+        }
         if (rt_backend == CEV_RT_BACKEND_WIN32 && target_os != CEV_TARGET_OS_WIN32) {
             fprintf(stderr,
                     "cevc: target OS is '%s' but '--runtime=win32' was requested; "
@@ -877,6 +942,7 @@ static int run_cli(int argc, char **argv, ExtraCSrcList *extra_c_list) {
                                                        opt_mode, rt_backend, io_engine,
                                                        rt_stats_enabled, link_libc,
                                                        disable_lld, disable_compiler_rt,
+                                                       sanitize_spec,
                                                        extra_c_list->items, extra_c_list->count,
                                                        &td)) {
                                 fprintf(stderr, "cevc: LLVM IR backend compilation failed\n");

@@ -35,6 +35,7 @@ def run_build_step(label: str, cmd: list[str], timeout_sec: float) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Compile and execute Cev runtime baseline tests.")
     ap.add_argument("clang", nargs="?", default=None, help="Optional path to clang")
+    ap.add_argument("--sanitize", default=None, help="Comma-separated Clang sanitizers (e.g. address,undefined)")
     ap.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SEC, help="Per-case execution timeout in seconds")
     ap.add_argument("--json-out", type=Path, default=None, help="Optional path to write JSON test report")
     args = ap.parse_args()
@@ -63,7 +64,17 @@ def main() -> int:
     obj_test = out_dir / "test_rt_mpmc.o"
     exe = out_dir / f"test_rt_mpmc{exe_ext}"
 
-    c_flags = ["-c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", "-O2", f"-I{rt_dir}"]
+    san_c_flags: list[str] = []
+    san_link_flags: list[str] = []
+    run_env: dict[str, str] | None = None
+    if args.sanitize:
+        san_c_flags = [f"-fsanitize={args.sanitize}", "-fno-omit-frame-pointer", "-fno-sanitize-recover=all", "-g"]
+        san_link_flags = [f"-fsanitize={args.sanitize}"]
+        run_env = dict(os.environ)
+        run_env.setdefault("ASAN_OPTIONS", "halt_on_error=1:exitcode=42")
+        run_env.setdefault("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
+
+    c_flags = ["-c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", "-O2", *san_c_flags, f"-I{rt_dir}"]
     ll_flags = ["-c", "-Wno-override-module", "-O2"]
 
     build_timeout = max(60.0, args.timeout)
@@ -79,14 +90,14 @@ def main() -> int:
         if rc != 0:
             return rc
 
-    link_cmd = [clang, "-O2", str(obj_os), str(obj_alloc), str(obj_rt), str(obj_tasks), str(obj_test), "-o", str(exe)]
+    link_cmd = [clang, "-O2", *san_link_flags, str(obj_os), str(obj_alloc), str(obj_rt), str(obj_tasks), str(obj_test), "-o", str(exe)]
     if os.name != "nt":
         link_cmd.append("-pthread")
     rc = run_build_step("link test_rt_mpmc", link_cmd, build_timeout)
     if rc != 0:
         return rc
 
-    lst = run_cmd([str(exe), "--list"], timeout_sec=10.0)
+    lst = run_cmd([str(exe), "--list"], timeout_sec=10.0, env=run_env)
     if lst.timed_out or lst.returncode != 0:
         print(f"[FAIL] test_rt_mpmc --list failed (rc={lst.returncode}, timed_out={lst.timed_out})", file=sys.stderr)
         if lst.stderr:
@@ -105,7 +116,7 @@ def main() -> int:
     records: list[dict[str, object]] = []
 
     for name in cases:
-        res = run_cmd([str(exe), "--case", name], timeout_sec=args.timeout)
+        res = run_cmd([str(exe), "--case", name], timeout_sec=args.timeout, env=run_env)
         if res.timed_out:
             print(f"[TIMEOUT] runtime case {name} exceeded {args.timeout:.1f}s")
             timed_out += 1

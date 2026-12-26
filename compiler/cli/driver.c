@@ -364,6 +364,17 @@ static const char *io_engine_define_flag(CevIoEngine io_engine) {
     }
 }
 
+static void append_sanitize_flags(CevArgv *argv, const char *sanitize_spec, bool for_compile) {
+    if (sanitize_spec == NULL || sanitize_spec[0] == '\0') {
+        return;
+    }
+    (void)cev_argv_push_join(argv, "-fsanitize=", sanitize_spec);
+    if (for_compile) {
+        (void)cev_argv_push(argv, "-fno-omit-frame-pointer");
+        (void)cev_argv_push(argv, "-fno-sanitize-recover=all");
+    }
+}
+
 static bool compile_rt_os_obj(const char *cc,
                               const char *target_triple,
                               const char *rt_dir,
@@ -372,7 +383,8 @@ static bool compile_rt_os_obj(const char *cc,
                               const char *rt_opt_flag,
                               CevRtBackend rt_backend,
                               CevIoEngine io_engine,
-                              bool rt_stats_enabled) {
+                              bool rt_stats_enabled,
+                              const char *sanitize_spec) {
     CevArgv argv;
     cev_argv_init(&argv);
     (void)cev_argv_push_cc_spec(&argv, cc);
@@ -382,6 +394,7 @@ static bool compile_rt_os_obj(const char *cc,
     (void)cev_argv_push(&argv, "-c");
     (void)cev_argv_push(&argv, "-std=c11");
     (void)cev_argv_push(&argv, rt_opt_flag);
+    append_sanitize_flags(&argv, sanitize_spec, true);
     (void)cev_argv_push(&argv, rt_stats_enabled ? "-DCEV_RT_STATS=1" : "-DCEV_RT_STATS=0");
     (void)cev_argv_push(&argv, rt_backend_define_flag(rt_backend));
     (void)cev_argv_push(&argv, io_engine_define_flag(io_engine));
@@ -405,7 +418,8 @@ static bool compile_c_obj(const char *cc,
                           const char *obj_path,
                           const char *opt_flag,
                           const char *include_dir,
-                          const char *extra_flag) {
+                          const char *extra_flag,
+                          const char *sanitize_spec) {
     CevArgv argv;
     cev_argv_init(&argv);
     (void)cev_argv_push_cc_spec(&argv, cc);
@@ -415,6 +429,7 @@ static bool compile_c_obj(const char *cc,
     (void)cev_argv_push(&argv, "-c");
     (void)cev_argv_push(&argv, "-std=c11");
     (void)cev_argv_push(&argv, opt_flag);
+    append_sanitize_flags(&argv, sanitize_spec, true);
     if (include_dir != NULL && include_dir[0] != '\0') {
         (void)cev_argv_push_join(&argv, "-I", include_dir);
     }
@@ -644,7 +659,8 @@ static bool init_rt_cache_base_hash(CevSha256 *base_sha,
                                     const char *cc,
                                     const char *target_triple,
                                     const char *rt_dir,
-                                    const char *rt_opt_flag) {
+                                    const char *rt_opt_flag,
+                                    const char *sanitize_spec) {
     char cc_ver[2048];
     if (!capture_cc_flag_output(cc, "--version", cc_ver, sizeof(cc_ver)) || cc_ver[0] == '\0') {
         return false;
@@ -665,6 +681,7 @@ static bool init_rt_cache_base_hash(CevSha256 *base_sha,
     cev_sha256_update_str(base_sha, cc_machine);
     cev_sha256_update_str(base_sha, target_triple != NULL ? target_triple : "");
     cev_sha256_update_str(base_sha, rt_opt_flag);
+    cev_sha256_update_str(base_sha, sanitize_spec != NULL ? sanitize_spec : "");
     cev_sha256_update_u64(base_sha, (uint64_t)sizeof(void *));
 #if defined(_WIN32)
     cev_sha256_update_str(base_sha, "host-win32");
@@ -695,6 +712,7 @@ bool cev_driver_compile_ll(const char *ll_path,
                            bool link_libc,
                            bool disable_lld,
                            bool disable_compiler_rt,
+                           const char *sanitize_spec,
                            const char *const *extra_c_srcs,
                            size_t extra_c_count,
                            CevTempDir *td_in) {
@@ -807,7 +825,8 @@ bool cev_driver_compile_ll(const char *ll_path,
     CevSha256 rt_base_sha;
     memset(&rt_base_sha, 0, sizeof(rt_base_sha));
     bool cache_ready = cache.enabled &&
-                       init_rt_cache_base_hash(&rt_base_sha, cc, target_triple, rt_dir, rt_opt_flag);
+                       init_rt_cache_base_hash(&rt_base_sha, cc, target_triple, rt_dir,
+                                               rt_opt_flag, sanitize_spec);
 
     char cached_rt_path[2200];
     char cached_os_path[2200];
@@ -879,7 +898,8 @@ bool cev_driver_compile_ll(const char *ll_path,
         }
         if (!hit) {
             ok = compile_rt_os_obj(cc, target_triple, rt_dir, rt_os, obj_os,
-                                   rt_opt_flag, rt_backend, io_engine, rt_stats_enabled);
+                                   rt_opt_flag, rt_backend, io_engine, rt_stats_enabled,
+                                   sanitize_spec);
             if (ok && have_key) {
                 (void)cev_cache_publish(&cache, "rt-v1", key_os, ".o", obj_os);
             }
@@ -911,7 +931,8 @@ bool cev_driver_compile_ll(const char *ll_path,
             }
         }
         if (!hit) {
-            ok = compile_c_obj(cc, target_triple, rt_alloc, obj_alloc, rt_opt_flag, rt_dir, alloc_extra);
+            ok = compile_c_obj(cc, target_triple, rt_alloc, obj_alloc, rt_opt_flag, rt_dir,
+                               alloc_extra, sanitize_spec);
             if (ok && have_key) {
                 (void)cev_cache_publish(&cache, "rt-v1", key_alloc, ".o", obj_alloc);
             }
@@ -950,7 +971,8 @@ bool cev_driver_compile_ll(const char *ll_path,
                 }
             }
             if (!hit) {
-                ok = compile_c_obj(cc, target_triple, rt_nostdlib, obj_nostdlib, rt_opt_flag, NULL, "-fno-builtin");
+                ok = compile_c_obj(cc, target_triple, rt_nostdlib, obj_nostdlib, rt_opt_flag, NULL,
+                                   "-fno-builtin", NULL);
                 if (ok) {
                     link_obj_nostdlib = obj_nostdlib;
                     has_obj_nostdlib = true;
@@ -976,7 +998,8 @@ bool cev_driver_compile_ll(const char *ll_path,
             ok = false;
             break;
         }
-        ok = compile_c_obj(cc, target_triple, extra_c_srcs[i], extra_objs[i], opt_flag, NULL, c_extra_flags);
+        ok = compile_c_obj(cc, target_triple, extra_c_srcs[i], extra_objs[i], opt_flag, NULL,
+                           c_extra_flags, sanitize_spec);
         if (ok) {
             built_extras = i + 1u;
         }
@@ -998,9 +1021,11 @@ bool cev_driver_compile_ll(const char *ll_path,
             (void)cev_argv_push(&argv, "-Wl,/subsystem:console");
         } else {
             (void)cev_argv_push(&argv, opt_flag);
+            append_sanitize_flags(&argv, sanitize_spec, false);
         }
 #else
         (void)cev_argv_push(&argv, opt_flag);
+        append_sanitize_flags(&argv, sanitize_spec, false);
 #if defined(__linux__)
         append_linux_llvm_link_flags(cc, disable_lld, disable_compiler_rt, &argv);
 #else

@@ -43,6 +43,7 @@ bool cev_driver_compile_ll(const char *ll_path,
                            bool link_libc,
                            bool disable_lld,
                            bool disable_compiler_rt,
+                           const char *sanitize_spec,
                            const char *const *extra_c_srcs,
                            size_t extra_c_count,
                            CevTempDir *td);

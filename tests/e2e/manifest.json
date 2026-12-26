@@ -1284,6 +1284,47 @@
       ],
       "expect_stderr_sub": "unsupported or unrecognized target triple",
       "platform": "any"
+    },
+    {
+      "name": "CLI guardrail: unknown --sanitize value rejected fail-closed",
+      "args": [
+        "--sanitize=bogus",
+        "@repo/examples/hello.cev"
+      ],
+      "expect_stderr_sub": "invalid '--sanitize=bogus'",
+      "platform": "any"
+    },
+    {
+      "name": "CLI guardrail: --sanitize rejected under --freestanding",
+      "args": [
+        "--freestanding",
+        "--sanitize=address",
+        "-c",
+        "@repo/tests/e2e/compiler/18_freestanding_bare_metal.cev"
+      ],
+      "expect_stderr_sub": "'--sanitize' cannot be used",
+      "platform": "any"
+    },
+    {
+      "name": "CLI guardrail: --sanitize rejected in --emit-ll mode",
+      "args": [
+        "--sanitize=address,undefined",
+        "--emit-ll",
+        "@repo/examples/hello.cev"
+      ],
+      "expect_stderr_sub": "'--sanitize' cannot be used",
+      "platform": "any"
+    },
+    {
+      "name": "CLI guardrail: Windows --sanitize requires --link-libc",
+      "args": [
+        "--sanitize=address",
+        "@repo/examples/hello.cev",
+        "-o",
+        "@out/cli_san_win.exe"
+      ],
+      "expect_stderr_sub": "'--sanitize' on Windows requires '--link-libc'",
+      "platform": "win32"
     }
   ]
 }
