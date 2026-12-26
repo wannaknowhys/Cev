@@ -1308,6 +1308,118 @@ def run_versioning_checks(cevc_path: Path, cc_path: str | None, repo_root: Path,
     shutil.rmtree(cache_root, ignore_errors=True)
     shutil.rmtree(cache_work, ignore_errors=True)
 
+    # 14. _hosted.cev monotonic specialization suffix (std/mem dedup + override + freestanding skip)
+    total += 1
+    hs_dir = out_dir / "hosted_suffix_check"
+    shutil.rmtree(hs_dir, ignore_errors=True)
+    hs_dir.mkdir(parents=True, exist_ok=True)
+    hs_ok = True
+    hs_err = ""
+
+    # 14a. Freestanding import of std/mem succeeds and omits hosted allocator symbols
+    fs_ok_src = hs_dir / "fs_mem_ok.cev"
+    fs_ok_src.write_text(
+        """const mem = import "std/mem";
+
+extern sync fn kmain() i32 {
+    if (mem.is_power_of_two(64)) {
+        return 0;
+    }
+    return 1;
+}
+""",
+        encoding="utf-8",
+        newline="\n",
+    )
+    r_fs_ok = run_cmd([str(cevc_path), "--freestanding", "--emit-ll", str(fs_ok_src)])
+    if (
+        r_fs_ok.returncode != 0
+        or "cev_os_page_alloc_aligned" in r_fs_ok.stdout
+        or "cev_mi_alloc" in r_fs_ok.stdout
+    ):
+        hs_ok = False
+        hs_err = f"freestanding std/mem ok failed: rc={r_fs_ok.returncode} err={r_fs_ok.stderr.strip()!r}"
+
+    # 14b. Freestanding call to mem.page_allocator() is rejected at sema (os_alloc_hosted.cev skipped)
+    if hs_ok:
+        fs_bad_src = hs_dir / "fs_mem_bad.cev"
+        fs_bad_src.write_text(
+            """const mem = import "std/mem";
+
+extern sync fn kmain() i32 {
+    const _a = mem.page_allocator();
+    return 0;
+}
+""",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_fs_bad = run_cmd([str(cevc_path), "--freestanding", "--emit-ll", str(fs_bad_src)])
+        if r_fs_bad.returncode != 1 or "page_allocator" not in r_fs_bad.stderr:
+            hs_ok = False
+            hs_err = f"freestanding page_allocator rejection failed: rc={r_fs_bad.returncode} err={r_fs_bad.stderr.strip()!r}"
+
+    # 14c. Direct single-file invocation rejects _hosted.cev under --freestanding
+    if hs_ok:
+        r_direct_fs = run_cmd([
+            str(cevc_path), "--freestanding", "--emit-ll",
+            str(repo_root / "std" / "mem" / "os_alloc_hosted.cev"),
+        ])
+        if r_direct_fs.returncode != 1 or "platform suffix" not in r_direct_fs.stderr:
+            hs_ok = False
+            hs_err = f"direct _hosted.cev freestanding reject failed: rc={r_direct_fs.returncode} err={r_direct_fs.stderr.strip()!r}"
+
+    # 14d. More-specific OS suffixes (_win32 / _posix) override _hosted for the same stem
+    if hs_ok:
+        ov_pkg = hs_dir / "ov_pkg"
+        ov_pkg.mkdir(parents=True, exist_ok=True)
+        (ov_pkg / "cev.pkg").write_text('name = "ov_pkg"\n', encoding="utf-8", newline="\n")
+        (ov_pkg / "only_hosted.cev").write_text(
+            "pub sync fn hosted_val() i32 {\n    return 10;\n}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (ov_pkg / "spec_hosted.cev").write_text(
+            "pub sync fn spec_val() i32 {\n    return 1;\n}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (ov_pkg / "spec_win32.cev").write_text(
+            "pub sync fn spec_val() i32 {\n    return 2;\n}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (ov_pkg / "spec_posix.cev").write_text(
+            "pub sync fn spec_val() i32 {\n    return 3;\n}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (ov_pkg / "main.cev").write_text(
+            "fn main() i32 {\n    return hosted_val() + spec_val();\n}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        ov_exe = hs_dir / f"ov_pkg{exe_suffix}"
+        ov_cmd = [str(cevc_path), str(ov_pkg), "-o", str(ov_exe)]
+        if cc_path:
+            ov_cmd += ["--cc", str(cc_path)]
+        r_ov_b = run_cmd(ov_cmd)
+        want_rc = 12 if os.name == "nt" else 13
+        r_ov_r = run_cmd([str(ov_exe)]) if r_ov_b.returncode == 0 and ov_exe.is_file() else None
+        if r_ov_b.returncode != 0 or r_ov_r is None or r_ov_r.returncode != want_rc:
+            hs_ok = False
+            hs_err = (
+                f"override pkg failed: build_rc={r_ov_b.returncode} "
+                f"run_rc={r_ov_r.returncode if r_ov_r else None} want={want_rc} err={r_ov_b.stderr.strip()!r}"
+            )
+
+    if hs_ok:
+        print("[PASS] pkg_hosted_suffix_selection_and_override")
+    else:
+        print(f"[FAIL] pkg_hosted_suffix_selection_and_override ({hs_err})")
+        failures += 1
+    shutil.rmtree(hs_dir, ignore_errors=True)
+
     return total, failures
 
 

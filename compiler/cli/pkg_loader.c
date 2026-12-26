@@ -239,6 +239,7 @@ bool cev_pkg_dirname(const char *path, char *out, size_t out_cap) {
 
 typedef enum {
     SUF_NONE = 0,
+    SUF_HOSTED,
     SUF_WIN32,
     SUF_LINUX,
     SUF_MACOS,
@@ -258,6 +259,11 @@ static bool classify_cev_file(const char *filename, size_t *out_base_len, PlatSu
         return false;
     }
     size_t stem_len = len - 4u;
+    if (has_suffix(filename, stem_len, "_hosted")) {
+        *out_base_len = stem_len - 7u;
+        *out_suf = SUF_HOSTED;
+        return true;
+    }
     if (has_suffix(filename, stem_len, "_linux")) {
         *out_base_len = stem_len - 6u;
         *out_suf = SUF_LINUX;
@@ -303,7 +309,7 @@ static bool classify_cev_file(const char *filename, size_t *out_base_len, PlatSu
 
 static bool has_specific_override(char *const *all_names,
                                   size_t all_count,
-                                  const char *posix_name,
+                                  const char *base_name,
                                   size_t base_len,
                                   PlatSuffix want_suf) {
     for (size_t i = 0u; i < all_count; i++) {
@@ -311,7 +317,7 @@ static bool has_specific_override(char *const *all_names,
         PlatSuffix suf = SUF_NONE;
         if (!classify_cev_file(all_names[i], &blen, &suf)) continue;
         if (suf == want_suf && blen == base_len &&
-            memcmp(all_names[i], posix_name, base_len) == 0) {
+            memcmp(all_names[i], base_name, base_len) == 0) {
             return true;
         }
     }
@@ -338,17 +344,29 @@ static bool file_selected_for_target(const char *filename,
     case CEV_TARGET_OS_UNKNOWN:
         return false;
     case CEV_TARGET_OS_WIN32:
-        return suf == SUF_WIN32;
+        if (suf == SUF_WIN32) return true;
+        if (suf == SUF_HOSTED) {
+            return !has_specific_override(all_names, all_count, filename, base_len, SUF_WIN32);
+        }
+        return false;
     case CEV_TARGET_OS_LINUX:
         if (suf == SUF_LINUX) return true;
         if (suf == SUF_POSIX) {
             return !has_specific_override(all_names, all_count, filename, base_len, SUF_LINUX);
+        }
+        if (suf == SUF_HOSTED) {
+            return !has_specific_override(all_names, all_count, filename, base_len, SUF_LINUX) &&
+                   !has_specific_override(all_names, all_count, filename, base_len, SUF_POSIX);
         }
         return false;
     case CEV_TARGET_OS_MACOS:
         if (suf == SUF_MACOS) return true;
         if (suf == SUF_POSIX) {
             return !has_specific_override(all_names, all_count, filename, base_len, SUF_MACOS);
+        }
+        if (suf == SUF_HOSTED) {
+            return !has_specific_override(all_names, all_count, filename, base_len, SUF_MACOS) &&
+                   !has_specific_override(all_names, all_count, filename, base_len, SUF_POSIX);
         }
         return false;
     }
@@ -375,11 +393,11 @@ bool cev_pkg_file_matches_target(const char *path, CevTargetOs target_os) {
     case CEV_TARGET_OS_UNKNOWN:
         return false;
     case CEV_TARGET_OS_WIN32:
-        return suf == SUF_WIN32;
+        return suf == SUF_WIN32 || suf == SUF_HOSTED;
     case CEV_TARGET_OS_LINUX:
-        return suf == SUF_LINUX || suf == SUF_POSIX;
+        return suf == SUF_LINUX || suf == SUF_POSIX || suf == SUF_HOSTED;
     case CEV_TARGET_OS_MACOS:
-        return suf == SUF_MACOS || suf == SUF_POSIX;
+        return suf == SUF_MACOS || suf == SUF_POSIX || suf == SUF_HOSTED;
     }
     return false;
 }
