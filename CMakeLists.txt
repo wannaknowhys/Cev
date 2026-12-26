@@ -55,6 +55,7 @@ add_library(cev_core STATIC
     ${CEV_COMPILER_DIR}/core/parser.c
     ${CEV_COMPILER_DIR}/core/type_layout.c
     ${CEV_COMPILER_DIR}/core/sema_c_abi.c
+    ${CEV_COMPILER_DIR}/core/sema_escape.c
     ${CEV_COMPILER_DIR}/core/sema.c
     ${CEV_COMPILER_DIR}/core/mir_lower.c
     ${CEV_COMPILER_DIR}/core/mir_dump.c
