@@ -11,7 +11,7 @@ Cev is a statically typed systems programming language with an explicit `sync`/`
 Building and running a Cev program currently happens in two stages:
 
 1. **Compiler (`cevc`)**: Pure ISO C11, defined in [`CMakeLists.txt`](CMakeLists.txt) (no third-party libraries). CMake builds only `cevc`.
-2. **User programs**: At compile time, `cevc` lowers `.cev` sources to LLVM IR (`.ll`) and invokes `clang` to compile and link them together with `runtime/` (`cev_rt.ll`, `cev_os.c`, `cev_alloc.c`) and `std/`.
+2. **User programs**: At compile time, `cevc` lowers `.cev` sources to LLVM IR (`.ll`) and invokes `clang` to compile and link them together with `runtime/` (`cev_rt.c`, `cev_os.c`, `cev_alloc.c`) and `std/`.
 
 Because of stage 2, **Clang/LLVM is a runtime dependency of `cevc`, not only a build dependency**. (A self-contained toolchain with an embedded LLVM backend is a possible future direction, so the root build scripts keep the bootstrap interface thin.)
 

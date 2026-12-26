@@ -47,10 +47,10 @@
 - [ ] **测试文档卫生（P2，不阻断主线）**
   - 将 `Language guarantee` / `Compiler implementation note` 双段头注释推广至剩余 e2e 文件（`14`/`15`/`19`/`23`/`27`）；按需为 `run_e2e_tests.py` 增加 `--only=lang|compiler` 过滤参数。
 
-- [ ] **Apple Silicon 128B cache line 伪共享评估与微基准（P2，纯性能项，不影响正确性）**（`runtime/cev_rt.h`、`runtime/cev_os.c`、`runtime/cev_rt.ll`）
+- [ ] **Apple Silicon 128B cache line 伪共享评估与微基准（P2，纯性能项，不影响正确性）**（`runtime/cev_rt.h`、`runtime/cev_os.c`、`runtime/cev_rt.c`）
   - 现状：`CevRing` 当前按 64B 缓存行隔离 `enqueue_pos`（0..64）与 `dequeue_pos`（64..128），在 128B cache line 的 Apple Silicon 上两者落入同一缓存行；`ring->slots` / `ring->seqs`（SoA `uint64_t[]`，相邻 16 槽共用一条 128B 线）与 `CevWorker` 数组当前按 64B 对齐。
   - 三条候选路线对比（留待真机 Apple Silicon 实测取舍）：① 保持紧凑 **SoA**（低竞争/批量扫省内存、L1 密度高，配合未来每核 Local 队列后 Global 环竞争大幅下降）；② **AoS 128B 每槽**（`seq` 塞入 128B padding，单次操作 2→1 cache miss 且消灭相邻槽伪共享，SQE 64B 膨胀 ~1.8× 较划算，但 CQE 32B 塞 88B pad 膨胀 ~3.2×）；③ **Index striding / swizzling**（零内存膨胀打散逻辑相邻槽位到不同 128B 线，牺牲顺序批扫局部性）。
-  - 待办：后续在真机 Apple Silicon 上用独立 MPMC 乒乓微基准量化三条路线收益（不进 CI 必过门禁）；若调整 `CevRing` 布局需同步更新 `runtime/cev_rt.ll` 偏移并 bump `CEV_RT_ABI_VERSION`。
+  - 待办：后续在真机 Apple Silicon 上用独立 MPMC 乒乓微基准量化三条路线收益（不进 CI 必过门禁）；若调整 `CevRing` 布局需同步更新 `compiler/core/rt_abi.h` 偏移（`cev_rt.c` 直接 `#include "cev_rt.h"` 自动继承布局）并 bump `CEV_RT_ABI_VERSION`。
 
 ---
 
