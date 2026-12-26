@@ -429,8 +429,16 @@ def validate_config(data: Any, path: Path) -> dict[str, Any]:
         for req in ("name", "ssh", "remote_dir"):
             if not isinstance(tgt.get(req), str) or not tgt[req].strip():
                 raise SystemExit(f"error: {path}: targets[{idx}].{req} must be a non-empty string")
-        if any(c in tgt["remote_dir"] for c in " \t\n;'\"`$|&<>") or tgt["remote_dir"].rstrip("/") == "":
-            raise SystemExit(f"error: {path}: targets[{idx}].remote_dir is unsafe: {tgt['remote_dir']!r}")
+        rdir = tgt["remote_dir"]
+        if (
+            any(c in rdir for c in " \t\n;'\"`$|&<>")
+            or not rdir.startswith("/")
+            or rdir.rstrip("/") == ""
+            or ".." in rdir.split("/")
+        ):
+            raise SystemExit(
+                f"error: {path}: targets[{idx}].remote_dir must be a safe absolute path without '..': {rdir!r}"
+            )
         if "python" in tgt and (not isinstance(tgt["python"], str) or not tgt["python"].strip()):
             raise SystemExit(f"error: {path}: targets[{idx}].python must be a non-empty string")
         if tgt["name"] in seen_targets:
@@ -812,6 +820,7 @@ def run_remote_target(
     ir_only: bool,
     remote_timeout_s: float,
     require_io_uring: bool = False,
+    adopt_remote: bool = False,
 ) -> tuple[str, bool, str, float]:
     name = target["name"]
     ssh_host = target["ssh"]
@@ -823,10 +832,20 @@ def run_remote_target(
     q_dir = shlex.quote(remote_dir)
     q_py = shlex.quote(py)
     clean_dirs = " ".join(SYNC_CLEAN_DIRS)
-    # Single atomic locked remote session: acquire flock -n first, then clean + extract + run ci.py.
-    # If flock fails, exit 99 immediately so caller reports [REMOTE BUSY] without touching files.
+    adopt_flag = "1" if adopt_remote else "0"
+    # Verify remote_dir identity BEFORE touching or creating any subdirectory inside it.
+    # Exit 98 if remote_dir is unsafe or non-empty without .cev-ci-remote (unless --adopt-remote).
+    # Exit 99 if another ci.py instance holds the remote flock.
+    verify_script = (
+        f"d={q_dir}; "
+        f"if [ -L \"$d\" ] || [ \"$d\" = \"/\" ] || [ \"$d\" = \"${{HOME:-}}\" ]; then exit 98; fi; "
+        f"if [ ! -e \"$d\" ]; then mkdir -p \"$d\" && printf 'cev-ci-remote-v1\\n' > \"$d/.cev-ci-remote\"; "
+        f"elif [ ! -d \"$d\" ]; then exit 98; "
+        f"elif [ -f \"$d/.cev-ci-remote\" ] && [ ! -L \"$d/.cev-ci-remote\" ]; then :; "
+        f"elif [ -z \"$(ls -A \"$d\" 2>/dev/null)\" ] || [ {adopt_flag} = 1 ]; then printf 'cev-ci-remote-v1\\n' > \"$d/.cev-ci-remote\"; "
+        f"else exit 98; fi"
+    )
     inner_script = (
-        f"mkdir -p {q_dir}/temp && "
         f"cd {q_dir} && "
         f"rm -rf {clean_dirs} && "
         f"tar -xzf - -C . && "
@@ -834,6 +853,7 @@ def run_remote_target(
     )
     # Use FD-based flock for BusyBox and util-linux portability (BusyBox flock lacks -E).
     remote_cmd = (
+        f"sh -c {shlex.quote(verify_script)} && "
         f"mkdir -p {q_dir}/temp && "
         f"{{ flock -n 9 || exit 99; sh -c {shlex.quote(inner_script)}; }} "
         f"9>{q_dir}/temp/ci.remote.lock"
@@ -847,6 +867,13 @@ def run_remote_target(
         last_res = res
         if res.timed_out:
             return name, False, res.stderr.strip(), time.monotonic() - t0
+        if res.returncode == 98:
+            return (
+                name,
+                False,
+                f"[REMOTE REFUSED] remote_dir '{remote_dir}' on '{name}' is unsafe or non-empty without .cev-ci-remote marker (pass --adopt-remote once to adopt explicitly)",
+                time.monotonic() - t0,
+            )
         if res.returncode == 99:
             return (
                 name,
@@ -994,6 +1021,7 @@ def main() -> int:
     ap.add_argument("--local-only", action="store_true", help="Run only on the local machine (ignore targets[])")
     ap.add_argument("--ir-only", action="store_true", help="Run only builds + Stage 1 IR/diag diff (skip Stage 2 E2E)")
     ap.add_argument("--require-io-uring", action="store_true", help="Fail e2e tests instead of skipping if io_uring is unavailable")
+    ap.add_argument("--adopt-remote", action="store_true", help="Explicitly write .cev-ci-remote into an existing non-empty remote_dir once")
     ap.add_argument("--jobs", type=int, default=max(2, min(8, os.cpu_count() or 4)), help="Parallel jobs for Stage 1 diff")
     args = ap.parse_args()
 
@@ -1023,7 +1051,15 @@ def main() -> int:
         with concurrent.futures.ThreadPoolExecutor(max_workers=1 + len(targets)) as pool:
             local_fut = pool.submit(run_local, cfg, cfg_src, args.ir_only, args.jobs, args.require_io_uring)
             remote_futs = [
-                pool.submit(run_remote_target, tgt, tar_bytes, args.ir_only, remote_timeout_s, args.require_io_uring)
+                pool.submit(
+                    run_remote_target,
+                    tgt,
+                    tar_bytes,
+                    args.ir_only,
+                    remote_timeout_s,
+                    args.require_io_uring,
+                    args.adopt_remote,
+                )
                 for tgt in targets
             ]
 

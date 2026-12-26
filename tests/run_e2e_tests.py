@@ -790,9 +790,10 @@ def main() -> int:
 
     n6, f6 = run_versioning_checks(cevc_path, cc_path, repo_root, out_dir)
     n7, f7 = run_dead_code_checks(cevc_path, cc_path, repo_root, out_dir)
+    n8, f8 = run_build_script_guard_checks(repo_root, out_dir)
 
-    total = n1 + n2 + n3 + n4 + n5 + n6 + n7
-    failures = f1 + f2 + f3 + f4 + f5 + f6 + f7
+    total = n1 + n2 + n3 + n4 + n5 + n6 + n7 + n8
+    failures = f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8
     skipped_count = len(skipped_items)
     print(f"\nSummary: {total - failures}/{total} e2e tests passed ({failures} failed, {skipped_count} skipped)")
     if skipped_items:
@@ -1165,6 +1166,77 @@ fn main() i32 {
         print(f"[FAIL] dce_extern_decl_pruned (rc={p7.returncode}, stderr={p7.stderr.strip()!r})")
         failures += 1
 
+    return total, failures
+
+
+def run_build_script_guard_checks(repo_root: Path, out_dir: Path) -> tuple[int, int]:
+    total = 0
+    failures = 0
+    guard_dir = out_dir / "build_script_guards"
+    if guard_dir.exists():
+        shutil.rmtree(guard_dir)
+    guard_dir.mkdir(parents=True, exist_ok=True)
+
+    def run_clean(target_dir: str) -> subprocess.CompletedProcess[str]:
+        env = os.environ.copy()
+        env["CEV_BUILD_DIR"] = target_dir
+        if os.name == "nt":
+            cmd = ["cmd", "/c", str(repo_root / "build.bat"), "clean"]
+        else:
+            cmd = ["sh", str(repo_root / "build.sh"), "clean"]
+        return subprocess.run(cmd, cwd=str(repo_root), env=env, capture_output=True, text=True, timeout=15.0)
+
+    # 1. Refuse cleaning repository root
+    total += 1
+    r1 = run_clean(str(repo_root))
+    if r1.returncode != 0:
+        print("[PASS] build_guard_refuses_repo_root")
+    else:
+        print(f"[FAIL] build_guard_refuses_repo_root (rc={r1.returncode})")
+        failures += 1
+
+    # 2. Refuse cleaning unmarked non-empty directory and preserve its contents
+    total += 1
+    unmarked = guard_dir / "unmarked"
+    unmarked.mkdir(parents=True, exist_ok=True)
+    sentinel = unmarked / "keep.txt"
+    sentinel.write_text("do not delete\n", encoding="utf-8")
+    r2 = run_clean(str(unmarked))
+    if r2.returncode != 0 and sentinel.is_file():
+        print("[PASS] build_guard_refuses_unmarked_dir")
+    else:
+        print(f"[FAIL] build_guard_refuses_unmarked_dir (rc={r2.returncode}, exists={sentinel.is_file()})")
+        failures += 1
+
+    # 3. Refuse cleaning directory whose marker belongs to another source root
+    total += 1
+    wrong = guard_dir / "wrong_root"
+    wrong.mkdir(parents=True, exist_ok=True)
+    (wrong / ".cev-build-dir").write_text("cev-build-dir-v1\nsource_root=/nonexistent/other/repo\n", encoding="utf-8")
+    keep2 = wrong / "keep.txt"
+    keep2.write_text("keep\n", encoding="utf-8")
+    r3 = run_clean(str(wrong))
+    if r3.returncode != 0 and keep2.is_file():
+        print("[PASS] build_guard_refuses_foreign_marker")
+    else:
+        print(f"[FAIL] build_guard_refuses_foreign_marker (rc={r3.returncode}, exists={keep2.is_file()})")
+        failures += 1
+
+    # 4. Accept cleaning directory carrying valid marker bound to this repo root
+    total += 1
+    valid = guard_dir / "valid_marker"
+    valid.mkdir(parents=True, exist_ok=True)
+    real_root = str(repo_root.resolve())
+    (valid / ".cev-build-dir").write_text(f"cev-build-dir-v1\nsource_root={real_root}\n", encoding="utf-8")
+    (valid / "artifact.o").write_text("dummy\n", encoding="utf-8")
+    r4 = run_clean(str(valid))
+    if r4.returncode == 0 and not valid.exists():
+        print("[PASS] build_guard_accepts_valid_marker")
+    else:
+        print(f"[FAIL] build_guard_accepts_valid_marker (rc={r4.returncode}, exists={valid.exists()}, stderr={r4.stderr.strip()!r})")
+        failures += 1
+
+    shutil.rmtree(guard_dir, ignore_errors=True)
     return total, failures
 
 if __name__ == "__main__":
