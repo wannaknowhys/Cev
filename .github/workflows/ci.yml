@@ -76,7 +76,11 @@ jobs:
           }
           EOF
           export PATH="/usr/lib/llvm-${{ matrix.llvm_major }}/bin:$PATH"
-          python3 -u tools/ci.py --config temp/gh_ci.json --local-only
+          EXTRA_CI_ARGS=""
+          if [ "${{ matrix.llvm_major }}" = "22" ]; then
+            EXTRA_CI_ARGS="--require-io-uring"
+          fi
+          python3 -u tools/ci.py --config temp/gh_ci.json --local-only ${EXTRA_CI_ARGS:+"$EXTRA_CI_ARGS"}
 
   windows:
     name: Windows (Clang + MSVC IR diff)
