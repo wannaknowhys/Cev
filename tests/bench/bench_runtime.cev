@@ -1,0 +1,270 @@
+// Micro-benchmark suite for Cev runtime & stdlib (invoked by tests/run_benchmarks.py).
+// Prints machine-readable lines:
+//   BENCH <name> <ops> <elapsed_ns>
+// Exits 0 on success, non-zero if any sanity check fails.
+const time = import "std/time";
+const mem = import "std/mem";
+const fs = import "std/fs";
+
+global var g_sink: u64 = 0;
+global var g_spawn_done: u32 = 0;
+global var g_arena_buf: [65536] u8;
+global var g_io_buf: [4096] u8;
+
+sync fn sync_step(x: u64) u64 {
+    return (x *% 6364136223846793005) +% 1442695040888963407;
+}
+
+// Recursive async function (Track 2 fast-path scratch_sqe/cqe musttail hops).
+fn async_recurse(n: i32, acc: u64) u64 {
+    if (n <= 0) {
+        return acc;
+    }
+    return async_recurse(n - 1, acc +% n.@cast(u64));
+}
+
+fn spawn_worker(val: u32) {
+    _ = @atomic_fetch_add(g_sink.&, val.@cast(u64));
+    _ = @atomic_fetch_add(g_spawn_done.&, 1);
+}
+
+fn fanout_leaf(x: u64) u64 {
+    @yield();
+    return (x *% 3) +% 1;
+}
+
+fn race_leaf(x: u64) u64 {
+    @yield();
+    return x +% 7;
+}
+
+sync fn print_bench(name: str, ops: u64, elapsed_ns: u64) {
+    @print("BENCH ");
+    @print(name);
+    @print(" ");
+    @print(ops);
+    @print(" ");
+    @println(elapsed_ns);
+}
+
+fn bench_sync_call() bool {
+    const ops: u64 = 2000000;
+    const t0: time.Instant = time.now();
+    var x: u64 = 1;
+    var i: u64 = 0;
+    while (i < ops) {
+        x = sync_step(x);
+        i += 1;
+    }
+    const dt: u64 = time.as_ns(time.elapsed(t0));
+    @atomic_store(g_sink.&, x);
+    print_bench("rt_sync_call", ops, dt);
+    return x != 0;
+}
+
+fn bench_async_fast_recurse() bool {
+    const rounds: u64 = 1000;
+    const depth: i32 = 100;
+    const ops: u64 = rounds * depth.@cast(u64);
+    const t0: time.Instant = time.now();
+    var total: u64 = 0;
+    var r: u64 = 0;
+    while (r < rounds) {
+        total = total +% async_recurse(depth, r);
+        r += 1;
+    }
+    const dt: u64 = time.as_ns(time.elapsed(t0));
+    @atomic_store(g_sink.&, total);
+    print_bench("rt_async_fast_call", ops, dt);
+    return total != 0;
+}
+
+fn bench_spawn_throughput() bool {
+    const ops: u32 = 10000;
+    @atomic_store(g_spawn_done.&, 0);
+    const t0: time.Instant = time.now();
+    var i: u32 = 0;
+    while (i < ops) {
+        spawn spawn_worker(i);
+        i += 1;
+    }
+    while (@atomic_load(g_spawn_done.&) < ops) {
+        @yield();
+    }
+    const dt: u64 = time.as_ns(time.elapsed(t0));
+    print_bench("rt_spawn_throughput", ops.@cast(u64), dt);
+    return @atomic_load(g_spawn_done.&) == ops;
+}
+
+fn bench_await_all() bool {
+    const rounds: u64 = 500;
+    const ops: u64 = rounds * 8;
+    const t0: time.Instant = time.now();
+    var total: u64 = 0;
+    var r: u64 = 0;
+    while (r < rounds) {
+        const res = await.all(
+            fanout_leaf(r +% 1),
+            fanout_leaf(r +% 2),
+            fanout_leaf(r +% 3),
+            fanout_leaf(r +% 4),
+            fanout_leaf(r +% 5),
+            fanout_leaf(r +% 6),
+            fanout_leaf(r +% 7),
+            fanout_leaf(r +% 8)
+        );
+        total = total +% res[0] +% res[1] +% res[2] +% res[3] +% res[4] +% res[5] +% res[6] +% res[7];
+        r += 1;
+    }
+    const dt: u64 = time.as_ns(time.elapsed(t0));
+    @atomic_store(g_sink.&, total);
+    print_bench("rt_await_all_8way", ops, dt);
+    return total != 0;
+}
+
+fn bench_await_any() bool {
+    const rounds: u64 = 500;
+    const t0: time.Instant = time.now();
+    var total: u64 = 0;
+    var r: u64 = 0;
+    while (r < rounds) {
+        const w: u64 = await.any(
+            race_leaf(r +% 1),
+            race_leaf(r +% 2),
+            race_leaf(r +% 3),
+            race_leaf(r +% 4)
+        );
+        total = total +% w;
+        r += 1;
+    }
+    const dt: u64 = time.as_ns(time.elapsed(t0));
+    @atomic_store(g_sink.&, total);
+    print_bench("rt_await_any_4way", rounds, dt);
+    return total != 0;
+}
+
+fn bench_mem_arena() bool {
+    const rounds: u64 = 200;
+    const per_round: u64 = 500;
+    const ops: u64 = rounds * per_round;
+    var fba: mem.FixedBufferAllocator = mem.fixed_buffer_init(g_arena_buf[0..65536]);
+    const child: mem.Allocator = mem.fixed_buffer_allocator(fba.&);
+    var arena: mem.ArenaAllocator = mem.arena_init(child);
+    const a: mem.Allocator = mem.arena_allocator(arena.&);
+
+    const t0: time.Instant = time.now();
+    var sum: u64 = 0;
+    var r: u64 = 0;
+    while (r < rounds) {
+        var i: u64 = 0;
+        while (i < per_round) {
+            const res: [] u8 ! mem.AllocError = mem.alloc(a, 64, 8);
+            switch (res) {
+                case .Ok(b): {
+                    b[0] = (i & 255).@cast(u8);
+                    sum = sum +% b[0].@cast(u64);
+                }
+                else: {
+                    mem.arena_deinit(arena.&);
+                    return false;
+                }
+            }
+            i += 1;
+        }
+        mem.arena_reset(arena.&);
+        r += 1;
+    }
+    const dt: u64 = time.as_ns(time.elapsed(t0));
+    mem.arena_deinit(arena.&);
+    @atomic_store(g_sink.&, sum);
+    print_bench("mem_arena_64b", ops, dt);
+    return sum != 0;
+}
+
+fn bench_mem_mi_alloc() bool {
+    const ops: u64 = 50000;
+    const a: mem.Allocator = mem.general_purpose_allocator();
+    const t0: time.Instant = time.now();
+    var sum: u64 = 0;
+    var i: u64 = 0;
+    while (i < ops) {
+        const res: [] u8 ! mem.AllocError = mem.alloc(a, 64, 8);
+        switch (res) {
+            case .Ok(b): {
+                b[0] = (i & 255).@cast(u8);
+                sum = sum +% b[0].@cast(u64);
+                mem.free(a, b, 8);
+            }
+            else: { return false; }
+        }
+        i += 1;
+    }
+    const dt: u64 = time.as_ns(time.elapsed(t0));
+    @atomic_store(g_sink.&, sum);
+    print_bench("mem_mi_alloc_free_64b", ops, dt);
+    return sum != 0;
+}
+
+fn bench_fs_4k_rw() bool {
+    const path: str = "temp/bench_io_4k.bin";
+    var k: usize = 0;
+    while (k < 4096) {
+        g_io_buf[k] = (k & 255).@cast(u8);
+        k += 1;
+    }
+
+    const f_res: fs.File ! fs.IoError = fs.open_mode(path, .ReadWriteCreate);
+    var f: fs.File;
+    switch (f_res) {
+        case .Ok(v): { f = v; }
+        else: { return false; }
+    }
+
+    const blocks: u64 = 256;
+    const ops: u64 = blocks * 2;
+    const t0: time.Instant = time.now();
+    var b: u64 = 0;
+    while (b < blocks) {
+        const off: u64 = b * 4096;
+        const wr: void ! fs.IoError = fs.write_all_at(f.&, g_io_buf[0..4096], off);
+        switch (wr) {
+            case .Ok: {}
+            else: {
+                _ = fs.close(f.&);
+                return false;
+            }
+        }
+        b += 1;
+    }
+    var rsum: u64 = 0;
+    b = 0;
+    while (b < blocks) {
+        const off: u64 = b * 4096;
+        const rd: void ! fs.IoError = fs.read_exact_at(f.&, g_io_buf[0..4096], off);
+        switch (rd) {
+            case .Ok: { rsum = rsum +% g_io_buf[0].@cast(u64); }
+            else: {
+                _ = fs.close(f.&);
+                return false;
+            }
+        }
+        b += 1;
+    }
+    const dt: u64 = time.as_ns(time.elapsed(t0));
+    _ = fs.close(f.&);
+    @atomic_store(g_sink.&, rsum);
+    print_bench("io_fs_4k_rw", ops, dt);
+    return true;
+}
+
+fn main() i32 {
+    if (@not(bench_sync_call())) { return 1; }
+    if (@not(bench_async_fast_recurse())) { return 2; }
+    if (@not(bench_spawn_throughput())) { return 3; }
+    if (@not(bench_await_all())) { return 4; }
+    if (@not(bench_await_any())) { return 5; }
+    if (@not(bench_mem_arena())) { return 6; }
+    if (@not(bench_mem_mi_alloc())) { return 7; }
+    if (@not(bench_fs_4k_rw())) { return 8; }
+    return 0;
+}
