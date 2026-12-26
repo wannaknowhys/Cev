@@ -1,7 +1,7 @@
 # Cev TODO（放行边界与后续演进待办）
 
 > 与根目录 [`DESIGN.md`](DESIGN.md)、[`DONE.md`](DONE.md) 并列维护，记录已明确“暂时放行”的工程边界及后续排期任务；已完成并验证的条目按规范原文归档至 `DONE.md`。
-> 基线：Windows + Alpine Linux (musl) + Debian 12 (glibc, Clang 19/22) + GitHub Actions（Linux LLVM 19–22 + Windows + macOS arm64）全套测试 `-Werror` 零警告通过（`36/36` syntax、`126/126` sema、`13/13` runtime、`133/133` e2e、`246/246` IR alloca-entry lint；`std/mem`、`std/fs` `io_uring`/IOCP、hosted/embedded 信号隔离、`@offload` 挂起亲和性）。
+> 基线：GitHub Actions 8-job CI（Linux LLVM 19–22 含 LLVM 22 `--require-io-uring`、Windows Clang+MSVC 差分、macOS arm64 Homebrew LLVM、Alpine musl 静态构建、Linux ASan+UBSan 全范围）全套测试 `-Werror` 零警告通过（`133/133` RT ABI + `cev_rt.c` 产出 IR 守卫、`261/261` IR lint+verify、`36/36` syntax、`153/153` sema、`16/16` runtime、`224/224` e2e；`std/mem`、`std/fs` `io_uring`/IOCP、`std/time`、`std/cpu`、hosted/embedded 信号隔离、`@offload` 挂起亲和性）。
 
 ---
 
@@ -12,20 +12,16 @@
 
 - [x] **Phase B（Step 3）：`CevIoReq` 通道（`offload` / `io_uring` / `IOCP`）+ `std/fs` 第一刀（紧随 Phase A，`DESIGN.md` §11.4）**
   - Step 3a / 3a.1（已完成，Win + Alpine 双平台验证通过）：`@__io_submit` + `CevIoReq` + `offload` + `std/fs`（正交 `OpenAccess`/`OpenDisposition`/`perm` + `open_mode` 便捷封装、`IoError` 含 `AlreadyExists`/`UnexpectedEof`/`WriteZero`/`Misaligned` 失败后诊断、全平台 `File` 原子 `state` 防 `close` 竞态）。
-  - Step 3b.0 / 3b（已完成，Win + Alpine 双平台验证通过）：`runtime/cev_os.c` 全量切至 `cev_mi_alloc`；Linux raw-syscall `io_uring`（零 `liburing` / 零 `linux-headers`，`--io=auto` 优先探测并支持回退，`--io=io_uring` 严格模式）+ `eventfd`/self-pipe 替换 POSIX 20ms park 轮询。
+  - Step 3b.0 / 3b（已完成，Win + Alpine 双平台验证通过）：`runtime/cev_os.c` 全量切至 `cev_mi_alloc`；Linux raw-syscall `io_uring`（零 `liburing` / 零 `linux-headers`，`--io=auto` 优先探测并支持回退，`--io=io_uring` 严格模式，`eventfd` 负责 poller 关闭唤醒）+ 无轮询阻塞 `pthread_cond_wait` 替换 POSIX 20ms park 轮询。
   - Step 3c（已完成，Win + Alpine 双平台验证通过）：Windows 原生 IOCP 引擎（零 CRT，纯 `kernel32.dll`，`--io=auto` 优先 IOCP 并支持回退，`--io=iocp` 严格模式，按需懒启动单 poller 线程）。
 
 - [ ] **Linux 零 libc `_start` 垫片与 `--link-libc` 对齐**（`runtime/cev_os.c`、`compiler/cli/driver.c`）
-  - 现状：POSIX worker park 已通过 `eventfd`/self-pipe 实现零轮询真阻塞唤醒，且 `runtime/cev_os.c` 已全面切至 `cev_mi_alloc` 去除 `malloc`/`HeapAlloc` 依赖；Linux hosted 目标当前仍依赖宿主 libc 提供 `pthread`/syscall 封装，`--link-libc` 仅在 Windows 侧生效。
+  - 现状：POSIX worker park 已通过无轮询阻塞 `pthread_cond_wait` 实现真阻塞唤醒（Linux `io_uring` poller 另有专用 `eventfd` 关闭唤醒），且 `runtime/cev_os.c` 已全面切至 `cev_mi_alloc` 去除 `malloc`/`HeapAlloc` 依赖；Linux hosted 目标当前仍依赖宿主 libc 提供 `pthread`/syscall 封装，`--link-libc` 仅在 Windows 侧生效。
   - 待办：后续按需评估 Linux 零 libc `_start` 垫片与 raw `clone`/`futex` 线程层。
 
 - [ ] **`@mode_require(offload)` 静态调用图 C 回调边界扩展**（`compiler/core/sema.c` Pass 3）
   - 现状：已覆盖 `main`、全部 `spawn`/`await.all`/`await.any` 目标及无 `main` 库函数入口；间接函数指针由 `Debug`/`ReleaseSafe` 运行时入口检查兜底。
   - 待办：待 `rt.block_on(...)` 落地后，将经 `extern sync fn` C 回调反向桥接进入异步世界的入口一并纳入静态 BFS 根集合；按需评估未来是否扩展其它 mode。
-
-- [ ] **CLI 额外 C 源文件 `--c-src` 固定上限（16 个）**（`compiler/cli/main.c:228-232`）
-  - 现状：当前 CLI 临时放行最多 16 个 `--c-src <file.c>` 直链输入。
-  - 待办：后续接入自研 Project Builder（`DESIGN.md` §6 / §18 Q23）时取消固定数组上限，并纳入内容 hash 增量构建管线。
 
 - [ ] **Worker 纯计算超长循环的“尊重放行”边界**（`DESIGN.md` §13.1）
   - 现状：`cev_fast_call_sqe` / `cev_fast_ret_cqe` 仅在调用/返回与 `@yield()` 边界检查时间片；函数内部无调用、无 `@yield()` 的纯算术死循环或超长循环不插编译器轮询桩。
@@ -59,8 +55,8 @@
 - [ ] **包级 `global struct` 单例与 `init`/`fini` 逆拓扑序生命周期**（`DESIGN.md` §5 / §6.1 / §10）
   - Package v1（`cev.pkg`、`import`、`pub`、子目录递归、单平台后缀）与单文件 `on_exit` 已落地归档；后续补齐 `global struct` 进程级单例以及按拓扑序/逆拓扑序执行的 `await pkg.init()` / `await pkg.fini()`（汇合条件：`fini` 完成 ∧ `active_tasks == 0`）。
 
-- [ ] **`move` 语义（延后至首个非 POD owned 资源落地时一并实施）**（`DESIGN.md` §8–§9）
-  - 待引入堆分配器 / 堆 buffer、`stream` 或 OS fd 等线性资源句柄后，统一在 `spawn` / `await.any` 与所有权转移边界落地 `move` 语义及 use-after-move 静态检查（避免在纯 POD 阶段空转）。
+- [ ] **`move` 语义（与线性资源边界联动）**（`DESIGN.md` §8–§9）
+  - 已有 `std/mem` 分配器与 `std/fs.File`（当前按单所有权契约约定、未引入借用检查器）；待扩展 `stream` / socket 等更多线性资源句柄时，统一在 `spawn` / `await.any` 与所有权转移边界落地 `move` 语义及 use-after-move 静态检查。
 
 - [ ] **同步世界反向阻塞桥 `rt.block_on(...)`**（`DESIGN.md` §11.2）
   - 在非核心 Worker OS 线程上投递 SQE 并阻塞等 CQE（带核心异步 Worker TLS 自锁检测 panic）。

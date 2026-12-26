@@ -85,3 +85,5 @@
   - 落地私有函数 `define internal`、禁跨包访问/构造私有结构体、禁跨包重复/冲突 `extern`、Route A 穿透 `block break`、`spawn`/`await.all` 拦截 `T ! E` 裸丢弃、左到右求值快照补齐、C ABI 递归指针检查、`else-if` 穷尽返回与 `null` 函数指针（含 `==`/`!=`）；Windows（`36/36` syntax、`113/113` sema、`98/98` e2e）与 Alpine Linux（`36/36` syntax、`113/113` sema、`99/99` e2e）双平台 `-Werror` 零警告通过。
 - [x] **审计收口 Commit 3：文档清洗、工程取舍归档与 `CEV_SQE_F_HAS_SRET` 清理**
   - 移除未使用的 `CEV_SQE_F_HAS_SRET`；清洗 `DESIGN.md` 历史矛盾，补齐 `defer` 独立规格、CLI 标志总表、三档 FFI 表格及 #8/#27/#30/#32/#34 工程取舍；同步归档 `DONE.md` 并去重清理 `TODO.md`。
+
+- [x] **CLI 额外 C 源文件 `--c-src` 固定上限（16 个）**（完成日期：2026-12-26，`compiler/cli/main.c` + `driver.c` 改为动态数组并接入 `rt-v1` 内容寻址对象缓存；验证用例 `driver_dynamic_c_src_over_16`）

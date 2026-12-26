@@ -87,7 +87,7 @@ For a taste of Cev's explicit `sync`/`async` split and structured concurrency (`
 
 ## Running Tests
 
-Run all test suites (syntax, sema, IR lint, runtime, e2e) via the root scripts:
+Run all test suites (RT ABI, syntax, sema, IR lint+verify, runtime, e2e) via the root scripts:
 
 ### Windows
 
@@ -104,6 +104,7 @@ build.bat test
 Individual runners can also be invoked directly once `cevc` is built:
 
 ```sh
+python3 tests/check_rt_abi.py
 python3 tests/run_syntax_tests.py <path-to-cevc>
 python3 tests/run_sema_tests.py <path-to-cevc>
 python3 tests/run_ir_lint.py <path-to-cevc>
@@ -116,7 +117,7 @@ Note: On Linux containers with `seccomp` blocking `io_uring_setup`, the `io_urin
 ## Current Status
 
 - **Completed**: Phase B async I/O and `std/fs` are closed end-to-end across Linux (`io_uring` + offload fallback) and Windows (`IOCP` + offload fallback), along with the initial `std/mem` allocator foundation and P0 compiler/runtime safety fixes.
-- **Known limitations**: Escape checking is scoped to Route A obvious local/parameter escapes (not a full borrow checker); the runtime still depends on `libc` for parts of OS/allocation plumbing; `std/` covers core `mem`, `fs`, `time`, and `cpu` so far.
+- **Known limitations**: Escape checking is scoped to Route A obvious local/parameter escapes (not a full borrow checker); on POSIX hosts the runtime still links against the host `libc` (`pthread`/syscalls), while Windows pure Cev executables default to `-nostdlib` (`kernel32.dll` only); `std/` covers core `mem`, `fs`, `time`, and `cpu` so far.
 
 ## Documentation
 
