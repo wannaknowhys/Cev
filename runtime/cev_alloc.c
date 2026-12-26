@@ -31,7 +31,11 @@
 #define CEV_MI_TF_ABANDONED     ((uintptr_t)1u)
 #define CEV_MI_TF_PTR_MASK      (~CEV_MI_TF_ABANDONED)
 
-#define CEV_MI_SWEEP_THRESHOLD  32u
+/* Bounded slow-path scan budgets (O(1) worst-case per slow allocation or lock hold). */
+#define CEV_MI_FULL_SCAN_BUDGET    8u
+#define CEV_MI_ADOPT_SCAN_BUDGET   16u
+#define CEV_MI_SWEEP_SCAN_BUDGET   8u
+#define CEV_MI_SWEEP_REMOTE_STRIDE 64u
 
 static const uint32_t k_bin_sizes[CEV_MI_NUM_BINS] = {
     8u,    16u,   24u,   32u,
@@ -67,18 +71,34 @@ typedef struct CevMiPage {
     struct CevMiPage *prev;
 } CevMiPage;
 
+typedef struct CevMiPageQueue {
+    CevMiPage *head;
+    CevMiPage *tail;
+} CevMiPageQueue;
+
 typedef struct CevMiHeap {
     uint64_t tid;
     CevMiPage *pages[CEV_MI_NUM_BINS];
-    CevMiPage *full_pages[CEV_MI_NUM_BINS];
+    CevMiPageQueue full_pages[CEV_MI_NUM_BINS];
 } CevMiHeap;
 
 /* Monotonic never-reused thread heap ID (0 is reserved for abandoned pages). */
 static _Atomic uint64_t g_next_heap_tid = 1u;
 
 /* Abandoned pages awaiting adoption or reclamation (protected by cev_os_alloc_global_lock). */
-static CevMiPage *g_abandoned_bins[CEV_MI_NUM_BINS];
+static CevMiPageQueue g_abandoned_bins[CEV_MI_NUM_BINS];
+static _Atomic uint32_t g_abandoned_bin_count[CEV_MI_NUM_BINS];
 static _Atomic uint32_t g_abandoned_count = 0u;
+static _Atomic uint64_t g_abandoned_remote_frees = 0u;
+static _Atomic uint64_t g_abandoned_remote_swept = 0u;
+static uint32_t g_sweep_bin_cursor = 0u;
+
+/* Cold-path diagnostic counters (relaxed atomics, never touched on fast path). */
+static _Atomic uint64_t g_stat_slow_allocs = 0u;
+static _Atomic uint64_t g_stat_full_pages_scanned = 0u;
+static _Atomic uint64_t g_stat_adopt_pages_scanned = 0u;
+static _Atomic uint64_t g_stat_sweep_pages_scanned = 0u;
+static _Atomic uint64_t g_stat_abandoned_pages_reclaimed = 0u;
 
 static inline bool cev_mi_is_pow2(uint64_t n) {
     return n != 0u && (n & (n - 1u)) == 0u;
@@ -150,6 +170,50 @@ static void cev_mi_list_remove(CevMiPage **head, CevMiPage *page) {
     }
     page->prev = NULL;
     page->next = NULL;
+}
+
+/* Head+tail queue helpers for O(1) round-robin rotation. */
+static void cev_mi_q_push_back(CevMiPageQueue *q, CevMiPage *page) {
+    page->prev = q->tail;
+    page->next = NULL;
+    if (q->tail != NULL) {
+        q->tail->next = page;
+    } else {
+        q->head = page;
+    }
+    q->tail = page;
+}
+
+static void cev_mi_q_remove(CevMiPageQueue *q, CevMiPage *page) {
+    if (page->prev != NULL) {
+        page->prev->next = page->next;
+    } else if (q->head == page) {
+        q->head = page->next;
+    }
+    if (page->next != NULL) {
+        page->next->prev = page->prev;
+    } else if (q->tail == page) {
+        q->tail = page->prev;
+    }
+    page->prev = NULL;
+    page->next = NULL;
+}
+
+static void cev_mi_q_rotate_head_to_tail(CevMiPageQueue *q, CevMiPage *page) {
+    if (q->head == q->tail) {
+        return;
+    }
+    cev_mi_q_remove(q, page);
+    cev_mi_q_push_back(q, page);
+}
+
+/* Anti-churn revival threshold (mimalloc-style): require >= 1/8 (min 1) free slots. */
+static inline bool cev_mi_page_is_mostly_used(const CevMiPage *page) {
+    uint32_t slack = page->capacity >> 3u;
+    if (slack == 0u) {
+        slack = 1u;
+    }
+    return page->used + slack > page->capacity;
 }
 
 /*
@@ -264,59 +328,130 @@ static CevMiPage *cev_mi_page_create(uint32_t bin_idx, uint64_t tid) {
 
 /*
  * Must be called while holding cev_os_alloc_global_lock().
- * Reclaims abandoned pages whose remaining live blocks were remotely freed.
+ * Incrementally reclaims empty abandoned pages across bins with a strict O(1) budget.
  */
-static void cev_mi_sweep_abandoned_locked(void) {
-    for (uint32_t b = 0u; b < CEV_MI_NUM_BINS; ++b) {
-        CevMiPage *p = g_abandoned_bins[b];
-        while (p != NULL) {
-            CevMiPage *next = p->next;
+static void cev_mi_sweep_abandoned_bounded_locked(uint32_t max_pages) {
+    uint32_t scanned = 0u;
+    uint32_t reclaimed = 0u;
+    uint32_t bins_checked = 0u;
+    uint32_t b = g_sweep_bin_cursor % CEV_MI_NUM_BINS;
+
+    while (scanned < max_pages && bins_checked < CEV_MI_NUM_BINS) {
+        CevMiPageQueue *q = &g_abandoned_bins[b];
+        CevMiPage *stop_at = NULL;
+        bool bin_exhausted = true;
+
+        while (scanned < max_pages && q->head != NULL) {
+            CevMiPage *p = q->head;
+            if (p == stop_at) {
+                break;
+            }
+            scanned += 1u;
             (void)cev_mi_collect_thread_free(p, true);
             if (p->used == 0u) {
-                cev_mi_list_remove(&g_abandoned_bins[b], p);
+                cev_mi_q_remove(q, p);
+                uint32_t bcnt = atomic_load_explicit(&g_abandoned_bin_count[b], memory_order_relaxed);
+                if (bcnt > 0u) {
+                    atomic_store_explicit(&g_abandoned_bin_count[b], bcnt - 1u, memory_order_release);
+                }
                 uint32_t cnt = atomic_load_explicit(&g_abandoned_count, memory_order_relaxed);
                 if (cnt > 0u) {
                     atomic_store_explicit(&g_abandoned_count, cnt - 1u, memory_order_release);
                 }
                 p->magic = 0u;
                 cev_os_page_free_aligned(p, CEV_MI_PAGE_SIZE, CEV_MI_PAGE_SIZE);
+                reclaimed += 1u;
+            } else {
+                if (stop_at == NULL) {
+                    stop_at = p;
+                }
+                cev_mi_q_rotate_head_to_tail(q, p);
+                if (scanned >= max_pages && q->head != stop_at) {
+                    bin_exhausted = false;
+                }
             }
-            p = next;
         }
+
+        if (bin_exhausted) {
+            b = (b + 1u) % CEV_MI_NUM_BINS;
+            bins_checked += 1u;
+        } else {
+            break;
+        }
+    }
+
+    g_sweep_bin_cursor = b;
+    uint64_t rf = atomic_load_explicit(&g_abandoned_remote_frees, memory_order_relaxed);
+    if (atomic_load_explicit(&g_abandoned_count, memory_order_relaxed) == 0u) {
+        atomic_store_explicit(&g_abandoned_remote_swept, rf, memory_order_relaxed);
+    } else if (reclaimed == 0u) {
+        uint64_t sw = atomic_load_explicit(&g_abandoned_remote_swept, memory_order_relaxed);
+        uint64_t next_sw = (rf - sw > (uint64_t)CEV_MI_SWEEP_REMOTE_STRIDE)
+                               ? (sw + (uint64_t)CEV_MI_SWEEP_REMOTE_STRIDE)
+                               : rf;
+        atomic_store_explicit(&g_abandoned_remote_swept, next_sw, memory_order_relaxed);
+    }
+    if (scanned > 0u) {
+        atomic_fetch_add_explicit(&g_stat_sweep_pages_scanned, scanned, memory_order_relaxed);
+    }
+    if (reclaimed > 0u) {
+        atomic_fetch_add_explicit(&g_stat_abandoned_pages_reclaimed, reclaimed, memory_order_relaxed);
     }
 }
 
-/* Try to adopt an abandoned page for `bin_idx` into `heap`. */
+/* Try to adopt an abandoned page for `bin_idx` into `heap` with bounded lock hold. */
 static CevMiPage *cev_mi_adopt_abandoned(CevMiHeap *heap, uint32_t bin_idx) {
-    if (atomic_load_explicit(&g_abandoned_count, memory_order_acquire) == 0u) {
+    bool bin_has = atomic_load_explicit(&g_abandoned_bin_count[bin_idx], memory_order_acquire) != 0u;
+    bool need_sweep = false;
+    if (atomic_load_explicit(&g_abandoned_count, memory_order_relaxed) != 0u) {
+        uint64_t rf = atomic_load_explicit(&g_abandoned_remote_frees, memory_order_relaxed);
+        uint64_t sw = atomic_load_explicit(&g_abandoned_remote_swept, memory_order_relaxed);
+        if (rf - sw >= (uint64_t)CEV_MI_SWEEP_REMOTE_STRIDE) {
+            need_sweep = true;
+        }
+    }
+    if (!bin_has && !need_sweep) {
         return NULL;
     }
 
     CevMiPage *adopted = NULL;
+    CevMiPage *fallback = NULL;
+    uint32_t scanned = 0u;
+
     cev_os_alloc_global_lock();
 
-    CevMiPage *p = g_abandoned_bins[bin_idx];
-    while (p != NULL) {
-        CevMiPage *next = p->next;
+    CevMiPageQueue *q = &g_abandoned_bins[bin_idx];
+    CevMiPage *stop_at = NULL;
+    while (scanned < CEV_MI_ADOPT_SCAN_BUDGET && q->head != NULL) {
+        CevMiPage *p = q->head;
+        if (p == stop_at) {
+            break;
+        }
+        scanned += 1u;
         (void)cev_mi_collect_thread_free(p, true);
         if (p->used == 0u) {
-            /* Fully empty abandoned page: adopt (resetting bump cursor) or reclaim. */
-            cev_mi_list_remove(&g_abandoned_bins[bin_idx], p);
+            /* Fully empty abandoned page: reset bump cursor and adopt immediately. */
+            cev_mi_q_remove(q, p);
+            uint32_t bcnt = atomic_load_explicit(&g_abandoned_bin_count[bin_idx], memory_order_relaxed);
+            if (bcnt > 0u) {
+                atomic_store_explicit(&g_abandoned_bin_count[bin_idx], bcnt - 1u, memory_order_release);
+            }
             uint32_t cnt = atomic_load_explicit(&g_abandoned_count, memory_order_relaxed);
             if (cnt > 0u) {
                 atomic_store_explicit(&g_abandoned_count, cnt - 1u, memory_order_release);
             }
-            if (adopted == NULL) {
-                p->free = NULL;
-                p->local_free = NULL;
-                p->bump_idx = 0u;
-                adopted = p;
-                break;
+            p->free = NULL;
+            p->local_free = NULL;
+            p->bump_idx = 0u;
+            adopted = p;
+            break;
+        }
+        if (cev_mi_page_has_free(p) && !cev_mi_page_is_mostly_used(p)) {
+            cev_mi_q_remove(q, p);
+            uint32_t bcnt = atomic_load_explicit(&g_abandoned_bin_count[bin_idx], memory_order_relaxed);
+            if (bcnt > 0u) {
+                atomic_store_explicit(&g_abandoned_bin_count[bin_idx], bcnt - 1u, memory_order_release);
             }
-            p->magic = 0u;
-            cev_os_page_free_aligned(p, CEV_MI_PAGE_SIZE, CEV_MI_PAGE_SIZE);
-        } else if (cev_mi_page_has_free(p)) {
-            cev_mi_list_remove(&g_abandoned_bins[bin_idx], p);
             uint32_t cnt = atomic_load_explicit(&g_abandoned_count, memory_order_relaxed);
             if (cnt > 0u) {
                 atomic_store_explicit(&g_abandoned_count, cnt - 1u, memory_order_release);
@@ -324,11 +459,34 @@ static CevMiPage *cev_mi_adopt_abandoned(CevMiHeap *heap, uint32_t bin_idx) {
             adopted = p;
             break;
         }
-        p = next;
+        if (fallback == NULL && cev_mi_page_has_free(p)) {
+            fallback = p;
+        }
+        if (stop_at == NULL) {
+            stop_at = p;
+        }
+        cev_mi_q_rotate_head_to_tail(q, p);
     }
 
-    if (atomic_load_explicit(&g_abandoned_count, memory_order_relaxed) >= CEV_MI_SWEEP_THRESHOLD) {
-        cev_mi_sweep_abandoned_locked();
+    if (adopted == NULL && fallback != NULL) {
+        cev_mi_q_remove(q, fallback);
+        uint32_t bcnt = atomic_load_explicit(&g_abandoned_bin_count[bin_idx], memory_order_relaxed);
+        if (bcnt > 0u) {
+            atomic_store_explicit(&g_abandoned_bin_count[bin_idx], bcnt - 1u, memory_order_release);
+        }
+        uint32_t cnt = atomic_load_explicit(&g_abandoned_count, memory_order_relaxed);
+        if (cnt > 0u) {
+            atomic_store_explicit(&g_abandoned_count, cnt - 1u, memory_order_release);
+        }
+        adopted = fallback;
+    }
+
+    if (need_sweep) {
+        uint64_t rf = atomic_load_explicit(&g_abandoned_remote_frees, memory_order_relaxed);
+        uint64_t sw = atomic_load_explicit(&g_abandoned_remote_swept, memory_order_relaxed);
+        if (rf - sw >= (uint64_t)CEV_MI_SWEEP_REMOTE_STRIDE) {
+            cev_mi_sweep_abandoned_bounded_locked(CEV_MI_SWEEP_SCAN_BUDGET);
+        }
     }
 
     if (adopted != NULL) {
@@ -340,6 +498,9 @@ static CevMiPage *cev_mi_adopt_abandoned(CevMiHeap *heap, uint32_t bin_idx) {
     }
 
     cev_os_alloc_global_unlock();
+    if (scanned > 0u) {
+        atomic_fetch_add_explicit(&g_stat_adopt_pages_scanned, scanned, memory_order_relaxed);
+    }
     return adopted;
 }
 
@@ -359,8 +520,10 @@ static inline void *cev_mi_page_pop_fast(CevMiPage *page) {
     return NULL;
 }
 
-/* Slow path: collect existing pages, scan full_pages for remote frees, adopt abandoned, or map new page. */
+/* Slow path: collect active pages, bounded full_pages probe, adopt abandoned, fallback, or map new page. */
 static void *cev_mi_alloc_slow(CevMiHeap *heap, uint32_t bin_idx) {
+    atomic_fetch_add_explicit(&g_stat_slow_allocs, 1u, memory_order_relaxed);
+
     /* 1. Walk active pages in this bin and collect local/remote frees. */
     CevMiPage *p = heap->pages[bin_idx];
     while (p != NULL) {
@@ -373,31 +536,65 @@ static void *cev_mi_alloc_slow(CevMiHeap *heap, uint32_t bin_idx) {
             }
             return cev_mi_page_pop_fast(p);
         }
-        /* Still full: park on full_pages so fast path skips it. */
+        /* Still full: park at full_pages tail so fast path skips it. */
         cev_mi_list_remove(&heap->pages[bin_idx], p);
         p->in_full_list = 1u;
-        cev_mi_list_push(&heap->full_pages[bin_idx], p);
+        cev_mi_q_push_back(&heap->full_pages[bin_idx], p);
         p = next;
     }
 
-    /* 2. Check full_pages for remote thread_free returns. */
-    p = heap->full_pages[bin_idx];
-    while (p != NULL) {
-        CevMiPage *next = p->next;
-        cev_mi_page_collect(p);
-        if (cev_mi_page_has_free(p)) {
-            cev_mi_list_remove(&heap->full_pages[bin_idx], p);
-            p->in_full_list = 0u;
-            cev_mi_list_push(&heap->pages[bin_idx], p);
-            return cev_mi_page_pop_fast(p);
+    /* 2. Bounded round-robin scan of full_pages for remote frees (O(1) per slow alloc). */
+    CevMiPageQueue *fq = &heap->full_pages[bin_idx];
+    CevMiPage *fallback = NULL;
+    CevMiPage *stop_at = NULL;
+    uint32_t scanned = 0u;
+    while (scanned < CEV_MI_FULL_SCAN_BUDGET && fq->head != NULL) {
+        CevMiPage *fp = fq->head;
+        if (fp == stop_at) {
+            break;
         }
-        p = next;
+        scanned += 1u;
+        cev_mi_page_collect(fp);
+        if (fp->used == 0u) {
+            cev_mi_q_remove(fq, fp);
+            fp->free = NULL;
+            fp->local_free = NULL;
+            fp->bump_idx = 0u;
+            fp->in_full_list = 0u;
+            cev_mi_list_push(&heap->pages[bin_idx], fp);
+            atomic_fetch_add_explicit(&g_stat_full_pages_scanned, scanned, memory_order_relaxed);
+            return cev_mi_page_pop_fast(fp);
+        }
+        if (cev_mi_page_has_free(fp) && !cev_mi_page_is_mostly_used(fp)) {
+            cev_mi_q_remove(fq, fp);
+            fp->in_full_list = 0u;
+            cev_mi_list_push(&heap->pages[bin_idx], fp);
+            atomic_fetch_add_explicit(&g_stat_full_pages_scanned, scanned, memory_order_relaxed);
+            return cev_mi_page_pop_fast(fp);
+        }
+        if (fallback == NULL && cev_mi_page_has_free(fp)) {
+            fallback = fp;
+        }
+        if (stop_at == NULL) {
+            stop_at = fp;
+        }
+        cev_mi_q_rotate_head_to_tail(fq, fp);
+    }
+    if (scanned > 0u) {
+        atomic_fetch_add_explicit(&g_stat_full_pages_scanned, scanned, memory_order_relaxed);
     }
 
-    /* 3. Try adopting an abandoned page from an exited thread. */
+    /* 3. Try adopting an abandoned page from an exited thread (bounded). */
     CevMiPage *fresh = cev_mi_adopt_abandoned(heap, bin_idx);
+    if (fresh == NULL && fallback != NULL) {
+        /* 4. Reuse a mostly-used full page that already has free slots instead of mapping a new OS page. */
+        cev_mi_q_remove(fq, fallback);
+        fallback->in_full_list = 0u;
+        cev_mi_list_push(&heap->pages[bin_idx], fallback);
+        return cev_mi_page_pop_fast(fallback);
+    }
     if (fresh == NULL) {
-        /* 4. Allocate a brand-new 64 KiB segment-aligned page from the OS. */
+        /* 5. Allocate a brand-new 64 KiB segment-aligned page from the OS. */
         fresh = cev_mi_page_create(bin_idx, heap->tid);
         if (fresh == NULL) {
             return NULL;
@@ -493,10 +690,22 @@ void cev_mi_free(void *ptr, uint64_t len, uint64_t align) {
 
         uint32_t bin_idx = page->bin_idx;
         if (page->in_full_list != 0u) {
-            /* Page now has a free slot: move back to active list. */
-            cev_mi_list_remove(&my_heap->full_pages[bin_idx], page);
-            page->in_full_list = 0u;
-            cev_mi_list_push(&my_heap->pages[bin_idx], page);
+            if (page->used == 0u) {
+                cev_mi_q_remove(&my_heap->full_pages[bin_idx], page);
+                page->in_full_list = 0u;
+                if (my_heap->pages[bin_idx] != NULL) {
+                    page->magic = 0u;
+                    cev_os_page_free_aligned(page, CEV_MI_PAGE_SIZE, CEV_MI_PAGE_SIZE);
+                } else {
+                    cev_mi_list_push(&my_heap->pages[bin_idx], page);
+                }
+            } else if (!cev_mi_page_is_mostly_used(page)) {
+                /* Crossed revival threshold: move back to active list. */
+                cev_mi_q_remove(&my_heap->full_pages[bin_idx], page);
+                page->in_full_list = 0u;
+                cev_mi_list_push(&my_heap->pages[bin_idx], page);
+            }
+            return;
         }
 
         if (page->used == 0u) {
@@ -524,6 +733,10 @@ void cev_mi_free(void *ptr, uint64_t len, uint64_t align) {
         if (atomic_compare_exchange_weak_explicit(
                 &page->thread_free, &old_val, new_val,
                 memory_order_acq_rel, memory_order_acquire)) {
+            if (ab_bit != 0u) {
+                /* Static global counter only; never dereferences `page` or `heap`. */
+                atomic_fetch_add_explicit(&g_abandoned_remote_frees, 1u, memory_order_relaxed);
+            }
             return;
         }
     }
@@ -551,7 +764,9 @@ static void cev_mi_abandon_page_list(CevMiPage *head, uint32_t bin_idx) {
                 p->magic = 0u;
                 cev_os_page_free_aligned(p, CEV_MI_PAGE_SIZE, CEV_MI_PAGE_SIZE);
             } else {
-                cev_mi_list_push(&g_abandoned_bins[bin_idx], p);
+                cev_mi_q_push_back(&g_abandoned_bins[bin_idx], p);
+                uint32_t bcnt = atomic_load_explicit(&g_abandoned_bin_count[bin_idx], memory_order_relaxed);
+                atomic_store_explicit(&g_abandoned_bin_count[bin_idx], bcnt + 1u, memory_order_release);
                 uint32_t cnt = atomic_load_explicit(&g_abandoned_count, memory_order_relaxed);
                 atomic_store_explicit(&g_abandoned_count, cnt + 1u, memory_order_release);
             }
@@ -570,13 +785,14 @@ void cev_mi_thread_abandon_heap(void *heap_ptr) {
     for (uint32_t b = 0u; b < CEV_MI_NUM_BINS; ++b) {
         cev_mi_abandon_page_list(heap->pages[b], b);
         heap->pages[b] = NULL;
-        cev_mi_abandon_page_list(heap->full_pages[b], b);
-        heap->full_pages[b] = NULL;
+        cev_mi_abandon_page_list(heap->full_pages[b].head, b);
+        heap->full_pages[b].head = NULL;
+        heap->full_pages[b].tail = NULL;
     }
 
     if (atomic_load_explicit(&g_abandoned_count, memory_order_acquire) > 0u) {
         cev_os_alloc_global_lock();
-        cev_mi_sweep_abandoned_locked();
+        cev_mi_sweep_abandoned_bounded_locked(CEV_MI_SWEEP_SCAN_BUDGET);
         cev_os_alloc_global_unlock();
     }
 
@@ -590,4 +806,17 @@ void cev_mi_thread_abandon_current(void) {
     }
     cev_os_alloc_tls_set(NULL);
     cev_mi_thread_abandon_heap(heap);
+}
+
+void cev_mi_get_stats(CevAllocStats *out_stats) {
+    if (out_stats == NULL) {
+        return;
+    }
+    out_stats->slow_allocs = atomic_load_explicit(&g_stat_slow_allocs, memory_order_relaxed);
+    out_stats->full_pages_scanned = atomic_load_explicit(&g_stat_full_pages_scanned, memory_order_relaxed);
+    out_stats->adopt_pages_scanned = atomic_load_explicit(&g_stat_adopt_pages_scanned, memory_order_relaxed);
+    out_stats->sweep_pages_scanned = atomic_load_explicit(&g_stat_sweep_pages_scanned, memory_order_relaxed);
+    out_stats->abandoned_pages_reclaimed = atomic_load_explicit(&g_stat_abandoned_pages_reclaimed, memory_order_relaxed);
+    out_stats->abandoned_pages_live = atomic_load_explicit(&g_abandoned_count, memory_order_acquire);
+    out_stats->_pad = 0u;
 }

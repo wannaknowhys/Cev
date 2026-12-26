@@ -403,11 +403,22 @@ void cev_os_alloc_global_unlock(void);
  * Platform-independent general-purpose allocator (runtime/cev_alloc.c).
  * Inspired by Microsoft mimalloc (MIT). Concurrency-safe (thread-safe).
  */
+typedef struct CevAllocStats {
+    uint64_t slow_allocs;
+    uint64_t full_pages_scanned;
+    uint64_t adopt_pages_scanned;
+    uint64_t sweep_pages_scanned;
+    uint64_t abandoned_pages_reclaimed;
+    uint32_t abandoned_pages_live;
+    uint32_t _pad;
+} CevAllocStats;
+
 void *cev_mi_alloc(uint64_t len, uint64_t align);
 int32_t cev_mi_resize(void *ptr, uint64_t old_len, uint64_t align, uint64_t new_len);
 void cev_mi_free(void *ptr, uint64_t len, uint64_t align);
 void cev_mi_thread_abandon_heap(void *heap_ptr);
 void cev_mi_thread_abandon_current(void);
+void cev_mi_get_stats(CevAllocStats *out_stats);
 
 #ifdef __cplusplus
 }

@@ -1304,6 +1304,256 @@ static int case_pkg_fini_lifo_drain_and_emergency_skip(void) {
     return 0;
 }
 
+typedef struct AllocRemoteCtx {
+    void **ptrs;
+    size_t count;
+    uint64_t block_size;
+} AllocRemoteCtx;
+
+#if defined(_WIN32)
+static DWORD WINAPI alloc_remote_free_proc(LPVOID arg) {
+    AllocRemoteCtx *ctx = (AllocRemoteCtx *)arg;
+    for (size_t i = 0u; i < ctx->count; ++i) {
+        cev_mi_free(ctx->ptrs[i], ctx->block_size, 8u);
+    }
+    return 0u;
+}
+
+static DWORD WINAPI alloc_orphan_producer_proc(LPVOID arg) {
+    AllocRemoteCtx *ctx = (AllocRemoteCtx *)arg;
+    for (size_t i = 0u; i < ctx->count; ++i) {
+        ctx->ptrs[i] = cev_mi_alloc(ctx->block_size, 8u);
+        if (ctx->ptrs[i] == NULL) {
+            return 1u;
+        }
+        ((uint8_t *)ctx->ptrs[i])[0] = (uint8_t)(i & 0xFFu);
+    }
+    return 0u;
+}
+#else
+static void *alloc_remote_free_proc(void *arg) {
+    AllocRemoteCtx *ctx = (AllocRemoteCtx *)arg;
+    for (size_t i = 0u; i < ctx->count; ++i) {
+        cev_mi_free(ctx->ptrs[i], ctx->block_size, 8u);
+    }
+    return NULL;
+}
+
+static void *alloc_orphan_producer_proc(void *arg) {
+    AllocRemoteCtx *ctx = (AllocRemoteCtx *)arg;
+    for (size_t i = 0u; i < ctx->count; ++i) {
+        ctx->ptrs[i] = cev_mi_alloc(ctx->block_size, 8u);
+        if (ctx->ptrs[i] == NULL) {
+            return (void *)(uintptr_t)1u;
+        }
+        ((uint8_t *)ctx->ptrs[i])[0] = (uint8_t)(i & 0xFFu);
+    }
+    return NULL;
+}
+#endif
+
+static int case_alloc_bounded_slowpath_and_orphan_reclaim(void) {
+    /*
+     * Subtest A: With 512 long-lived full pages in a single bin, 64 further slow-path
+     * allocations must scan at most O(1) full pages per slow allocation (budget = 8),
+     * not O(P^2).
+     */
+    const size_t base_pages = 512u;
+    const size_t extra_pages = 64u;
+    const size_t blocks_per_256_page = 255u;
+    const size_t base_count = base_pages * blocks_per_256_page;
+    const size_t extra_count = extra_pages * blocks_per_256_page;
+    const size_t total_a = base_count + extra_count;
+
+    void **ptrs_a = (void **)malloc(total_a * sizeof(void *));
+    if (ptrs_a == NULL) {
+        return fail_msg("alloc_bounded: malloc ptrs_a failed");
+    }
+
+    for (size_t i = 0u; i < base_count; ++i) {
+        ptrs_a[i] = cev_mi_alloc(256u, 8u);
+        if (ptrs_a[i] == NULL) {
+            for (size_t j = 0u; j < i; ++j) cev_mi_free(ptrs_a[j], 256u, 8u);
+            free(ptrs_a);
+            return fail_msg("alloc_bounded: base alloc failed");
+        }
+    }
+
+    CevAllocStats st0;
+    CevAllocStats st1;
+    cev_mi_get_stats(&st0);
+    for (size_t i = base_count; i < total_a; ++i) {
+        ptrs_a[i] = cev_mi_alloc(256u, 8u);
+        if (ptrs_a[i] == NULL) {
+            for (size_t j = 0u; j < i; ++j) cev_mi_free(ptrs_a[j], 256u, 8u);
+            free(ptrs_a);
+            return fail_msg("alloc_bounded: extra alloc failed");
+        }
+    }
+    cev_mi_get_stats(&st1);
+
+    uint64_t d_slow = st1.slow_allocs - st0.slow_allocs;
+    uint64_t d_full = st1.full_pages_scanned - st0.full_pages_scanned;
+    for (size_t i = 0u; i < total_a; ++i) {
+        cev_mi_free(ptrs_a[i], 256u, 8u);
+    }
+    free(ptrs_a);
+
+    if (d_slow < 50u || d_full > d_slow * 8u) {
+        fprintf(stderr, "alloc_bounded subtest A failed: d_slow=%llu d_full=%llu\n",
+                (unsigned long long)d_slow, (unsigned long long)d_full);
+        return 1;
+    }
+
+    /*
+     * Subtest B: Remote frees on full pages are discovered and revived via bounded rotation.
+     */
+    const size_t b_count = 32u * 63u; /* ~32 pages of 1024B blocks */
+    void **ptrs_b = (void **)malloc(b_count * sizeof(void *));
+    if (ptrs_b == NULL) {
+        return fail_msg("alloc_bounded: malloc ptrs_b failed");
+    }
+    for (size_t i = 0u; i < b_count; ++i) {
+        ptrs_b[i] = cev_mi_alloc(1024u, 8u);
+        if (ptrs_b[i] == NULL) {
+            for (size_t j = 0u; j < i; ++j) cev_mi_free(ptrs_b[j], 1024u, 8u);
+            free(ptrs_b);
+            return fail_msg("alloc_bounded: subtest B alloc failed");
+        }
+    }
+
+    AllocRemoteCtx rctx = { ptrs_b, b_count / 2u, 1024u };
+#if defined(_WIN32)
+    HANDLE rt_h = CreateThread(NULL, 64u * 1024u, alloc_remote_free_proc, &rctx, 0, NULL);
+    if (rt_h == NULL) {
+        for (size_t i = 0u; i < b_count; ++i) cev_mi_free(ptrs_b[i], 1024u, 8u);
+        free(ptrs_b);
+        return fail_msg("alloc_bounded: CreateThread remote free failed");
+    }
+    WaitForSingleObject(rt_h, INFINITE);
+    CloseHandle(rt_h);
+#else
+    pthread_t rth;
+    if (pthread_create(&rth, NULL, alloc_remote_free_proc, &rctx) != 0) {
+        for (size_t i = 0u; i < b_count; ++i) cev_mi_free(ptrs_b[i], 1024u, 8u);
+        free(ptrs_b);
+        return fail_msg("alloc_bounded: pthread_create remote free failed");
+    }
+    pthread_join(rth, NULL);
+#endif
+
+    for (size_t i = 0u; i < b_count / 2u; ++i) {
+        ptrs_b[i] = cev_mi_alloc(1024u, 8u);
+        if (ptrs_b[i] == NULL) {
+            for (size_t j = 0u; j < i; ++j) cev_mi_free(ptrs_b[j], 1024u, 8u);
+            for (size_t j = b_count / 2u; j < b_count; ++j) cev_mi_free(ptrs_b[j], 1024u, 8u);
+            free(ptrs_b);
+            return fail_msg("alloc_bounded: subtest B realloc failed");
+        }
+    }
+    for (size_t i = 0u; i < b_count; ++i) {
+        cev_mi_free(ptrs_b[i], 1024u, 8u);
+    }
+    free(ptrs_b);
+
+    /*
+     * Subtest C: Orphan-bin abandoned pages remotely freed are reclaimed incrementally
+     * without allocating in that bin again and without unbounded global sweep.
+     */
+    const size_t c_count = 24u * 31u; /* ~24 pages of 2048B blocks */
+    void **ptrs_c = (void **)calloc(c_count, sizeof(void *));
+    if (ptrs_c == NULL) {
+        return fail_msg("alloc_bounded: calloc ptrs_c failed");
+    }
+    AllocRemoteCtx octx = { ptrs_c, c_count, 2048u };
+#if defined(_WIN32)
+    HANDLE oh = CreateThread(NULL, 64u * 1024u, alloc_orphan_producer_proc, &octx, 0, NULL);
+    if (oh == NULL) {
+        free(ptrs_c);
+        return fail_msg("alloc_bounded: CreateThread orphan producer failed");
+    }
+    WaitForSingleObject(oh, INFINITE);
+    DWORD ocode = 1u;
+    GetExitCodeThread(oh, &ocode);
+    CloseHandle(oh);
+    if (ocode != 0u) {
+        free(ptrs_c);
+        return fail_msg("alloc_bounded: orphan producer failed");
+    }
+#else
+    pthread_t oth;
+    if (pthread_create(&oth, NULL, alloc_orphan_producer_proc, &octx) != 0) {
+        free(ptrs_c);
+        return fail_msg("alloc_bounded: pthread_create orphan producer failed");
+    }
+    void *oret = NULL;
+    pthread_join(oth, &oret);
+    if (oret != NULL) {
+        free(ptrs_c);
+        return fail_msg("alloc_bounded: orphan producer failed");
+    }
+#endif
+
+    CevAllocStats sc0;
+    cev_mi_get_stats(&sc0);
+    if (sc0.abandoned_pages_live < 20u) {
+        fprintf(stderr, "alloc_bounded subtest C expected >=20 abandoned pages, got %u\n",
+                sc0.abandoned_pages_live);
+        for (size_t i = 0u; i < c_count; ++i) cev_mi_free(ptrs_c[i], 2048u, 8u);
+        free(ptrs_c);
+        return 1;
+    }
+
+    /* Remotely free all abandoned 2048B blocks from main thread. */
+    for (size_t i = 0u; i < c_count; ++i) {
+        cev_mi_free(ptrs_c[i], 2048u, 8u);
+    }
+    free(ptrs_c);
+
+    /* Allocate only in a different bin (4096B) to drive incremental bounded sweeps. */
+    const size_t d_count = 16u * 15u; /* ~16 slow allocs in 4096B bin */
+    void **ptrs_d = (void **)malloc(d_count * sizeof(void *));
+    if (ptrs_d == NULL) {
+        return fail_msg("alloc_bounded: malloc ptrs_d failed");
+    }
+    for (size_t i = 0u; i < d_count; ++i) {
+        ptrs_d[i] = cev_mi_alloc(4096u, 8u);
+        if (ptrs_d[i] == NULL) {
+            for (size_t j = 0u; j < i; ++j) cev_mi_free(ptrs_d[j], 4096u, 8u);
+            free(ptrs_d);
+            return fail_msg("alloc_bounded: subtest C 4096B alloc failed");
+        }
+    }
+    for (size_t i = 0u; i < d_count; ++i) {
+        cev_mi_free(ptrs_d[i], 4096u, 8u);
+    }
+    free(ptrs_d);
+
+    CevAllocStats sc1;
+    cev_mi_get_stats(&sc1);
+    uint64_t d_reclaimed = sc1.abandoned_pages_reclaimed - sc0.abandoned_pages_reclaimed;
+    uint64_t d_swept = sc1.sweep_pages_scanned - sc0.sweep_pages_scanned;
+    cev_mi_thread_abandon_current();
+
+    if (sc1.abandoned_pages_live != 0u || d_reclaimed < 20u || d_swept > 64u) {
+        fprintf(stderr,
+                "alloc_bounded subtest C failed: live=%u reclaimed=%llu swept=%llu\n",
+                sc1.abandoned_pages_live,
+                (unsigned long long)d_reclaimed,
+                (unsigned long long)d_swept);
+        return 1;
+    }
+
+    printf("[PASS] alloc_bounded_slowpath_and_orphan_reclaim "
+           "(d_slow=%llu d_full=%llu reclaimed=%llu swept=%llu live=%u)\n",
+           (unsigned long long)d_slow,
+           (unsigned long long)d_full,
+           (unsigned long long)d_reclaimed,
+           (unsigned long long)d_swept,
+           sc1.abandoned_pages_live);
+    return 0;
+}
+
 typedef struct {
     const char *name;
     int (*fn)(void);
@@ -1327,6 +1577,7 @@ static const RtTestCase k_rt_cases[] = {
     {"external_threads_alloc_abandon_stability", case_external_threads_alloc_abandon_stability},
     {"auto_cpu_workers_and_nested_blk_overflow", case_auto_cpu_workers_and_nested_blk_overflow},
     {"pkg_fini_lifo_drain_and_emergency_skip", case_pkg_fini_lifo_drain_and_emergency_skip},
+    {"alloc_bounded_slowpath_and_orphan_reclaim", case_alloc_bounded_slowpath_and_orphan_reclaim},
 };
 
 int main(int argc, char **argv) {
