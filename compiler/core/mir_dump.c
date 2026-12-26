@@ -87,6 +87,7 @@ static void dump_operand(CevBuf *out, const MirOperand *op) {
         cev_buf_printf(out, "%" PRId64, op->as.i64_val);
         break;
     case MIR_OP_CONST_UINT:
+        if (op->num_is_neg) cev_buf_putc(out, '-');
         cev_buf_printf(out, "%" PRIu64, op->as.u64_val);
         break;
     case MIR_OP_CONST_FLOAT:

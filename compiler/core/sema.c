@@ -1694,7 +1694,15 @@ static bool coerce_expr(Sema *s, CevExpr *e, SemaType *target) {
                                 type_str(s, target));
                 return false;
             }
-            if (e->kind == EXPR_BINARY) {
+            if (e->kind == EXPR_INT) {
+                uint64_t mag = 0u;
+                if (!parse_u64_literal(e->as.num_lit.text, &mag)) {
+                    cev_diag_errorf(s->diags, e->span,
+                                    "integer literal out of range for '%s'",
+                                    type_str(s, target));
+                    return false;
+                }
+            } else if (e->kind == EXPR_BINARY) {
                 if (!coerce_expr(s, e->as.binary.lhs, target) ||
                     !coerce_expr(s, e->as.binary.rhs, target)) {
                     return false;

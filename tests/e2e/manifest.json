@@ -581,6 +581,16 @@
       ],
       "expect_rc": 0,
       "expect_stdout": "deep_layout_ok\n"
+    },
+    {
+      "name": "52_int_literal_to_float_neg",
+      "file": "tests/e2e/compiler/52_int_literal_to_float_neg.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "int_to_float_neg_ok\n"
     }
   ],
   "ir_checks": [

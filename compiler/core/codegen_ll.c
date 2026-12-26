@@ -923,7 +923,8 @@ static const char *emit_mir_operand(LlCg *cg, const MirOperand *op) {
         return format_int_imm(cg, op->type, op->as.i64_val, (uint64_t)op->as.i64_val);
     case MIR_OP_CONST_UINT:
         if (op->type != NULL && op->type->kind == STY_FLOAT) {
-            return format_double_hex(cg, (double)op->as.u64_val, op->type->as.float_ty.bits == 32u);
+            double dv = op->num_is_neg ? -(double)op->as.u64_val : (double)op->as.u64_val;
+            return format_double_hex(cg, dv, op->type->as.float_ty.bits == 32u);
         }
         return format_int_imm(cg, op->type, (int64_t)op->as.u64_val, op->as.u64_val);
     case MIR_OP_CONST_FLOAT:

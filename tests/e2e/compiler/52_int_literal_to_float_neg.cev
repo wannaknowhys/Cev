@@ -1,0 +1,45 @@
+// Regression test: negative integer literals coerced to f32/f64 in locals, globals, casts, and expressions.
+
+global const G_NEG64: f64 = -5;
+global const G_NEG32: f32 = -42;
+global const G_HEX: f64 = -0x10;
+
+fn main() i32 {
+    var x: f64 = -5;
+    if (x >= 0.0 || x != -5.0) {
+        return 1;
+    }
+
+    var y: f32 = -42;
+    if (y >= 0.0 || y != -42.0) {
+        return 2;
+    }
+
+    var hex_neg: f64 = -0x10;
+    if (hex_neg != -16.0) {
+        return 3;
+    }
+
+    // Magnitude exceeding INT64_MAX+1 (UINT64_MAX) negated to f64.
+    var big_neg: f64 = -18446744073709551615;
+    if (big_neg >= 0.0 || big_neg > -10000000000000000000.0) {
+        return 4;
+    }
+
+    var expr_neg: f64 = -5 + 2;
+    if (expr_neg != -3.0) {
+        return 5;
+    }
+
+    var cast_neg: f64 = (-7).@cast(f64);
+    if (cast_neg != -7.0) {
+        return 6;
+    }
+
+    if (G_NEG64 != -5.0 || G_NEG32 != -42.0 || G_HEX != -16.0) {
+        return 7;
+    }
+
+    @println("int_to_float_neg_ok");
+    return 0;
+}

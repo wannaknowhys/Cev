@@ -997,6 +997,7 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
         } else {
             op.kind = MIR_OP_CONST_UINT;
             op.as.u64_val = mag;
+            op.num_is_neg = e->as.num_lit.is_neg;
         }
         return op;
     }
