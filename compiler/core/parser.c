@@ -93,8 +93,8 @@ static CevStmt *parse_stmt(Parser *p);
 
 static bool can_start_type(CevTokenKind k) {
     return k == TOK_KW_CONST || k == TOK_DOT_STAR || k == TOK_QUESTION || k == TOK_LBRACKET ||
-           k == TOK_IDENT || k == TOK_KW_FN || k == TOK_KW_SYNC || k == TOK_KW_EXTERN ||
-           k == TOK_KW_AWAIT || k == TOK_LPAREN;
+           k == TOK_IDENT || k == TOK_KW_FN || k == TOK_KW_SYNC || k == TOK_KW_REENTRANT ||
+           k == TOK_KW_EXTERN || k == TOK_KW_AWAIT || k == TOK_LPAREN;
 }
 
 static CevType *parse_type(Parser *p);
@@ -120,6 +120,35 @@ static CevType *parse_type_atom(Parser *p) {
         cev_diag_errorf(p->diags, t->span,
                         "cannot use 'await' on non-extern function type (normal 'fn' is already async; use 'extern await fn')");
         return NULL;
+    }
+
+    if (t->kind == TOK_KW_REENTRANT) {
+        advance(p);
+        if (!expect(p, TOK_LPAREN, "'(' after 'reentrant' in handle type")) {
+            return NULL;
+        }
+        CevType *qe_ty = NULL;
+        if (cur(p)->kind != TOK_RPAREN) {
+            qe_ty = parse_type(p);
+            if (qe_ty == NULL) return NULL;
+        }
+        if (!expect(p, TOK_RPAREN, "')' after reentrant QE type")) {
+            return NULL;
+        }
+        CevType *reply_ty = NULL;
+        CevSpan end_sp = prev_tok(p)->span;
+        if (can_start_type(cur(p)->kind)) {
+            reply_ty = parse_type(p);
+            if (reply_ty == NULL) return NULL;
+            end_sp = reply_ty->span;
+        }
+        CevType *node = alloc_node(p, sizeof(CevType));
+        if (node == NULL) return NULL;
+        node->kind = TY_REENTRANT;
+        node->span = span_cover(t->span, end_sp);
+        node->as.reentrant_type.qe_type = qe_ty;
+        node->as.reentrant_type.reply_type = reply_ty;
+        return node;
     }
 
     if (t->kind == TOK_KW_EXTERN || t->kind == TOK_KW_SYNC || t->kind == TOK_KW_FN) {
@@ -328,6 +357,7 @@ static bool is_prefix_builtin(CevStr name) {
            cev_str_eq_cstr(name, "@neg") ||
            cev_str_eq_cstr(name, "@bnot") ||
            cev_str_eq_cstr(name, "@yield") ||
+           cev_str_eq_cstr(name, "@mbox_empty") ||
            cev_str_eq_cstr(name, "@__sleep_ms") ||
            cev_str_eq_cstr(name, "@__io_submit") ||
            cev_str_eq_cstr(name, "@__read_cycle_counter") ||
@@ -919,6 +949,15 @@ static CevExpr *parse_primary(Parser *p) {
         node->span = t->span;
         node->as.char_lit.text = t->text;
         node->as.char_lit.value = val;
+        return node;
+    }
+
+    if (t->kind == TOK_KW_RECEIVE) {
+        advance(p);
+        CevExpr *node = alloc_node(p, sizeof(CevExpr));
+        if (node == NULL) return NULL;
+        node->kind = EXPR_RECEIVE;
+        node->span = t->span;
         return node;
     }
 
@@ -1735,17 +1774,18 @@ static CevStmt *parse_stmt(Parser *p) {
         return parse_var_stmt(p);
     }
 
-    if (t->kind == TOK_KW_RETURN) {
+    if (t->kind == TOK_KW_RETURN || t->kind == TOK_KW_REPLY) {
+        bool is_reply = (t->kind == TOK_KW_REPLY);
         advance(p);
         CevExpr *val = NULL;
         if (cur(p)->kind != TOK_SEMI) {
             val = parse_expr(p);
             if (val == NULL) return NULL;
         }
-        if (!expect(p, TOK_SEMI, "';' after return")) return NULL;
+        if (!expect(p, TOK_SEMI, is_reply ? "';' after reply" : "';' after return")) return NULL;
         CevStmt *st = alloc_node(p, sizeof(CevStmt));
         if (st == NULL) return NULL;
-        st->kind = STMT_RETURN;
+        st->kind = is_reply ? STMT_REPLY : STMT_RETURN;
         st->span = span_cover(t->span, prev_tok(p)->span);
         st->as.ret.value = val;
         return st;
@@ -1975,12 +2015,21 @@ static CevFnDecl *parse_fn_decl(Parser *p) {
     const CevToken *kw = cur(p);
     bool is_extern = false;
     bool is_sync = false;
+    bool is_reentrant = false;
     if (cur(p)->kind == TOK_KW_AWAIT) {
         cev_diag_errorf(p->diags, cur(p)->span,
                         "cannot use 'await' on non-extern function (normal 'fn' is already async; use 'extern await fn' for blocking C functions)");
         return NULL;
     }
-    if (cur(p)->kind == TOK_KW_EXTERN) {
+    if (cur(p)->kind == TOK_KW_REENTRANT) {
+        is_reentrant = true;
+        advance(p);
+        if (cur(p)->kind == TOK_KW_SYNC || cur(p)->kind == TOK_KW_EXTERN || cur(p)->kind == TOK_KW_AWAIT) {
+            cev_diag_errorf(p->diags, cur(p)->span,
+                            "'reentrant fn' cannot be combined with 'sync', 'extern', or 'await'");
+            return NULL;
+        }
+    } else if (cur(p)->kind == TOK_KW_EXTERN) {
         is_extern = true;
         advance(p);
         if (cur(p)->kind == TOK_KW_SYNC) {
@@ -2000,6 +2049,11 @@ static CevFnDecl *parse_fn_decl(Parser *p) {
         if (cur(p)->kind == TOK_KW_EXTERN) {
             cev_diag_errorf(p->diags, cur(p)->span,
                             "write 'extern sync fn', not 'sync extern fn'");
+            return NULL;
+        }
+        if (cur(p)->kind == TOK_KW_REENTRANT) {
+            cev_diag_errorf(p->diags, cur(p)->span,
+                            "'reentrant fn' cannot be declared 'sync'");
             return NULL;
         }
     }
@@ -2075,7 +2129,29 @@ static CevFnDecl *parse_fn_decl(Parser *p) {
     }
 
     CevType *ret_ty = NULL;
-    if (cur(p)->kind != TOK_LBRACE && cur(p)->kind != TOK_SEMI) {
+    CevType *init_err_ty = NULL;
+    CevType *qe_ty = NULL;
+    CevType *reply_ty = NULL;
+    if (is_reentrant) {
+        if (match(p, TOK_BANG)) {
+            init_err_ty = parse_type_atom(p);
+            if (init_err_ty == NULL) return NULL;
+        }
+        if (!expect(p, TOK_LPAREN, "'(' for reentrant QE parameter type")) {
+            return NULL;
+        }
+        if (cur(p)->kind != TOK_RPAREN) {
+            qe_ty = parse_type(p);
+            if (qe_ty == NULL) return NULL;
+        }
+        if (!expect(p, TOK_RPAREN, "')' after reentrant QE type")) {
+            return NULL;
+        }
+        if (cur(p)->kind != TOK_LBRACE && cur(p)->kind != TOK_SEMI) {
+            reply_ty = parse_type(p);
+            if (reply_ty == NULL) return NULL;
+        }
+    } else if (cur(p)->kind != TOK_LBRACE && cur(p)->kind != TOK_SEMI) {
         ret_ty = parse_type(p);
         if (ret_ty == NULL) return NULL;
     }
@@ -2121,11 +2197,15 @@ static CevFnDecl *parse_fn_decl(Parser *p) {
     fn->name = name->text;
     fn->is_sync = is_sync;
     fn->is_extern = is_extern;
+    fn->is_reentrant = is_reentrant;
     fn->requires_offload = false;
     fn->lower_as_frame = false;
     fn->params = params;
     fn->param_count = param_count;
     fn->return_type = ret_ty;
+    fn->init_err_type = init_err_ty;
+    fn->qe_type = qe_ty;
+    fn->reply_type = reply_ty;
     fn->resolved_ret_type = NULL;
     fn->local_count = 0u;
     fn->local_types = NULL;
@@ -2373,7 +2453,7 @@ static CevGlobalDecl *parse_global_decl(Parser *p) {
 
 static bool is_toplevel_sync_tok(CevTokenKind k) {
     return k == TOK_EOF || k == TOK_KW_PUB || k == TOK_KW_CONST ||
-           k == TOK_KW_FN || k == TOK_KW_SYNC || k == TOK_KW_EXTERN ||
+           k == TOK_KW_FN || k == TOK_KW_SYNC || k == TOK_KW_REENTRANT || k == TOK_KW_EXTERN ||
            k == TOK_KW_STRUCT || k == TOK_KW_ENUM ||
            k == TOK_KW_TYPEDEF || k == TOK_KW_GLOBAL;
 }

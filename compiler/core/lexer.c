@@ -135,6 +135,9 @@ static CevTokenKind keyword_or_ident(CevStr text) {
     if (cev_str_eq_cstr(text, "import")) return TOK_KW_IMPORT;
     if (cev_str_eq_cstr(text, "fn")) return TOK_KW_FN;
     if (cev_str_eq_cstr(text, "sync")) return TOK_KW_SYNC;
+    if (cev_str_eq_cstr(text, "reentrant")) return TOK_KW_REENTRANT;
+    if (cev_str_eq_cstr(text, "receive")) return TOK_KW_RECEIVE;
+    if (cev_str_eq_cstr(text, "reply")) return TOK_KW_REPLY;
     if (cev_str_eq_cstr(text, "extern")) return TOK_KW_EXTERN;
     if (cev_str_eq_cstr(text, "struct")) return TOK_KW_STRUCT;
     if (cev_str_eq_cstr(text, "enum")) return TOK_KW_ENUM;
@@ -543,6 +546,9 @@ const char *cev_token_kind_name(CevTokenKind kind) {
     case TOK_KW_IMPORT: return "import";
     case TOK_KW_FN: return "fn";
     case TOK_KW_SYNC: return "sync";
+    case TOK_KW_REENTRANT: return "reentrant";
+    case TOK_KW_RECEIVE: return "receive";
+    case TOK_KW_REPLY: return "reply";
     case TOK_KW_EXTERN: return "extern";
     case TOK_KW_STRUCT: return "struct";
     case TOK_KW_ENUM: return "enum";

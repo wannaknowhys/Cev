@@ -20,6 +20,7 @@ typedef enum {
     TY_ARRAY,
     TY_CONST,
     TY_FN,
+    TY_REENTRANT,
     TY_RESULT,
     TY_OPT
 } CevTypeKind;
@@ -49,6 +50,10 @@ struct CevType {
             size_t param_count;
             CevType *ret_type; /* NULL means void */
         } fn_type;
+        struct {
+            CevType *qe_type;    /* NULL means void / () */
+            CevType *reply_type; /* NULL means void */
+        } reentrant_type;
         struct {
             CevType *ok_type;
             CevType *err_type;
@@ -98,7 +103,8 @@ typedef enum {
     EXPR_BLOCK,          /* [label:] { stmts... } */
     EXPR_AWAIT_SINGLE,   /* await call(args...) */
     EXPR_AWAIT_ALL,      /* await.all(call1, call2, ...) */
-    EXPR_AWAIT_ANY       /* await.any(call1, call2, ...) */
+    EXPR_AWAIT_ANY,      /* await.any(call1, call2, ...) */
+    EXPR_RECEIVE         /* receive (inside reentrant fn) */
 } CevExprKind;
 
 typedef enum {
@@ -291,6 +297,7 @@ typedef enum {
     STMT_DESTRUCT_VAR,
     STMT_ASSIGN,
     STMT_RETURN,
+    STMT_REPLY,
     STMT_DEFER,
     STMT_SPAWN,
     STMT_WHILE,
@@ -381,14 +388,22 @@ struct CevFnDecl {
     bool is_pub;
     bool is_sync;
     bool is_extern;
+    bool is_reentrant;
     bool requires_offload;
     bool lower_as_frame; /* false = Track 1 register preserve_nonecc, true = Track 2 Heap Frame */
     bool is_reachable;   /* populated by sema Pass 3c reachability DCE */
     size_t fn_index;     /* 0-based index in prog->fns, populated by Pass 3c */
     CevParam *params;
     size_t param_count;
-    CevType *return_type;         /* NULL means void */
-    SemaType *resolved_ret_type;  /* populated by sema */
+    CevType *return_type;          /* NULL means void (unused for is_reentrant) */
+    CevType *init_err_type;        /* optional '! InitErr' on reentrant fn */
+    CevType *qe_type;              /* '(QeType)' on reentrant fn; NULL means void */
+    CevType *reply_type;           /* 'ReplyType' on reentrant fn; NULL means void */
+    SemaType *resolved_ret_type;   /* Handle or Handle ! InitErr for is_reentrant */
+    SemaType *resolved_init_err;   /* non-NULL if reentrant fn has '! InitErr' */
+    SemaType *resolved_qe_type;    /* STY_VOID if empty () */
+    SemaType *resolved_reply_type; /* STY_VOID if omitted */
+    SemaType *resolved_handle_type;/* STY_REENTRANT handle type */
     size_t local_count;
     SemaType **local_types;       /* [local_count] resolved types populated by sema */
     uint8_t *local_flags;         /* [local_count] CEV_LOCAL_* bitmask populated by sema */

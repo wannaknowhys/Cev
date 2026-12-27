@@ -97,6 +97,7 @@ bool cev_ast_walk_expr(CevAstWalkCtx *ctx,
         case EXPR_BOOL:
         case EXPR_NULL:
         case EXPR_IDENT:
+        case EXPR_RECEIVE:
             break;
 
         case EXPR_DOT_VARIANT:
@@ -328,6 +329,7 @@ bool cev_ast_walk_stmt(CevAstWalkCtx *ctx,
             break;
 
         case STMT_RETURN:
+        case STMT_REPLY:
             if (!cev_ast_walk_expr(ctx, st->as.ret.value, cb, user)) {
                 walk_pop_frame(ctx);
                 return false;

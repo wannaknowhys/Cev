@@ -1,0 +1,7 @@
+// EXPECT-ERROR: '@mbox_empty()' is only allowed inside a 'reentrant fn'
+fn main() i32 {
+    if (@mbox_empty()) {
+        return 1;
+    }
+    return 0;
+}

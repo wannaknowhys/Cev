@@ -152,6 +152,7 @@ static CevAstWalkAction color_expr_pre(const CevAstWalkCtx *wctx, CevExpr *e, vo
         break;
     case EXPR_AWAIT_ALL:
     case EXPR_AWAIT_ANY:
+    case EXPR_RECEIVE:
         cu->info->own_ops++;
         cu->info->has_async_op = true;
         break;
@@ -172,7 +173,10 @@ static CevAstWalkAction color_expr_post(const CevAstWalkCtx *wctx, CevExpr *e, v
             cu->info->has_async_op = true;
         }
         if (e->as.call.callee->sema_type != NULL &&
-            e->as.call.callee->sema_type->kind == STY_FN) {
+            e->as.call.callee->sema_type->kind == STY_REENTRANT) {
+            cu->info->has_async_op = true;
+        } else if (e->as.call.callee->sema_type != NULL &&
+                   e->as.call.callee->sema_type->kind == STY_FN) {
             const CevFnDecl *callee = e->as.call.callee->sema_type->as.fn.decl;
             if (callee != NULL) {
                 if (callee->is_extern) {
@@ -180,6 +184,9 @@ static CevAstWalkAction color_expr_post(const CevAstWalkCtx *wctx, CevExpr *e, v
                         cu->info->has_async_op = true;
                     }
                 } else {
+                    if (callee->is_reentrant) {
+                        cu->info->has_async_op = true;
+                    }
                     size_t cidx = find_fn_index(cu->prog, callee);
                     if (cidx < cu->prog->fn_count) {
                         color_add_callee(cu->info, cidx, cu->arena, cu->diags);
@@ -355,9 +362,17 @@ void cev_sema_run_coloring_pass(CevProgram *prog, CevArena *arena, CevDiagList *
                                 "entry function 'main' cannot require '@offload' mode");
                 return;
             }
-            color_walk_fn_body(prog, &infos[i], fn->body, arena, diags);
+            if (fn->is_reentrant) {
+            fn->lower_as_frame = true;
+            infos[i].has_async_op = true;
+        }
+        color_walk_fn_body(prog, &infos[i], fn->body, arena, diags);
             if (diags->oom) return;
             continue;
+        }
+        if (fn->is_reentrant) {
+            fn->lower_as_frame = true;
+            infos[i].has_async_op = true;
         }
         color_walk_fn_body(prog, &infos[i], fn->body, arena, diags);
         if (diags->oom) return;

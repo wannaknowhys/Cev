@@ -61,6 +61,13 @@ static bool check_c_abi_pointee(CevArena *arena,
                 ok = false;
             }
             break;
+        case STY_REENTRANT:
+            cev_diag_errorf(
+                diags, span,
+                "C ABI 'extern' pointer cannot reference Cev reentrant frame handle '%s'",
+                cev_sema_type_str(arena, diags, t));
+            ok = false;
+            break;
         case STY_STRUCT: {
             const CevStructDecl *sd = t->as.strct.decl;
             if (sd == NULL) break;
@@ -164,6 +171,12 @@ bool cev_sema_check_c_abi_type(CevArena *arena,
             return false;
         }
         return true;
+    case STY_REENTRANT:
+        cev_diag_errorf(
+            diags, span,
+            "cannot pass Cev reentrant frame handle '%s' across C ABI 'extern' boundary",
+            cev_sema_type_str(arena, diags, t));
+        return false;
     default:
         return false;
     }

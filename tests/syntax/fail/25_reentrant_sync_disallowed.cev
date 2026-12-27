@@ -1,0 +1,7 @@
+// EXPECT-ERROR: 'reentrant fn' cannot be combined with 'sync'
+reentrant sync fn bad() () {
+    while (true) {
+        _ = receive;
+        reply;
+    }
+}

@@ -1,0 +1,17 @@
+// EXPECT-ERROR: cannot call reentrant handle from 'sync fn'
+reentrant fn worker() (i32) i32 {
+    while (true) {
+        const x: i32 = receive;
+        reply x + 1;
+        if (x == 0) { break; }
+    }
+}
+
+sync fn caller(h: reentrant(i32) i32) i32 {
+    return h(1);
+}
+
+fn main() i32 {
+    const h = worker();
+    return caller(h);
+}

@@ -1,0 +1,16 @@
+// EXPECT-ERROR: cannot 'spawn' a function returning Result
+enum E { Fail }
+
+reentrant fn worker() (i32) i32 ! E {
+    while (true) {
+        const x: i32 = receive;
+        reply .Ok(x);
+        if (x == 0) { break; }
+    }
+}
+
+fn main() i32 {
+    const h = worker();
+    spawn h(1);
+    return 0;
+}

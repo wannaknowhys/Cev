@@ -1,0 +1,56 @@
+enum LogQe {
+    Write: [] const u8,
+    Flush,
+    Quit,
+}
+
+enum LogErr {
+    OpenFailed,
+}
+
+typedef LogHandle = reentrant(LogQe) bool;
+
+global var g_log: ?LogHandle = null;
+
+reentrant fn log_server(path: str) ! LogErr (LogQe) bool {
+    if (path.len == 0) {
+        return .OpenFailed;
+    }
+    while (true) {
+        const qe: LogQe = receive;
+        switch (qe) {
+            case .Write(_): {
+                reply true;
+            }
+            case .Flush: {
+                reply true;
+            }
+            case .Quit: {
+                break;
+            }
+        }
+        if (@mbox_empty()) {
+            _ = 0;
+        }
+    }
+    reply true;
+}
+
+reentrant fn byte_sink() ([] const u8) usize {
+    var total: usize = 0;
+    while (true) {
+        const chunk: [] const u8 = receive;
+        if (chunk.len == 0) {
+            reply total;
+            break;
+        }
+        total += chunk.len;
+        reply total;
+    }
+}
+
+fn demo() {
+    const h: reentrant([] const u8) usize = byte_sink();
+    _ = h("abc");
+    _ = g_log;
+}

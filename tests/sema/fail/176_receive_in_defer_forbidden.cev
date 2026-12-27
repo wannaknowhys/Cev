@@ -1,0 +1,15 @@
+// EXPECT-ERROR: 'receive' is not allowed inside 'defer' or 'errdefer'
+reentrant fn bad() (i32) i32 {
+    defer {
+        _ = receive;
+    }
+    while (true) {
+        reply 1;
+    }
+}
+
+fn main() i32 {
+    const h = bad();
+    _ = h(1);
+    return 0;
+}

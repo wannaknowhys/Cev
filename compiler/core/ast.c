@@ -68,6 +68,17 @@ static void dump_type(const CevType *t, CevBuf *out) {
             dump_type(t->as.fn_type.ret_type, out);
         }
         break;
+    case TY_REENTRANT:
+        cev_buf_puts(out, "reentrant(");
+        if (t->as.reentrant_type.qe_type != NULL) {
+            dump_type(t->as.reentrant_type.qe_type, out);
+        }
+        cev_buf_putc(out, ')');
+        if (t->as.reentrant_type.reply_type != NULL) {
+            cev_buf_putc(out, ' ');
+            dump_type(t->as.reentrant_type.reply_type, out);
+        }
+        break;
     case TY_RESULT:
         dump_type(t->as.result.ok_type, out);
         cev_buf_puts(out, " ! ");
@@ -119,6 +130,17 @@ static void dump_stmt(const CevStmt *s, CevBuf *out, int depth) {
             cev_buf_puts(out, "(return)\n");
         } else {
             cev_buf_puts(out, "(return\n");
+            dump_expr(s->as.ret.value, out, depth + 1);
+            cev_buf_putc(out, '\n');
+            indent(out, depth);
+            cev_buf_puts(out, ")\n");
+        }
+        break;
+    case STMT_REPLY:
+        if (s->as.ret.value == NULL) {
+            cev_buf_puts(out, "(reply)\n");
+        } else {
+            cev_buf_puts(out, "(reply\n");
             dump_expr(s->as.ret.value, out, depth + 1);
             cev_buf_putc(out, '\n');
             indent(out, depth);
@@ -482,6 +504,9 @@ static void dump_expr(const CevExpr *e, CevBuf *out, int depth) {
         indent(out, depth);
         cev_buf_putc(out, ')');
         break;
+    case EXPR_RECEIVE:
+        cev_buf_puts(out, "(receive)");
+        break;
     case EXPR_BLOCK:
         cev_buf_puts(out, "(block");
         if (e->as.block.has_label) {
@@ -580,6 +605,8 @@ void cev_ast_dump_buf(const CevProgram *prog, CevBuf *out) {
         indent(out, 1);
         if (fn->is_extern) {
             cev_buf_puts(out, fn->is_sync ? "(extern-sync-fn " : "(extern-fn ");
+        } else if (fn->is_reentrant) {
+            cev_buf_puts(out, "(reentrant-fn ");
         } else {
             cev_buf_puts(out, fn->is_sync ? "(sync-fn " : "(fn ");
         }
@@ -596,7 +623,21 @@ void cev_ast_dump_buf(const CevProgram *prog, CevBuf *out) {
             dump_type(fn->params[j].type, out);
         }
         cev_buf_puts(out, ") ");
-        dump_type(fn->return_type, out);
+        if (fn->is_reentrant) {
+            if (fn->init_err_type != NULL) {
+                cev_buf_puts(out, "! ");
+                dump_type(fn->init_err_type, out);
+                cev_buf_putc(out, ' ');
+            }
+            cev_buf_putc(out, '(');
+            if (fn->qe_type != NULL) {
+                dump_type(fn->qe_type, out);
+            }
+            cev_buf_puts(out, ") ");
+            dump_type(fn->reply_type, out);
+        } else {
+            dump_type(fn->return_type, out);
+        }
         if (fn->body != NULL) {
             cev_buf_putc(out, '\n');
             dump_expr(fn->body, out, 2);

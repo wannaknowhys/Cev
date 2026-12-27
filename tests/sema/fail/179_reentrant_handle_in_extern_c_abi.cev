@@ -1,0 +1,6 @@
+// EXPECT-ERROR: cannot pass Cev reentrant frame handle
+extern sync fn c_take(h: reentrant(i32) i32);
+
+fn main() i32 {
+    return 0;
+}

@@ -21,6 +21,7 @@ typedef enum {
     STY_STRUCT,
     STY_ENUM,
     STY_FN,
+    STY_REENTRANT,
     STY_OPT
 } SemaTypeKind;
 
@@ -60,6 +61,10 @@ struct SemaType {
             SemaType *ret_type;
             CevFnDecl *decl; /* non-NULL for direct fn symbol, NULL for fn pointer type */
         } fn;
+        struct {
+            SemaType *qe_type;    /* STY_VOID for () */
+            SemaType *reply_type; /* STY_VOID for void */
+        } reentrant;
         struct {
             SemaType *inner;
         } opt;

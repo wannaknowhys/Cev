@@ -165,6 +165,7 @@ static bool try_eval_immediate(const SemaType *t,
         return true;
     case STY_PTR:
     case STY_FN:
+    case STY_REENTRANT:
     case STY_NULL:
     case STY_UNTYPED_DOT_VARIANT:
     case STY_UNTYPED_INT:

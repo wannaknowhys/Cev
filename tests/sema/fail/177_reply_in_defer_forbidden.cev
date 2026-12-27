@@ -1,0 +1,14 @@
+// EXPECT-ERROR: 'reply' is not allowed inside 'defer'
+reentrant fn bad() (i32) i32 {
+    while (true) {
+        const x: i32 = receive;
+        defer { reply x; }
+        break;
+    }
+}
+
+fn main() i32 {
+    const h = bad();
+    _ = h(1);
+    return 0;
+}

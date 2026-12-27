@@ -60,6 +60,7 @@ typedef struct {
     SemaType *cur_ret_type;
     const CevExpr *allow_mode_require_expr;
     const CevExpr *allow_sync_spawn_call;
+    size_t cur_receive_count;
     uint8_t *typedef_state; /* 0 = unvisited, 1 = visiting, 2 = done */
     bool decl_types_ready;  /* true once Pass 0 has resolved all struct/enum/typedef decls */
 
@@ -241,6 +242,22 @@ static void format_type_name(const SemaType *t, char *buf, size_t cap, size_t *p
                          t->as.fn.is_sync ? "sync fn(...)" : "fn(...)");
         }
         break;
+    case STY_REENTRANT:
+        n = snprintf(buf + *pos, cap - *pos, "reentrant(");
+        if (n > 0) *pos += (size_t)n;
+        if (t->as.reentrant.qe_type != NULL && t->as.reentrant.qe_type->kind != STY_VOID) {
+            format_type_name(t->as.reentrant.qe_type, buf, cap, pos);
+        }
+        if (*pos + 1u < cap) {
+            buf[(*pos)++] = ')';
+        }
+        if (t->as.reentrant.reply_type != NULL && t->as.reentrant.reply_type->kind != STY_VOID) {
+            if (*pos + 1u < cap) {
+                buf[(*pos)++] = ' ';
+            }
+            format_type_name(t->as.reentrant.reply_type, buf, cap, pos);
+        }
+        return;
     case STY_OPT:
         n = snprintf(buf + *pos, cap - *pos, "?");
         if (n > 0) *pos += (size_t)n;
@@ -314,6 +331,9 @@ static bool same_base_type(const SemaType *a, const SemaType *b, bool check_cons
             }
         }
         return same_base_type(a->as.fn.ret_type, b->as.fn.ret_type, true);
+    case STY_REENTRANT:
+        return same_base_type(a->as.reentrant.qe_type, b->as.reentrant.qe_type, true) &&
+               same_base_type(a->as.reentrant.reply_type, b->as.reentrant.reply_type, true);
     case STY_OPT:
         return same_base_type(a->as.opt.inner, b->as.opt.inner, true);
     }
@@ -770,6 +790,11 @@ static bool validate_type_opt_enums_depth(Sema *s, const SemaType *t, CevSpan sp
             }
         }
         return validate_type_opt_enums_depth(s, t->as.fn.ret_type, span, depth + 1);
+    case STY_REENTRANT:
+        if (!validate_type_opt_enums_depth(s, t->as.reentrant.qe_type, span, depth + 1)) {
+            return false;
+        }
+        return validate_type_opt_enums_depth(s, t->as.reentrant.reply_type, span, depth + 1);
     default:
         return true;
     }
@@ -814,7 +839,8 @@ static SemaType *make_opt_type(Sema *s, SemaType *inner, CevSpan span) {
                         type_str(s, inner));
         return NULL;
     }
-    if (inner->kind != STY_PTR && inner->kind != STY_FN && inner->kind != STY_ENUM) {
+    if (inner->kind != STY_PTR && inner->kind != STY_FN &&
+        inner->kind != STY_REENTRANT && inner->kind != STY_ENUM) {
         cev_diag_errorf(s->diags, span,
                         "type '%s' has no deterministic niche for optional '?%s'; use an explicit tagged union instead",
                         type_str(s, inner), type_str(s, inner));
@@ -1152,6 +1178,19 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
         }
         return ft;
     }
+    case TY_REENTRANT: {
+        SemaType *rt = make_type(s, STY_REENTRANT);
+        if (rt == NULL) return NULL;
+        rt->as.reentrant.qe_type = (t->as.reentrant_type.qe_type != NULL)
+                                       ? resolve_type(s, t->as.reentrant_type.qe_type)
+                                       : s->ty_void;
+        if (rt->as.reentrant.qe_type == NULL) return NULL;
+        rt->as.reentrant.reply_type = (t->as.reentrant_type.reply_type != NULL)
+                                          ? resolve_type(s, t->as.reentrant_type.reply_type)
+                                          : s->ty_void;
+        if (rt->as.reentrant.reply_type == NULL) return NULL;
+        return rt;
+    }
     case TY_RESULT: {
         SemaType *ok_ty = resolve_type(s, t->as.result.ok_type);
         if (ok_ty == NULL) return NULL;
@@ -1305,7 +1344,7 @@ static bool coerce_expr(Sema *s, CevExpr *e, SemaType *target) {
             e->sema_type = target;
             return true;
         }
-        if (target->kind == STY_PTR || target->kind == STY_FN) {
+        if (target->kind == STY_PTR || target->kind == STY_FN || target->kind == STY_REENTRANT) {
             cev_diag_errorf(s->diags, e->span,
                             "cannot assign 'null' to non-null type '%s'; use optional '?%s'",
                             type_str(s, target), type_str(s, target));
@@ -1934,8 +1973,8 @@ static SemaType *check_binary(Sema *s, CevExpr *e) {
         } else if (rt->kind == STY_NULL && lt->kind == STY_OPT) {
             if (!coerce_expr(s, rhs, lt)) return NULL;
             rt = rhs->sema_type;
-        } else if ((lt->kind == STY_NULL && (rt->kind == STY_PTR || rt->kind == STY_FN)) ||
-                   (rt->kind == STY_NULL && (lt->kind == STY_PTR || lt->kind == STY_FN))) {
+        } else if ((lt->kind == STY_NULL && (rt->kind == STY_PTR || rt->kind == STY_FN || rt->kind == STY_REENTRANT)) ||
+                   (rt->kind == STY_NULL && (lt->kind == STY_PTR || lt->kind == STY_FN || lt->kind == STY_REENTRANT))) {
             const SemaType *nt = (lt->kind == STY_NULL) ? rt : lt;
             cev_diag_errorf(s->diags, e->span,
                             "cannot compare non-null type '%s' with 'null'; use optional '?%s'",
@@ -2014,7 +2053,7 @@ static SemaType *check_binary(Sema *s, CevExpr *e) {
         }
         if ((op == TOK_EQ_EQ || op == TOK_NEQ) &&
             !(is_numeric(lt) || lt->kind == STY_BOOL || lt->kind == STY_PTR || lt->kind == STY_FN ||
-              lt->kind == STY_OPT ||
+              lt->kind == STY_REENTRANT || lt->kind == STY_OPT ||
               (lt->kind == STY_ENUM && !lt->as.enm.decl->has_payload))) {
             cev_diag_errorf(s->diags, e->span,
                             "equality comparison not supported for '%s'",
@@ -2447,7 +2486,7 @@ static SemaType *check_switch_expr(Sema *s, CevExpr *e) {
             has_value_arm = true;
             res_ty = bt;
         } else if (res_ty->kind == STY_NULL &&
-                   (bt->kind == STY_PTR || bt->kind == STY_FN ||
+                   (bt->kind == STY_PTR || bt->kind == STY_FN || bt->kind == STY_REENTRANT ||
                     (bt->kind == STY_ENUM && bt->as.enm.decl != NULL && !bt->as.enm.decl->is_result))) {
             SemaType *opt = make_opt_type(s, bt, e->span);
             if (opt == NULL) return NULL;
@@ -2460,7 +2499,7 @@ static SemaType *check_switch_expr(Sema *s, CevExpr *e) {
             }
             res_ty = opt;
         } else if (bt->kind == STY_NULL &&
-                   (res_ty->kind == STY_PTR || res_ty->kind == STY_FN ||
+                   (res_ty->kind == STY_PTR || res_ty->kind == STY_FN || res_ty->kind == STY_REENTRANT ||
                     (res_ty->kind == STY_ENUM && res_ty->as.enm.decl != NULL && !res_ty->as.enm.decl->is_result))) {
             SemaType *opt = make_opt_type(s, res_ty, e->span);
             if (opt == NULL) return NULL;
@@ -3694,6 +3733,34 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             ct = check_expr(s, callee);
             if (ct == NULL) return NULL;
         }
+        if (ct->kind == STY_REENTRANT) {
+            if (s->runtime_mode == CEV_RT_NONE) {
+                cev_diag_errorf(s->diags, e->span,
+                                "cannot call reentrant handle with '--runtime=none' / '--freestanding'");
+                return NULL;
+            }
+            if (s->cur_fn != NULL && s->cur_fn->is_sync && e != s->allow_sync_spawn_call) {
+                cev_diag_errorf(s->diags, e->span,
+                                "cannot call reentrant handle from 'sync fn' '%.*s' (use 'spawn' or an async function)",
+                                (int)s->cur_fn->name.len, s->cur_fn->name.ptr);
+                return NULL;
+            }
+            size_t want_args = (ct->as.reentrant.qe_type != NULL &&
+                                ct->as.reentrant.qe_type->kind != STY_VOID) ? 1u : 0u;
+            if (e->as.call.arg_count != want_args) {
+                cev_diag_errorf(s->diags, e->span,
+                                "reentrant handle expects %zu argument%s, got %zu",
+                                want_args, want_args == 1u ? "" : "s", e->as.call.arg_count);
+                return NULL;
+            }
+            if (want_args == 1u) {
+                CevExpr *arg = e->as.call.args[0];
+                if (check_expr(s, arg) == NULL) return NULL;
+                if (!coerce_expr(s, arg, ct->as.reentrant.qe_type)) return NULL;
+            }
+            e->sema_type = ct->as.reentrant.reply_type;
+            return e->sema_type;
+        }
         if (ct->kind != STY_FN) {
             cev_diag_errorf(s->diags, e->as.call.callee->span, "called object is not a function");
             return NULL;
@@ -4089,6 +4156,21 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             e->sema_type = rt;
             return e->sema_type;
         }
+        if (cev_str_eq_cstr(name, "@mbox_empty")) {
+            if (s->cur_fn == NULL || !s->cur_fn->is_reentrant) {
+                cev_diag_errorf(s->diags, e->span,
+                                "'@mbox_empty()' is only allowed inside a 'reentrant fn'");
+                return NULL;
+            }
+            if (e->as.builtin.arg_count != 0u) {
+                cev_diag_errorf(s->diags, e->span,
+                                "'@mbox_empty()' expects 0 arguments, got %zu",
+                                e->as.builtin.arg_count);
+                return NULL;
+            }
+            e->sema_type = s->ty_bool;
+            return e->sema_type;
+        }
         if (e->as.builtin.arg_count != 1u) {
             cev_diag_errorf(s->diags, e->span, "builtin '%.*s' expects 1 argument, got %zu",
                             (int)name.len, name.ptr, e->as.builtin.arg_count);
@@ -4163,14 +4245,14 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         SemaType *et = check_expr(s, eb);
         if (et == NULL) return NULL;
         if (tt->kind == STY_NULL &&
-            (et->kind == STY_PTR || et->kind == STY_FN ||
+            (et->kind == STY_PTR || et->kind == STY_FN || et->kind == STY_REENTRANT ||
              (et->kind == STY_ENUM && et->as.enm.decl != NULL && !et->as.enm.decl->is_result))) {
             SemaType *opt = make_opt_type(s, et, e->span);
             if (opt == NULL || !coerce_expr(s, tb, opt) || !coerce_expr(s, eb, opt)) return NULL;
             tt = tb->sema_type;
             et = eb->sema_type;
         } else if (et->kind == STY_NULL &&
-                   (tt->kind == STY_PTR || tt->kind == STY_FN ||
+                   (tt->kind == STY_PTR || tt->kind == STY_FN || tt->kind == STY_REENTRANT ||
                     (tt->kind == STY_ENUM && tt->as.enm.decl != NULL && !tt->as.enm.decl->is_result))) {
             SemaType *opt = make_opt_type(s, tt, e->span);
             if (opt == NULL || !coerce_expr(s, tb, opt) || !coerce_expr(s, eb, opt)) return NULL;
@@ -4245,12 +4327,37 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         SemaType *rt = check_expr(s, inner);
         if (rt == NULL) return NULL;
         SemaType *ct = inner->as.call.callee->sema_type;
-        if (ct == NULL || ct->kind != STY_FN || ct->as.fn.is_sync) {
-            cev_diag_errorf(s->diags, inner->span, "'await' requires an async function or 'extern await fn' call");
+        if (ct == NULL ||
+            (ct->kind != STY_REENTRANT && (ct->kind != STY_FN || ct->as.fn.is_sync))) {
+            cev_diag_errorf(s->diags, inner->span,
+                            "'await' requires an async function, reentrant handle, or 'extern await fn' call");
             return NULL;
         }
         e->sema_type = rt;
         return rt;
+    }
+    case EXPR_RECEIVE: {
+        if (s->cur_fn == NULL || !s->cur_fn->is_reentrant) {
+            cev_diag_errorf(s->diags, e->span,
+                            "'receive' is only allowed inside a 'reentrant fn'");
+            return NULL;
+        }
+        for (TargetFrame *p = s->targets; p != NULL; p = p->parent) {
+            if (p->in_defer) {
+                cev_diag_errorf(s->diags, e->span,
+                                "'receive' is not allowed inside 'defer' or 'errdefer'");
+                return NULL;
+            }
+        }
+        s->cur_receive_count++;
+        if (s->cur_receive_count > 1u) {
+            cev_diag_errorf(s->diags, e->span,
+                            "reentrant function '%.*s' may contain at most one 'receive' expression",
+                            (int)s->cur_fn->name.len, s->cur_fn->name.ptr);
+            return NULL;
+        }
+        e->sema_type = s->cur_fn->resolved_qe_type != NULL ? s->cur_fn->resolved_qe_type : s->ty_void;
+        return e->sema_type;
     }
     case EXPR_AWAIT_ALL:
     case EXPR_AWAIT_ANY: {
@@ -4284,9 +4391,10 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             SemaType *rt = check_expr(s, c);
             if (rt == NULL) return NULL;
             SemaType *ct = c->as.call.callee->sema_type;
-            if (ct == NULL || ct->kind != STY_FN || ct->as.fn.is_sync) {
+            if (ct == NULL ||
+                (ct->kind != STY_REENTRANT && (ct->kind != STY_FN || ct->as.fn.is_sync))) {
                 cev_diag_errorf(s->diags, c->span,
-                                "'%s' requires async or 'extern await fn' calls (cannot pass sync function)", kw);
+                                "'%s' requires async, reentrant handle, or 'extern await fn' calls (cannot pass sync function)", kw);
                 return NULL;
             }
             /* Escape checks for await.any run in post-pass monotone fixpoint. */
@@ -4385,9 +4493,10 @@ static bool check_stmt(Sema *s, CevStmt *st) {
             SemaType *rt = check_expr(s, c);
             if (rt == NULL) return false;
             SemaType *ct = c->as.call.callee->sema_type;
-            if (ct == NULL || ct->kind != STY_FN || ct->as.fn.is_sync) {
+            if (ct == NULL ||
+                (ct->kind != STY_REENTRANT && (ct->kind != STY_FN || ct->as.fn.is_sync))) {
                 cev_diag_errorf(s->diags, c->span,
-                                "'await.all' requires async or 'extern await fn' calls (cannot pass sync function)");
+                                "'await.all' requires async, reentrant handle, or 'extern await fn' calls (cannot pass sync function)");
                 return false;
             }
             if (rt->kind == STY_VOID) {
@@ -4503,6 +4612,32 @@ static bool check_stmt(Sema *s, CevStmt *st) {
             }
         }
         CevExpr *val = st->as.ret.value;
+        if (s->cur_fn != NULL && s->cur_fn->is_reentrant) {
+            if (s->cur_fn->resolved_init_err == NULL) {
+                cev_diag_errorf(
+                    s->diags, st->span,
+                    "'return' is not allowed in infallible 'reentrant fn' (use 'reply' and exit the loop to terminate)");
+                return false;
+            }
+            if (val == NULL) {
+                cev_diag_errorf(
+                    s->diags, st->span,
+                    "'return' in fallible 'reentrant fn' must return an init error of type '%s'",
+                    type_str(s, s->cur_fn->resolved_init_err));
+                return false;
+            }
+            if (val->kind == EXPR_DOT_VARIANT &&
+                cev_str_eq_cstr(val->as.dot_variant.variant_name, "Ok")) {
+                cev_diag_errorf(
+                    s->diags, val->span,
+                    "cannot explicitly 'return .Ok' from 'reentrant fn'; handle is returned automatically at first 'receive'");
+                return false;
+            }
+            if (check_expr(s, val) == NULL) return false;
+            if (!coerce_expr(s, val, s->cur_fn->resolved_init_err)) return false;
+            if (!coerce_expr(s, val, s->cur_ret_type)) return false;
+            return true;
+        }
         if (s->cur_ret_type->kind == STY_VOID) {
             if (val != NULL) {
                 cev_diag_errorf(s->diags, val->span, "void function cannot return a value");
@@ -4518,6 +4653,39 @@ static bool check_stmt(Sema *s, CevStmt *st) {
         if (check_expr(s, val) == NULL) return false;
         if (!coerce_expr(s, val, s->cur_ret_type)) return false;
         /* Return escape check runs in post-pass monotone fixpoint. */
+        return true;
+    }
+    case STMT_REPLY: {
+        if (s->cur_fn == NULL || !s->cur_fn->is_reentrant) {
+            cev_diag_errorf(s->diags, st->span,
+                            "'reply' is only allowed inside a 'reentrant fn'");
+            return false;
+        }
+        for (TargetFrame *p = s->targets; p != NULL; p = p->parent) {
+            if (p->in_defer) {
+                cev_diag_errorf(s->diags, st->span,
+                                "'reply' is not allowed inside 'defer' or 'errdefer'");
+                return false;
+            }
+        }
+        SemaType *rty = s->cur_fn->resolved_reply_type != NULL ? s->cur_fn->resolved_reply_type : s->ty_void;
+        CevExpr *val = st->as.ret.value;
+        if (rty->kind == STY_VOID) {
+            if (val != NULL) {
+                cev_diag_errorf(s->diags, val->span,
+                                "void 'reentrant fn' cannot 'reply' with a value");
+                return false;
+            }
+            return true;
+        }
+        if (val == NULL) {
+            cev_diag_errorf(s->diags, st->span,
+                            "'reply' must provide a value of type '%s'",
+                            type_str(s, rty));
+            return false;
+        }
+        if (check_expr(s, val) == NULL) return false;
+        if (!coerce_expr(s, val, rty)) return false;
         return true;
     }
     case STMT_DEFER: {
@@ -4539,9 +4707,12 @@ static bool check_stmt(Sema *s, CevStmt *st) {
                 return false;
             }
         }
-        if (st->as.defer_stmt.stmt != NULL && st->as.defer_stmt.stmt->kind == STMT_RETURN) {
+        if (st->as.defer_stmt.stmt != NULL &&
+            (st->as.defer_stmt.stmt->kind == STMT_RETURN ||
+             st->as.defer_stmt.stmt->kind == STMT_REPLY)) {
             cev_diag_errorf(s->diags, st->as.defer_stmt.stmt->span,
-                            "'return' is not allowed inside 'defer'");
+                            "'%s' is not allowed inside 'defer'",
+                            st->as.defer_stmt.stmt->kind == STMT_REPLY ? "reply" : "return");
             return false;
         }
         TargetFrame defer_guard;
@@ -4576,12 +4747,12 @@ static bool check_stmt(Sema *s, CevStmt *st) {
         s->allow_sync_spawn_call = prev_spawn_call;
         if (spawn_res_ty == NULL) return false;
         SemaType *ct = call->as.call.callee->sema_type;
-        if (ct == NULL || ct->kind != STY_FN) {
+        if (ct == NULL || (ct->kind != STY_FN && ct->kind != STY_REENTRANT)) {
             cev_diag_errorf(s->diags, call->span,
-                            "'spawn' target must be an async or 'extern await fn' call");
+                            "'spawn' target must be an async, reentrant handle, or 'extern await fn' call");
             return false;
         }
-        if (ct->as.fn.is_sync) {
+        if (ct->kind == STY_FN && ct->as.fn.is_sync) {
             cev_diag_errorf(s->diags, call->span,
                             "cannot 'spawn' a 'sync' function; 'spawn' requires an async or 'extern await fn' function");
             return false;
@@ -4683,13 +4854,14 @@ static bool check_stmt(Sema *s, CevStmt *st) {
                 target->value_type = vt;
             } else {
                 if (target->value_type->kind == STY_NULL &&
-                    (vt->kind == STY_PTR || vt->kind == STY_FN ||
+                    (vt->kind == STY_PTR || vt->kind == STY_FN || vt->kind == STY_REENTRANT ||
                      (vt->kind == STY_ENUM && vt->as.enm.decl != NULL && !vt->as.enm.decl->is_result))) {
                     SemaType *opt = make_opt_type(s, vt, st->span);
                     if (opt == NULL || !coerce_block_values(s, target, opt)) return false;
                     target->value_type = opt;
                 } else if (vt->kind == STY_NULL &&
                            (target->value_type->kind == STY_PTR || target->value_type->kind == STY_FN ||
+                            target->value_type->kind == STY_REENTRANT ||
                             (target->value_type->kind == STY_ENUM &&
                              target->value_type->as.enm.decl != NULL &&
                              !target->value_type->as.enm.decl->is_result))) {
@@ -5226,7 +5398,30 @@ bool cev_sema_check(CevProgram *prog,
                                      (int)fn->name.len, fn->name.ptr);
             }
         }
-        fn->resolved_ret_type = resolve_type(&s, fn->return_type);
+        if (fn->is_reentrant) {
+            fn->resolved_qe_type = (fn->qe_type != NULL) ? resolve_type(&s, fn->qe_type) : s.ty_void;
+            fn->resolved_reply_type = (fn->reply_type != NULL) ? resolve_type(&s, fn->reply_type) : s.ty_void;
+            if (fn->init_err_type != NULL) {
+                fn->resolved_init_err = resolve_type(&s, fn->init_err_type);
+            }
+            if (fn->resolved_qe_type != NULL && fn->resolved_reply_type != NULL) {
+                SemaType *hty = make_type(&s, STY_REENTRANT);
+                if (hty == NULL) return false;
+                hty->as.reentrant.qe_type = fn->resolved_qe_type;
+                hty->as.reentrant.reply_type = fn->resolved_reply_type;
+                fn->resolved_handle_type = hty;
+                if (fn->init_err_type != NULL) {
+                    if (fn->resolved_init_err != NULL) {
+                        fn->resolved_ret_type = make_result_type(
+                            &s, hty, fn->resolved_init_err, fn->span, fn->span, fn->init_err_type->span);
+                    }
+                } else {
+                    fn->resolved_ret_type = hty;
+                }
+            }
+        } else {
+            fn->resolved_ret_type = resolve_type(&s, fn->return_type);
+        }
         if (fn->is_extern && fn->resolved_ret_type != NULL) {
             check_c_abi_type(&s, fn->resolved_ret_type, true,
                              fn->return_type != NULL ? fn->return_type->span : fn->span);
@@ -5288,6 +5483,12 @@ bool cev_sema_check(CevProgram *prog,
             if (fn->is_extern) {
                 cev_diag_errorf(diags, fn->span,
                                 "%s '%.*s' cannot be declared 'extern'",
+                                is_main_name ? "entry function" : "lifecycle hook",
+                                (int)fn->name.len, fn->name.ptr);
+            }
+            if (fn->is_reentrant) {
+                cev_diag_errorf(diags, fn->span,
+                                "%s '%.*s' cannot be declared 'reentrant'",
                                 is_main_name ? "entry function" : "lifecycle hook",
                                 (int)fn->name.len, fn->name.ptr);
             }
@@ -5491,6 +5692,7 @@ bool cev_sema_check(CevProgram *prog,
         s.cur_file_id = fn->file_id;
         s.cur_fn = fn;
         s.cur_ret_type = fn->resolved_ret_type;
+        s.cur_receive_count = 0u;
         size_t fn_diags_before = diags->count;
         if (!push_scope(&s)) return false;
         for (size_t k = 0u; k < fn->param_count; k++) {
@@ -5511,7 +5713,13 @@ bool cev_sema_check(CevProgram *prog,
                 check_stmt(&s, st);
                 s.allow_mode_require_expr = NULL;
             }
-            if (fn->resolved_ret_type->kind != STY_VOID && !block_always_returns(fn->body)) {
+            if (fn->is_reentrant) {
+                if (s.cur_receive_count == 0u) {
+                    cev_diag_errorf(diags, fn->span,
+                                    "reentrant function '%.*s' must contain exactly one 'receive' expression",
+                                    (int)fn->name.len, fn->name.ptr);
+                }
+            } else if (fn->resolved_ret_type->kind != STY_VOID && !block_always_returns(fn->body)) {
                 cev_diag_errorf(diags, fn->span,
                                 "non-void function '%.*s' may exit without returning a value",
                                 (int)fn->name.len, fn->name.ptr);

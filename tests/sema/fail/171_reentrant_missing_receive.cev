@@ -1,0 +1,11 @@
+// EXPECT-ERROR: must contain exactly one 'receive' expression
+reentrant fn bad() (i32) i32 {
+    var x: i32 = 1;
+    _ = x;
+}
+
+fn main() i32 {
+    const h = bad();
+    _ = h(1);
+    return 0;
+}

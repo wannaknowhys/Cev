@@ -1,0 +1,5 @@
+// EXPECT-ERROR: 'receive' is only allowed inside a 'reentrant fn'
+fn main() i32 {
+    _ = receive;
+    return 0;
+}

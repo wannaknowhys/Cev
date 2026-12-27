@@ -1,0 +1,13 @@
+// EXPECT-ERROR: may contain at most one 'receive' expression
+reentrant fn bad() (i32) i32 {
+    const a: i32 = receive;
+    reply a;
+    const b: i32 = receive;
+    reply b;
+}
+
+fn main() i32 {
+    const h = bad();
+    _ = h(1);
+    return 0;
+}

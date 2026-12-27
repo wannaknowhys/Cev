@@ -1076,6 +1076,8 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
     }
 
     switch (e->kind) {
+    case EXPR_RECEIVE:
+        return empty;
     case EXPR_INT: {
         uint64_t mag = parse_u64_lit(e->as.num_lit.text);
         MirOperand op;
@@ -2121,6 +2123,8 @@ static void lower_stmt(MirBuilder *b, const CevStmt *st) {
     }
 
     switch (st->kind) {
+    case STMT_REPLY:
+        break;
     case STMT_DESTRUCT_VAR: {
         uint32_t cnt = (uint32_t)st->as.destruct_var.binding_count;
         MirLocalId *dsts = mir_alloc(b, cnt * sizeof(MirLocalId), sizeof(MirLocalId));
