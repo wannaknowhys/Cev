@@ -1,0 +1,76 @@
+// std/io: Zero-state I/O vocabulary, OS error taxonomy, and stream handle types.
+//
+// Design boundary:
+//   std/io deliberately carries NO package init()/fini() and NO global runtime
+//   state so domain packages (std/fs, future std/net, buffered pipes) can reuse
+//   IoError and DrainHandle/SourceHandle without dragging in process stdio.
+//   Process-level stdin/stdout/stderr reentrant singletons live in std/stdio.
+
+pub enum IoError {
+    NotFound: i32,
+    Permission: i32,
+    Busy: i32,
+    Invalid: i32,
+    AlreadyExists: i32,
+    Misaligned: i32,
+    BrokenPipe: i32,
+    UnexpectedEof,
+    WriteZero,
+    Other: i32,
+}
+
+// Push-side byte sink protocol (e.g., stdout/stderr drains, future Pipe drains).
+pub enum DrainCmd {
+    Write: [] const u8,
+    Flush,
+    Quit,
+}
+
+pub typedef DrainHandle = reentrant(DrainCmd) void ! IoError;
+
+// Pull-side byte source protocol (e.g., stdin source, future Pipe sources).
+pub enum SourceCmd {
+    Read: [] u8,
+    Quit,
+}
+
+pub typedef SourceHandle = reentrant(SourceCmd) usize ! IoError;
+
+extern sync fn cev_os_io_err_kind(os_err: i32) i32;
+
+pub sync fn map_os_err(code: i32) IoError {
+    if (code < 0) {
+        return .Invalid(0);
+    }
+    const kind: i32 = cev_os_io_err_kind(code);
+    if (kind == 1) { return .NotFound(code); }
+    if (kind == 2) { return .Permission(code); }
+    if (kind == 3) { return .Busy(code); }
+    if (kind == 4) { return .Invalid(code); }
+    if (kind == 6) { return .AlreadyExists(code); }
+    if (kind == 7) { return .BrokenPipe(code); }
+    return .Other(code);
+}
+
+pub sync fn classify_rw_error(kind: i32,
+                              code: i32,
+                              direct: bool,
+                              buf_addr: usize,
+                              len: usize,
+                              offset: u64) IoError {
+    if (code < 0) {
+        return .Invalid(0);
+    }
+    if ((kind == 4) && direct) {
+        if (((buf_addr & 511) != 0) || ((offset & 511) != 0) || ((len & 511) != 0)) {
+            return .Misaligned(code);
+        }
+    }
+    if (kind == 1) { return .NotFound(code); }
+    if (kind == 2) { return .Permission(code); }
+    if (kind == 3) { return .Busy(code); }
+    if (kind == 4) { return .Invalid(code); }
+    if (kind == 6) { return .AlreadyExists(code); }
+    if (kind == 7) { return .BrokenPipe(code); }
+    return .Other(code);
+}

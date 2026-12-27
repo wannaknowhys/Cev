@@ -386,6 +386,10 @@ int32_t cev_os_fs_open(const uint8_t *path_ptr,
                        uint32_t flags,
                        int64_t *out_handle);
 int32_t cev_os_fs_close(int64_t handle);
+int32_t cev_os_fs_size(int64_t handle, uint64_t *out_size);
+int32_t cev_os_stdio_write(uint32_t stream_id, const uint8_t *buf, uint64_t len, uint64_t *out_written);
+int32_t cev_os_stdio_read(uint8_t *buf, uint64_t len, uint64_t *out_read);
+void cev_os_stderr_write_sync(const uint8_t *buf, uint64_t len);
 int32_t cev_os_io_err_kind(int32_t os_err);
 void cev_os_io_stats_snapshot(uint32_t *out_engine,
                               uint64_t *out_offload_ops,

@@ -825,9 +825,31 @@
       ],
       "expect_nonzero": true,
       "expect_stderr_sub": "leaked reentrant frame(s) after shutdown"
+    },
+    {
+      "name": "68_stdio_and_fs_file_size",
+      "file": "tests/e2e/lang/68_stdio_and_fs_file_size.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_rc": 0,
+      "expect_stdout_chars_sorted": "\nABCD"
     }
   ],
   "ir_checks": [
+    {
+      "name": "IR layering: std/fs reuses std/io.IoError without pulling in std/stdio or pkg init/fini",
+      "file": "tests/e2e/lang/42_std_fs_basic_and_async_io.cev",
+      "not_contains": [
+        "stdin_source",
+        "stdout_drain",
+        "stderr_drain",
+        "__cev_pkg_0_init_done"
+      ]
+    },
     {
       "name": "IR CQE result: str ! IoError (16B Ok payload) returns inline via CevCqe.tag + payload[2] with zero sret",
       "file": "tests/e2e/lang/28_error_union_result.cev",

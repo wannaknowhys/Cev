@@ -99,8 +99,10 @@ static void cev_signal_handlers_uninstall(CevRt *rt) {
 #else
 static struct sigaction g_prev_sigint;
 static struct sigaction g_prev_sigterm;
+static struct sigaction g_prev_sigpipe;
 static int g_sigint_installed = 0;
 static int g_sigterm_installed = 0;
+static int g_sigpipe_installed = 0;
 static _Atomic int g_sig_wake_fd = -1;
 
 static void *cev_posix_sig_watcher_proc(void *arg) {
@@ -205,6 +207,12 @@ static void cev_signal_handlers_install(CevRt *rt) {
     sa.sa_flags = 0;
     g_sigint_installed = (sigaction(SIGINT, &sa, &g_prev_sigint) == 0);
     g_sigterm_installed = (sigaction(SIGTERM, &sa, &g_prev_sigterm) == 0);
+    struct sigaction sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.sa_handler = SIG_IGN;
+    sigemptyset(&sp.sa_mask);
+    sp.sa_flags = 0;
+    g_sigpipe_installed = (sigaction(SIGPIPE, &sp, &g_prev_sigpipe) == 0);
 }
 
 static void cev_signal_handlers_uninstall(CevRt *rt) {
@@ -219,6 +227,10 @@ static void cev_signal_handlers_uninstall(CevRt *rt) {
         if (g_sigterm_installed) {
             sigaction(SIGTERM, &g_prev_sigterm, NULL);
             g_sigterm_installed = 0;
+        }
+        if (g_sigpipe_installed) {
+            sigaction(SIGPIPE, &g_prev_sigpipe, NULL);
+            g_sigpipe_installed = 0;
         }
         atomic_store_explicit(&g_sig_wake_fd, -1, memory_order_release);
     }

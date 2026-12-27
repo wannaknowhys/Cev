@@ -1,10 +1,16 @@
 // std/fs: Explicit-offset asynchronous file I/O (DESIGN.md 11.4).
-// First cut + Step 3a.1 contract tightening:
-//   open, open_mode, read_at, write_at, read_exact_at, write_all_at, close.
+// Operations:
+//   open, open_mode, file_size, read_at, write_at, read_exact_at, write_all_at, close.
+//
+// Layering:
+//   Data path talks directly to the OS async I/O channel (@__io_submit /
+//   io_uring / IOCP / offload) and OS file syscalls; error taxonomy is shared
+//   with std/io (re-exported via `pub typedef IoError = io.IoError`) without
+//   pulling in std/stdio process streams.
 //
 // Concurrency safety:
 //   File embeds an atomic `state` word (low 31 bits = inflight IO count,
-//   bit 31 = CLOSING). Concurrent close() during active read_at/write_at
+//   bit 31 = CLOSING). Concurrent close() during active read_at/write_at/file_size
 //   uniformly returns .Busy(0) across all platforms; double-close and
 //   post-close I/O return .Invalid(0).
 //
@@ -21,17 +27,9 @@
 //   Used on POSIX when creating a new file (0 means default 0666 subject to
 //   process umask). Ignored on Windows.
 
-pub enum IoError {
-    NotFound: i32,
-    Permission: i32,
-    Busy: i32,
-    Invalid: i32,
-    AlreadyExists: i32,
-    Misaligned: i32,
-    UnexpectedEof,
-    WriteZero,
-    Other: i32,
-}
+const io = import "std/io";
+
+pub typedef IoError = io.IoError;
 
 pub enum OpenAccess {
     ReadOnly,
@@ -75,6 +73,7 @@ extern await fn cev_os_fs_open(path_ptr: .* const u8,
                                flags: u32,
                                out_handle: .* i64) i32;
 extern await fn cev_os_fs_close(handle: i64) i32;
+extern await fn cev_os_fs_size(handle: i64, out_size: .* u64) i32;
 extern sync fn cev_os_io_err_kind(os_err: i32) i32;
 
 global const IO_OP_READ_AT: u32 = 1;
@@ -86,16 +85,7 @@ global const STATE_COUNT_MASK: u32 = 0x7FFFFFFF;
 global const MAX_SINGLE_IO_BYTES: usize = 0x7FFFF000;
 
 sync fn map_os_err(code: i32) IoError {
-    if (code < 0) {
-        return .Invalid(0);
-    }
-    const kind: i32 = cev_os_io_err_kind(code);
-    if (kind == 1) { return .NotFound(code); }
-    if (kind == 2) { return .Permission(code); }
-    if (kind == 3) { return .Busy(code); }
-    if (kind == 4) { return .Invalid(code); }
-    if (kind == 6) { return .AlreadyExists(code); }
-    return .Other(code);
+    return io.map_os_err(code);
 }
 
 pub sync fn classify_rw_error(kind: i32,
@@ -104,20 +94,7 @@ pub sync fn classify_rw_error(kind: i32,
                               buf_addr: usize,
                               len: usize,
                               offset: u64) IoError {
-    if (code < 0) {
-        return .Invalid(0);
-    }
-    if ((kind == 4) && direct) {
-        if (((buf_addr & 511) != 0) || ((offset & 511) != 0) || ((len & 511) != 0)) {
-            return .Misaligned(code);
-        }
-    }
-    if (kind == 1) { return .NotFound(code); }
-    if (kind == 2) { return .Permission(code); }
-    if (kind == 3) { return .Busy(code); }
-    if (kind == 4) { return .Invalid(code); }
-    if (kind == 6) { return .AlreadyExists(code); }
-    return .Other(code);
+    return io.classify_rw_error(kind, code, direct, buf_addr, len, offset);
 }
 
 sync fn map_rw_err(f: .* File, code: i32, buf_addr: usize, len: usize, offset: u64) IoError {
@@ -211,6 +188,20 @@ pub fn open_mode(path: str, mode: OpenMode) File ! IoError {
         write_through: false,
     };
     return await open(path, opts);
+}
+
+pub fn file_size(f: .* File) u64 ! IoError {
+    if (@not(acquire_inflight(f))) {
+        return .Invalid(0);
+    }
+    defer { release_inflight(f); }
+
+    var sz: u64 = 0;
+    const rc: i32 = await cev_os_fs_size(f.*.handle, sz.&);
+    if (rc != 0) {
+        return map_os_err(rc);
+    }
+    return .Ok(sz);
 }
 
 pub fn read_at(f: .* File, buf: [] u8, offset: u64) usize ! IoError {

@@ -310,7 +310,141 @@ int32_t cev_os_fs_close(int64_t handle) {
 #endif
 }
 
-/* Map platform OS error code to IoError variant kind: 1=NotFound, 2=Permission, 3=Busy, 4=Invalid, 5=Other, 6=AlreadyExists. */
+int32_t cev_os_fs_size(int64_t handle, uint64_t *out_size) {
+    if (out_size == NULL) {
+        return -1;
+    }
+    *out_size = 0u;
+    if (handle < 0) {
+        return -1;
+    }
+#if defined(_WIN32)
+    LARGE_INTEGER li;
+    li.QuadPart = 0;
+    if (!GetFileSizeEx((HANDLE)(uintptr_t)handle, &li)) {
+        DWORD e = GetLastError();
+        return (e != 0u) ? (int32_t)e : (int32_t)ERROR_GEN_FAILURE;
+    }
+    if (li.QuadPart < 0) {
+        return (int32_t)ERROR_INVALID_PARAMETER;
+    }
+    *out_size = (uint64_t)li.QuadPart;
+    return 0;
+#else
+    struct stat st;
+    if (fstat((int)handle, &st) != 0) {
+        int e = errno;
+        return (e > 0) ? (int32_t)e : (int32_t)EIO;
+    }
+    if (st.st_size < 0) {
+        return (int32_t)EINVAL;
+    }
+    *out_size = (uint64_t)st.st_size;
+    return 0;
+#endif
+}
+
+int32_t cev_os_stdio_write(uint32_t stream_id, const uint8_t *buf, uint64_t len, uint64_t *out_written) {
+    if (out_written == NULL) {
+        return -1;
+    }
+    *out_written = 0u;
+    if (stream_id != 1u && stream_id != 2u) {
+        return -1;
+    }
+    if (len == 0u) {
+        return 0;
+    }
+    if (buf == NULL) {
+        return -1;
+    }
+    uint64_t chunk = (len > 0x7FFFF000ull) ? 0x7FFFF000ull : len;
+#if defined(_WIN32)
+    DWORD std_id = (stream_id == 1u) ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE;
+    HANDLE h = GetStdHandle(std_id);
+    if (h == NULL || h == INVALID_HANDLE_VALUE) {
+        return (int32_t)ERROR_INVALID_HANDLE;
+    }
+    DWORD done = 0u;
+    if (!WriteFile(h, buf, (DWORD)chunk, &done, NULL)) {
+        DWORD e = GetLastError();
+        return (e != 0u) ? (int32_t)e : (int32_t)ERROR_GEN_FAILURE;
+    }
+    *out_written = (uint64_t)done;
+    return 0;
+#else
+    int fd = (stream_id == 1u) ? 1 : 2;
+    ssize_t n = -1;
+    do {
+        n = write(fd, buf, (size_t)chunk);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) {
+        int e = errno;
+        return (e > 0) ? (int32_t)e : (int32_t)EIO;
+    }
+    *out_written = (uint64_t)n;
+    return 0;
+#endif
+}
+
+int32_t cev_os_stdio_read(uint8_t *buf, uint64_t len, uint64_t *out_read) {
+    if (out_read == NULL) {
+        return -1;
+    }
+    *out_read = 0u;
+    if (len == 0u) {
+        return 0;
+    }
+    if (buf == NULL) {
+        return -1;
+    }
+    uint64_t chunk = (len > 0x7FFFF000ull) ? 0x7FFFF000ull : len;
+#if defined(_WIN32)
+    HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+    if (h == NULL || h == INVALID_HANDLE_VALUE) {
+        return (int32_t)ERROR_INVALID_HANDLE;
+    }
+    DWORD got = 0u;
+    if (!ReadFile(h, buf, (DWORD)chunk, &got, NULL)) {
+        DWORD e = GetLastError();
+        if (e == ERROR_BROKEN_PIPE || e == ERROR_HANDLE_EOF) {
+            *out_read = 0u;
+            return 0;
+        }
+        return (e != 0u) ? (int32_t)e : (int32_t)ERROR_GEN_FAILURE;
+    }
+    *out_read = (uint64_t)got;
+    return 0;
+#else
+    ssize_t n = -1;
+    do {
+        n = read(0, buf, (size_t)chunk);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) {
+        int e = errno;
+        return (e > 0) ? (int32_t)e : (int32_t)EIO;
+    }
+    *out_read = (uint64_t)n;
+    return 0;
+#endif
+}
+
+void cev_os_stderr_write_sync(const uint8_t *buf, uint64_t len) {
+    if (buf == NULL || len == 0u) {
+        return;
+    }
+    uint64_t off = 0u;
+    while (off < len) {
+        uint64_t written = 0u;
+        int32_t rc = cev_os_stdio_write(2u, buf + off, len - off, &written);
+        if (rc != 0 || written == 0u) {
+            break;
+        }
+        off += written;
+    }
+}
+
+/* Map platform OS error code to IoError variant kind: 1=NotFound, 2=Permission, 3=Busy, 4=Invalid, 5=Other, 6=AlreadyExists, 7=BrokenPipe. */
 int32_t cev_os_io_err_kind(int32_t os_err) {
 #if defined(_WIN32)
     switch ((DWORD)os_err) {
@@ -333,6 +467,9 @@ int32_t cev_os_io_err_kind(int32_t os_err) {
     case ERROR_FILE_EXISTS:
     case ERROR_ALREADY_EXISTS:
         return 6;
+    case ERROR_BROKEN_PIPE:
+    case ERROR_NO_DATA:
+        return 7;
     default:
         return 5;
     }
@@ -358,6 +495,8 @@ int32_t cev_os_io_err_kind(int32_t os_err) {
         return 4;
     case EEXIST:
         return 6;
+    case EPIPE:
+        return 7;
     default:
         return 5;
     }

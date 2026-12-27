@@ -1,0 +1,180 @@
+// std/stdio: Process standard byte streams (stdin, stdout, stderr) backed by
+// three serialized user-level reentrant frames (DESIGN.md section 5.3).
+//
+// Ownership & closing:
+//   - stdin, stdout, and stderr handles are exposed directly as ?io.SourceHandle
+//     and ?io.DrainHandle so callers can pass them as stream endpoints or close
+//     them explicitly via `.Quit` (e.g., daemonization).
+//   - On `.Quit`, each reentrant frame clears its own global slot to `null`
+//     before exiting so package fini() is naturally idempotent and never
+//     double-quits a stream closed early by the caller.
+//   - Convenience wrappers (stdout_write, stderr_write, stdin_read, ...) forward
+//     directly to the corresponding handle and return `.Invalid(0)` if closed.
+
+const io = import "std/io";
+
+pub global var stdin: ?io.SourceHandle = null;
+pub global var stdout: ?io.DrainHandle = null;
+pub global var stderr: ?io.DrainHandle = null;
+
+extern await fn cev_os_stdio_write(stream_id: u32,
+                                   buf: .* const u8,
+                                   len: u64,
+                                   out_written: .* u64) i32;
+extern await fn cev_os_stdio_read(buf: .* u8,
+                                  len: u64,
+                                  out_read: .* u64) i32;
+extern sync fn cev_os_stderr_write_sync(buf: .* const u8, len: u64);
+
+fn write_all_stream(stream_id: u32, bytes: [] const u8) void ! io.IoError {
+    var done: usize = 0;
+    while (done < bytes.len) {
+        const sub: [] const u8 = bytes[done..bytes.len];
+        var wrote: u64 = 0;
+        const rc: i32 = await cev_os_stdio_write(stream_id, sub.ptr, sub.len.@cast(u64), wrote.&);
+        if (rc != 0) {
+            return io.map_os_err(rc);
+        }
+        if (wrote == 0) {
+            return .WriteZero;
+        }
+        done += wrote.@cast(usize);
+    }
+    return .Ok;
+}
+
+reentrant fn stdin_source() (io.SourceCmd) usize ! io.IoError {
+    while (true) {
+        const cmd: io.SourceCmd = receive;
+        switch (cmd) {
+            case .Read(buf): {
+                if (buf.len == 0) {
+                    reply .Ok(0);
+                } else {
+                    var got: u64 = 0;
+                    const rc: i32 = await cev_os_stdio_read(buf.ptr, buf.len.@cast(u64), got.&);
+                    if (rc != 0) {
+                        reply io.map_os_err(rc);
+                    } else {
+                        reply .Ok(got.@cast(usize));
+                    }
+                }
+            }
+            case .Quit: {
+                stdin = null;
+                reply .Ok(0);
+                break;
+            }
+        }
+    }
+}
+
+reentrant fn stdout_drain() (io.DrainCmd) void ! io.IoError {
+    while (true) {
+        const cmd: io.DrainCmd = receive;
+        switch (cmd) {
+            case .Write(bytes): {
+                const res = await write_all_stream(1, bytes);
+                reply res;
+            }
+            case .Flush: {
+                reply .Ok;
+            }
+            case .Quit: {
+                stdout = null;
+                reply .Ok;
+                break;
+            }
+        }
+    }
+}
+
+reentrant fn stderr_drain() (io.DrainCmd) void ! io.IoError {
+    while (true) {
+        const cmd: io.DrainCmd = receive;
+        switch (cmd) {
+            case .Write(bytes): {
+                const res = await write_all_stream(2, bytes);
+                reply res;
+            }
+            case .Flush: {
+                reply .Ok;
+            }
+            case .Quit: {
+                stderr = null;
+                reply .Ok;
+                break;
+            }
+        }
+    }
+}
+
+fn init() {
+    stdin = stdin_source();
+    stdout = stdout_drain();
+    stderr = stderr_drain();
+}
+
+fn fini() {
+    if (stdin != null) {
+        switch (stdin.?(.Quit)) {
+            case .Ok(_): {}
+            else: {}
+        }
+    }
+    if (stdout != null) {
+        switch (stdout.?(.Quit)) {
+            case .Ok: {}
+            else: {}
+        }
+    }
+    if (stderr != null) {
+        switch (stderr.?(.Quit)) {
+            case .Ok: {}
+            else: {}
+        }
+    }
+}
+
+pub fn stdout_write(bytes: [] const u8) void ! io.IoError {
+    if (stdout == null) {
+        return .Invalid(0);
+    }
+    return stdout.?(.Write(bytes));
+}
+
+pub fn stderr_write(bytes: [] const u8) void ! io.IoError {
+    if (stderr == null) {
+        return .Invalid(0);
+    }
+    return stderr.?(.Write(bytes));
+}
+
+pub fn stdout_flush() void ! io.IoError {
+    if (stdout == null) {
+        return .Invalid(0);
+    }
+    return stdout.?(.Flush);
+}
+
+pub fn stderr_flush() void ! io.IoError {
+    if (stderr == null) {
+        return .Invalid(0);
+    }
+    return stderr.?(.Flush);
+}
+
+pub fn stdin_read(buf: [] u8) usize ! io.IoError {
+    if (stdin == null) {
+        return .Invalid(0);
+    }
+    return stdin.?(.Read(buf));
+}
+
+// Best-effort synchronous stderr write for sync functions and emergency fallback.
+pub sync fn stderr_write_sync(bytes: [] const u8) {
+    if (bytes.len == 0) {
+        return;
+    }
+    cev_os_stderr_write_sync(bytes.ptr, bytes.len.@cast(u64));
+}

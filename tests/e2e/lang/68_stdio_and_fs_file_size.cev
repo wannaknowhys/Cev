@@ -1,0 +1,89 @@
+const io = import "std/io";
+const fs = import "std/fs";
+const stdio = import "std/stdio";
+
+fn write_line_async(s: str) void ! io.IoError {
+    return stdio.stdout_write(s.@cast([] const u8));
+}
+
+fn check_fs_and_stdio_interchange() void ! io.IoError {
+    const path: str = "temp/e2e_68_file_size.tmp";
+
+    // 1. Fresh truncated file has size 0; grows after write_all_at.
+    var f: fs.File = fs.open_mode(path, .WriteCreateTrunc)!;
+    const sz0: u64 = fs.file_size(f.&)!;
+    if (sz0 != 0) {
+        fs.close(f.&)!;
+        return .Invalid(1);
+    }
+    fs.write_all_at(f.&, "hello".@cast([] const u8), 0)!;
+    const sz1: u64 = fs.file_size(f.&)!;
+    if (sz1 != 5) {
+        fs.close(f.&)!;
+        return .Invalid(2);
+    }
+    fs.close(f.&)!;
+
+    // Post-close file_size must fail with .Invalid.
+    switch (fs.file_size(f.&)) {
+        case .Ok(_): { return .Invalid(3); }
+        case .Invalid(_): {}
+        else: { return .Invalid(4); }
+    }
+
+    // 2. Reopen ReadWriteCreate, append at file_size(), verify total size and contents.
+    var f2: fs.File = fs.open_mode(path, .ReadWriteCreate)!;
+    const off: u64 = fs.file_size(f2.&)!;
+    if (off != 5) {
+        fs.close(f2.&)!;
+        return .Invalid(5);
+    }
+    fs.write_all_at(f2.&, "_world".@cast([] const u8), off)!;
+    const sz2: u64 = fs.file_size(f2.&)!;
+    if (sz2 != 11) {
+        fs.close(f2.&)!;
+        return .Invalid(6);
+    }
+    var buf: [11] u8;
+    fs.read_exact_at(f2.&, buf[0..11], 0)!;
+    fs.close(f2.&)!;
+    if (buf[0] != 'h' || buf[5] != '_' || buf[10] != 'd') {
+        return .Invalid(7);
+    }
+
+    // 3. Direct native reentrant handle call + convenience wrapper + await.all fan-in.
+    if (stdio.stdout == null || stdio.stderr == null || stdio.stdin == null) {
+        return .Invalid(8);
+    }
+    const out_h: io.DrainHandle = stdio.stdout.?;
+    out_h(.Write("A".@cast([] const u8)))!;
+    stdio.stdout_write("B".@cast([] const u8))!;
+    stdio.stdout_flush()!;
+
+    const (r1, r2) = await.all(write_line_async("C"), write_line_async("D"));
+    switch (r1) { case .Ok: {} else: { return .Invalid(9); } }
+    switch (r2) { case .Ok: {} else: { return .Invalid(10); } }
+
+    // 4. Manual caller .Quit on stdin clears stdio.stdin to null and makes fini() idempotent.
+    const in_h: io.SourceHandle = stdio.stdin.?;
+    const qn: usize = in_h(.Quit)!;
+    if (qn != 0 || stdio.stdin != null) {
+        return .Invalid(11);
+    }
+    var dummy: [4] u8;
+    switch (stdio.stdin_read(dummy[0..4])) {
+        case .Ok(_): { return .Invalid(12); }
+        case .Invalid(_): {}
+        else: { return .Invalid(13); }
+    }
+
+    stdio.stdout_write("\n".@cast([] const u8))!;
+    return .Ok;
+}
+
+fn main() i32 {
+    switch (check_fs_and_stdio_interchange()) {
+        case .Ok: { return 0; }
+        else: { return 1; }
+    }
+}
