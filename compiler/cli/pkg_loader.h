@@ -21,9 +21,22 @@ typedef struct {
 } CevOwnedPkg;
 
 typedef struct {
+    char *author;       /* "" for local unscoped packages */
+    char *name;
+    char *version;      /* "" when omitted in cev.pkg */
+    char *canonical_dir;
+} CevDiscoveredPkg;
+
+typedef struct {
     const char *argv0;
     const char *std_dir_override;
+    const char *root_dir;
     CevTargetOs target_os;
+    /* Lazily populated downward package discovery index rooted at root_dir. */
+    bool discovery_built;
+    CevDiscoveredPkg *discovered;
+    size_t discovered_count;
+    size_t discovered_cap;
     /* Scratch storage for last callback invocation (freed on next call or destroy) */
     CevOwnedPkg scratch;
     CevPkgSourceFile *scratch_views;
@@ -34,6 +47,7 @@ bool cev_pkg_file_matches_target(const char *path, CevTargetOs target_os);
 void cev_pkg_loader_init(CevPkgLoaderCtx *ctx,
                          const char *argv0,
                          const char *std_dir_override,
+                         const char *root_dir,
                          CevTargetOs target_os);
 void cev_pkg_loader_destroy(CevPkgLoaderCtx *ctx);
 void cev_owned_pkg_free(CevOwnedPkg *pkg);

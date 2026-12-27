@@ -408,11 +408,42 @@ static int cmp_cstr_ptr(const void *a, const void *b) {
     return strcmp(sa, sb);
 }
 
+typedef struct {
+    char name[256];
+    char author[256];
+    char version[128];
+} CevPkgManifest;
+
+static bool is_valid_pkg_ident(const char *s, size_t len) {
+    if (len == 0u) return false;
+    if ((len == 1u && s[0] == '.') || (len == 2u && s[0] == '.' && s[1] == '.')) {
+        return false;
+    }
+    for (size_t i = 0u; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c <= 0x20u || c == 0x7Fu || c == '/' || c == '\\' || c == ':') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool is_valid_pkg_version(const char *s, size_t len) {
+    if (len == 0u) return false;
+    for (size_t i = 0u; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c <= 0x20u || c == 0x7Fu) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool parse_cev_pkg_manifest(const char *manifest_path,
-                                   char *out_name,
-                                   size_t name_cap,
+                                   CevPkgManifest *out,
                                    char *err_buf,
                                    size_t err_cap) {
+    memset(out, 0, sizeof(*out));
     size_t len = 0u;
     char *text = read_file_bytes(manifest_path, &len);
     if (text == NULL) {
@@ -421,6 +452,8 @@ static bool parse_cev_pkg_manifest(const char *manifest_path,
     }
 
     bool found_name = false;
+    bool found_author = false;
+    bool found_version = false;
     size_t pos = 0u;
     unsigned line_no = 1u;
     while (pos < len) {
@@ -488,14 +521,64 @@ static bool parse_cev_pkg_manifest(const char *manifest_path,
                 free(text);
                 return false;
             }
-            if (vlen + 1u > name_cap) {
+            if (!is_valid_pkg_ident(vstart, vlen)) {
+                snprintf(err_buf, err_cap, "invalid 'cev.pkg': 'name' contains forbidden characters");
+                free(text);
+                return false;
+            }
+            if (vlen + 1u > sizeof(out->name)) {
                 snprintf(err_buf, err_cap, "invalid 'cev.pkg': 'name' too long");
                 free(text);
                 return false;
             }
-            memcpy(out_name, vstart, vlen);
-            out_name[vlen] = '\0';
+            memcpy(out->name, vstart, vlen);
+            out->name[vlen] = '\0';
             found_name = true;
+        } else if (klen == 6u && memcmp(kstart, "author", 6u) == 0) {
+            if (found_author) {
+                snprintf(err_buf, err_cap, "invalid '%s' line %u: duplicate 'author' key",
+                         manifest_path, line_no);
+                free(text);
+                return false;
+            }
+            if (vlen == 0u || !is_valid_pkg_ident(vstart, vlen)) {
+                snprintf(err_buf, err_cap, "invalid 'cev.pkg': 'author' must be a non-empty identifier without '/', '\\', or whitespace");
+                free(text);
+                return false;
+            }
+            if (vlen == 3u && memcmp(vstart, "std", 3u) == 0) {
+                snprintf(err_buf, err_cap, "invalid 'cev.pkg': author 'std' is reserved for the standard library");
+                free(text);
+                return false;
+            }
+            if (vlen + 1u > sizeof(out->author)) {
+                snprintf(err_buf, err_cap, "invalid 'cev.pkg': 'author' too long");
+                free(text);
+                return false;
+            }
+            memcpy(out->author, vstart, vlen);
+            out->author[vlen] = '\0';
+            found_author = true;
+        } else if (klen == 7u && memcmp(kstart, "version", 7u) == 0) {
+            if (found_version) {
+                snprintf(err_buf, err_cap, "invalid '%s' line %u: duplicate 'version' key",
+                         manifest_path, line_no);
+                free(text);
+                return false;
+            }
+            if (!is_valid_pkg_version(vstart, vlen)) {
+                snprintf(err_buf, err_cap, "invalid 'cev.pkg': 'version' must be a non-empty string without whitespace");
+                free(text);
+                return false;
+            }
+            if (vlen + 1u > sizeof(out->version)) {
+                snprintf(err_buf, err_cap, "invalid 'cev.pkg': 'version' too long");
+                free(text);
+                return false;
+            }
+            memcpy(out->version, vstart, vlen);
+            out->version[vlen] = '\0';
+            found_version = true;
         } else {
             snprintf(err_buf, err_cap, "invalid '%s' line %u: unknown key '%.*s'",
                      manifest_path, line_no, (int)klen, kstart);
@@ -785,13 +868,14 @@ bool cev_pkg_load_dir(const char *dir_path,
         snprintf(err_buf, err_cap, "out of memory");
         return false;
     }
-    char pkg_name[256];
-    bool m_ok = parse_cev_pkg_manifest(manifest_path, pkg_name, sizeof(pkg_name), err_buf, err_cap);
+    CevPkgManifest manifest;
+    bool m_ok = parse_cev_pkg_manifest(manifest_path, &manifest, err_buf, err_cap);
     free(manifest_path);
     if (!m_ok) {
         free(canon);
         return false;
     }
+    const char *pkg_name = manifest.name;
 
     char **all_names = NULL;
     size_t all_count = 0u;
@@ -907,13 +991,200 @@ oom:
     return false;
 }
 
+static int cmp_discovered_pkg(const void *pa, const void *pb) {
+    const CevDiscoveredPkg *a = (const CevDiscoveredPkg *)pa;
+    const CevDiscoveredPkg *b = (const CevDiscoveredPkg *)pb;
+    int c = strcmp(a->author, b->author);
+    if (c != 0) return c;
+    c = strcmp(a->name, b->name);
+    if (c != 0) return c;
+    return strcmp(a->canonical_dir, b->canonical_dir);
+}
+
+static bool discovery_append(CevPkgLoaderCtx *ctx,
+                             const CevPkgManifest *m,
+                             const char *canon_dir) {
+    if (ctx->discovered_count == ctx->discovered_cap) {
+        size_t nc = (ctx->discovered_cap == 0u) ? 16u : (ctx->discovered_cap * 2u);
+        CevDiscoveredPkg *nd = realloc(ctx->discovered, nc * sizeof(CevDiscoveredPkg));
+        if (nd == NULL) return false;
+        ctx->discovered = nd;
+        ctx->discovered_cap = nc;
+    }
+    char *au = dup_cstr(m->author);
+    char *nm = dup_cstr(m->name);
+    char *vr = dup_cstr(m->version);
+    char *cd = dup_cstr(canon_dir);
+    if (au == NULL || nm == NULL || vr == NULL || cd == NULL) {
+        free(au);
+        free(nm);
+        free(vr);
+        free(cd);
+        return false;
+    }
+    CevDiscoveredPkg *slot = &ctx->discovered[ctx->discovered_count++];
+    slot->author = au;
+    slot->name = nm;
+    slot->version = vr;
+    slot->canonical_dir = cd;
+    return true;
+}
+
+static bool discover_packages_rec(CevPkgLoaderCtx *ctx,
+                                  const char *dir_path,
+                                  VisitedDirs *visited,
+                                  size_t depth,
+                                  bool *out_oom) {
+    if (depth > 64u) {
+        return true;
+    }
+    char *canon = canonical_dir_alloc(dir_path);
+    if (canon == NULL) {
+        return true;
+    }
+    if (!visited_dirs_enter(visited, canon, out_oom)) {
+        free(canon);
+        return !(*out_oom);
+    }
+
+    char *manifest_path = join_path2(canon, "cev.pkg");
+    if (manifest_path == NULL) {
+        free(canon);
+        *out_oom = true;
+        return false;
+    }
+    if (cev_pkg_file_exists(manifest_path)) {
+        CevPkgManifest m;
+        char ignored_err[256];
+        /* Malformed unimported manifests are skipped during discovery; explicit ./path still reports them. */
+        if (parse_cev_pkg_manifest(manifest_path, &m, ignored_err, sizeof(ignored_err))) {
+            if (!discovery_append(ctx, &m, canon)) {
+                free(manifest_path);
+                free(canon);
+                *out_oom = true;
+                return false;
+            }
+        }
+    }
+    free(manifest_path);
+
+#if defined(_WIN32)
+    char *pattern = join_path2(canon, "*");
+    if (pattern == NULL) {
+        free(canon);
+        *out_oom = true;
+        return false;
+    }
+    wchar_t *wpat = utf8_to_wide_alloc(pattern);
+    free(pattern);
+    if (wpat == NULL) {
+        free(canon);
+        *out_oom = true;
+        return false;
+    }
+    WIN32_FIND_DATAW fdata;
+    HANDLE h = FindFirstFileW(wpat, &fdata);
+    free(wpat);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if ((fdata.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0u) {
+                continue;
+            }
+            char *u8name = wide_to_utf8_alloc(fdata.cFileName);
+            if (u8name == NULL) {
+                FindClose(h);
+                free(canon);
+                *out_oom = true;
+                return false;
+            }
+            if (u8name[0] == '.') {
+                free(u8name);
+                continue;
+            }
+            char *sub = join_path2(canon, u8name);
+            free(u8name);
+            if (sub == NULL) {
+                FindClose(h);
+                free(canon);
+                *out_oom = true;
+                return false;
+            }
+            bool ok = discover_packages_rec(ctx, sub, visited, depth + 1u, out_oom);
+            free(sub);
+            if (!ok) {
+                FindClose(h);
+                free(canon);
+                return false;
+            }
+        } while (FindNextFileW(h, &fdata));
+        FindClose(h);
+    }
+#else
+    DIR *dp = opendir(canon);
+    if (dp != NULL) {
+        struct dirent *de;
+        while ((de = readdir(dp)) != NULL) {
+            if (de->d_name[0] == '.') continue;
+            char *sub = join_path2(canon, de->d_name);
+            if (sub == NULL) {
+                closedir(dp);
+                free(canon);
+                *out_oom = true;
+                return false;
+            }
+            if (cev_pkg_is_dir(sub)) {
+                bool ok = discover_packages_rec(ctx, sub, visited, depth + 1u, out_oom);
+                free(sub);
+                if (!ok) {
+                    closedir(dp);
+                    free(canon);
+                    return false;
+                }
+            } else {
+                free(sub);
+            }
+        }
+        closedir(dp);
+    }
+#endif
+
+    free(canon);
+    return true;
+}
+
+static bool ensure_discovery_index(CevPkgLoaderCtx *ctx, char *err_buf, size_t err_cap) {
+    if (ctx->discovery_built) {
+        return true;
+    }
+    if (ctx->root_dir == NULL || ctx->root_dir[0] == '\0') {
+        ctx->discovery_built = true;
+        return true;
+    }
+    VisitedDirs visited;
+    memset(&visited, 0, sizeof(visited));
+    bool oom = false;
+    bool ok = discover_packages_rec(ctx, ctx->root_dir, &visited, 0u, &oom);
+    visited_dirs_free(&visited);
+    if (!ok) {
+        snprintf(err_buf, err_cap, "%s", oom ? "out of memory during package discovery" : "package discovery failed");
+        return false;
+    }
+    if (ctx->discovered_count > 1u) {
+        qsort(ctx->discovered, ctx->discovered_count, sizeof(CevDiscoveredPkg), cmp_discovered_pkg);
+    }
+    ctx->discovery_built = true;
+    return true;
+}
+
 void cev_pkg_loader_init(CevPkgLoaderCtx *ctx,
                          const char *argv0,
                          const char *std_dir_override,
+                         const char *root_dir,
                          CevTargetOs target_os) {
     memset(ctx, 0, sizeof(*ctx));
     ctx->argv0 = argv0;
     ctx->std_dir_override = std_dir_override;
+    ctx->root_dir = root_dir;
     ctx->target_os = target_os;
 }
 
@@ -922,6 +1193,17 @@ void cev_pkg_loader_destroy(CevPkgLoaderCtx *ctx) {
     cev_owned_pkg_free(&ctx->scratch);
     free(ctx->scratch_views);
     ctx->scratch_views = NULL;
+    for (size_t i = 0u; i < ctx->discovered_count; i++) {
+        free(ctx->discovered[i].author);
+        free(ctx->discovered[i].name);
+        free(ctx->discovered[i].version);
+        free(ctx->discovered[i].canonical_dir);
+    }
+    free(ctx->discovered);
+    ctx->discovered = NULL;
+    ctx->discovered_count = 0u;
+    ctx->discovered_cap = 0u;
+    ctx->discovery_built = false;
 }
 
 bool cev_pkg_loader_cb(void *vctx,
@@ -983,11 +1265,100 @@ bool cev_pkg_loader_cb(void *vctx,
         }
         target_dir = cand;
     } else {
-        snprintf(err_buf, err_cap,
-                 "unsupported import specifier '%s' (expected './...', '../...', or 'std/...')",
-                 spec_cstr);
-        free(spec_cstr);
-        return false;
+        /* Bare local package ("name") or scoped package ("author/name"). */
+        const char *slash = strchr(spec_cstr, '/');
+        const char *want_author = "";
+        size_t want_author_len = 0u;
+        const char *want_name = spec_cstr;
+        size_t want_name_len = spec.len;
+        bool valid_spec = true;
+
+        if (slash != NULL) {
+            if (strchr(slash + 1, '/') != NULL) {
+                valid_spec = false;
+            } else {
+                want_author = spec_cstr;
+                want_author_len = (size_t)(slash - spec_cstr);
+                want_name = slash + 1;
+                want_name_len = strlen(want_name);
+                if (!is_valid_pkg_ident(want_author, want_author_len) ||
+                    !is_valid_pkg_ident(want_name, want_name_len)) {
+                    valid_spec = false;
+                }
+            }
+        } else {
+            if (!is_valid_pkg_ident(want_name, want_name_len)) {
+                valid_spec = false;
+            }
+        }
+
+        if (!valid_spec) {
+            snprintf(err_buf, err_cap,
+                     "invalid import specifier '%s' (expected './...', '../...', 'std/...', 'name', or 'author/name')",
+                     spec_cstr);
+            free(spec_cstr);
+            return false;
+        }
+
+        if (!ensure_discovery_index(ctx, err_buf, err_cap)) {
+            free(spec_cstr);
+            return false;
+        }
+
+        const CevDiscoveredPkg *first = NULL;
+        const CevDiscoveredPkg *second = NULL;
+        size_t match_count = 0u;
+        const CevDiscoveredPkg *scoped_hint = NULL;
+
+        for (size_t i = 0u; i < ctx->discovered_count; i++) {
+            const CevDiscoveredPkg *d = &ctx->discovered[i];
+            if (strlen(d->name) == want_name_len && memcmp(d->name, want_name, want_name_len) == 0) {
+                if (strlen(d->author) == want_author_len &&
+                    (want_author_len == 0u || memcmp(d->author, want_author, want_author_len) == 0)) {
+                    match_count++;
+                    if (first == NULL) first = d;
+                    else if (second == NULL) second = d;
+                } else if (want_author_len == 0u && d->author[0] != '\0' && scoped_hint == NULL) {
+                    scoped_hint = d;
+                }
+            }
+        }
+
+        if (match_count == 0u) {
+            /* Future Step B2 (library-output DLL/SO demotion) hooks cleanly here. */
+            if (scoped_hint != NULL) {
+                snprintf(err_buf, err_cap,
+                         "package '%s' not found under root '%s' (found scoped package '%s/%s'; import it as \"%s/%s\")",
+                         spec_cstr, ctx->root_dir != NULL ? ctx->root_dir : ".",
+                         scoped_hint->author, scoped_hint->name,
+                         scoped_hint->author, scoped_hint->name);
+            } else {
+                snprintf(err_buf, err_cap,
+                         "package '%s' not found under root '%s'",
+                         spec_cstr, ctx->root_dir != NULL ? ctx->root_dir : ".");
+            }
+            free(spec_cstr);
+            return false;
+        }
+
+        if (match_count > 1u) {
+            char v1[160];
+            char v2[160];
+            if (first->version[0] != '\0') snprintf(v1, sizeof(v1), " (version %s)", first->version);
+            else v1[0] = '\0';
+            if (second->version[0] != '\0') snprintf(v2, sizeof(v2), " (version %s)", second->version);
+            else v2[0] = '\0';
+            snprintf(err_buf, err_cap,
+                     "ambiguous package '%s': found %zu definitions: '%s'%s and '%s'%s%s",
+                     spec_cstr, match_count,
+                     first->canonical_dir, v1,
+                     second->canonical_dir, v2,
+                     match_count > 2u ? " (and more)" : "");
+            free(spec_cstr);
+            return false;
+        }
+
+        target_dir = dup_cstr(first->canonical_dir);
     }
 
     free(spec_cstr);

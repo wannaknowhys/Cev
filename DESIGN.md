@@ -595,11 +595,26 @@ include 在包=actor 模型下是"偷渡进别人的失败域"——C 头文件�
 扩展名数据库注册为"Java Language Source Code"（Oracle 名下，流行度 Low）；
 javac 只认 `.java`；无实际工具冲突。改名后扩展名随之改为 `.cev`。
 
-**包-文件映射**（Q17 关闭，2026-10-12 用户拍板；2026-12-22 v1 细化拍板）：**有 `cev.pkg` 文件的目录 = 包**（v1 采用极简 `key = "value"` 格式，先仅需 `name = "..."`）。跨平台包采用**单平台后缀文件**作为同包编译期实现槽（如 `sys_linux.cev` / `sys_win32.cev` / `sys_posix.cev`）：公共逻辑集中在主体文件，平台文件只放极薄的包内私有原语函数，由编译器按目标平台择一编入同包 LLVM module（天然由 LLVM 内联，零间接开销）。v1 `import` 先仅允许顶层 `const name = import "...";`（函数体内 lazy import 与 `cmd/*` 通配反射延后）。
-包内可分子文件夹组织代码，无 metadata 的子文件夹只是代码组织，**不算子包**；
-想独立成包就给子目录加自己的 metadata 文件。比 Go 的"目录即包"更干净——
-靠显式标记而非约定，声明与位置不可能撒谎。metadata 文件内容（Q21）：
-包名（缺省 = 目录名，可覆盖）、有无 main、command 描述符、hook 声明等。
+**包-文件映射与向下递归包发现**（Q17 关闭，2026-10-12 用户拍板；2026-12-22 v1 细化；2026-12-27 Step B1 拍板）：
+- **有 `cev.pkg` 文件的目录 = 包**。`cev.pkg` 采用极简 `key = "value"` 格式：
+  - `name = "..."`（必填，包名，不含 `/`、`\`、空白或 `..`）；
+  - `author = "..."`（可选，作者/命名空间标识，本地包可缺省，禁止占用保留值 `"std"`）；
+  - `version = "..."`（可选，版本元数据，当前 Step B1 记录但不做隐式版本选择）；
+  - 未知字段一律 fail-closed 报错。
+- **跨平台包实现槽**：采用单平台后缀文件（如 `sys_linux.cev` / `sys_win32.cev` / `sys_posix.cev` / `sys_hosted.cev`），由编译器按目标平台择一编入同包 LLVM module。
+- **四类 `import` 语法与严格命名空间边界**（当前允许顶层 `const alias = import "...";`）：
+  1. `./...`、`../...`：显式相对路径（基于当前文件所在目录 `from_dir`，永不降格）；
+  2. `std/...`：内置标准库命名空间（固定从 `std_root` 查找，`author = "std"` 永久保留）；
+  3. 裸包名 `import "name"`（无 `/`）：仅按 `(author = "", name = "name")` 在本地无作者命名空间精确匹配，**绝不模糊回退匹配带 `author` 的包**（防止引入第三方依赖后意外撞崩本地裸名）；**裸名明确仅限本地/项目内命名空间，不承诺全局唯一**；
+  4. 限定名 `import "author/name"`（单 `/`）：按 `(author, name)` 精确匹配；源码侧只写逻辑身份 `author/name`，不将托管商 URL/source 写死进源码（未来市场拉取来源与校验归属 manifest 依赖段 / lockfile）。
+- **输入定根、向下递归发现与单进程单实例原则**：
+  - 搜索根固定为本次编译的输入根 `root_dir`（输入目录即该目录，输入单文件即其所在目录），**绝不向上逐级查找父目录**（区别于 Cargo / `go.mod`）；包内使用裸名或 `author/name` 时同样以 `root_dir` 为查找根（支持同级子包互导与嵌套子包/`vendor` 树发现）；
+  - 向下递归扫描跳过 `.` 开头隐藏目录、用 canonical 路径防 symlink/junction 成环（深度上限 64）、静默跳过未导入的损坏 `cev.pkg`；
+  - **单进程单实例原则 + 闭包内重名 eager 报错**：同一进程内每个逻辑包 `(author?, name)` 至多允许唯一实例（与包级 `global` / `init()` / `fini()` 单例模型一致）；发现阶段不惩罚未被 import 的重名草稿包，但只要 `import` 闭包命中 ≥ 2 个同 `(author?, name)` 目录（包括不同 `version` 的多份目录），一律立即报错并列出冲突路径，**绝不隐式猜测或自动取最高版本**；
+  - **未来扩展接缝（Step B2 后置）**：当前可执行/目标文件构建下，未命中的裸名/`author/name` 直接报错；未来“输出为库”模式立项时，可在同一未命中分支接入未解外部依赖降格为 DLL/SO + 降格清单 + 包 meta 双副本对账，源码语法与本地发现表零返工。
+包内可分子文件夹组织代码，无 `cev.pkg` 的子文件夹只是代码组织，**不算子包**；
+想独立成包就给子目录加自己的 `cev.pkg` 文件。比 Go 的"目录即包"更干净——
+靠显式标记而非约定，声明与位置不可能撒谎。
 
 **import 即函数调用 + 链接指引**（2026-10-12 用户拍板）：`import "foo"` =
 ① 链接指引（静态可枚举，链接器据此定包集合、烘焙包表）；② 幂等阻塞的 init
@@ -1774,3 +1789,4 @@ Language
 - 2026-12-23：完成三路全量设计审计与 3 个专项收口提交——① 修复高危崩溃与运行期护栏（`defer` 嵌套 `return`/`defer`、空包入口、`@offload` 挂起亲和、hosted 紧急退出直走 `_exit(128+sig)` vs 库模式安全 `join`、`expr.@size` 零求值与 `--target` 完整透传）；② 落地三档显式 FFI 语法（`extern sync fn` / `extern await fn` / `@offload`，禁止裸 `extern fn`）、普通 `sync fn` 内经 worker TLS `spawn`、包内子目录 `.cev` 递归与子包边界停穿、单文件平台后缀校验、私有函数 `define internal` 与跨包私结构体/重复 `extern` 护栏、Route A 穿透 `block break`、`spawn`/`await.all` 拦截 `T ! E` 裸丢弃、左到右求值快照补齐、C ABI 递归指针检查、`else-if` 穷尽返回与 `null` 函数指针；③ 清洗 `DESIGN.md`（清理 `start`/§10 过时残留、补齐 `defer` 独立规格与 CLI 标志总表、明文归档 #8/#27/#30/#32/#34 工程取舍、移除未用 `CEV_SQE_F_HAS_SRET`）并同步 `DONE.md` / `TODO.md`。
 - 2026-12-26：将手写 1,483 行 LLVM IR 运行时核心 `runtime/cev_rt.ll` 整体迁移为 Clang C11 freestanding 实现 `runtime/cev_rt.c`（直接 `#include "cev_rt.h"`，使用 `__attribute__((preserve_none))`、`__attribute__((musttail))`、`__atomic_*` 与 `__builtin_memcpy`，消除与 `cev_rt.h` 的手写结构体布局重复；保留 `CEV_RT_ABI_VERSION == 2` 与全部 23 个导出符号及调用约定；移除 `driver.c` 对 `.ll` 文本替换的 `write_rt_ll_nostats` 改为 `-DCEV_RT_STATS=0/1` 编译期宏；在 `tests/check_rt_abi.py` 增加 `cev_rt.c` 产出 IR 不变量守卫，跨 LLVM 19–23、Linux glibc/musl、Windows 与 macOS arm64 验证 `musttail`/原子内存序/零 `@memcpy`/零统计折叠等价）。
 - 2026-12-27：拍板并写入 §5.3 用户级可重入 Frame（`reentrant fn` / `receive` / `reply` / `@mbox_empty()`）完整规格：以单一原语统一包级常驻服务、Pipe 组件与事件帧（不增 `service` 关键字），确立 `CEV_FRM_F_USER_REENTRANT (0x40)` 入站 SQE / 出站 CQE 双路隔离、slab 按值内联 `CevUserMboxNode`（ABI v3，支持 `await.any` 与非 `Result` `spawn`）、`IDLE`/`BUSY` 对 `active_tasks` + `reentrant_tasks` 统一停机与四档泄漏 trap，以及 MIR CFG 5 状态格 $O(|V|+|E|)$ `receive`/`reply` 全量精确静态校验。
+- 2026-12-27（续）：拍板并落地 §6.1 Step B1 源码向下递归包发现规格：`cev.pkg` 新增可选 `author`（禁止 `"std"`）与 `version` 字段；确立输入定根绝不向上搜索、裸名 `import "name"` 仅限本地无作者命名空间并与限定名 `import "author/name"` 严格隔离、单进程单实例原则下 `import` 闭包命中同 `(author?, name)` 多目录（含不同 `version`）一律 eager 报错列路径绝不猜版本，并为未来库输出模式 DLL/SO 降格及市场 lockfile 预留零返工接缝。

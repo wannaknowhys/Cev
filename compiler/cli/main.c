@@ -783,7 +783,7 @@ static int run_cli(int argc, char **argv, ExtraCSrcList *extra_c_list) {
     }
 
     CevPkgLoaderCtx pkg_loader_ctx;
-    cev_pkg_loader_init(&pkg_loader_ctx, argv[0], std_dir_override, pkg_target_os);
+    cev_pkg_loader_init(&pkg_loader_ctx, argv[0], std_dir_override, root_dir, pkg_target_os);
     cev_unit_set_pkg_loader(unit, root_dir, root_pkg_name,
                             cev_pkg_loader_cb, &pkg_loader_ctx);
 

@@ -765,9 +765,10 @@ def main() -> int:
     n6, f6 = run_versioning_checks(cevc_path, cc_path, repo_root, out_dir)
     n7, f7 = run_dead_code_checks(cevc_path, cc_path, repo_root, out_dir)
     n8, f8 = run_build_script_guard_checks(repo_root, out_dir)
+    n9, f9 = run_pkg_discovery_checks(cevc_path, cc_path, out_dir, exe_ext)
 
-    total = n1 + n2 + n3 + n4 + n5 + n6 + n7 + n8
-    failures = f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8
+    total = n1 + n2 + n3 + n4 + n5 + n6 + n7 + n8 + n9
+    failures = f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8 + f9
     skipped_count = len(skipped_items)
     print(f"\nSummary: {total - failures}/{total} e2e tests passed ({failures} failed, {skipped_count} skipped)")
     if skipped_items:
@@ -1860,6 +1861,188 @@ def run_build_script_guard_checks(repo_root: Path, out_dir: Path) -> tuple[int, 
         failures += 1
 
     shutil.rmtree(guard_dir, ignore_errors=True)
+    return total, failures
+
+
+def run_pkg_discovery_checks(
+    cevc_path: Path,
+    cc_path: str | None,
+    out_dir: Path,
+    exe_ext: str,
+) -> tuple[int, int]:
+    """Verify Step B1 downward recursive package discovery and (author?, name) isolation."""
+    total = 0
+    failures = 0
+    disc_root = out_dir / "pkg_discovery_b1"
+    if disc_root.exists():
+        shutil.rmtree(disc_root)
+    disc_root.mkdir(parents=True, exist_ok=True)
+
+    try:
+        # Build fixture tree rooted at disc_root/proj
+        proj = disc_root / "proj"
+        (proj / "lib" / "host").mkdir(parents=True, exist_ok=True)
+        (proj / "lib" / "host" / "nested" / "util").mkdir(parents=True, exist_ok=True)
+        (proj / "vendor" / "alice_json").mkdir(parents=True, exist_ok=True)
+        (proj / "vendor" / "alice_cfg_v1").mkdir(parents=True, exist_ok=True)
+        (proj / "vendor" / "alice_cfg_v2").mkdir(parents=True, exist_ok=True)
+        (proj / "drafts" / "dup1").mkdir(parents=True, exist_ok=True)
+        (proj / "drafts" / "dup2").mkdir(parents=True, exist_ok=True)
+        (proj / "drafts" / "broken").mkdir(parents=True, exist_ok=True)
+        (proj / "bad_std_author").mkdir(parents=True, exist_ok=True)
+        (disc_root / "parent_only").mkdir(parents=True, exist_ok=True)
+
+        (proj / "lib" / "host" / "cev.pkg").write_text('name = "host"\n', encoding="utf-8")
+        (proj / "lib" / "host" / "host.cev").write_text(
+            'const util = import "util";\npub sync fn val() i32 { return util.base() + 10; }\n',
+            encoding="utf-8",
+        )
+        (proj / "lib" / "host" / "nested" / "util" / "cev.pkg").write_text('name = "util"\n', encoding="utf-8")
+        (proj / "lib" / "host" / "nested" / "util" / "util.cev").write_text(
+            "pub sync fn base() i32 { return 30; }\n",
+            encoding="utf-8",
+        )
+        (proj / "vendor" / "alice_json" / "cev.pkg").write_text(
+            'name = "json"\nauthor = "alice"\nversion = "1.2.3"\n',
+            encoding="utf-8",
+        )
+        (proj / "vendor" / "alice_json" / "json.cev").write_text(
+            "pub sync fn tag() i32 { return 2; }\n",
+            encoding="utf-8",
+        )
+        (proj / "vendor" / "alice_cfg_v1" / "cev.pkg").write_text(
+            'name = "cfg"\nauthor = "alice"\nversion = "1.0.0"\n',
+            encoding="utf-8",
+        )
+        (proj / "vendor" / "alice_cfg_v1" / "cfg.cev").write_text(
+            "pub sync fn v() i32 { return 1; }\n",
+            encoding="utf-8",
+        )
+        (proj / "vendor" / "alice_cfg_v2" / "cev.pkg").write_text(
+            'name = "cfg"\nauthor = "alice"\nversion = "2.0.0"\n',
+            encoding="utf-8",
+        )
+        (proj / "vendor" / "alice_cfg_v2" / "cfg.cev").write_text(
+            "pub sync fn v() i32 { return 2; }\n",
+            encoding="utf-8",
+        )
+        (proj / "drafts" / "dup1" / "cev.pkg").write_text('name = "unused_dup"\n', encoding="utf-8")
+        (proj / "drafts" / "dup1" / "a.cev").write_text("pub sync fn x() i32 { return 1; }\n", encoding="utf-8")
+        (proj / "drafts" / "dup2" / "cev.pkg").write_text('name = "unused_dup"\n', encoding="utf-8")
+        (proj / "drafts" / "dup2" / "b.cev").write_text("pub sync fn x() i32 { return 2; }\n", encoding="utf-8")
+        (proj / "drafts" / "broken" / "cev.pkg").write_text("not a valid manifest\n", encoding="utf-8")
+        (proj / "bad_std_author" / "cev.pkg").write_text('name = "foo"\nauthor = "std"\n', encoding="utf-8")
+        (proj / "bad_std_author" / "foo.cev").write_text("pub sync fn f() i32 { return 0; }\n", encoding="utf-8")
+        (disc_root / "parent_only" / "cev.pkg").write_text('name = "parent_only"\n', encoding="utf-8")
+        (disc_root / "parent_only" / "p.cev").write_text("pub sync fn p() i32 { return 9; }\n", encoding="utf-8")
+
+        # 1. Downward bare + nested + sibling + scoped author/name; unimported dup & broken manifest ignored
+        total += 1
+        src_ok = proj / "main_ok.cev"
+        src_ok.write_text(
+            'const host = import "host";\n'
+            'const js = import "alice/json";\n'
+            'fn main() i32 {\n'
+            '    if (host.val() + js.tag() != 42) { return 1; }\n'
+            '    @println("pkg_discovery_ok");\n'
+            '    return 0;\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        exe_ok = disc_root / f"pkg_disc_ok{exe_ext}"
+        cmd = [str(cevc_path), str(src_ok), "-o", str(exe_ok)]
+        if cc_path:
+            cmd += ["--cc", cc_path]
+        b1 = run_cmd(cmd)
+        r1 = run_cmd([str(exe_ok)]) if b1.returncode == 0 and exe_ok.is_file() else None
+        if b1.returncode == 0 and r1 is not None and r1.returncode == 0 and r1.stdout == "pkg_discovery_ok\n":
+            print("[PASS] pkg_discovery_downward_bare_and_scoped")
+        else:
+            print(
+                f"[FAIL] pkg_discovery_downward_bare_and_scoped "
+                f"(build_rc={b1.returncode}, build_err={b1.stderr.strip()!r}, "
+                f"run_rc={r1.returncode if r1 else None}, run_out={r1.stdout if r1 else None!r})"
+            )
+            failures += 1
+
+        # 2. Strict isolation: bare "json" must NOT match author="alice", name="json" (and hints alice/json)
+        total += 1
+        src_iso = proj / "main_iso.cev"
+        src_iso.write_text('const j = import "json";\nfn main() i32 { return j.tag(); }\n', encoding="utf-8")
+        r_iso = run_cmd([str(cevc_path), "--emit-ll", str(src_iso)])
+        if r_iso.returncode != 0 and "package 'json' not found" in r_iso.stderr and 'alice/json' in r_iso.stderr:
+            print("[PASS] pkg_discovery_bare_vs_scoped_isolated")
+        else:
+            print(f"[FAIL] pkg_discovery_bare_vs_scoped_isolated (rc={r_iso.returncode}, stderr={r_iso.stderr.strip()!r})")
+            failures += 1
+
+        # 3. Closure duplicate bare package eager error listing conflicting paths
+        total += 1
+        src_dup = proj / "main_dup.cev"
+        src_dup.write_text('const d = import "unused_dup";\nfn main() i32 { return d.x(); }\n', encoding="utf-8")
+        r_dup = run_cmd([str(cevc_path), "--emit-ll", str(src_dup)])
+        if (
+            r_dup.returncode != 0
+            and "ambiguous package 'unused_dup': found 2 definitions" in r_dup.stderr
+            and "dup1" in r_dup.stderr
+            and "dup2" in r_dup.stderr
+        ):
+            print("[PASS] pkg_discovery_duplicate_bare_eager_error")
+        else:
+            print(f"[FAIL] pkg_discovery_duplicate_bare_eager_error (rc={r_dup.returncode}, stderr={r_dup.stderr.strip()!r})")
+            failures += 1
+
+        # 4. Same (author, name) with two versions (1.0.0 vs 2.0.0) eager error (never silently picks highest)
+        total += 1
+        src_ver = proj / "main_ver.cev"
+        src_ver.write_text('const c = import "alice/cfg";\nfn main() i32 { return c.v(); }\n', encoding="utf-8")
+        r_ver = run_cmd([str(cevc_path), "--emit-ll", str(src_ver)])
+        if (
+            r_ver.returncode != 0
+            and "ambiguous package 'alice/cfg': found 2 definitions" in r_ver.stderr
+            and "1.0.0" in r_ver.stderr
+            and "2.0.0" in r_ver.stderr
+        ):
+            print("[PASS] pkg_discovery_multi_version_conflict_no_guess")
+        else:
+            print(f"[FAIL] pkg_discovery_multi_version_conflict_no_guess (rc={r_ver.returncode}, stderr={r_ver.stderr.strip()!r})")
+            failures += 1
+
+        # 5. Never searches upward into parent directory
+        total += 1
+        src_up = proj / "main_up.cev"
+        src_up.write_text('const p = import "parent_only";\nfn main() i32 { return p.p(); }\n', encoding="utf-8")
+        r_up = run_cmd([str(cevc_path), "--emit-ll", str(src_up)])
+        if r_up.returncode != 0 and "package 'parent_only' not found" in r_up.stderr:
+            print("[PASS] pkg_discovery_never_searches_upward")
+        else:
+            print(f"[FAIL] pkg_discovery_never_searches_upward (rc={r_up.returncode}, stderr={r_up.stderr.strip()!r})")
+            failures += 1
+
+        # 6. Reserved author = "std" rejected in cev.pkg
+        total += 1
+        src_std = proj / "main_std_author.cev"
+        src_std.write_text('const f = import "./bad_std_author";\nfn main() i32 { return f.f(); }\n', encoding="utf-8")
+        r_std = run_cmd([str(cevc_path), "--emit-ll", str(src_std)])
+        if r_std.returncode != 0 and "author 'std' is reserved" in r_std.stderr:
+            print("[PASS] pkg_discovery_reserved_std_author_rejected")
+        else:
+            print(f"[FAIL] pkg_discovery_reserved_std_author_rejected (rc={r_std.returncode}, stderr={r_std.stderr.strip()!r})")
+            failures += 1
+
+        # 7. Invalid multi-segment specifier rejected cleanly
+        total += 1
+        src_inv = proj / "main_inv.cev"
+        src_inv.write_text('const x = import "a/b/c";\nfn main() i32 { return 0; }\n', encoding="utf-8")
+        r_inv = run_cmd([str(cevc_path), "--emit-ll", str(src_inv)])
+        if r_inv.returncode != 0 and "invalid import specifier 'a/b/c'" in r_inv.stderr:
+            print("[PASS] pkg_discovery_invalid_specifier_rejected")
+        else:
+            print(f"[FAIL] pkg_discovery_invalid_specifier_rejected (rc={r_inv.returncode}, stderr={r_inv.stderr.strip()!r})")
+            failures += 1
+    finally:
+        shutil.rmtree(disc_root, ignore_errors=True)
+
     return total, failures
 
 if __name__ == "__main__":

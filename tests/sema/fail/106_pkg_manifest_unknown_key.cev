@@ -1,4 +1,4 @@
-// EXPECT-ERROR: unknown key 'version'
+// EXPECT-ERROR: unknown key 'unknown_field'
 const b = import "./pkg_fixtures/unknown_key_manifest";
 
 fn main() i32 {
