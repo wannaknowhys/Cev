@@ -1,0 +1,135 @@
+const io = import "std/io";
+const fs = import "std/fs";
+const log = import "std/log";
+
+fn worker_burst(id: u32) {
+    var i: u32 = 0;
+    while (i < 16) {
+        if (id == 0) {
+            log.info("w0", "line");
+        } else if (id == 1) {
+            log.info("w1", "line");
+        } else if (id == 2) {
+            log.info("w2", "line");
+        } else {
+            log.info("w3", "line");
+        }
+        i += 1;
+    }
+}
+
+fn run_log_test() void ! io.IoError {
+    const path1: str = "temp/e2e_69_log_1.tmp";
+    const path2: str = "temp/e2e_69_log_2.tmp";
+
+    // Truncate test files before starting so repeated runs are deterministic.
+    var t1: fs.File = fs.open_mode(path1, .WriteCreateTrunc)!;
+    fs.close(t1.&)!;
+    var t2: fs.File = fs.open_mode(path2, .WriteCreateTrunc)!;
+    fs.close(t2.&)!;
+
+    // 1. Default target is stderr (log_server -> std/stdio.stderr reentrant chain).
+    const st0: log.LogStats = log.get_stats()!;
+    if (st0.is_file) {
+        return .Invalid(1);
+    }
+    // Filtered out at default Info level.
+    log.debug("boot", "should_not_appear");
+    // Hot-switch to path1.
+    log.set_file(path1)!;
+    const st1: log.LogStats = log.get_stats()!;
+    if (@not(st1.is_file)) {
+        return .Invalid(2);
+    }
+
+    // 2. Level filtering + basic record + hex dump.
+    log.debug("f", "filtered");
+    log.info("app", "hello");
+    var raw_bytes: [3] u8 = [0xDE, 0xAD, 0x09];
+    log.hex(.Warn, "hex", raw_bytes[0..3]);
+
+    // 3. Concurrent 4-task burst (64 lines of "[INFO][wX] line\n" = 16 bytes each = 1024 bytes).
+    _ = await.all(
+        worker_burst(0),
+        worker_burst(1),
+        worker_burst(2),
+        worker_burst(3)
+    );
+
+    // 4. Giant single record > 64 KiB (70000 'Z' bytes) written directly without truncation.
+    var big: [70000] u8;
+    var bi: usize = 0;
+    while (bi < 70000) {
+        big[bi] = 'Z';
+        bi += 1;
+    }
+    log.write_raw(big[0..70000]);
+
+    // 5. Hot-switch to path2 (flushes & closes path1 atomically inside log_server).
+    log.set_file(path2)!;
+    log.set_level(.Debug);
+    log.debug("p2", "switched");
+    log.flush()!;
+
+    // Verify path1 contents & exact byte size:
+    // "[INFO][app] hello\n" (18) + "[WARN][hex] dead09\n" (19) + 64*16 (1024) + 70000 = 71061
+    var f1: fs.File = fs.open_mode(path1, .ReadOnly)!;
+    const sz1: u64 = fs.file_size(f1.&)!;
+    if (sz1 != 71061) {
+        fs.close(f1.&)!;
+        return .Invalid(3);
+    }
+    var head1: [37] u8;
+    fs.read_exact_at(f1.&, head1[0..37], 0)!;
+    var tail1: [4] u8;
+    fs.read_exact_at(f1.&, tail1[0..4], 71057)!;
+    fs.close(f1.&)!;
+    if (head1[0] != '[' || head1[1] != 'I' || head1[18] != '[' || head1[19] != 'W' || head1[30] != 'd' || head1[35] != '9') {
+        return .Invalid(4);
+    }
+    if (tail1[0] != 'Z' || tail1[3] != 'Z') {
+        return .Invalid(5);
+    }
+
+    // Verify path2 contents (" [DEBUG][p2] switched\n" = 21 bytes).
+    var f2: fs.File = fs.open_mode(path2, .ReadOnly)!;
+    const sz2: u64 = fs.file_size(f2.&)!;
+    if (sz2 != 21) {
+        fs.close(f2.&)!;
+        return .Invalid(6);
+    }
+    var p2buf: [21] u8;
+    fs.read_exact_at(f2.&, p2buf[0..21], 0)!;
+    fs.close(f2.&)!;
+    if (p2buf[0] != '[' || p2buf[1] != 'D' || p2buf[12] != 's' || p2buf[20] != '\n') {
+        return .Invalid(7);
+    }
+
+    // 6. Hot-switch back to stderr, then verify error path (nonexistent directory) keeps stderr target cleanly.
+    log.set_stderr()!;
+    const st2: log.LogStats = log.get_stats()!;
+    if (st2.is_file || st2.flushes == 0) {
+        return .Invalid(8);
+    }
+    switch (log.set_file("temp/nonexistent_dir_69_xyz/cannot_open.log")) {
+        case .Ok: { return .Invalid(9); }
+        else: {}
+    }
+
+    // Leave final record in path2 to be flushed automatically by std/log.fini() at shutdown!
+    log.set_file(path2)!;
+    log.err("fini", "bye");
+    return .Ok;
+}
+
+fn main() i32 {
+    switch (run_log_test()) {
+        case .Ok: {
+            @println("std_log_ok");
+            return 0;
+        }
+        else: {
+            return 1;
+        }
+    }
+}

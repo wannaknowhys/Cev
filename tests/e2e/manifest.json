@@ -837,6 +837,18 @@
       ],
       "expect_rc": 0,
       "expect_stdout_chars_sorted": "\nABCD"
+    },
+    {
+      "name": "69_std_log_service_and_hotswap",
+      "file": "tests/e2e/lang/69_std_log_service_and_hotswap.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "std_log_ok\n"
     }
   ],
   "ir_checks": [

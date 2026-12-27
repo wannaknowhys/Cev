@@ -1,0 +1,428 @@
+// std/log: Asynchronous package-level logging service built on a single
+// persistent user-level reentrant frame (DESIGN.md section 5.3).
+//
+// Architecture:
+//   - Started once in package init() and drained/stopped once in package fini().
+//   - Defaults to std/stdio.stderr (never fails init() due to filesystem permissions).
+//   - Target output (stderr <-> file) can be hot-swapped at runtime via set_file()
+//     and set_stderr() with zero switch-window races because the single log_server
+//     frame owns the target state and 64 KiB write buffer exclusively.
+//   - Adaptive batching via @mbox_empty(): coalesces up to 64 KiB under burst load
+//     and flushes immediately in the background when the mailbox drains.
+//   - Records larger than 64 KiB are written directly without truncation; concurrent
+//     records never interleave mid-line.
+//   - No Fatal level: callers control process termination explicitly.
+
+const io = import "std/io";
+const stdio = import "std/stdio";
+const fs = import "std/fs";
+const mem = import "std/mem";
+
+pub enum Level : u8 {
+    Debug = 0,
+    Info = 1,
+    Warn = 2,
+    Error = 3,
+}
+
+pub struct LogStats {
+    flushes: u64,
+    io_errors: u64,
+    is_file: bool,
+}
+
+enum TargetKind : u8 {
+    Stderr = 0,
+    File = 1,
+}
+
+struct LogRecord {
+    lvl: Level,
+    tag: str,
+    msg: str,
+}
+
+struct HexRecord {
+    lvl: Level,
+    tag: str,
+    data: [] const u8,
+}
+
+enum LogCmd {
+    Record: LogRecord,
+    Hex: HexRecord,
+    Raw: [] const u8,
+    SetFile: str,
+    SetStderr,
+    Flush,
+    Stats: .* LogStats,
+    Quit,
+}
+
+typedef LogHandle = reentrant(LogCmd) void ! io.IoError;
+
+struct LogState {
+    target: TargetKind,
+    file: fs.File,
+    off: u64,
+    len: usize,
+    flushes: u64,
+    io_errors: u64,
+}
+
+global const LOG_BUF_CAP: usize = 65536;
+global var g_log: ?LogHandle = null;
+global var g_min_level: u8 = 1; // Level.Info
+
+sync fn level_prefix(lvl: Level) str {
+    switch (lvl) {
+        case .Debug: { return "[DEBUG]"; }
+        case .Info:  { return "[INFO]"; }
+        case .Warn:  { return "[WARN]"; }
+        case .Error: { return "[ERROR]"; }
+    }
+}
+
+sync fn hex_digit(v: u8) u8 {
+    if (v < 10) {
+        return ('0' + v);
+    }
+    return ('a' + (v - 10));
+}
+
+fn write_stderr_best_effort(bytes: [] const u8) {
+    if (bytes.len == 0) {
+        return;
+    }
+    switch (stdio.stderr_write(bytes)) {
+        case .Ok: {}
+        else: {}
+    }
+}
+
+fn close_active_file(st: .* LogState) {
+    if (st.*.target == .File) {
+        switch (fs.close(st.*.file.&)) {
+            case .Ok: {}
+            else: {}
+        }
+        st.*.target = .Stderr;
+        st.*.off = 0;
+    }
+}
+
+fn write_direct(st: .* LogState, bytes: [] const u8) void ! io.IoError {
+    if (bytes.len == 0) {
+        return .Ok;
+    }
+    if (st.*.target == .File) {
+        switch (fs.write_all_at(st.*.file.&, bytes, st.*.off)) {
+            case .Ok: {
+                st.*.off += bytes.len.@cast(u64);
+                return .Ok;
+            }
+            else (e): {
+                st.*.io_errors += 1;
+                close_active_file(st);
+                write_stderr_best_effort("[WARN][std/log] file write failed, falling back to stderr\n".@cast([] const u8));
+                write_stderr_best_effort(bytes);
+                return e;
+            }
+        }
+    }
+    write_stderr_best_effort(bytes);
+    return .Ok;
+}
+
+fn flush_state(st: .* LogState, buf: [] u8) void ! io.IoError {
+    if (st.*.len == 0) {
+        return .Ok;
+    }
+    const n: usize = st.*.len;
+    st.*.len = 0;
+    st.*.flushes += 1;
+    return await write_direct(st, buf[0..n]);
+}
+
+fn append_bytes(st: .* LogState, buf: [] u8, data: [] const u8) {
+    if (data.len == 0) {
+        return;
+    }
+    if ((st.*.len + data.len) <= LOG_BUF_CAP) {
+        _ = mem.copy(buf[st.*.len..LOG_BUF_CAP], data);
+        st.*.len += data.len;
+        return;
+    }
+    if (st.*.len > 0) {
+        switch (await flush_state(st, buf)) {
+            case .Ok: {}
+            else: {}
+        }
+    }
+    if (data.len > LOG_BUF_CAP) {
+        switch (await write_direct(st, data)) {
+            case .Ok: {}
+            else: {}
+        }
+        return;
+    }
+    _ = mem.copy(buf[0..LOG_BUF_CAP], data);
+    st.*.len = data.len;
+}
+
+fn append_header(st: .* LogState, buf: [] u8, lvl: Level, tag: str) {
+    append_bytes(st, buf, level_prefix(lvl).@cast([] const u8));
+    if (tag.len > 0) {
+        append_bytes(st, buf, "[".@cast([] const u8));
+        append_bytes(st, buf, tag.@cast([] const u8));
+        append_bytes(st, buf, "] ".@cast([] const u8));
+    } else {
+        append_bytes(st, buf, " ".@cast([] const u8));
+    }
+}
+
+fn append_hex_data(st: .* LogState, buf: [] u8, data: [] const u8) {
+    var chunk: [256] u8;
+    var i: usize = 0;
+    while (i < data.len) {
+        var out_n: usize = 0;
+        while ((i < data.len) && ((out_n + 2) <= 256)) {
+            const b: u8 = data[i];
+            chunk[out_n] = hex_digit((b >> 4) & 15);
+            chunk[out_n + 1] = hex_digit(b & 15);
+            out_n += 2;
+            i += 1;
+        }
+        append_bytes(st, buf, chunk[0..out_n]);
+    }
+}
+
+reentrant fn log_server() (LogCmd) void ! io.IoError {
+    var st: LogState = LogState {
+        target: .Stderr,
+        file: fs.File { handle: -1, state: 0, flags: 0 },
+        off: 0,
+        len: 0,
+        flushes: 0,
+        io_errors: 0,
+    };
+    var buf: [65536] u8;
+
+    while (true) {
+        const cmd: LogCmd = receive;
+        switch (cmd) {
+            case .Record(rec): {
+                append_header(st.&, buf[0..LOG_BUF_CAP], rec.lvl, rec.tag);
+                append_bytes(st.&, buf[0..LOG_BUF_CAP], rec.msg.@cast([] const u8));
+                append_bytes(st.&, buf[0..LOG_BUF_CAP], "\n".@cast([] const u8));
+                reply .Ok;
+            }
+            case .Hex(hrec): {
+                append_header(st.&, buf[0..LOG_BUF_CAP], hrec.lvl, hrec.tag);
+                append_hex_data(st.&, buf[0..LOG_BUF_CAP], hrec.data);
+                append_bytes(st.&, buf[0..LOG_BUF_CAP], "\n".@cast([] const u8));
+                reply .Ok;
+            }
+            case .Raw(bytes): {
+                append_bytes(st.&, buf[0..LOG_BUF_CAP], bytes);
+                reply .Ok;
+            }
+            case .SetFile(path): {
+                switch (await flush_state(st.&, buf[0..LOG_BUF_CAP])) {
+                    case .Ok: {}
+                    else: {}
+                }
+                close_active_file(st.&);
+                switch (fs.open_mode(path, .ReadWriteCreate)) {
+                    case .Ok(new_f): {
+                        var nf: fs.File = new_f;
+                        switch (fs.file_size(nf.&)) {
+                            case .Ok(sz): {
+                                st.target = .File;
+                                st.file = nf;
+                                st.off = sz;
+                                reply .Ok;
+                            }
+                            else (e): {
+                                switch (fs.close(nf.&)) {
+                                    case .Ok: {}
+                                    else: {}
+                                }
+                                reply e;
+                            }
+                        }
+                    }
+                    else (e): {
+                        reply e;
+                    }
+                }
+            }
+            case .SetStderr: {
+                switch (await flush_state(st.&, buf[0..LOG_BUF_CAP])) {
+                    case .Ok: {}
+                    else: {}
+                }
+                close_active_file(st.&);
+                reply .Ok;
+            }
+            case .Flush: {
+                const fres = await flush_state(st.&, buf[0..LOG_BUF_CAP]);
+                reply fres;
+            }
+            case .Stats(out_p): {
+                out_p.*.flushes = st.flushes;
+                out_p.*.io_errors = st.io_errors;
+                out_p.*.is_file = (st.target == .File);
+                reply .Ok;
+            }
+            case .Quit: {
+                switch (await flush_state(st.&, buf[0..LOG_BUF_CAP])) {
+                    case .Ok: {}
+                    else: {}
+                }
+                close_active_file(st.&);
+                g_log = null;
+                reply .Ok;
+                break;
+            }
+        }
+
+        // Adaptive batch flush: flush in the background when the mailbox is empty,
+        // or coalesce up to 64 KiB when concurrent callers are still queued.
+        if (@mbox_empty() && (st.len > 0)) {
+            switch (await flush_state(st.&, buf[0..LOG_BUF_CAP])) {
+                case .Ok: {}
+                else: {}
+            }
+        }
+    }
+}
+
+fn init() {
+    g_log = log_server();
+}
+
+fn fini() {
+    if (g_log != null) {
+        switch (g_log.?(.Quit)) {
+            case .Ok: {}
+            else: {}
+        }
+    }
+}
+
+pub sync fn set_level(lvl: Level) {
+    @atomic_store(g_min_level.&, lvl.@cast(u8));
+}
+
+pub sync fn get_level() Level {
+    const raw: u8 = @atomic_load(g_min_level.&);
+    if (raw == 0) { return .Debug; }
+    if (raw == 1) { return .Info; }
+    if (raw == 2) { return .Warn; }
+    return .Error;
+}
+
+pub fn set_file(path: str) void ! io.IoError {
+    if (g_log == null) {
+        return .Invalid(0);
+    }
+    return g_log.?(.SetFile(path));
+}
+
+pub fn set_stderr() void ! io.IoError {
+    if (g_log == null) {
+        return .Invalid(0);
+    }
+    return g_log.?(.SetStderr);
+}
+
+pub fn flush() void ! io.IoError {
+    if (g_log == null) {
+        return .Invalid(0);
+    }
+    return g_log.?(.Flush);
+}
+
+pub fn get_stats() LogStats ! io.IoError {
+    if (g_log == null) {
+        return .Invalid(0);
+    }
+    var s: LogStats = LogStats { flushes: 0, io_errors: 0, is_file: false };
+    g_log.?(.Stats(s.&))!;
+    return .Ok(s);
+}
+
+pub fn write_record(lvl: Level, tag: str, msg: str) {
+    if (lvl.@cast(u8) < @atomic_load(g_min_level.&)) {
+        return;
+    }
+    if (g_log == null) {
+        stderr_sync(lvl, tag, msg);
+        return;
+    }
+    switch (g_log.?(.Record(LogRecord { lvl: lvl, tag: tag, msg: msg }))) {
+        case .Ok: {}
+        else: {}
+    }
+}
+
+pub fn debug(tag: str, msg: str) {
+    write_record(.Debug, tag, msg);
+}
+
+pub fn info(tag: str, msg: str) {
+    write_record(.Info, tag, msg);
+}
+
+pub fn warn(tag: str, msg: str) {
+    write_record(.Warn, tag, msg);
+}
+
+pub fn err(tag: str, msg: str) {
+    write_record(.Error, tag, msg);
+}
+
+pub fn hex(lvl: Level, tag: str, data: [] const u8) {
+    if (lvl.@cast(u8) < @atomic_load(g_min_level.&)) {
+        return;
+    }
+    if (g_log == null) {
+        return;
+    }
+    switch (g_log.?(.Hex(HexRecord { lvl: lvl, tag: tag, data: data }))) {
+        case .Ok: {}
+        else: {}
+    }
+}
+
+pub fn write_raw(bytes: [] const u8) {
+    if (bytes.len == 0) {
+        return;
+    }
+    if (g_log == null) {
+        stdio.stderr_write_sync(bytes);
+        return;
+    }
+    switch (g_log.?(.Raw(bytes))) {
+        case .Ok: {}
+        else: {}
+    }
+}
+
+// Synchronous best-effort stderr logging for sync fn contexts.
+pub sync fn stderr_sync(lvl: Level, tag: str, msg: str) {
+    if (lvl.@cast(u8) < @atomic_load(g_min_level.&)) {
+        return;
+    }
+    stdio.stderr_write_sync(level_prefix(lvl).@cast([] const u8));
+    if (tag.len > 0) {
+        stdio.stderr_write_sync("[".@cast([] const u8));
+        stdio.stderr_write_sync(tag.@cast([] const u8));
+        stdio.stderr_write_sync("] ".@cast([] const u8));
+    } else {
+        stdio.stderr_write_sync(" ".@cast([] const u8));
+    }
+    stdio.stderr_write_sync(msg.@cast([] const u8));
+    stdio.stderr_write_sync("\n".@cast([] const u8));
+}
