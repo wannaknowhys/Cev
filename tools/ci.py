@@ -551,6 +551,7 @@ def build_compiler(spec: dict[str, Any], work_dir: Path, timeout_s: float) -> Bu
 
     if driver == "direct":
         out_bin = work_dir / f"cevc_{name}{exe_suffix()}"
+        win_link_flags = ["-Wl,/stack:8388608"] if is_windows() else []
         cmd = [
             cc,
             *flags,
@@ -558,6 +559,7 @@ def build_compiler(spec: dict[str, Any], work_dir: Path, timeout_s: float) -> Bu
             f"-I{ROOT_DIR / 'compiler' / 'core'}",
             f"-I{ROOT_DIR / 'compiler' / 'cli'}",
             *compiler_sources(),
+            *win_link_flags,
             "-o", str(out_bin),
         ]
         r = run_cmd(cmd, cwd=ROOT_DIR, timeout_s=timeout_s)
