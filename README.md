@@ -134,10 +134,11 @@ Note: On Linux containers with `seccomp` blocking `io_uring_setup`, the `io_urin
 
 *Note: Design and tracking documents below are currently written in Chinese.*
 
-- [`DESIGN.md`](DESIGN.md) — Working architecture and language design specification (including §1 safety model boundaries)
+- [`DESIGN.md`](DESIGN.md) — Architecture & language design overview and section index (chapters in [`docs/design/`](docs/design/))
 - [`TODO.md`](TODO.md) — Active roadmap and backlog
 - [`DONE.md`](DONE.md) — Historical archive of completed milestones
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — Bug reports, PR expectations, and contribution guidelines
+- [`AGENTS.md`](AGENTS.md) — Engineering invariants and verification guide for coding agents
 
 ## Development & Acknowledgments
 

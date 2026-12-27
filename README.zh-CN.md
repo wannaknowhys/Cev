@@ -132,10 +132,11 @@ python3 tests/run_e2e_tests.py <path-to-cevc>
 
 ## 文档
 
-- [`DESIGN.md`](DESIGN.md) — 架构与语言设计说明（含 §1 安全模型边界）
+- [`DESIGN.md`](DESIGN.md) — 架构与语言设计总览与章节导航（分章位于 [`docs/design/`](docs/design/)）
 - [`TODO.md`](TODO.md) — 活跃路线图与待办清单
 - [`DONE.md`](DONE.md) — 已完成里程碑历史归档
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — Bug 报告、PR 规范与贡献说明
+- [`AGENTS.md`](AGENTS.md) — 面向 AI 编码代理的工程不变量与验证指南（英文）
 
 ## 开发方式与致谢
 

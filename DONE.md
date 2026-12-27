@@ -1,6 +1,6 @@
 # Cev DONE（已完成待办归档）
 
-> 与根目录 [`DESIGN.md`](DESIGN.md)、[`TODO.md`](TODO.md) 并列维护，按原文归档已验证完成的条目与完成日期。
+> 与根目录 [`DESIGN.md`](DESIGN.md)（专题分章见 [`docs/design/`](docs/design/)）、[`TODO.md`](TODO.md) 并列维护，按原文归档已验证完成的条目与完成日期。
 
 ---
 
@@ -87,3 +87,21 @@
   - 移除未使用的 `CEV_SQE_F_HAS_SRET`；清洗 `DESIGN.md` 历史矛盾，补齐 `defer` 独立规格、CLI 标志总表、三档 FFI 表格及 #8/#27/#30/#32/#34 工程取舍；同步归档 `DONE.md` 并去重清理 `TODO.md`。
 
 - [x] **CLI 额外 C 源文件 `--c-src` 固定上限（16 个）**（完成日期：2026-12-26，`compiler/cli/main.c` + `driver.c` 改为动态数组并接入 `rt-v1` 内容寻址对象缓存；验证用例 `driver_dynamic_c_src_over_16`）
+
+## 2026-12-23 — 显式内存分配器 `std/mem` 与 Step 3 异步 I/O 通道（2026-12-27 从 `TODO.md` 原文归档）
+
+- [x] **Phase A：显式内存分配器 `std/mem`（已完成，`DESIGN.md` §11.5，详案见 `docs/step3-mem-and-io-plan.md`）**
+  - 三层架构：平台相关对齐页底座（Win32 `VirtualAlloc` / POSIX `mmap` 裁边对齐）+ 平台无关切分层（纯 Cev `FixedBufferAllocator` / `ArenaAllocator` + 纯 C11 自写零 CRT 精简 mimalloc 三骨干 `runtime/cev_alloc.c`）+ `Allocator` 胖句柄接口（`ctx` + `vtable{alloc, resize, free}`），为 Direct I/O 4096B 对齐缓冲及后续标准容器提供底座。
+
+- [x] **Phase B（Step 3）：`CevIoReq` 通道（`offload` / `io_uring` / `IOCP`）+ `std/fs` 第一刀（紧随 Phase A，`DESIGN.md` §11.4）**
+  - Step 3a / 3a.1（已完成，Win + Alpine 双平台验证通过）：`@__io_submit` + `CevIoReq` + `offload` + `std/fs`（正交 `OpenAccess`/`OpenDisposition`/`perm` + `open_mode` 便捷封装、`IoError` 含 `AlreadyExists`/`UnexpectedEof`/`WriteZero`/`Misaligned` 失败后诊断、全平台 `File` 原子 `state` 防 `close` 竞态）。
+  - Step 3b.0 / 3b（已完成，Win + Alpine 双平台验证通过）：`runtime/cev_os.c` 全量切至 `cev_mi_alloc`；Linux raw-syscall `io_uring`（零 `liburing` / 零 `linux-headers`，`--io=auto` 优先探测并支持回退，`--io=io_uring` 严格模式，`eventfd` 负责 poller 关闭唤醒）+ 无轮询阻塞 `pthread_cond_wait` 替换 POSIX 20ms park 轮询。
+  - Step 3c（已完成，Win + Alpine 双平台验证通过）：Windows 原生 IOCP 引擎（零 CRT，纯 `kernel32.dll`，`--io=auto` 优先 IOCP 并支持回退，`--io=iocp` 严格模式，按需懒启动单 poller 线程）。
+
+## 2026-12-26–2026-12-27 — 包级生命周期与用户级可重入帧（2026-12-27 从 `TODO.md` 原文归档）
+
+- [x] **包级 `global` 变量与 `init`/`fini` 逆拓扑序生命周期**（`DESIGN.md` §5 / §6.1 / §10）
+  - 已落地：包级 `global` 与按拓扑序/逆拓扑序执行的 `init()` / `fini()`（Phase 1 `active_tasks == 0` 排空 → Phase 2 LIFO `fini()`）；`global struct` 语法糖暂不引入，由编译器在包级汇总全局状态。
+
+- [x] **用户级可重入帧 `reentrant fn` 与 `std/io` / `std/stdio` / `std/log`**（`DESIGN.md` §5.3）
+  - 已落地：`reentrant fn` / `receive` / `reply` / `@mbox_empty()`、ABI v3 值拷贝内联邮箱节点、MIR 五态格 `reply` 校验、全 4 档关机泄漏 trap；基于其落地的零状态 `std/io`、进程标准流 `std/stdio`（`stdin`/`stdout`/`stderr`）与常驻热切日志服务 `std/log`。
