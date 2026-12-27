@@ -229,50 +229,92 @@ def run_compile_and_exec_cases(
                 run_env = _merge_asan_options(os.environ, ["detect_leaks=0", "halt_on_error=1", "exitcode=42"])
             else:
                 run_env = _merge_asan_options(os.environ, ["halt_on_error=1", "exitcode=42"])
-        run = run_cmd([str(exe_file)], timeout_sec=timeout_s, env=run_env)
-        if run.timed_out:
-            print(f"[FAIL] runtime {label} [TIMEOUT after {timeout_s:.1f}s]")
-            failures += 1
-            continue
-        stdout_norm = run.stdout.replace("\r\n", "\n")
 
-        if c.get("expect_nonzero"):
-            sub = c["expect_stderr_sub"]
-            if run.returncode == 0 or sub not in run.stderr:
-                print(
-                    f"[FAIL] runtime trap {label}: rc={run.returncode}, "
-                    f"stderr={run.stderr.strip()!r}"
-                )
+        # All e2e binaries execute with cwd=repo_root so manifest expect_files /
+        # cleanup_files relative paths always resolve identically across local & CI.
+        expect_files = c.get("expect_files", [])
+        cleanup_paths: list[Path] = []
+        for ef in expect_files:
+            cleanup_paths.append(repo_root / ef["path"])
+        for cp in c.get("cleanup_files", []):
+            cleanup_paths.append(repo_root / cp)
+        for p in cleanup_paths:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+        try:
+            run = run_cmd([str(exe_file)], timeout_sec=timeout_s, env=run_env, cwd=repo_root)
+            if run.timed_out:
+                print(f"[FAIL] runtime {label} [TIMEOUT after {timeout_s:.1f}s]")
                 failures += 1
-            else:
-                print(f"[PASS] {label} (trapped as expected)")
-            continue
+                continue
+            stdout_norm = run.stdout.replace("\r\n", "\n")
 
-        expect_rc = c.get("expect_rc", 0)
-        if "expect_stdout_chars_sorted" in c:
-            got_sorted = "".join(sorted(stdout_norm))
-            if run.returncode != expect_rc or got_sorted != c["expect_stdout_chars_sorted"]:
-                print(
-                    f"[FAIL] runtime {label}\n"
-                    f"  expected rc={expect_rc}, sorted_stdout={c['expect_stdout_chars_sorted']!r}\n"
-                    f"  actual   rc={run.returncode}, sorted_stdout={got_sorted!r} (raw={stdout_norm!r})\n"
+            if c.get("expect_nonzero"):
+                sub = c["expect_stderr_sub"]
+                if run.returncode == 0 or sub not in run.stderr:
+                    print(
+                        f"[FAIL] runtime trap {label}: rc={run.returncode}, "
+                        f"stderr={run.stderr.strip()!r}"
+                    )
+                    failures += 1
+                else:
+                    print(f"[PASS] {label} (trapped as expected)")
+                continue
+
+            expect_rc = c.get("expect_rc", 0)
+            case_err: str | None = None
+            if "expect_stdout_chars_sorted" in c:
+                got_sorted = "".join(sorted(stdout_norm))
+                if run.returncode != expect_rc or got_sorted != c["expect_stdout_chars_sorted"]:
+                    case_err = (
+                        f"  expected rc={expect_rc}, sorted_stdout={c['expect_stdout_chars_sorted']!r}\n"
+                        f"  actual   rc={run.returncode}, sorted_stdout={got_sorted!r} (raw={stdout_norm!r})\n"
+                        f"  stderr={run.stderr.strip()!r}"
+                    )
+            elif run.returncode != expect_rc or stdout_norm != c["expect_stdout"]:
+                case_err = (
+                    f"  expected rc={expect_rc}, stdout={c['expect_stdout']!r}\n"
+                    f"  actual   rc={run.returncode}, stdout={stdout_norm!r}\n"
                     f"  stderr={run.stderr.strip()!r}"
                 )
+
+            if case_err is None and "expect_stderr_sub" in c:
+                sub = c["expect_stderr_sub"]
+                if sub not in run.stderr:
+                    case_err = (
+                        f"  expected stderr containing {sub!r}\n"
+                        f"  actual   stderr={run.stderr!r}"
+                    )
+
+            if case_err is None and expect_files:
+                for ef in expect_files:
+                    ef_path = repo_root / ef["path"]
+                    if not ef_path.is_file():
+                        case_err = f"  expected output file missing: {ef['path']}"
+                        break
+                    got_text = ef_path.read_bytes().decode("utf-8", errors="replace")
+                    if got_text != ef["expect_text"]:
+                        case_err = (
+                            f"  output file mismatch: {ef['path']}\n"
+                            f"  expected ({len(ef['expect_text'])}B): {ef['expect_text']!r}\n"
+                            f"  actual   ({len(got_text)}B): {got_text!r}"
+                        )
+                        break
+
+            if case_err is not None:
+                print(f"[FAIL] runtime {label}\n{case_err}")
                 failures += 1
             else:
                 print(f"[PASS] {label}")
-            continue
-
-        if run.returncode != expect_rc or stdout_norm != c["expect_stdout"]:
-            print(
-                f"[FAIL] runtime {label}\n"
-                f"  expected rc={expect_rc}, stdout={c['expect_stdout']!r}\n"
-                f"  actual   rc={run.returncode}, stdout={stdout_norm!r}\n"
-                f"  stderr={run.stderr.strip()!r}"
-            )
-            failures += 1
-        else:
-            print(f"[PASS] {label}")
+        finally:
+            for p in cleanup_paths:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
 
     return len(cases) + probe_failures, failures, skipped
 

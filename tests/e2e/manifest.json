@@ -836,7 +836,10 @@
         "ReleaseSmall"
       ],
       "expect_rc": 0,
-      "expect_stdout_chars_sorted": "\nABCD"
+      "expect_stdout_chars_sorted": "\nABCD",
+      "cleanup_files": [
+        "temp/e2e_68_file_size.tmp"
+      ]
     },
     {
       "name": "69_std_log_service_and_hotswap",
@@ -848,7 +851,17 @@
         "ReleaseSmall"
       ],
       "expect_rc": 0,
-      "expect_stdout": "std_log_ok\n"
+      "expect_stdout": "std_log_ok\n",
+      "expect_stderr_sub": "[WARN][recover] stderr_still_ok\n",
+      "expect_files": [
+        {
+          "path": "temp/e2e_69_log_2.tmp",
+          "expect_text": "[DEBUG][p2] switched\n[ERROR][fini] bye\n"
+        }
+      ],
+      "cleanup_files": [
+        "temp/e2e_69_log_1.tmp"
+      ]
     }
   ],
   "ir_checks": [

@@ -115,8 +115,16 @@ fn run_log_test() void ! io.IoError {
         case .Ok: { return .Invalid(9); }
         else: {}
     }
+    // Verify failed set_file() left service state intact on stderr and still delivers logs.
+    const st3: log.LogStats = log.get_stats()!;
+    if (st3.is_file) {
+        return .Invalid(10);
+    }
+    log.warn("recover", "stderr_still_ok");
+    log.flush()!;
 
-    // Leave final record in path2 to be flushed automatically by std/log.fini() at shutdown!
+    // Leave final record in path2 (without explicit flush) to verify shutdown/fini persistence
+    // externally via run_e2e_tests.py expect_files exact-byte check after process exit.
     log.set_file(path2)!;
     log.err("fini", "bye");
     return .Ok;
