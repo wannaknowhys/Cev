@@ -194,7 +194,7 @@ spawn bg_task();                          // fire-and-forget 独立任务
     - **函数签名与护栏**：固定无参无返回值——允许普通异步 `fn init()` / `fn fini()` 与同步 `sync fn init()` / `sync fn fini()`（v1 不做可失败 `void ! E`；`init()` 内 IO 失败的 v1 语义为 trap（包作者可自行在 `init()` 内捕获并降级，如日志打不开文件改写 stderr；可恢复/可降级的正式错误通道待 `void ! E` 演进），trap 时已压入 `fini_stack` 的底层包不跑 `fini()`、进程直接终止——启动期通常无数据待刷，属已接受取舍）；每个包（跨包内多文件）至多各定义 1 个 `init` 和 1 个 `fini`（含根可执行包自身）；禁止 `pub`、禁止由用户代码显式调用或作为函数值取用（与 `main`/`on_exit` 一致）、`--freestanding` 下编译期禁止；`sema_callgraph` 将 `import` 闭包内所有包的 `init`/`fini` 标为根可达，禁止 DCE 误剪。
     - **隐式默认 no-op `init()`**：若某包只定义了 `fini()` 未定义 `init()`，编译期发出 warning，概念上视同存在默认 no-op `init()`，在 `ensure_init` 执行时仍照常注册其 `fini` 节点。
     - **每包幂等 `ensure_init` + 运行时侵入式 LIFO `fini_stack`**：编译器为每个包合成幂等异步入口 `__cev_pkg_<id>_ensure_init`——检查本包初始化状态（已初始化直接 no-op）→ 按源码 `import` 顺序依次 `await` 直接依赖包的 `ensure_init` → 执行本包 `init()` → 将本包静态 `CevPkgFiniNode`（零堆分配、侵入式链表节点）压入运行时 `CevOsState.fini_head`（LIFO 栈）→ 标记已初始化。当前顶层 `import` 下与 DFS 拓扑序完全等价；同时天然前向兼容未来**函数体内条件/延迟 `import`**（未执行到的包不入栈、不跑 `fini`）与**分包单独编译**（无需全程序静态初始化表）。
-    - **常驻后台循环边界与远期服务帧接缝**：因退出前须等待前台 `active_tasks == 0` 排空才启动 `fini()`，`pkg.init()` 定位为一次性初始化并在返回前收敛，**不可**直接 `spawn` 依赖 `pkg.fini()` 才停止的永驻前台循环（否则互等死锁）。未来需要包级常驻后台服务（如日志/连接池/窗口消息泵）时，引入独立于前台 `active_tasks` 的**双吃 SQE+CQE 可重入服务帧**（类似 Windows `WM_QUIT`），由逆拓扑 `pkg.fini()` 显式投递 `QUIT`/`stop` 并 `await` 其刷盘退出。
+    - **常驻后台服务与用户级可重入 Frame 衔接**：因退出前须等待前台 `active_tasks == 0` 排空才启动 `fini()`，`pkg.init()` 定位为一次性初始化并在返回前收敛，**不可**直接 `spawn` 依赖 `pkg.fini()` 才停止的永驻前台循环（否则互等死锁）。包级常驻服务（如 `std/log` 刷盘、连接池、事件泵）与未来 Pipe 组件统一由 §5.3 的 **`reentrant fn`** 承载：其仅在 `BUSY`（处理请求或出站 `await` 期间）占 `active_tasks`，停靠 `receive` 变 `IDLE` 时归还 `active_tasks`，从而天然不卡 Phase 1 排空，并在逆拓扑 `pkg.fini()` 中优雅收尾。
   - **正常退出管线**：
     1. 顶层 `global` 静态加载 / 零初始化；
     2. **Phase 1（`cev_rt_run`）**：由入口调起根包 `__cev_pkg_0_ensure_init`（按实际 `import` 序幂等执行各包 `init()` 并压入运行时 LIFO `fini_stack`，根包自身 `init()` 在依赖包之后、`main()` 之前）→ 执行 `main()`（其 `defer` 在返回前跑完）并得到初始 `exit_code` → 等待全部前台 `active_tasks`（detached `spawn` / `await.any` 输家）与 SQE/CQE 排空归零；
@@ -490,6 +490,25 @@ fn serve() {
 **与旧 stream 的关系：** 长期 stream = source 永不 EOF 的 pipe；
 `stop()` = 给 source 注入 EOF（completion，不是取消），pipe 随即按
 EOF 传播自然结束。旧 §5.1 里“只有 stream 能 `stop()`”的提法作废。
+
+### 5.3 用户级可重入 Frame（`reentrant fn`，2026-12-27 拍板定稿）
+
+`reentrant fn` 是 Cev 用于包级常驻服务（如 `std/log`）、GUI/连接管理帧以及未来 §5.2 Pipe/Stream 组件的**唯一底层可重入 frame 原语**（不引入独立 `service` 或 `actor` 关键字）。
+
+- **表面语法与类型**：
+  - 声明：`reentrant fn Name(init_params...) [! InitErr] (QeType) [ReplyType] { ... }`（`QeType` 可为任意合法 Cev 类型，包含空 `()`、裸切片 `[] const u8` 或 `enum`；`ReplyType` 省略时为 `void`）。
+  - 句柄类型：`reentrant(QeType) ReplyType`（`reentrant() ReplyType`、`reentrant(QeType)`），物理表示为 **8 字节非空帧指针**，天然支持 `?reentrant(QeType) ReplyType` 零开销 niche（`null` 表示未启动/已停机）与 `typedef` 别名，禁止进入 C ABI。
+  - 创建与调用：调用 `Name(init_args...)` 运行初始化段（可任意 `await`，失败时经 `errdefer` 清理并返回 `! InitErr`）；首次抵达唯一 `receive` 时向创建者交付非空句柄。句柄调用 `h(arg)` 与普通异步调用完全同构（裸写默认挂起等待 `reply` CQE 唤醒，支持可选 `await`、上下文 `.Variant` 简写、`await.all`、`await.any` 以及非 `Result` 返回的 `spawn h(arg)`）。
+- **消息循环与单入口控制流**：
+  - 每个 `reentrant fn` 体内**恰好包含 1 个 `receive` 表达式**（不作隐式死循环，由程序员显式写 `while` + `break` 走清理段），且禁止在 `defer`/`errdefer` 内出现 `receive` 或 `reply`。
+  - **按值内联信箱节点（ABI v3）**：`h(arg)` 将 `QeType` 按值内联拷贝进 worker 本地 slab 分配的 `CevUserMboxNode`（40B 头 + 内联载荷；`sizeof(Q) <= 24` 且 `alignof(Q) <= 8` 时仍落 64B size-class 0 slab），`receive` 拷出后立即归还节点；参数语义与普通 `fn` 100% 统一，借用指针/切片逃逸由现有 `sema_escape` 污点规则自动覆盖（含 `await.any` 与 `spawn`）。
+  - **入站 SQE / 出站 CQE 双路隔离**：用户可重入帧使用独立标志 `CEV_FRM_F_USER_REENTRANT (0x40)`，不与 `any-frame` 的 `CEV_FRM_F_REENTRANT (0x04)` 混用。外部入站调用进入帧头 `+64` 处的无锁 MPSC `mbox_head` Treiber 栈（消费者经单次 `atomic_exchange` 批量反转至 FIFO `local_queue`）；帧内出站 `await`（`io_uring`/`IOCP`/timer/`@offload`/子 `fn`/链式调用另一可重入帧）的 CQE 直达 `frame->inbox` 恢复原挂起点，绝不排在入站 mailbox 之后。
+  - **自适应批处理查询**：提供 `reentrant fn` 专用只读内建 `@mbox_empty() bool`（检查 `local_queue == NULL && mbox_head == SENTINEL`），支持低负载即时落盘、高负载自动攒批，无需定时器或 `on_idle` 关键字。
+  - **MIR CFG 5 状态格 $O(|V|+|E|)$ 全量静态校验**：在 MIR CFG 上按格 `BOT < {INIT, NO_REQ, HAS_REQ} < READY < CONFLICT` 验证——首次 `receive` 前禁 `reply`、消息期内禁 `return`、每条 `receive` 到下一次 `receive`/函数结束的路径必须且仅执行一次 `reply`、禁止遗漏或双发 `reply`。初始化段失败清理使用 `errdefer`，正常退场在 `while` 后的清理段显式关闭资源后再执行最终 `reply`。
+- **统一生命周期、两阶段关闭契约与四档泄漏守卫**：
+  - 运行时在 `CevRt` 维护 `active_tasks` 与 `reentrant_tasks`：`reentrant fn` 仅在 **`BUSY`**（初始化中、处理 QE 或 `reply` 后执行收尾/出站 `await`）时占 `active_tasks +1`，排空 mailbox 停靠 `receive` 转入 **`IDLE`** 时即归还 `-1`；存活全期占 `reentrant_tasks +1`，终止释放时 `-1`。因此常驻包级服务帧（无论在 `init()` 启动还是在 `main()` 懒启动）空闲时均不阻塞 Phase 1 排空，且逆拓扑 `fini()` 仍可正常调用并有序收尾。
+  - **两阶段关闭契约**：v1 句柄可复制（与裸指针同级）；“先通知并排空所有发送者，再发退出 QE”属于程序员契约（待未来 `move` 线性所有权收紧）。运行期提供三道 fail-closed 兜底：① 自调用 `caller == target` 立即 trap；② 退出时将 `mbox_head` 原子切至 `CLOSED(2)`，发现残余未排空节点或向 `CLOSED` 发送一律 trap；③ 正常关机（Phase 2 `fini()` 全完且无紧急信号）后若 `reentrant_tasks != 0`，**全部四档构建模式一律 trap**（防止泄漏）。
+  - *注：v1 聚焦单线性控制流 + 单入口 `receive`；`CevUserMboxNode.flags` 预留位供未来同帧多路 CQE 回流 `receive` 扩展。*
 
 ---
 
@@ -1754,3 +1773,4 @@ Language
 - 2026-12-22（续6）：拍板并写入 §13.3（Slice `[]T` v1、空切片 `[]` 对齐非空哨兵、`str` UTF-8 约定、Zig 模型数组/切片统一越界检查、前缀 `-x`、块级按引用捕获且支持 `await` 的 `errdefer`、以及窄版未使用检查 `T ! E` 须 `_ =` + 未使用局部绑定报错），同步更新 §9 Route A「不是 Rust、合理尽力」边界与 §11.4 目标驱动 `--runtime`/`--io` 校验及 `std/fs` 切片签名。
 - 2026-12-23：完成三路全量设计审计与 3 个专项收口提交——① 修复高危崩溃与运行期护栏（`defer` 嵌套 `return`/`defer`、空包入口、`@offload` 挂起亲和、hosted 紧急退出直走 `_exit(128+sig)` vs 库模式安全 `join`、`expr.@size` 零求值与 `--target` 完整透传）；② 落地三档显式 FFI 语法（`extern sync fn` / `extern await fn` / `@offload`，禁止裸 `extern fn`）、普通 `sync fn` 内经 worker TLS `spawn`、包内子目录 `.cev` 递归与子包边界停穿、单文件平台后缀校验、私有函数 `define internal` 与跨包私结构体/重复 `extern` 护栏、Route A 穿透 `block break`、`spawn`/`await.all` 拦截 `T ! E` 裸丢弃、左到右求值快照补齐、C ABI 递归指针检查、`else-if` 穷尽返回与 `null` 函数指针；③ 清洗 `DESIGN.md`（清理 `start`/§10 过时残留、补齐 `defer` 独立规格与 CLI 标志总表、明文归档 #8/#27/#30/#32/#34 工程取舍、移除未用 `CEV_SQE_F_HAS_SRET`）并同步 `DONE.md` / `TODO.md`。
 - 2026-12-26：将手写 1,483 行 LLVM IR 运行时核心 `runtime/cev_rt.ll` 整体迁移为 Clang C11 freestanding 实现 `runtime/cev_rt.c`（直接 `#include "cev_rt.h"`，使用 `__attribute__((preserve_none))`、`__attribute__((musttail))`、`__atomic_*` 与 `__builtin_memcpy`，消除与 `cev_rt.h` 的手写结构体布局重复；保留 `CEV_RT_ABI_VERSION == 2` 与全部 23 个导出符号及调用约定；移除 `driver.c` 对 `.ll` 文本替换的 `write_rt_ll_nostats` 改为 `-DCEV_RT_STATS=0/1` 编译期宏；在 `tests/check_rt_abi.py` 增加 `cev_rt.c` 产出 IR 不变量守卫，跨 LLVM 19–23、Linux glibc/musl、Windows 与 macOS arm64 验证 `musttail`/原子内存序/零 `@memcpy`/零统计折叠等价）。
+- 2026-12-27：拍板并写入 §5.3 用户级可重入 Frame（`reentrant fn` / `receive` / `reply` / `@mbox_empty()`）完整规格：以单一原语统一包级常驻服务、Pipe 组件与事件帧（不增 `service` 关键字），确立 `CEV_FRM_F_USER_REENTRANT (0x40)` 入站 SQE / 出站 CQE 双路隔离、slab 按值内联 `CevUserMboxNode`（ABI v3，支持 `await.any` 与非 `Result` `spawn`）、`IDLE`/`BUSY` 对 `active_tasks` + `reentrant_tasks` 统一停机与四档泄漏 trap，以及 MIR CFG 5 状态格 $O(|V|+|E|)$ `receive`/`reply` 全量精确静态校验。
