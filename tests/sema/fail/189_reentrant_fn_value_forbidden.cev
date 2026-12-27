@@ -1,0 +1,14 @@
+// EXPECT-ERROR: cannot take 'reentrant fn'
+reentrant fn Worker()(i32) i32 {
+    while (true) {
+        const x = receive;
+        reply x;
+        break;
+    }
+}
+
+fn main() i32 {
+    const f = Worker;
+    _ = f;
+    return 0;
+}

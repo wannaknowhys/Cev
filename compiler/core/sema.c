@@ -2774,6 +2774,12 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             }
             e->as.ident.is_local = false;
             /* Function identifier used as a value: async functions must lower as Track 2 frames. */
+            if (fn->is_reentrant) {
+                cev_diag_errorf(s->diags, e->span,
+                                "cannot take 'reentrant fn' '%.*s' as a function pointer value; call it to obtain a handle",
+                                (int)fn->name.len, fn->name.ptr);
+                return NULL;
+            }
             if (!fn->is_sync && !fn->is_extern) {
                 fn->lower_as_frame = true;
             }
@@ -3264,6 +3270,12 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                     }
                     if (!fn->is_sync && !fn->is_extern) {
                         fn->lower_as_frame = true;
+                    }
+                    if (fn->is_reentrant) {
+                        cev_diag_errorf(s->diags, e->span,
+                                        "cannot take 'reentrant fn' '%.*s' as a function pointer value; call it to obtain a handle",
+                                        (int)fn->name.len, fn->name.ptr);
+                        return NULL;
                     }
                     e->as.field.is_pkg_fn = true;
                     e->as.field.fn_decl = fn;
@@ -4755,6 +4767,11 @@ static bool check_stmt(Sema *s, CevStmt *st) {
         if (ct->kind == STY_FN && ct->as.fn.is_sync) {
             cev_diag_errorf(s->diags, call->span,
                             "cannot 'spawn' a 'sync' function; 'spawn' requires an async or 'extern await fn' function");
+            return false;
+        }
+        if (ct->kind == STY_FN && ct->as.fn.decl != NULL && ct->as.fn.decl->is_reentrant) {
+            cev_diag_errorf(s->diags, call->span,
+                            "cannot 'spawn' a 'reentrant fn' constructor (the returned handle would be leaked); call it directly to obtain a handle");
             return false;
         }
         if (spawn_res_ty->kind == STY_ENUM &&

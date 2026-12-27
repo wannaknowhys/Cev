@@ -1,0 +1,15 @@
+// EXPECT-ERROR: duplicate 'reply' without an intervening 'receive'
+reentrant fn Bad()(i32) i32 {
+    while (true) {
+        const x = receive;
+        reply x;
+        reply x + 1;
+        break;
+    }
+}
+
+fn main() i32 {
+    const h = Bad();
+    _ = h(1);
+    return 0;
+}

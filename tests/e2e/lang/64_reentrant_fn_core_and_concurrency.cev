@@ -1,0 +1,348 @@
+const time = import "std/time";
+
+struct BigPayload {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+}
+
+struct BigReply {
+    sum: u64,
+    count: u64,
+    flushes: u64,
+    last: u64,
+}
+
+enum AccCmd {
+    Add: BigPayload,
+    Query,
+    Quit,
+}
+
+typedef AccHandle = reentrant(AccCmd) BigReply;
+
+enum BigInitErr {
+    BadSeed: BigPayload,
+}
+
+enum PipeCmd {
+    Add: u64,
+    Slow: u64,
+    Get,
+    Quit,
+}
+
+typedef PipeHandle = reentrant(PipeCmd) u64;
+
+enum SvcCmd {
+    Inc: u64,
+    Get,
+    Stop,
+}
+
+typedef SvcHandle = reentrant(SvcCmd) u64;
+
+global var errdefer_ran: u64 = 0;
+global var g_svc: ?SvcHandle = null;
+global var g_svc_final: u64 = 0;
+global var g_void_sum: u64 = 0;
+
+// 0a) Void-input reentrant fn with >32B init args (tests abytes > 32 launch path)
+reentrant fn PingCounter(a: u64, b: u64, c: u64, d: u64, e: u64) () u64 {
+    var count: u64 = a + b + c + d + e;
+    while (true) {
+        receive;
+        count += 1;
+        if (count == a + b + c + d + e + 2) {
+            reply count;
+            break;
+        }
+        reply count;
+    }
+}
+
+// 0b) Void-reply reentrant fn
+reentrant fn VoidSink() (u64) void {
+    while (true) {
+        const v = receive;
+        if (v == 0) {
+            reply;
+            break;
+        }
+        g_void_sum += v;
+        reply;
+    }
+}
+
+// 1) Bare single-input reentrant fn (no enum needed; empty slice closes)
+reentrant fn ByteCounter() ([] const u8) u64 {
+    var total: u64 = 0;
+    while (true) {
+        const chunk = receive;
+        if (chunk.len == 0) {
+            reply total;
+            break;
+        }
+        total += chunk.len.@cast(u64);
+        reply total;
+    }
+}
+
+// 2) >24B QE and >16B sret reply + adaptive @mbox_empty() + enum .Variant shorthand
+reentrant fn BigAccumulator(seed: u64) (AccCmd) BigReply {
+    var sum: u64 = seed;
+    var count: u64 = 0;
+    var flushes: u64 = 0;
+    var last: u64 = 0;
+    while (true) {
+        const cmd = receive;
+        switch (cmd) {
+            case .Add(p): {
+                sum += p.a + p.b + p.c + p.d;
+                count += 1;
+                last = p.d;
+                if (@mbox_empty()) {
+                    flushes += 1;
+                }
+                reply BigReply{ sum: sum, count: count, flushes: flushes, last: last };
+            }
+            case .Query: {
+                reply BigReply{ sum: sum, count: count, flushes: flushes, last: last };
+            }
+            case .Quit: {
+                reply BigReply{ sum: sum, count: count, flushes: flushes, last: last };
+                break;
+            }
+        }
+    }
+}
+
+// 3) Fallible init (! BigInitErr >16B sret) + errdefer verification
+reentrant fn FallibleWorker(seed: u64) ! BigInitErr (u64) u64 {
+    var armed: bool = true;
+    errdefer {
+        if (armed) {
+            errdefer_ran += 1;
+        }
+    }
+    if (seed == 0) {
+        return .BadSeed(BigPayload{ a: 1, b: 2, c: 3, d: 4 });
+    }
+    var acc: u64 = seed;
+    while (true) {
+        const x = receive;
+        if (x == 0) {
+            reply acc;
+            break;
+        }
+        acc += x;
+        reply acc;
+    }
+}
+
+// 4) Chained reentrant-to-reentrant + outbound timer CQE + await.any loser + spawn h(qe)
+reentrant fn SinkStage() (PipeCmd) u64 {
+    var total: u64 = 0;
+    while (true) {
+        const cmd = receive;
+        switch (cmd) {
+            case .Add(v): {
+                total += v;
+                reply total;
+            }
+            case .Slow(ms): {
+                time.sleep_ms(ms);
+                total += 1000;
+                reply total;
+            }
+            case .Get: {
+                reply total;
+            }
+            case .Quit: {
+                reply total;
+                break;
+            }
+        }
+    }
+}
+
+reentrant fn RelayStage(down: PipeHandle) (PipeCmd) u64 {
+    while (true) {
+        const cmd = receive;
+        switch (cmd) {
+            case .Add(v): {
+                const r = down(.Add(v * 2));
+                reply r;
+            }
+            case .Slow(ms): {
+                const r = down(.Slow(ms));
+                reply r;
+            }
+            case .Get: {
+                const r = down(.Get);
+                reply r;
+            }
+            case .Quit: {
+                const r = down(.Quit);
+                reply r;
+                break;
+            }
+        }
+    }
+}
+
+// 5) Package-level singleton service initialized in init() and stopped in fini()
+reentrant fn GlobalService(initial: u64) (SvcCmd) u64 {
+    var v: u64 = initial;
+    while (true) {
+        const cmd = receive;
+        switch (cmd) {
+            case .Inc(d): {
+                v += d;
+                reply v;
+            }
+            case .Get: {
+                reply v;
+            }
+            case .Stop: {
+                g_svc_final = v;
+                reply v;
+                break;
+            }
+        }
+    }
+}
+
+fn init() {
+    g_svc = GlobalService(100);
+}
+
+fn fini() {
+    if (g_svc != null) {
+        const h: SvcHandle = g_svc.?;
+        const final_v = h(.Stop);
+        if (final_v != 135 || g_svc_final != 135) {
+            @println("bad_fini");
+        }
+        g_svc = null;
+    }
+    @println("reentrant_ok");
+}
+
+sync fn fire_from_sync(h: PipeHandle) {
+    spawn h(.Add(7));
+}
+
+fn fast_timer_val() u64 {
+    time.sleep_ms(1);
+    return 777;
+}
+
+fn fast_big_reply() BigReply {
+    time.sleep_ms(1);
+    return BigReply{ sum: 999, count: 1, flushes: 0, last: 9 };
+}
+
+fn add_worker(h: PipeHandle, v: u64) u64 {
+    return h(.Add(v));
+}
+
+fn main() i32 {
+    // 0) Void-input + >32B init args, and void-reply reentrant fn
+    const ping = PingCounter(1, 2, 3, 4, 5);
+    if (ping() != 16) { return 20; }
+    if (ping() != 17) { return 21; }
+
+    const vs = VoidSink();
+    vs(11);
+    spawn vs(22);
+    vs(0);
+    if (g_void_sum != 33) { return 22; }
+
+    // A) Bare single-input reentrant fn + ?Handle niche size
+    const bc = ByteCounter();
+    const bc_opt: ?reentrant([] const u8) u64 = bc;
+    if (bc.@size != 8 || bc_opt.@size != 8 || bc_opt == null || bc_opt.? != bc) {
+        return 1;
+    }
+    const s1: [] const u8 = "hello".@cast([] const u8);
+    const s2: [] const u8 = "world!".@cast([] const u8);
+    const empty: [] const u8 = [];
+    if (bc(s1) != 5) { return 2; }
+    if (bc(s2) != 11) { return 3; }
+    if (bc(empty) != 11) { return 4; }
+
+    // B) >24B QE + >16B sret reply + @mbox_empty() + await.any with >16B sret reply
+    const acc: AccHandle = BigAccumulator(10);
+    const r1 = acc(.Add(BigPayload{ a: 1, b: 2, c: 3, d: 4 }));
+    const r2 = acc(.Add(BigPayload{ a: 10, b: 20, c: 30, d: 40 }));
+    const any_big = await.any(acc(.Query), fast_big_reply());
+    if (any_big.sum != 120 && any_big.sum != 999) {
+        return 23;
+    }
+    const r3 = acc(.Quit);
+    if (r1.sum != 20 || r2.sum != 120 || r3.sum != 120 || r3.count != 2 || r3.last != 40 || r3.flushes == 0) {
+        return 5;
+    }
+
+    // C) Fallible init (! BigInitErr >16B sret) + errdefer
+    switch (FallibleWorker(0)) {
+        case .Ok(h): {
+            _ = h(0);
+            return 6;
+        }
+        case .BadSeed(p): {
+            if (p.a != 1 || p.d != 4 || errdefer_ran != 1) {
+                return 7;
+            }
+        }
+    }
+    const fw = FallibleWorker(50).@unwrap();
+    if (fw(5) != 55) { return 8; }
+    if (fw(0) != 55) { return 9; }
+
+    // D) Chained reentrant + await.all fan-in + spawn h(qe) (async & sync) + await.any loser
+    const sink = SinkStage();
+    const relay = RelayStage(sink);
+
+    // Concurrent fan-in via await.all (4 callers -> 2*(1+2+3+4) = 20)
+    const (a1, a2, a3, a4) = await.all(
+        add_worker(relay, 1),
+        add_worker(relay, 2),
+        add_worker(relay, 3),
+        add_worker(relay, 4)
+    );
+    _ = a1;
+    _ = a2;
+    _ = a3;
+    _ = a4;
+
+    // Fire-and-forget spawn h(qe) from async fn (+10) and sync fn (+14)
+    spawn relay(.Add(5));
+    fire_from_sync(relay);
+
+    // await.any: fast_timer_val wins (777), slow relay(.Slow(25)) finishes as loser (+1000) cleanly
+    const won = await.any(relay(.Slow(25)), fast_timer_val());
+    if (won != 777) {
+        return 10;
+    }
+
+    // Drain & stop chain: 20 + 10 + 14 + 1000 = 1044
+    const final_pipe = relay(.Quit);
+    if (final_pipe != 1044) {
+        return 11;
+    }
+
+    // E) Package-level singleton service (init -> main -> fini)
+    if (g_svc != null) {
+        const h: SvcHandle = g_svc.?;
+        if (h(.Inc(20)) != 120) { return 12; }
+        spawn h(.Inc(15));
+        if (h(.Get) != 135) { return 13; }
+    } else {
+        return 14;
+    }
+
+    return 0;
+}

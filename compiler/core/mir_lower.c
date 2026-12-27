@@ -507,13 +507,17 @@ static MirOperand lower_call(MirBuilder *b, const CevExpr *e, bool forced_offloa
 
     const CevExpr *callee_expr = e->as.call.callee;
     const SemaType *ft = callee_expr->sema_type;
-    const CevFnDecl *decl = ft->as.fn.decl;
-    bool is_extern = ft->as.fn.is_extern;
+    bool is_reent_handle = (ft->kind == STY_REENTRANT);
+    const CevFnDecl *decl = is_reent_handle ? NULL : ft->as.fn.decl;
+    bool is_extern = is_reent_handle ? false : ft->as.fn.is_extern;
     bool is_offloaded = forced_offload || e->as.call.is_offloaded;
-    bool is_direct = (((callee_expr->kind == EXPR_IDENT && !callee_expr->as.ident.is_local) ||
+    bool is_direct = !is_reent_handle &&
+                     (((callee_expr->kind == EXPR_IDENT && !callee_expr->as.ident.is_local) ||
                        (callee_expr->kind == EXPR_POSTFIX_FIELD && callee_expr->as.field.is_pkg_fn)) &&
                       decl != NULL);
-    bool target_is_frame = is_extern ? false : ((decl != NULL) ? decl->lower_as_frame : !ft->as.fn.is_sync);
+    bool target_is_frame = is_reent_handle
+                               ? true
+                               : (is_extern ? false : ((decl != NULL) ? decl->lower_as_frame : !ft->as.fn.is_sync));
     bool needs_offload = is_offloaded || (is_extern && !ft->as.fn.is_sync);
     bool suspends = needs_offload || target_is_frame;
 
@@ -548,8 +552,9 @@ static MirOperand lower_call(MirBuilder *b, const CevExpr *e, bool forced_offloa
         }
     }
 
-    bool has_ret = (ft->as.fn.ret_type != NULL && ft->as.fn.ret_type->kind != STY_VOID);
-    MirLocalId dst = has_ret ? new_temp(b, ft->as.fn.ret_type) : MIR_LOCAL_NONE;
+    const SemaType *call_ret_ty = is_reent_handle ? ft->as.reentrant.reply_type : ft->as.fn.ret_type;
+    bool has_ret = (call_ret_ty != NULL && call_ret_ty->kind != STY_VOID);
+    MirLocalId dst = has_ret ? new_temp(b, call_ret_ty) : MIR_LOCAL_NONE;
 
     if (!suspends) {
         MirInst in;
@@ -610,8 +615,10 @@ static MirOperand lower_await_group(MirBuilder *b,
     for (uint32_t bi = 0u; bi < n; bi++) {
         const CevExpr *call = group_expr->as.await_group.calls[bi];
         const SemaType *ft = call->as.call.callee->sema_type;
-        const CevFnDecl *fdecl = ft->as.fn.decl;
-        bool is_direct = (((call->as.call.callee->kind == EXPR_IDENT &&
+        bool is_reent_handle = (ft->kind == STY_REENTRANT);
+        const CevFnDecl *fdecl = is_reent_handle ? NULL : ft->as.fn.decl;
+        bool is_direct = !is_reent_handle &&
+                         (((call->as.call.callee->kind == EXPR_IDENT &&
                             !call->as.call.callee->as.ident.is_local) ||
                            (call->as.call.callee->kind == EXPR_POSTFIX_FIELD &&
                             call->as.call.callee->as.field.is_pkg_fn)) &&
@@ -660,7 +667,8 @@ static MirOperand lower_await_group(MirBuilder *b,
     if (!is_any) {
         bool need_rbuf = false;
         for (uint32_t bi = 0u; bi < n; bi++) {
-            const SemaType *rt = branches[bi].fn_type->as.fn.ret_type;
+            const SemaType *bft = branches[bi].fn_type;
+            const SemaType *rt = (bft->kind == STY_REENTRANT) ? bft->as.reentrant.reply_type : bft->as.fn.ret_type;
             if (rt != NULL && rt->kind != STY_VOID) {
                 need_rbuf = true;
                 break;
@@ -1076,8 +1084,23 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
     }
 
     switch (e->kind) {
-    case EXPR_RECEIVE:
-        return empty;
+    case EXPR_RECEIVE: {
+        const SemaType *qtype = e->sema_type;
+        bool has_val = (qtype != NULL && qtype->kind != STY_VOID);
+        MirLocalId dst = has_val ? new_temp(b, qtype) : MIR_LOCAL_NONE;
+        uint32_t cut_id = b->fn->cut_count++;
+        MirBlockId resume_bb = new_block(b);
+        MirTerm rt;
+        memset(&rt, 0, sizeof(rt));
+        rt.kind = MIR_TERM_REENTRANT_RECV;
+        rt.span = e->span;
+        rt.as.reentrant_recv.cut_id = cut_id;
+        rt.as.reentrant_recv.dst = dst;
+        rt.as.reentrant_recv.resume_bb = resume_bb;
+        set_term(b, rt);
+        b->cur_bb = resume_bb;
+        return has_val ? make_local_op(b, dst) : empty;
+    }
     case EXPR_INT: {
         uint64_t mag = parse_u64_lit(e->as.num_lit.text);
         MirOperand op;
@@ -1741,6 +1764,18 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
         return lower_call(b, e, false);
     case EXPR_BUILTIN_CALL: {
         CevStr n = e->as.builtin.name;
+        if (cev_str_eq_cstr(n, "@mbox_empty")) {
+            MirLocalId dst = new_temp(b, e->sema_type);
+            MirInst in;
+            memset(&in, 0, sizeof(in));
+            in.kind = MIR_INST_BUILTIN;
+            in.span = e->span;
+            in.as.builtin.kind = MIR_BUILTIN_MBOX_EMPTY;
+            in.as.builtin.dst = dst;
+            in.as.builtin.arg_count = 0u;
+            emit_inst(b, in);
+            return make_local_op(b, dst);
+        }
         if (cev_str_eq_cstr(n, "@yield")) {
             uint32_t cut_id = b->fn->cut_count++;
             MirBlockId resume_bb = new_block(b);
@@ -2123,8 +2158,22 @@ static void lower_stmt(MirBuilder *b, const CevStmt *st) {
     }
 
     switch (st->kind) {
-    case STMT_REPLY:
+    case STMT_REPLY: {
+        MirInst in;
+        memset(&in, 0, sizeof(in));
+        in.kind = MIR_INST_REENTRANT_REPLY;
+        in.span = st->span;
+        if (st->as.ret.value != NULL) {
+            MirOperand rv = lower_expr(b, st->as.ret.value);
+            if (b->oom || is_terminated(b)) break;
+            in.as.reply.has_val = true;
+            in.as.reply.val = rv;
+        } else {
+            in.as.reply.has_val = false;
+        }
+        emit_inst(b, in);
         break;
+    }
     case STMT_DESTRUCT_VAR: {
         uint32_t cnt = (uint32_t)st->as.destruct_var.binding_count;
         MirLocalId *dsts = mir_alloc(b, cnt * sizeof(MirLocalId), sizeof(MirLocalId));
@@ -2311,8 +2360,10 @@ static void lower_stmt(MirBuilder *b, const CevStmt *st) {
     case STMT_SPAWN: {
         const CevExpr *call = st->as.spawn_stmt.call;
         const SemaType *ft = call->as.call.callee->sema_type;
-        const CevFnDecl *fdecl = ft->as.fn.decl;
-        bool is_direct = (((call->as.call.callee->kind == EXPR_IDENT &&
+        bool is_reent_handle = (ft->kind == STY_REENTRANT);
+        const CevFnDecl *fdecl = is_reent_handle ? NULL : ft->as.fn.decl;
+        bool is_direct = !is_reent_handle &&
+                         (((call->as.call.callee->kind == EXPR_IDENT &&
                             !call->as.call.callee->as.ident.is_local) ||
                            (call->as.call.callee->kind == EXPR_POSTFIX_FIELD &&
                             call->as.call.callee->as.field.is_pkg_fn)) &&
@@ -2476,10 +2527,219 @@ bool cev_mir_lower_fn(const CevFnDecl *decl,
     if (!b.oom && !is_terminated(&b)) {
         MirTerm rt;
         memset(&rt, 0, sizeof(rt));
-        rt.kind = MIR_TERM_RETURN;
+        rt.kind = decl->is_reentrant ? MIR_TERM_REENTRANT_EXIT : MIR_TERM_RETURN;
         rt.span = decl->span;
         rt.as.ret.has_val = false;
         set_term(&b, rt);
+    }
+
+    if (b.oom) return false;
+    if (decl->is_reentrant) {
+        /*
+         * Exact O(|V| + |E|) 5-state forward dataflow validation on MIR CFG:
+         *   RE_BOT(0) < { RE_INIT(1), RE_NO_REQ(2), RE_HAS_REQ(4) } < RE_READY(3) < RE_CONFLICT(5)
+         * Ensures:
+         *   - No 'reply' before first 'receive' or duplicate 'reply'.
+         *   - No 'receive' while an earlier request is unreplied.
+         *   - No 'return' / '!' error propagation after 'receive' (only valid in RE_INIT).
+         *   - No exit with unreplied request or without ever reaching 'receive'.
+         *   - No branch merge with mismatched reply state (HAS_REQ vs non-HAS_REQ).
+         */
+        enum {
+            RE_BOT = 0,
+            RE_INIT = 1,
+            RE_NO_REQ = 2,
+            RE_READY = 3,
+            RE_HAS_REQ = 4,
+            RE_CONFLICT = 5
+        };
+        uint32_t bc = out_fn->block_count;
+        uint8_t *in_st = cev_arena_alloc(arena, (size_t)bc * sizeof(uint8_t), 1u);
+        uint32_t *wl = cev_arena_alloc(arena, (size_t)bc * 4u * sizeof(uint32_t), sizeof(uint32_t));
+        uint8_t *in_wl = cev_arena_alloc(arena, (size_t)bc * sizeof(uint8_t), 1u);
+        if (in_st == NULL || wl == NULL || in_wl == NULL) {
+            diags->oom = true;
+            return false;
+        }
+        memset(in_st, 0, bc);
+        memset(in_wl, 0, bc);
+
+        size_t errs_before = diags->error_count;
+        uint32_t wl_head = 0u;
+        uint32_t wl_tail = 0u;
+        uint32_t wl_cap = bc * 4u;
+        in_st[0] = RE_INIT;
+        wl[wl_tail++] = 0u;
+        in_wl[0] = 1u;
+
+        /* Phase 1: Converge the 5-state lattice to an exact fixpoint without emitting diagnostics. */
+        while (wl_head != wl_tail) {
+            uint32_t bid = wl[wl_head++];
+            if (wl_head == wl_cap) wl_head = 0u;
+            in_wl[bid] = 0u;
+
+            const MirBlock *bb = &out_fn->blocks[bid];
+            uint8_t st = in_st[bid];
+            if (st == RE_BOT || st == RE_CONFLICT) continue;
+
+            bool inst_err = false;
+            for (uint32_t ii = 0u; ii < bb->inst_count; ii++) {
+                const MirInst *in = &bb->insts[ii];
+                if (in->kind == MIR_INST_REENTRANT_REPLY) {
+                    if (st == RE_HAS_REQ) {
+                        st = RE_NO_REQ;
+                    } else {
+                        inst_err = true;
+                        break;
+                    }
+                }
+            }
+            if (inst_err) continue;
+
+            uint32_t succs[64];
+            uint32_t *succ_buf = succs;
+            uint32_t succ_cnt = 0u;
+            uint8_t out_st = st;
+
+            switch (bb->term.kind) {
+            case MIR_TERM_BR:
+                succs[succ_cnt++] = bb->term.as.br.target;
+                break;
+            case MIR_TERM_COND_BR:
+                if (bb->term.as.cond_br.cond.kind == MIR_OP_CONST_BOOL) {
+                    succs[succ_cnt++] = bb->term.as.cond_br.cond.as.bool_val
+                                            ? bb->term.as.cond_br.true_bb
+                                            : bb->term.as.cond_br.false_bb;
+                } else {
+                    succs[succ_cnt++] = bb->term.as.cond_br.true_bb;
+                    succs[succ_cnt++] = bb->term.as.cond_br.false_bb;
+                }
+                break;
+            case MIR_TERM_SWITCH_INT: {
+                uint32_t total = bb->term.as.switch_int.case_count + 1u;
+                if (total > 64u) {
+                    succ_buf = cev_arena_alloc(arena, (size_t)total * sizeof(uint32_t), sizeof(uint32_t));
+                    if (succ_buf == NULL) { diags->oom = true; return false; }
+                }
+                for (uint32_t ci = 0u; ci < bb->term.as.switch_int.case_count; ci++) {
+                    succ_buf[succ_cnt++] = bb->term.as.switch_int.cases[ci].target_bb;
+                }
+                succ_buf[succ_cnt++] = bb->term.as.switch_int.default_bb;
+                break;
+            }
+            case MIR_TERM_YIELD:
+                succs[succ_cnt++] = bb->term.as.yield_term.resume_bb;
+                break;
+            case MIR_TERM_SLEEP_MS:
+                succs[succ_cnt++] = bb->term.as.sleep_ms.resume_bb;
+                break;
+            case MIR_TERM_IO_SUBMIT:
+                succs[succ_cnt++] = bb->term.as.io_submit.resume_bb;
+                break;
+            case MIR_TERM_CALL_SUSPEND:
+                succs[succ_cnt++] = bb->term.as.call_suspend.resume_bb;
+                break;
+            case MIR_TERM_AWAIT_GROUP:
+                succs[succ_cnt++] = bb->term.as.await_group.resume_bb;
+                break;
+            case MIR_TERM_REENTRANT_RECV:
+                if (st == RE_HAS_REQ) {
+                    continue;
+                }
+                out_st = RE_HAS_REQ;
+                succs[succ_cnt++] = bb->term.as.reentrant_recv.resume_bb;
+                break;
+            case MIR_TERM_RETURN:
+            case MIR_TERM_REENTRANT_EXIT:
+            case MIR_TERM_TRAP:
+            case MIR_TERM_NONE:
+                continue;
+            }
+
+            for (uint32_t si = 0u; si < succ_cnt; si++) {
+                uint32_t sb = succ_buf[si];
+                if (sb >= bc) continue;
+                uint8_t cur = in_st[sb];
+                uint8_t joined;
+                if (cur == RE_BOT) {
+                    joined = out_st;
+                } else if (cur == out_st) {
+                    joined = cur;
+                } else if ((cur == RE_INIT || cur == RE_NO_REQ || cur == RE_READY) &&
+                           (out_st == RE_INIT || out_st == RE_NO_REQ || out_st == RE_READY)) {
+                    joined = RE_READY;
+                } else {
+                    joined = RE_CONFLICT;
+                }
+                if (joined != cur) {
+                    in_st[sb] = joined;
+                    if (in_wl[sb] == 0u) {
+                        wl[wl_tail++] = sb;
+                        if (wl_tail == wl_cap) wl_tail = 0u;
+                        in_wl[sb] = 1u;
+                    }
+                }
+            }
+        }
+
+        /* Phase 2: Single deterministic pass over converged states to emit non-duplicate diagnostics. */
+        for (uint32_t bid = 0u; bid < bc; bid++) {
+            uint8_t st = in_st[bid];
+            if (st == RE_BOT) continue;
+            const MirBlock *bb = &out_fn->blocks[bid];
+            if (st == RE_CONFLICT) {
+                CevSpan sp = (bb->inst_count > 0u) ? bb->insts[0].span : bb->term.span;
+                cev_diag_errorf(diags, sp,
+                                "inconsistent 'reply' state across control-flow branches in reentrant function '%.*s'",
+                                (int)decl->name.len, decl->name.ptr);
+                continue;
+            }
+            bool aborted = false;
+            for (uint32_t ii = 0u; ii < bb->inst_count; ii++) {
+                const MirInst *in = &bb->insts[ii];
+                if (in->kind == MIR_INST_REENTRANT_REPLY) {
+                    if (st == RE_HAS_REQ) {
+                        st = RE_NO_REQ;
+                    } else if (st == RE_INIT) {
+                        cev_diag_errorf(diags, in->span,
+                                        "cannot 'reply' before 'receive' in reentrant function '%.*s'",
+                                        (int)decl->name.len, decl->name.ptr);
+                        aborted = true;
+                        break;
+                    } else {
+                        cev_diag_errorf(diags, in->span,
+                                        "duplicate 'reply' without an intervening 'receive' in reentrant function '%.*s'",
+                                        (int)decl->name.len, decl->name.ptr);
+                        aborted = true;
+                        break;
+                    }
+                }
+            }
+            if (aborted) continue;
+
+            if (bb->term.kind == MIR_TERM_REENTRANT_RECV && st == RE_HAS_REQ) {
+                cev_diag_errorf(diags, bb->term.span,
+                                "previous received request was not replied to before next 'receive' in reentrant function '%.*s'",
+                                (int)decl->name.len, decl->name.ptr);
+            } else if (bb->term.kind == MIR_TERM_RETURN && st != RE_INIT) {
+                cev_diag_errorf(diags, bb->term.span,
+                                "cannot 'return' (or propagate init error with '!') after 'receive' in reentrant function '%.*s'; use 'reply' and exit loop",
+                                (int)decl->name.len, decl->name.ptr);
+            } else if (bb->term.kind == MIR_TERM_REENTRANT_EXIT) {
+                if (st == RE_HAS_REQ) {
+                    cev_diag_errorf(diags, bb->term.span,
+                                    "reentrant function '%.*s' may exit without replying to the current request",
+                                    (int)decl->name.len, decl->name.ptr);
+                } else if (st == RE_INIT || st == RE_READY) {
+                    cev_diag_errorf(diags, bb->term.span,
+                                    "reentrant function '%.*s' may exit without reaching 'receive'",
+                                    (int)decl->name.len, decl->name.ptr);
+                }
+            }
+        }
+        if (diags->error_count != errs_before) {
+            return false;
+        }
     }
 
     return !b.oom;
@@ -2514,7 +2774,16 @@ bool cev_mir_lower_program(const CevProgram *prog,
 
     uint32_t idx = 0u;
     for (size_t i = 0u; i < prog->fn_count; i++) {
-        if (prog->fns[i]->body == NULL || !prog->fns[i]->is_reachable) {
+        if (prog->fns[i]->body == NULL) {
+            continue;
+        }
+        if (!prog->fns[i]->is_reachable) {
+            if (prog->fns[i]->is_reentrant) {
+                MirFn tmp_fn;
+                if (!cev_mir_lower_fn(prog->fns[i], arena, diags, &tmp_fn)) {
+                    return false;
+                }
+            }
             continue;
         }
         if (!cev_mir_lower_fn(prog->fns[i], arena, diags, &out_mir->fns[idx++])) {

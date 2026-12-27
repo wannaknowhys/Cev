@@ -161,6 +161,20 @@ const char *cev_llcg_build_args_ll_type(LlCg *cg, const SemaType *fn_ty) {
     return cev_llcg_arena_dup_buf(cg, &b);
 }
 
+uint64_t cev_llcg_reentrant_qe_offset(const SemaType *qe_ty, uint64_t *out_node_size) {
+    uint64_t off = 40u;
+    uint64_t sz = 64u;
+    if (qe_ty != NULL && qe_ty->kind != STY_VOID) {
+        CevLlLayout lo = cev_ll_type_layout(qe_ty);
+        uint64_t al = lo.align > 0u ? lo.align : 1u;
+        off = cev_llcg_align_up(40u, al);
+        sz = off + lo.size;
+        if (sz < 64u) sz = 64u;
+    }
+    if (out_node_size != NULL) *out_node_size = sz;
+    return off;
+}
+
 uint64_t cev_llcg_emit_enum_pay_unit_bytes(const CevEnumDecl *ed) {
     uint64_t max_a = 1u;
     for (size_t i = 0u; i < ed->variant_count; i++) {
@@ -174,12 +188,13 @@ uint64_t cev_llcg_emit_enum_pay_unit_bytes(const CevEnumDecl *ed) {
 }
 
 static size_t append_frame_field(LlCg *cg, const char *lty) {
+    size_t base = (cg->cur_fn != NULL && cg->cur_fn->is_reentrant) ? 3u : 2u;
     if (cg->frame_field_count == cg->frame_field_cap) {
         size_t new_cap = cg->frame_field_cap == 0u ? 16u : cg->frame_field_cap * 2u;
         const char **nf = cev_arena_alloc(cg->arena, new_cap * sizeof(const char *), sizeof(void *));
         if (nf == NULL) {
             cg->diags->oom = true;
-            return cg->has_shadow_pool ? 3u : 2u;
+            return cg->has_shadow_pool ? (base + 1u) : base;
         }
         if (cg->frame_field_count > 0u) {
             memcpy(nf, cg->frame_fields, cg->frame_field_count * sizeof(const char *));
@@ -189,8 +204,8 @@ static size_t append_frame_field(LlCg *cg, const char *lty) {
     }
     size_t idx = cg->frame_field_count++;
     cg->frame_fields[idx] = lty;
-    /* Field 0 = %CevFrameHdr, field 1 = [4 x i64], optional field 2 = shadow pool. */
-    return (cg->has_shadow_pool ? 3u : 2u) + idx;
+    /* Normal: 0=Hdr, 1=args, [2=pool]. Reentrant: 0=Hdr, 1=UserReentrantHdr, 2=args, [3=pool]. */
+    return (cg->has_shadow_pool ? (base + 1u) : base) + idx;
 }
 
 static LlSlotInfo *ensure_slot(LlCg *cg, size_t slot) {
@@ -290,7 +305,8 @@ const char *cev_llcg_slot_ptr(LlCg *cg, size_t slot) {
 const char *cev_llcg_shadow_frame_ptr(LlCg *cg, size_t local_id) {
     const char *pool_p = cev_llcg_fresh_tmp(cg);
     CevStr fs = cev_ll_fn_sym(cg->cur_fn);
-    cev_ll_gep_named(&cg->body_buf, pool_p, "%Frame_", fs, "%frame", 2u);
+    size_t pool_idx = (cg->cur_fn != NULL && cg->cur_fn->is_reentrant) ? 3u : 2u;
+    cev_ll_gep_named(&cg->body_buf, pool_p, "%Frame_", fs, "%frame", pool_idx);
     uint64_t off = cg->slots[local_id].pool_offset;
     if (off == 0u) {
         return pool_p;
@@ -417,11 +433,20 @@ static void emit_runtime_preamble(LlCg *cg) {
             "declare preserve_nonecc void @cev_fast_yield(ptr, ptr)\n"
             "declare preserve_nonecc void @cev_worker_next(ptr, ptr)\n"
             "declare preserve_nonecc ptr @cev_frame_alloc(ptr, i64)\n"
+            "declare preserve_nonecc void @cev_frame_free(ptr, ptr)\n"
             "declare preserve_nonecc void @cev_spawn_frame(ptr, ptr)\n"
             "declare preserve_nonecc void @cev_sq_submit_new(ptr, ptr)\n"
             "declare preserve_nonecc void @cev_reentrant_enter(ptr, ptr)\n"
             "declare preserve_nonecc ptr @cev_await_all_alloc(ptr, ptr, i64, ptr)\n"
             "declare preserve_nonecc ptr @cev_await_any_alloc(ptr, ptr, i64, ptr, i64, i64)\n"
+            "declare preserve_nonecc void @cev_reentrant_launch(ptr, ptr)\n"
+            "declare preserve_nonecc void @cev_reentrant_init_ready(ptr, ptr, i32, i64, i64)\n"
+            "declare preserve_nonecc void @cev_reentrant_init_fail(ptr, ptr, i32, i64, i64)\n"
+            "declare preserve_nonecc void @cev_reentrant_send(ptr, ptr, ptr, ptr, i64, ptr)\n"
+            "declare preserve_nonecc ptr @cev_reentrant_recv(ptr, ptr)\n"
+            "declare preserve_nonecc void @cev_reentrant_reply(ptr, ptr, i32, i64, i64)\n"
+            "declare preserve_nonecc void @cev_reentrant_exit(ptr, ptr)\n"
+            "declare preserve_nonecc i32 @cev_reentrant_mbox_empty(ptr)\n"
         );
     }
 
@@ -521,7 +546,14 @@ static void emit_extern_decls(LlCg *cg, const CevProgram *prog) {
 }
 
 static void emit_function(LlCg *cg, const CevFnDecl *fn) {
-    if ((fn->is_extern && fn->body == NULL) || !fn->is_reachable) {
+    if (fn->is_extern && fn->body == NULL) {
+        return;
+    }
+    if (!fn->is_reachable) {
+        if (fn->is_reentrant) {
+            MirFn dead_mir;
+            (void)cev_mir_lower_fn(fn, cg->arena, cg->diags, &dead_mir);
+        }
         return;
     }
 
@@ -661,7 +693,8 @@ static void emit_function(LlCg *cg, const CevFnDecl *fn) {
     if (uses_sret || fn->param_count > 0u) {
         const char *args_p = cev_llcg_fresh_tmp(cg);
         CevStr fs = cev_ll_fn_sym(fn);
-        cev_ll_gep_named(&cg->body_buf, args_p, "%Frame_", fs, "%frame", 1u);
+        size_t args_idx = fn->is_reentrant ? 2u : 1u;
+        cev_ll_gep_named(&cg->body_buf, args_p, "%Frame_", fs, "%frame", args_idx);
         const char *unpack_src = args_p;
         if (abytes > 32u) {
             const char *pi = cev_llcg_fresh_tmp(cg);
@@ -699,10 +732,15 @@ static void emit_function(LlCg *cg, const CevFnDecl *fn) {
         return;
     }
 
-    /* Emit %Frame_<name> definition: hdr, [4 x i64] args, optional [W x i64] shadow pool, fixed fields. */
+    /* Emit %Frame_<name> definition: hdr, [reentrant hdr], [4 x i64] args, optional [W x i64] shadow pool, fixed fields. */
     CevStr fs_def = cev_ll_fn_sym(fn);
-    cev_buf_printf(&cg->types_buf, "%%Frame_%.*s = type { %%CevFrameHdr, [4 x i64]",
-                   (int)fs_def.len, fs_def.ptr);
+    if (fn->is_reentrant) {
+        cev_buf_printf(&cg->types_buf, "%%Frame_%.*s = type { %%CevFrameHdr, %%CevUserReentrantHdr, [4 x i64]",
+                       (int)fs_def.len, fs_def.ptr);
+    } else {
+        cev_buf_printf(&cg->types_buf, "%%Frame_%.*s = type { %%CevFrameHdr, [4 x i64]",
+                       (int)fs_def.len, fs_def.ptr);
+    }
     if (cg->has_shadow_pool) {
         cev_buf_printf(&cg->types_buf, ", [%llu x i64]",
                        (unsigned long long)cg->frame_plan.pool_i64_count);
@@ -1424,5 +1462,5 @@ bool cev_codegen_ll(const CevProgram *prog,
         diags->oom = true;
         return false;
     }
-    return true;
+    return diags->error_count == 0u;
 }

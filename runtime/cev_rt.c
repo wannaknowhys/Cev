@@ -977,7 +977,10 @@ CEV_PRESERVE_NONE void cev_reentrant_init_fail(CevWorker *w,
         cev_deliver_cqe(w, creator, tag, slot, p0, p1);
     }
     (void)__atomic_fetch_sub(&rt->reentrant_tasks, 1, __ATOMIC_SEQ_CST);
-    (void)__atomic_fetch_sub(&rt->active_tasks, 1, __ATOMIC_SEQ_CST);
+    int64_t prev = __atomic_fetch_sub(&rt->active_tasks, 1, __ATOMIC_SEQ_CST);
+    if (prev == 1) {
+        cev_os_wake_all(rt);
+    }
 }
 
 CEV_PRESERVE_NONE void cev_reentrant_send(CevWorker *w,
@@ -1035,7 +1038,10 @@ CEV_PRESERVE_NONE CevUserMboxNode *cev_reentrant_recv(CevWorker *w, CevFrameHdr 
                 void *expected = sentinel;
                 if (__atomic_compare_exchange_n(&uh->mbox_head, &expected, NULL,
                                                 false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                    (void)__atomic_fetch_sub(&w->rt->active_tasks, 1, __ATOMIC_SEQ_CST);
+                    int64_t prev = __atomic_fetch_sub(&w->rt->active_tasks, 1, __ATOMIC_SEQ_CST);
+                    if (prev == 1) {
+                        cev_os_wake_all(w->rt);
+                    }
                     return NULL;
                 }
                 continue;
@@ -1095,7 +1101,10 @@ CEV_PRESERVE_NONE void cev_reentrant_exit(CevWorker *w, CevFrameHdr *frame) {
 
     cev_frame_free(w, frame);
     (void)__atomic_fetch_sub(&rt->reentrant_tasks, 1, __ATOMIC_SEQ_CST);
-    (void)__atomic_fetch_sub(&rt->active_tasks, 1, __ATOMIC_SEQ_CST);
+    int64_t prev_active = __atomic_fetch_sub(&rt->active_tasks, 1, __ATOMIC_SEQ_CST);
+    if (prev_active == 1) {
+        cev_os_wake_all(rt);
+    }
     CEV_MUSTTAIL(cev_worker_next(w, NULL));
 }
 

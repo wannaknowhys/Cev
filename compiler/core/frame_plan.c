@@ -414,6 +414,11 @@ static void scan_block_effects(BlockScanCtx *ctx,
                 scan_mark_full_write(ctx, in->as.builtin.dst);
             }
             break;
+        case MIR_INST_REENTRANT_REPLY:
+            if (in->as.reply.has_val) {
+                scan_op_read(ctx, &in->as.reply.val);
+            }
+            break;
         }
     }
 
@@ -485,23 +490,30 @@ static bool term_is_cut(const MirTerm *t, uint32_t *out_cut_id, MirBlockId *out_
         if (out_resume_bb != NULL) *out_resume_bb = t->as.await_group.resume_bb;
         return true;
     }
+    if (t->kind == MIR_TERM_REENTRANT_RECV) {
+        if (out_cut_id != NULL) *out_cut_id = t->as.reentrant_recv.cut_id;
+        if (out_resume_bb != NULL) *out_resume_bb = t->as.reentrant_recv.resume_bb;
+        return true;
+    }
     return false;
 }
 
 static uint32_t block_succ_count(const MirBlock *bb) {
     const MirTerm *t = &bb->term;
     switch (t->kind) {
-    case MIR_TERM_BR:           return 1u;
-    case MIR_TERM_COND_BR:      return 2u;
-    case MIR_TERM_SWITCH_INT:   return t->as.switch_int.case_count + 1u;
-    case MIR_TERM_YIELD:        return 1u;
-    case MIR_TERM_SLEEP_MS:     return 1u;
-    case MIR_TERM_IO_SUBMIT:    return 1u;
-    case MIR_TERM_CALL_SUSPEND: return 1u;
-    case MIR_TERM_AWAIT_GROUP:  return 1u;
+    case MIR_TERM_BR:             return 1u;
+    case MIR_TERM_COND_BR:        return 2u;
+    case MIR_TERM_SWITCH_INT:     return t->as.switch_int.case_count + 1u;
+    case MIR_TERM_YIELD:          return 1u;
+    case MIR_TERM_SLEEP_MS:       return 1u;
+    case MIR_TERM_IO_SUBMIT:      return 1u;
+    case MIR_TERM_CALL_SUSPEND:   return 1u;
+    case MIR_TERM_AWAIT_GROUP:    return 1u;
+    case MIR_TERM_REENTRANT_RECV: return 1u;
+    case MIR_TERM_REENTRANT_EXIT:
     case MIR_TERM_RETURN:
     case MIR_TERM_TRAP:
-    case MIR_TERM_NONE:         return 0u;
+    case MIR_TERM_NONE:           return 0u;
     }
     return 0u;
 }
@@ -509,21 +521,23 @@ static uint32_t block_succ_count(const MirBlock *bb) {
 static MirBlockId block_succ_at(const MirBlock *bb, uint32_t idx) {
     const MirTerm *t = &bb->term;
     switch (t->kind) {
-    case MIR_TERM_BR:           return t->as.br.target;
-    case MIR_TERM_COND_BR:      return (idx == 0u) ? t->as.cond_br.true_bb : t->as.cond_br.false_bb;
+    case MIR_TERM_BR:             return t->as.br.target;
+    case MIR_TERM_COND_BR:        return (idx == 0u) ? t->as.cond_br.true_bb : t->as.cond_br.false_bb;
     case MIR_TERM_SWITCH_INT:
         if (idx < t->as.switch_int.case_count) {
             return t->as.switch_int.cases[idx].target_bb;
         }
         return t->as.switch_int.default_bb;
-    case MIR_TERM_YIELD:        return t->as.yield_term.resume_bb;
-    case MIR_TERM_SLEEP_MS:     return t->as.sleep_ms.resume_bb;
-    case MIR_TERM_IO_SUBMIT:    return t->as.io_submit.resume_bb;
-    case MIR_TERM_CALL_SUSPEND: return t->as.call_suspend.resume_bb;
-    case MIR_TERM_AWAIT_GROUP:  return t->as.await_group.resume_bb;
+    case MIR_TERM_YIELD:          return t->as.yield_term.resume_bb;
+    case MIR_TERM_SLEEP_MS:       return t->as.sleep_ms.resume_bb;
+    case MIR_TERM_IO_SUBMIT:      return t->as.io_submit.resume_bb;
+    case MIR_TERM_CALL_SUSPEND:   return t->as.call_suspend.resume_bb;
+    case MIR_TERM_AWAIT_GROUP:    return t->as.await_group.resume_bb;
+    case MIR_TERM_REENTRANT_RECV: return t->as.reentrant_recv.resume_bb;
+    case MIR_TERM_REENTRANT_EXIT:
     case MIR_TERM_RETURN:
     case MIR_TERM_TRAP:
-    case MIR_TERM_NONE:         return MIR_BLOCK_NONE;
+    case MIR_TERM_NONE:           return MIR_BLOCK_NONE;
     }
     return MIR_BLOCK_NONE;
 }
@@ -739,6 +753,9 @@ bool cev_frame_plan_build_mir(const MirFn *mir_fn,
                 } else if (bb->term.kind == MIR_TERM_IO_SUBMIT &&
                            bb->term.as.io_submit.dst != MIR_LOCAL_NONE) {
                     resume_def[rbb] = bb->term.as.io_submit.dst;
+                } else if (bb->term.kind == MIR_TERM_REENTRANT_RECV &&
+                           bb->term.as.reentrant_recv.dst != MIR_LOCAL_NONE) {
+                    resume_def[rbb] = bb->term.as.reentrant_recv.dst;
                 } else if (bb->term.kind == MIR_TERM_AWAIT_GROUP) {
                     if (await_head[rbb] == UINT32_MAX) {
                         await_head[rbb] = (uint32_t)bi;
@@ -886,20 +903,23 @@ bool cev_frame_plan_build_mir(const MirFn *mir_fn,
             }
             if (ct->as.await_group.is_any) {
                 if (ct->as.await_group.dst != MIR_LOCAL_NONE) {
-                    const SemaType *rt = ct->as.await_group.branches[0].fn_type->as.fn.ret_type;
+                    const SemaType *ft0 = ct->as.await_group.branches[0].fn_type;
+                    const SemaType *rt = (ft0->kind == STY_REENTRANT) ? ft0->as.reentrant.reply_type : ft0->as.fn.ret_type;
                     if (rt != NULL && cev_ll_type_layout(rt).size > 16u) {
                         bs_set(force_frame, ct->as.await_group.dst);
                     }
                 }
             } else if (ct->as.await_group.is_destruct) {
                 for (uint32_t k = 0u; k < ct->as.await_group.branch_count; k++) {
-                    const SemaType *rt = ct->as.await_group.branches[k].fn_type->as.fn.ret_type;
+                    const SemaType *ftk = ct->as.await_group.branches[k].fn_type;
+                    const SemaType *rt = (ftk->kind == STY_REENTRANT) ? ftk->as.reentrant.reply_type : ftk->as.fn.ret_type;
                     if (rt != NULL && cev_ll_type_layout(rt).size > 16u) {
                         bs_set(force_frame, ct->as.await_group.destruct_dsts[k]);
                     }
                 }
             } else if (ct->as.await_group.dst != MIR_LOCAL_NONE) {
-                const SemaType *rt = ct->as.await_group.branches[0].fn_type->as.fn.ret_type;
+                const SemaType *ft0 = ct->as.await_group.branches[0].fn_type;
+                const SemaType *rt = (ft0->kind == STY_REENTRANT) ? ft0->as.reentrant.reply_type : ft0->as.fn.ret_type;
                 if (rt != NULL && cev_ll_type_layout(rt).size > 16u) {
                     bs_set(force_frame, ct->as.await_group.dst);
                 }

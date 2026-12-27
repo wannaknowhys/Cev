@@ -58,6 +58,7 @@ void cev_ll_emit_type_to(CevBuf *out, const SemaType *t) {
         break;
     case STY_PTR:
     case STY_FN:
+    case STY_REENTRANT:
     case STY_NULL:
     case STY_UNTYPED_DOT_VARIANT:
         cev_buf_puts(out, "ptr");

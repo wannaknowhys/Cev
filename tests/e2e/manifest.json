@@ -777,6 +777,54 @@
       ],
       "expect_nonzero": true,
       "expect_stderr_sub": "invalid enum cast"
+    },
+    {
+      "name": "64_reentrant_fn_core_and_concurrency",
+      "file": "tests/e2e/lang/64_reentrant_fn_core_and_concurrency.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "reentrant_ok\n"
+    },
+    {
+      "name": "65_reentrant_self_call_trap",
+      "file": "tests/e2e/compiler/65_reentrant_self_call_trap.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_nonzero": true,
+      "expect_stderr_sub": "reentrant frame cannot call itself"
+    },
+    {
+      "name": "66_reentrant_send_closed_trap",
+      "file": "tests/e2e/compiler/66_reentrant_send_closed_trap.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_nonzero": true,
+      "expect_stderr_sub": "send to closed reentrant frame"
+    },
+    {
+      "name": "67_reentrant_leak_shutdown_trap",
+      "file": "tests/e2e/compiler/67_reentrant_leak_shutdown_trap.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_nonzero": true,
+      "expect_stderr_sub": "leaked reentrant frame(s) after shutdown"
     }
   ],
   "ir_checks": [

@@ -1,0 +1,17 @@
+// EXPECT-ERROR: cannot 'return' (or propagate init error with '!') after 'receive'
+enum InitErr { Bad }
+
+reentrant fn Bad() ! InitErr (i32) i32 {
+    while (true) {
+        const x = receive;
+        if (x < 0) {
+            return .Bad;
+        }
+        reply x;
+        break;
+    }
+}
+
+fn main() i32 {
+    return 0;
+}

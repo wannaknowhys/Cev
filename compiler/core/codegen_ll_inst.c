@@ -237,7 +237,7 @@ static void emit_opt_enum_check_tag_valid(LlCg *cg, const CevEnumDecl *ed, const
 
 static const char *emit_opt_is_null_i1(LlCg *cg, const SemaType *opt_ty, const char *val) {
     const SemaType *inner = opt_ty->as.opt.inner;
-    if (inner->kind == STY_PTR || inner->kind == STY_FN) {
+    if (inner->kind == STY_PTR || inner->kind == STY_FN || inner->kind == STY_REENTRANT) {
         const char *res = cev_llcg_fresh_tmp(cg);
         cev_ll_icmp(&cg->body_buf, res, "eq", "ptr", val, "null");
         return res;
@@ -268,13 +268,15 @@ static const char *emit_cast_val(LlCg *cg,
         if (src_ty->kind == STY_OPT) {
             if (src_ty->as.opt.inner->kind == STY_PTR && din->kind == STY_PTR) return val;
             if (src_ty->as.opt.inner->kind == STY_FN && din->kind == STY_FN) return val;
+            if (src_ty->as.opt.inner->kind == STY_REENTRANT && din->kind == STY_REENTRANT) return val;
             if (src_ty->as.opt.inner->kind == STY_ENUM && din->kind == STY_ENUM) return val;
         }
         if (src_ty->kind == STY_PTR && din->kind == STY_PTR) return val;
         if (src_ty->kind == STY_FN && din->kind == STY_FN) return val;
+        if (src_ty->kind == STY_REENTRANT && din->kind == STY_REENTRANT) return val;
         if (src_ty->kind == STY_ENUM && din->kind == STY_ENUM) return val;
         if (src_ty->kind == STY_NULL) {
-            if (din->kind == STY_PTR || din->kind == STY_FN) return "null";
+            if (din->kind == STY_PTR || din->kind == STY_FN || din->kind == STY_REENTRANT) return "null";
             if (din->kind == STY_ENUM) {
                 const CevEnumDecl *ed = din->as.enm.decl;
                 if (!ed->has_payload) return "-1";
@@ -347,6 +349,7 @@ static const char *emit_cast_val(LlCg *cg,
 
     if (src_ty->kind == STY_PTR && dst_ty->kind == STY_PTR) return val;
     if (src_ty->kind == STY_FN && dst_ty->kind == STY_FN) return val;
+    if (src_ty->kind == STY_REENTRANT && dst_ty->kind == STY_REENTRANT) return val;
     if ((src_ty->kind == STY_STR && dst_ty->kind == STY_SLICE) ||
         (src_ty->kind == STY_SLICE && dst_ty->kind == STY_STR)) return val;
     if (src_ty->kind == STY_NULL && dst_ty->kind == STY_PTR) return "null";
@@ -1194,6 +1197,17 @@ void cev_llcg_emit_mir_inst(LlCg *cg, const MirInst *in) {
     }
     case MIR_INST_SPAWN: {
         const SemaType *ft = in->as.spawn.fn_type;
+        if (ft != NULL && ft->kind == STY_REENTRANT) {
+            const char *w_ptr = "%w";
+            if (cg->cur_fn != NULL && cg->cur_fn->is_sync) {
+                w_ptr = cev_llcg_fresh_tmp(cg);
+                cev_buf_printf(&cg->body_buf, "  %s = call ptr @cev_os_current_worker()\n", w_ptr);
+            }
+            const MirOperand *arg_op = (in->as.spawn.arg_count > 0u) ? &in->as.spawn.args[0] : NULL;
+            cev_llcg_emit_reentrant_send(cg, w_ptr, "null", &in->as.spawn.callee, ft,
+                                         arg_op, 0u, "null", false, 0u, 0u);
+            break;
+        }
         bool is_direct = in->as.spawn.is_direct;
         bool is_ext_await = (ft->as.fn.is_extern && !ft->as.fn.is_sync);
         uint32_t argc = in->as.spawn.arg_count;
@@ -1553,9 +1567,26 @@ void cev_llcg_emit_mir_inst(LlCg *cg, const MirInst *in) {
             break;
         }
 
+        case MIR_BUILTIN_MBOX_EMPTY: {
+            const SemaType *dst_ty = cg->mir_fn->locals[in->as.builtin.dst].type;
+            const char *v32 = cev_llcg_fresh_tmp(cg);
+            const char *b1 = cev_llcg_fresh_tmp(cg);
+            const char *b8 = cev_llcg_fresh_tmp(cg);
+            cev_buf_printf(&cg->body_buf,
+                           "  %s = call preserve_nonecc i32 @cev_reentrant_mbox_empty(ptr %%frame)\n",
+                           v32);
+            cev_ll_icmp(&cg->body_buf, b1, "ne", "i32", v32, "0");
+            cev_ll_cast(&cg->body_buf, b8, "zext", "i1", b1, "i8");
+            cev_llcg_emit_store_val(cg, cev_llcg_slot_ptr(cg, in->as.builtin.dst), dst_ty, b8);
+            break;
+        }
+
         }
         break;
     }
+    case MIR_INST_REENTRANT_REPLY:
+        cev_llcg_emit_reentrant_reply(cg, in);
+        break;
     }
 }
 

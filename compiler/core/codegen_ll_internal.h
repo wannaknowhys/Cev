@@ -95,6 +95,7 @@ bool cev_llcg_ret_type_uses_sret(const SemaType *rt);
 bool cev_llcg_enum_has_sequential_zero_tags(const CevEnumDecl *ed);
 uint64_t cev_llcg_fn_args_layout_size(const SemaType *fn_ty, bool *out_uses_sret);
 const char *cev_llcg_build_args_ll_type(LlCg *cg, const SemaType *fn_ty);
+uint64_t cev_llcg_reentrant_qe_offset(const SemaType *qe_ty, uint64_t *out_node_size);
 uint64_t cev_llcg_emit_enum_pay_unit_bytes(const CevEnumDecl *ed);
 size_t cev_llcg_alloc_alloca_slot_ll(LlCg *cg, const char *lty, uint64_t size, uint64_t align);
 size_t cev_llcg_alloc_frame_fixed_slot_ll(LlCg *cg, const char *lty, uint64_t size, uint64_t align);
@@ -135,6 +136,18 @@ void cev_llcg_emit_extern_await_step_wrapper(LlCg *cg,
                                              const char **out_args_ll,
                                              uint64_t *out_abytes,
                                              bool *out_uses_sret);
+void cev_llcg_emit_reentrant_reply(LlCg *cg, const MirInst *in);
+void cev_llcg_emit_reentrant_send(LlCg *cg,
+                                  const char *w_ptr,
+                                  const char *caller_ptr,
+                                  const MirOperand *callee_op,
+                                  const SemaType *re_ty,
+                                  const MirOperand *arg_op_or_null,
+                                  uint32_t caller_slot,
+                                  const char *sret_ptr,
+                                  bool suspend_caller,
+                                  uint32_t cut_id,
+                                  size_t nip);
 void cev_llcg_emit_mir_blocks(LlCg *cg);
 
 #endif /* CEV_CODEGEN_LL_INTERNAL_H */

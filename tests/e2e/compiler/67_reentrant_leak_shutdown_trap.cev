@@ -1,0 +1,17 @@
+reentrant fn LeakedActor() (i32) i32 {
+    while (true) {
+        const x = receive;
+        if (x == 0) {
+            reply 0;
+            break;
+        }
+        reply x + 1;
+    }
+}
+
+fn main() i32 {
+    const h = LeakedActor();
+    _ = h(41);
+    // Deliberately leak h without stopping it; runtime shutdown must trap in all 4 modes.
+    return 0;
+}

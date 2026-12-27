@@ -1,0 +1,18 @@
+const time = import "std/time";
+
+reentrant fn OneShot() (i32) i32 {
+    while (true) {
+        const x = receive;
+        reply x;
+        break;
+    }
+}
+
+fn main() i32 {
+    const h = OneShot();
+    _ = h(1);
+    time.sleep_ms(10);
+    // Second send targets a closed reentrant frame and must trap.
+    _ = h(2);
+    return 0;
+}

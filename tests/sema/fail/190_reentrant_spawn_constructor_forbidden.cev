@@ -1,0 +1,13 @@
+// EXPECT-ERROR: cannot 'spawn' a 'reentrant fn' constructor
+reentrant fn Worker()(i32) i32 {
+    while (true) {
+        const x = receive;
+        reply x;
+        break;
+    }
+}
+
+fn main() i32 {
+    spawn Worker();
+    return 0;
+}

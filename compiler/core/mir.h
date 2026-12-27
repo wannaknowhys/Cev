@@ -114,7 +114,8 @@ typedef enum {
     MIR_BUILTIN_ATOMIC_SWAP,
     MIR_BUILTIN_ATOMIC_CAS,
     MIR_BUILTIN_MEMCPY,
-    MIR_BUILTIN_MEMMOVE
+    MIR_BUILTIN_MEMMOVE,
+    MIR_BUILTIN_MBOX_EMPTY
 } MirBuiltinKind;
 
 typedef enum {
@@ -134,6 +135,7 @@ typedef enum {
     MIR_INST_OPT_UNWRAP,      /* dst_local(T) = unwrap(src: ?T) (4-mode trap on null/dirty tag) */
     MIR_INST_CALL_SYNC,       /* [dst_local =] call_sync callee(args...) */
     MIR_INST_SPAWN,           /* spawn callee(args...) (fire-and-forget async task) */
+    MIR_INST_REENTRANT_REPLY, /* reply [val] inside reentrant fn */
     MIR_INST_BUILTIN          /* [dst_local =] builtin(kind, args...) */
 } MirInstKind;
 
@@ -234,6 +236,10 @@ typedef struct {
             bool is_direct;
         } spawn;
         struct {
+            bool has_val;
+            MirOperand val;
+        } reply;
+        struct {
             MirLocalId dst; /* MIR_LOCAL_NONE if void */
             MirBuiltinKind kind;
             const SemaType *target_type; /* used by MIR_BUILTIN_SIZEOF */
@@ -267,7 +273,9 @@ typedef enum {
     MIR_TERM_SLEEP_MS,
     MIR_TERM_IO_SUBMIT,
     MIR_TERM_CALL_SUSPEND,
-    MIR_TERM_AWAIT_GROUP
+    MIR_TERM_AWAIT_GROUP,
+    MIR_TERM_REENTRANT_RECV,
+    MIR_TERM_REENTRANT_EXIT
 } MirTermKind;
 
 typedef struct {
@@ -345,6 +353,11 @@ typedef struct {
             uint32_t branch_count;
             MirBlockId resume_bb;
         } await_group;
+        struct {
+            uint32_t cut_id;
+            MirLocalId dst; /* MIR_LOCAL_NONE if void QE */
+            MirBlockId resume_bb;
+        } reentrant_recv;
     } as;
 } MirTerm;
 

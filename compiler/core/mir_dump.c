@@ -49,6 +49,9 @@ static void dump_type(CevBuf *out, const SemaType *t) {
         if (t->as.fn.is_sync) cev_buf_puts(out, "sync ");
         cev_buf_puts(out, "fn(...)");
         break;
+    case STY_REENTRANT:
+        cev_buf_puts(out, "reentrant(...)");
+        break;
     case STY_OPT:
         cev_buf_putc(out, '?');
         dump_type(out, t->as.opt.inner);
@@ -142,6 +145,7 @@ static const char *builtin_name(MirBuiltinKind k) {
     case MIR_BUILTIN_ATOMIC_CAS:       return "@atomic_cas";
     case MIR_BUILTIN_MEMCPY:           return "@memcpy";
     case MIR_BUILTIN_MEMMOVE:          return "@memmove";
+    case MIR_BUILTIN_MBOX_EMPTY:       return "@mbox_empty";
     }
     return "@builtin";
 }
@@ -264,6 +268,13 @@ static void dump_inst(CevBuf *out, const MirInst *in) {
         }
         cev_buf_putc(out, ')');
         break;
+    case MIR_INST_REENTRANT_REPLY:
+        cev_buf_puts(out, "reply");
+        if (in->as.reply.has_val) {
+            cev_buf_putc(out, ' ');
+            dump_operand(out, &in->as.reply.val);
+        }
+        break;
     case MIR_INST_BUILTIN:
         if (in->as.builtin.dst != MIR_LOCAL_NONE) {
             cev_buf_printf(out, "_%u = ", in->as.builtin.dst);
@@ -287,6 +298,16 @@ static void dump_inst(CevBuf *out, const MirInst *in) {
 static void dump_term(CevBuf *out, const MirTerm *t) {
     cev_buf_puts(out, "    ");
     switch (t->kind) {
+    case MIR_TERM_REENTRANT_RECV:
+        if (t->as.reentrant_recv.dst != MIR_LOCAL_NONE) {
+            cev_buf_printf(out, "_%u = ", t->as.reentrant_recv.dst);
+        }
+        cev_buf_printf(out, "receive [cut=%u] -> bb%u",
+                       t->as.reentrant_recv.cut_id, t->as.reentrant_recv.resume_bb);
+        break;
+    case MIR_TERM_REENTRANT_EXIT:
+        cev_buf_puts(out, "reentrant_exit");
+        break;
     case MIR_TERM_NONE:
         cev_buf_puts(out, "<unterminated>");
         break;
