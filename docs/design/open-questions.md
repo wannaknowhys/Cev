@@ -11,8 +11,8 @@
 - [x] **Q1 名字**（2026-12-12 拍板）：正式定名 **Cev**（扩展名 `.cev`），取代原暂定名「Jav」，评估见 §0。
 - [ ] **Q2 目标平台**：首要目标是 Linux（io_uring）吗？Windows IOCP / macOS kqueue
       进不进首版？裸机 / 嵌入式在不在 scope 里？
-- [x] **Q3 `await` / `await.all` / `await.any` 语义**（2026-12-22 最终定型，砍掉 `start` 关键字）：
-      `await.any` = 首个完成胜出（原样返回 `T ! E`，输家由自持有 `any-frame` 静默吸收，详见 Q13）；`await.all` = 并发等待全部完成，同构返回 `[N]T`、异构走路线 A 解构 `const (a, b) = await.all(...)`（详见 §5）。
+- [x] **Q3 `await` / `await.all` / `await.any` 语义**（2026-12-22 最终定型，砍掉 `start` 关键字；2026-12-27 修订 `await.all` 返回形态）：
+      `await.any` = 首个完成胜出（原样返回 `T ! E`，输家由自持有 `any-frame` 静默吸收，详见 Q13）；`await.all` = 并发等待全部完成。2026-12-22 早期版曾按同构返回 `[N]T`、异构走路线 A 解构分裂；**2026-12-27 拍板废止同构/异构分裂**，`await.all(...)` 统一返回一等匿名元组 `(T0, T1, ...)`（全 `void` 返回 `(void, void, ...)` 不折叠，动态数量同构并发收集归后续动态任务组，详见 §5 与 §13.5）。
 - [x] **Q4 取消与 owner**（2026-10-07 已定一半）：**无取消语义**；唯一能停的是
       `stream.stop()`。owner 身份已定（2026-10-17）：普通 frame owner = caller，
       上溯至 main（根，自持有）；spawn frame 二选一（包对象持有 / 自持有）。

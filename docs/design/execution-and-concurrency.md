@@ -116,8 +116,8 @@ return baz(b);
 
 ```cev
 const x = await.any(foo(), bar());        // 首个完成胜出
-const (a, b) = await.all(foo(), bar());   // 并发等待全部完成（异构解构）
-const arr = await.all(f1(), f2());        // 同构分支返回定长数组 [2]T
+const (a, b) = await.all(foo(), bar());   // 并发等待全部完成（解构元组）
+const pair = await.all(f1(), f2());       // 统一返回匿名元组 (T1, T2)
 spawn bg_task();                          // fire-and-forget 独立任务
 ```
 
@@ -129,9 +129,10 @@ spawn bg_task();                          // fire-and-forget 独立任务
   - `await.all(f(x), g(y))`：并发启动并等待全部完成；
   - `await.any(f(x), g(y))`：并发启动并等待首个完成（输家由自持有可重入 `any-frame` 静默吸收）；
   - `spawn f(x);`：fire-and-forget 独立任务（无返回值、不阻塞调用方；目标须为异步 `fn` 或 `extern await fn`，且**禁止返回 `T ! E`**；在普通 `fn` 与普通 `sync fn` 中均可调用——`sync fn` 通过 worker TLS `cev_os_current_worker()` 投递 SQE，若脱离 Cev 运行时线程调用则 trap；`on_exit` 与 `--freestanding` 中编译期禁止）。
-- **`await.all` 异构返回值走路线 A（暂不引入一等匿名 tuple 类型）**：
-  - 同构分支返回固定长度数组 `[N]T`；
-  - 异构分支只提供解构绑定语法 `const (a, b) = await.all(f(), g());`（与未来若引入一等 tuple 100% 向前兼容）。
+- **`await.all` 统一返回一等匿名元组（2026-12-27 拍板取代原路线 A 的同构 `[N]T` 分裂）**：
+  - `await.all(e0, e1, ...)` 无论各分支是否同构，**统一返回匿名元组 `(T0, T1, ...)`**（全 `void` 分支返回 0 字节元组 `(void, void, ...)`，绝不特例折叠成 `()`，保证 `const (a, b) = await.all(...)` 与未来泛型代码在全 `void` 或分支碰巧同型时行为 100% 一致）；
+  - 可直接解构（`const (a, b) = await.all(...)`）或经 `.0`/`.1` 访问；
+  - **职责划界**：`await.all` 专管编译期固定分支的结构化并发汇合；运行时动态数量 `N` 的同构并发任务收集明确归属未来的动态任务组（`TaskGroup`），不再由 `await.all` 假装覆盖。
 - **分阶段实现**：先做无错误版 v0（基于统一的 §5.2 可重入 frame mailbox），§10 错误处理以 tagged union（`CevCqe.tag != 0`）后续接入，不返工调度器与 mailbox。
 - **包生命周期与进程退出语义（2026-12-22 拍板统筹，2026-12-26 细化 `init`/`fini` 机制与信号边界）**：
   - **两层职责分工**：包自身的资源清理与异步刷盘（如日志缓冲刷盘、关闭连接）归包级 `fini()`；进程级 `on_exit` 则是全进程进入**完全静止终态**后的观测与最终退出码收口点（与 §10 hosted 平台终止处理器合一），二者职责不重叠。

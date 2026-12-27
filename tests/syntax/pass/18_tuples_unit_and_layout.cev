@@ -1,0 +1,47 @@
+// Syntax pass: anonymous tuples, () == void unit type, nested destructuring, @size/@align.
+
+global const G_UNIT_SZ: usize = @size(());
+global const G_VOID_AL: usize = @align(void);
+global const G_TUP_SZ: usize = @size((i32, u8));
+global const G_PAIR: (i32, bool) = (10, true);
+
+sync fn unit_fn(u: (), one: (i32,)) () {
+    const _u: void = u;
+    const (v,) = one;
+    _ = v;
+    return ();
+}
+
+reentrant fn pair_actor() ((i32, bool)) (u8, ()) {
+    while (true) {
+        const (n, flag) = receive;
+        if (flag) {
+            reply (n.@cast(u8), ());
+        } else {
+            reply (0, ());
+            break;
+        }
+    }
+}
+
+fn demo() (i32, (bool, ())) {
+    const t: ((i32, u8), (bool, ())) = ((1, 2), (true, ()));
+    const a = t.0.0;
+    const b = t.0.1;
+    const c = t.1.0;
+    const d = t.1.1;
+    const ((x: i32, _), (flag, u)) = t;
+    const () = u;
+    const () = unit_fn(d, (a,));
+    var buf: [@size((i32, i32))] u8 = [0, 0, 0, 0, 0, 0, 0, 0];
+    const sz = buf.@size;
+    const al = buf.@align;
+    const fp: fn((), (i32,)) () = unit_fn;
+    _ = (b, c, x, flag, sz, al, fp);
+    return (1, (true, ()));
+}
+
+fn main() i32 {
+    const _ = demo();
+    return 0;
+}

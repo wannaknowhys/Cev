@@ -77,18 +77,18 @@ fn await_all_in_loop(n: i64) i64 {
     var total: i64 = 0;
     var i: i64 = 0;
     while (i < n) {
-        const res: [2]i64 = await.all(
+        const res: (i64, i64) = await.all(
             leaf_add(i + inv_bias),
             leaf_add(i * 2 + 1)
         );
-        total = total + res[0] + res[1];
+        total = total + res.0 + res.1;
         i = i + 1;
     }
-    const tail: [2]i64 = await.all(
+    const tail: (i64, i64) = await.all(
         leaf_add(10),
         leaf_add(20)
     );
-    return total + tail[0] + tail[1] + cold_tag;
+    return total + tail.0 + tail.1 + cold_tag;
 }
 
 fn switch_multi_exit_loop(mode: i32) i64 {

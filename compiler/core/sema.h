@@ -22,7 +22,8 @@ typedef enum {
     STY_ENUM,
     STY_FN,
     STY_REENTRANT,
-    STY_OPT
+    STY_OPT,
+    STY_TUPLE
 } SemaTypeKind;
 
 struct SemaType {
@@ -68,6 +69,10 @@ struct SemaType {
         struct {
             SemaType *inner;
         } opt;
+        struct {
+            SemaType **elems;
+            size_t elem_count; /* >= 1; 0-tuple canonicalizes to STY_VOID */
+        } tuple;
     } as;
 };
 

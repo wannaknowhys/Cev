@@ -1,0 +1,7 @@
+// EXPECT-ERROR: cannot index empty tuple '()'
+fn main() i32 {
+    const u: () = ();
+    const x = u.0;
+    _ = x;
+    return 0;
+}

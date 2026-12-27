@@ -1,0 +1,5 @@
+// EXPECT-ERROR: tuple index '.2' out of bounds for tuple '(i32, i32)' of length 2
+fn main() i32 {
+    const t = (1, 2);
+    return t.2;
+}

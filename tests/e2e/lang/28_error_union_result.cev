@@ -203,13 +203,13 @@ fn main() i32 {
     };
     if (be2 != 1) { return 9; }
 
-    // 6. await.all returning homogeneous T ! E (verifies 32B rbuf preserves CQE tag + payload)
+    // 6. await.all returning tuple of T ! E (verifies 32B rbuf preserves CQE tag + payload)
     const all_res = await.all(async_small(2, false), async_small(3, true));
-    const s0 = switch (all_res[0]) {
+    const s0 = switch (all_res.0) {
         case .Ok(v): v,
         else: -1,
     };
-    const s1 = switch (all_res[1]) {
+    const s1 = switch (all_res.1) {
         case .Ok(_): 0,
         case .Permission(raw): raw,
         else: 0,

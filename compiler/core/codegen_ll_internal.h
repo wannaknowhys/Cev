@@ -7,6 +7,7 @@
 #include "mir.h"
 #include "rt_abi.h"
 #include "sema.h"
+#include "type_layout.h"
 
 /*
  * Internal declarations shared across the codegen_ll translation units:

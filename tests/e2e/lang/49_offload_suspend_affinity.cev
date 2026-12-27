@@ -64,9 +64,9 @@ fn offload_full_suite() i32 {
     }
 
     // 3. await.all inside @offload resumes on same OS thread
-    const all_res: [2] i32 = await.all(child_a(), child_b());
+    const all_res: (i32, i32) = await.all(child_a(), child_b());
     const t3: u64 = cev_test_thread_id();
-    if ((t3 != t0) || ((all_res[0] + all_res[1]) != 70)) {
+    if ((t3 != t0) || ((all_res.0 + all_res.1) != 70)) {
         return 3;
     }
 

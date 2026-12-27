@@ -188,6 +188,14 @@ static bool try_eval_immediate(const SemaType *t,
             return true;
         }
         return false;
+    case STY_TUPLE:
+        if (t->as.tuple.elem_count == 0u) {
+            out->size = 0u;
+            out->align = 1u;
+            *out_status = CEV_LAYOUT_OK;
+            return true;
+        }
+        return false;
     case STY_STRUCT: {
         CevStructDecl *sd = t->as.strct.decl;
         if (sd == NULL) {
@@ -353,6 +361,58 @@ CevLayoutStatus cev_type_layout(const SemaType *t,
             }
             child_res.size = total;
             /* child_res.align preserved as element alignment */
+            st.count--;
+            has_child = true;
+            continue;
+        }
+
+        if (ct->kind == STY_TUPLE) {
+            if (has_child) {
+                if (child_res.size > 0u) {
+                    if (child_res.align > cur->acc_align) {
+                        cur->acc_align = child_res.align;
+                    }
+                    if (!checked_align_up_u64(cur->acc_size, child_res.align, &cur->acc_size) ||
+                        !checked_add_u64(cur->acc_size, child_res.size, &cur->acc_size)) {
+                        unwind_on_error(&st, CEV_LAYOUT_ERR_OVERFLOW);
+                        layout_stack_free(&st);
+                        return CEV_LAYOUT_ERR_OVERFLOW;
+                    }
+                }
+                cur->step++;
+                has_child = false;
+            }
+            if (cur->step < ct->as.tuple.elem_count) {
+                const SemaType *et = ct->as.tuple.elems[cur->step];
+                if (et == NULL) {
+                    unwind_on_error(&st, CEV_LAYOUT_ERR_INVALID);
+                    layout_stack_free(&st);
+                    return CEV_LAYOUT_ERR_INVALID;
+                }
+                if (try_eval_immediate(et, &child_res, &status)) {
+                    if (status != CEV_LAYOUT_OK) {
+                        unwind_on_error(&st, status);
+                        layout_stack_free(&st);
+                        return status;
+                    }
+                    has_child = true;
+                    continue;
+                }
+                if (!push_compound_type(&st, et)) {
+                    unwind_on_error(&st, CEV_LAYOUT_ERR_OOM);
+                    layout_stack_free(&st);
+                    return CEV_LAYOUT_ERR_OOM;
+                }
+                continue;
+            }
+            uint64_t final_size = 0u;
+            if (!checked_align_up_u64(cur->acc_size, cur->acc_align, &final_size)) {
+                unwind_on_error(&st, CEV_LAYOUT_ERR_OVERFLOW);
+                layout_stack_free(&st);
+                return CEV_LAYOUT_ERR_OVERFLOW;
+            }
+            child_res.size = final_size;
+            child_res.align = cur->acc_align;
             st.count--;
             has_child = true;
             continue;
@@ -676,6 +736,10 @@ bool cev_type_contains_by_value(const SemaType *root,
             (void)type_ptr_stack_push(&work, t->as.opt.inner);
         } else if (t->kind == STY_ARRAY) {
             (void)type_ptr_stack_push(&work, t->as.array.elem);
+        } else if (t->kind == STY_TUPLE) {
+            for (size_t i = 0u; i < t->as.tuple.elem_count; i++) {
+                (void)type_ptr_stack_push(&work, t->as.tuple.elems[i]);
+            }
         } else if (t->kind == STY_STRUCT) {
             const CevStructDecl *sd = t->as.strct.decl;
             if (sd == NULL) continue;
@@ -707,6 +771,18 @@ bool cev_type_contains_by_value(const SemaType *root,
     decl_visited_free(&visited);
     type_ptr_stack_free(&work);
     return found;
+}
+
+bool cev_type_is_zst(const SemaType *t) {
+    if (t == NULL) return true;
+    if (t->kind == STY_VOID) return true;
+    if (t->kind == STY_TUPLE) {
+        for (size_t i = 0u; i < t->as.tuple.elem_count; i++) {
+            if (!cev_type_is_zst(t->as.tuple.elems[i])) return false;
+        }
+        return true;
+    }
+    return false;
 }
 
 const char *cev_layout_status_name(CevLayoutStatus st) {

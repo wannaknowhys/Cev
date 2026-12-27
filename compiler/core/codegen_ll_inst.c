@@ -498,6 +498,8 @@ const char *cev_llcg_emit_mir_operand(LlCg *cg, const MirOperand *op) {
         cev_buf_put_str(&b, cev_ll_global_sym(gd));
         return cev_llcg_arena_dup_buf(cg, &b);
     }
+    case MIR_OP_CONST_UNIT:
+        return "zeroinitializer";
     }
     return "0";
 }
@@ -519,6 +521,8 @@ const char *cev_llcg_emit_mir_place_ptr(LlCg *cg, const MirPlace *p) {
                 const CevStructDecl *sd = cur_ty->as.strct.decl;
                 CevStr sn = cev_ll_struct_sym(sd);
                 cev_ll_gep_named(&cg->body_buf, fp, "%cev_s_", sn, ptr, (size_t)((unsigned)pr->as.field_idx));
+            } else if (cur_ty->kind == STY_TUPLE) {
+                cev_ll_gep_struct(&cg->body_buf, fp, cev_llcg_ll_type(cg, cur_ty), ptr, (size_t)((unsigned)pr->as.field_idx));
             } else {
                 /* STY_STR: field 0 = ptr, field 1 = len */
                 cev_ll_gep_struct(&cg->body_buf, fp, "%cev_str", ptr, (size_t)((unsigned)pr->as.field_idx));
@@ -683,7 +687,7 @@ void cev_llcg_emit_mir_inst(LlCg *cg, const MirInst *in) {
     if (cg->terminated) return;
     switch (in->kind) {
     case MIR_INST_ASSIGN: {
-        if (in->as.assign.dst.type == NULL || in->as.assign.dst.type->kind == STY_VOID) {
+        if (in->as.assign.dst.type == NULL || cev_type_is_zst(in->as.assign.dst.type)) {
             return;
         }
         const char *val = cev_llcg_emit_mir_operand(cg, &in->as.assign.src);
@@ -693,7 +697,7 @@ void cev_llcg_emit_mir_inst(LlCg *cg, const MirInst *in) {
     }
     case MIR_INST_LOAD: {
         const SemaType *dst_ty = cg->mir_fn->locals[in->as.load.dst].type;
-        if (dst_ty == NULL || dst_ty->kind == STY_VOID) return;
+        if (dst_ty == NULL || cev_type_is_zst(dst_ty)) return;
         const char *src_p = cev_llcg_emit_mir_place_ptr(cg, &in->as.load.src);
         const char *v = cev_llcg_emit_load_val(cg, src_p, in->as.load.src.type);
         cev_llcg_emit_store_val(cg, cev_llcg_slot_ptr(cg, in->as.load.dst), dst_ty, v);
@@ -757,7 +761,7 @@ void cev_llcg_emit_mir_inst(LlCg *cg, const MirInst *in) {
             const char *lty = cev_llcg_ll_type(cg, lt);
             if (lt->kind == STY_FLOAT) {
                 const char *pred = "oeq";
-                if (op == TOK_NEQ) pred = "one";
+                if (op == TOK_NEQ) pred = "une";
                 else if (op == TOK_LT) pred = "olt";
                 else if (op == TOK_LE) pred = "ole";
                 else if (op == TOK_GT) pred = "ogt";
@@ -842,6 +846,22 @@ void cev_llcg_emit_mir_inst(LlCg *cg, const MirInst *in) {
                            "  %s = getelementptr inbounds %s, ptr %s, i64 0, i64 %u\n",
                            ep, alty, ap, (unsigned)i);
             cev_llcg_emit_store_val(cg, ep, dst_ty->as.array.elem, ev);
+        }
+        break;
+    }
+    case MIR_INST_TUPLE_INIT: {
+        const SemaType *dst_ty = cg->mir_fn->locals[in->as.array_init.dst].type;
+        if (dst_ty == NULL || cev_type_is_zst(dst_ty)) break;
+        const char *tp = cev_llcg_slot_ptr(cg, in->as.array_init.dst);
+        cev_llcg_emit_memset_zero(cg, tp, cev_ll_type_layout(dst_ty).size);
+        const char *tlty = cev_llcg_ll_type(cg, dst_ty);
+        for (uint32_t i = 0u; i < in->as.array_init.elem_count; i++) {
+            const SemaType *et = dst_ty->as.tuple.elems[i];
+            if (cev_type_is_zst(et)) continue;
+            const char *ev = cev_llcg_emit_mir_operand(cg, &in->as.array_init.elems[i]);
+            const char *ep = cev_llcg_fresh_tmp(cg);
+            cev_ll_gep_struct(&cg->body_buf, ep, tlty, tp, (size_t)i);
+            cev_llcg_emit_store_val(cg, ep, et, ev);
         }
         break;
     }
@@ -1158,8 +1178,8 @@ void cev_llcg_emit_mir_inst(LlCg *cg, const MirInst *in) {
             }
         }
 
-        bool has_ret = (ft->as.fn.ret_type != NULL && ft->as.fn.ret_type->kind != STY_VOID);
-        const char *rty = cev_llcg_ll_type(cg, ft->as.fn.ret_type);
+        bool has_ret = (ft->as.fn.ret_type != NULL && !cev_type_is_zst(ft->as.fn.ret_type));
+        const char *rty = has_ret ? cev_llcg_ll_type(cg, ft->as.fn.ret_type) : "void";
         const char *res = NULL;
         if (is_extern) {
             if (!has_ret) {
@@ -1184,6 +1204,7 @@ void cev_llcg_emit_mir_inst(LlCg *cg, const MirInst *in) {
                                res, rty, fn_ref, w_arg);
             }
             for (uint32_t i = 0u; i < argc; i++) {
+                if (cev_type_is_zst(ft->as.fn.param_types[i])) continue;
                 cev_buf_printf(&cg->body_buf, ", %s %s",
                                cev_llcg_ll_type(cg, ft->as.fn.param_types[i]), final_args[i]);
             }
@@ -1404,13 +1425,14 @@ void cev_llcg_emit_mir_inst(LlCg *cg, const MirInst *in) {
             cev_llcg_emit_label(cg, ok_bb);
             break;
         }
-        case MIR_BUILTIN_SIZEOF: {
+        case MIR_BUILTIN_SIZEOF:
+        case MIR_BUILTIN_ALIGNOF: {
             const SemaType *dst_ty = cg->mir_fn->locals[in->as.builtin.dst].type;
-            const char *r = cev_llcg_fresh_tmp(cg);
-            cev_buf_printf(&cg->body_buf,
-                           "  %s = ptrtoint ptr getelementptr (%s, ptr null, i32 1) to i64\n",
-                           r, cev_llcg_ll_type(cg, in->as.builtin.target_type));
-            cev_llcg_emit_store_val(cg, cev_llcg_slot_ptr(cg, in->as.builtin.dst), dst_ty, r);
+            CevLlLayout lo = cev_ll_type_layout(in->as.builtin.target_type);
+            uint64_t val = (in->as.builtin.kind == MIR_BUILTIN_ALIGNOF) ? lo.align : lo.size;
+            char buf[32];
+            snprintf(buf, sizeof(buf), "%llu", (unsigned long long)val);
+            cev_llcg_emit_store_val(cg, cev_llcg_slot_ptr(cg, in->as.builtin.dst), dst_ty, buf);
             break;
         }
         case MIR_BUILTIN_READ_CYCLE_COUNTER: {

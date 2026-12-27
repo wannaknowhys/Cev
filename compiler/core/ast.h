@@ -22,7 +22,8 @@ typedef enum {
     TY_FN,
     TY_REENTRANT,
     TY_RESULT,
-    TY_OPT
+    TY_OPT,
+    TY_TUPLE
 } CevTypeKind;
 
 struct CevType {
@@ -61,6 +62,10 @@ struct CevType {
         struct {
             CevType *inner;
         } opt;
+        struct {
+            CevType **elems;
+            size_t elem_count; /* 0 = (), 1 = (T,), N = (T0, ..., T_{N-1}) */
+        } tuple;
     } as;
 };
 
@@ -81,6 +86,7 @@ typedef enum {
     EXPR_IDENT,
     EXPR_STRUCT_LIT,     /* Name{ field: val, ... } */
     EXPR_ARRAY_LIT,      /* [e0, e1, ...] */
+    EXPR_TUPLE_LIT,      /* (), (e0,), (e0, e1, ...) */
     EXPR_POSTFIX_DEREF,       /* expr.* */
     EXPR_POSTFIX_ADDR,        /* expr.& */
     EXPR_POSTFIX_UNWRAP,      /* expr! */
@@ -92,9 +98,13 @@ typedef enum {
     EXPR_POSTFIX_INDEX,  /* expr[index] */
     EXPR_POSTFIX_SLICE,  /* expr[lo..hi] */
     EXPR_POSTFIX_FIELD,  /* expr.field */
+    EXPR_POSTFIX_TUPLE_INDEX, /* expr.0, expr.1, ... */
     EXPR_POSTFIX_CAST,   /* expr.@cast(type) */
     EXPR_POSTFIX_SIZE,   /* expr.@size */
+    EXPR_POSTFIX_ALIGN,  /* expr.@align */
     EXPR_POSTFIX_TAG,    /* expr.@tag */
+    EXPR_TYPE_SIZE,      /* @size(Type) */
+    EXPR_TYPE_ALIGN,     /* @align(Type) */
     EXPR_CALL,           /* callee(args...) */
     EXPR_BUILTIN_CALL,   /* @name(args...) */
     EXPR_BINARY,         /* lhs op rhs */
@@ -193,6 +203,18 @@ struct CevExpr {
             size_t elem_count;
         } array_lit;
         struct {
+            CevExpr **elems;
+            size_t elem_count;
+        } tuple_lit;
+        struct {
+            CevExpr *target;
+            size_t index;
+        } tuple_index;
+        struct {
+            CevType *type;
+            SemaType *resolved_type;
+        } type_query;
+        struct {
             CevExpr *target;
         } unary;
         struct {
@@ -284,13 +306,20 @@ struct CevExpr {
     } as;
 };
 
-typedef struct {
-    CevStr name;
+typedef struct CevDestructPat CevDestructPat;
+struct CevDestructPat {
+    bool is_tuple; /* true: (p0, p1, ...), false: leaf binding name [: Type] */
     CevSpan span;
+    /* leaf fields (when !is_tuple): */
+    CevStr name;
     CevType *type;           /* optional, may be NULL */
     SemaType *resolved_type; /* populated by sema */
     size_t local_id;
-} CevDestructBinding;
+    /* tuple fields (when is_tuple): */
+    CevDestructPat *elems;
+    size_t elem_count;
+    SemaType *resolved_tuple_type; /* populated by sema */
+};
 
 typedef enum {
     STMT_VAR = 0,
@@ -320,8 +349,7 @@ struct CevStmt {
         } var_decl;
         struct {
             bool is_const;
-            CevDestructBinding *bindings;
-            size_t binding_count;
+            CevDestructPat pattern; /* always is_tuple == true */
             CevExpr *init;
         } destruct_var;
         struct {

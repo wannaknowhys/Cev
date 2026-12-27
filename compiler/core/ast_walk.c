@@ -98,6 +98,8 @@ bool cev_ast_walk_expr(CevAstWalkCtx *ctx,
         case EXPR_NULL:
         case EXPR_IDENT:
         case EXPR_RECEIVE:
+        case EXPR_TYPE_SIZE:
+        case EXPR_TYPE_ALIGN:
             break;
 
         case EXPR_DOT_VARIANT:
@@ -127,6 +129,15 @@ bool cev_ast_walk_expr(CevAstWalkCtx *ctx,
             }
             break;
 
+        case EXPR_TUPLE_LIT:
+            for (size_t i = 0u; i < e->as.tuple_lit.elem_count && !ctx->stopped; i++) {
+                if (!cev_ast_walk_expr(ctx, e->as.tuple_lit.elems[i], cb, user)) {
+                    walk_pop_frame(ctx);
+                    return false;
+                }
+            }
+            break;
+
         case EXPR_POSTFIX_DEREF:
         case EXPR_POSTFIX_ADDR:
         case EXPR_POSTFIX_UNWRAP:
@@ -135,6 +146,7 @@ bool cev_ast_walk_expr(CevAstWalkCtx *ctx,
         case EXPR_RESULT_LIFT:
         case EXPR_OPT_LIFT:
         case EXPR_POSTFIX_SIZE:
+        case EXPR_POSTFIX_ALIGN:
         case EXPR_POSTFIX_TAG:
             if (!cev_ast_walk_expr(ctx, e->as.unary.target, cb, user)) {
                 walk_pop_frame(ctx);
@@ -169,6 +181,13 @@ bool cev_ast_walk_expr(CevAstWalkCtx *ctx,
 
         case EXPR_POSTFIX_FIELD:
             if (!cev_ast_walk_expr(ctx, e->as.field.target, cb, user)) {
+                walk_pop_frame(ctx);
+                return false;
+            }
+            break;
+
+        case EXPR_POSTFIX_TUPLE_INDEX:
+            if (!cev_ast_walk_expr(ctx, e->as.tuple_index.target, cb, user)) {
                 walk_pop_frame(ctx);
                 return false;
             }

@@ -18,7 +18,7 @@ fn main() i32 {
     }
 
     const tri = await.all(fib_all(12), fib_all(13), fib_all(14));
-    if (tri[0] != 144 || tri[1] != 233 || tri[2] != 377) {
+    if (tri.0 != 144 || tri.1 != 233 || tri.2 != 377) {
         @println("FAIL tri");
         return 2;
     }

@@ -413,24 +413,24 @@ fn main() i32 {
     // 6. Multi-task concurrent alloc + cross-worker remote free stress (4 rounds)
     var round: usize = 0;
     while (round < 4) {
-        const prod_res: [4] i32 = await.all(
+        const prod_res: (i32, i32, i32, i32) = await.all(
             producer_worker(0, 64),
             producer_worker(64, 64),
             producer_worker(128, 64),
             producer_worker(192, 64),
         );
-        if ((prod_res[0] != 0) || (prod_res[1] != 0) || (prod_res[2] != 0) || (prod_res[3] != 0)) {
+        if ((prod_res.0 != 0) || (prod_res.1 != 0) || (prod_res.2 != 0) || (prod_res.3 != 0)) {
             @print("prod_fail\n");
             return 7;
         }
         // Consumers free slices in reversed shards to maximize cross-thread remote frees
-        const cons_res: [4] i32 = await.all(
+        const cons_res: (i32, i32, i32, i32) = await.all(
             consumer_worker(192, 64),
             consumer_worker(128, 64),
             consumer_worker(64, 64),
             consumer_worker(0, 64),
         );
-        if ((cons_res[0] != 0) || (cons_res[1] != 0) || (cons_res[2] != 0) || (cons_res[3] != 0)) {
+        if ((cons_res.0 != 0) || (cons_res.1 != 0) || (cons_res.2 != 0) || (cons_res.3 != 0)) {
             @print("cons_fail\n");
             return 8;
         }

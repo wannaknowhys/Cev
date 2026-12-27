@@ -33,6 +33,14 @@ CevStr cev_ll_fn_sym(const CevFnDecl *d) {
     return d->link_name.len > 0u ? d->link_name : d->name;
 }
 
+void cev_ll_emit_value_type_to(CevBuf *out, const SemaType *t) {
+    if (t == NULL || t->kind == STY_VOID) {
+        cev_buf_puts(out, "{}");
+        return;
+    }
+    cev_ll_emit_type_to(out, t);
+}
+
 void cev_ll_emit_type_to(CevBuf *out, const SemaType *t) {
     if (t == NULL || t->kind == STY_VOID) {
         cev_buf_puts(out, "void");
@@ -85,6 +93,14 @@ void cev_ll_emit_type_to(CevBuf *out, const SemaType *t) {
         break;
     case STY_OPT:
         cev_ll_emit_type_to(out, t->as.opt.inner);
+        break;
+    case STY_TUPLE:
+        cev_buf_puts(out, "{ ");
+        for (size_t i = 0u; i < t->as.tuple.elem_count; i++) {
+            if (i > 0u) cev_buf_puts(out, ", ");
+            cev_ll_emit_value_type_to(out, t->as.tuple.elems[i]);
+        }
+        cev_buf_puts(out, " }");
         break;
     default:
         cev_buf_puts(out, "i64");

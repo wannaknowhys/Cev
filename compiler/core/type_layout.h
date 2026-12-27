@@ -42,6 +42,8 @@ bool cev_type_contains_by_value(const SemaType *root,
                                 const CevAllocator *alloc,
                                 bool *out_oom);
 
+bool cev_type_is_zst(const SemaType *t);
+
 const char *cev_layout_status_name(CevLayoutStatus st);
 
 #endif /* CEV_TYPE_LAYOUT_H */

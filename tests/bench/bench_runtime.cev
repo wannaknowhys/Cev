@@ -113,7 +113,7 @@ fn bench_await_all() bool {
             fanout_leaf(r +% 7),
             fanout_leaf(r +% 8)
         );
-        total = total +% res[0] +% res[1] +% res[2] +% res[3] +% res[4] +% res[5] +% res[6] +% res[7];
+        total = total +% res.0 +% res.1 +% res.2 +% res.3 +% res.4 +% res.5 +% res.6 +% res.7;
         r += 1;
     }
     const dt: u64 = time.as_ns(time.elapsed(t0));

@@ -207,7 +207,7 @@ fn test_concurrent_out_of_order(path: str) bool {
         write_chunk(f.&, 128, 0x30),
         write_chunk(f.&, 64, 0x20)
     );
-    if (@not(w_res[0] && w_res[1] && w_res[2] && w_res[3])) {
+    if (@not(w_res.0 && w_res.1 && w_res.2 && w_res.3)) {
         _ = fs.close(f.&);
         return false;
     }
@@ -223,7 +223,7 @@ fn test_concurrent_out_of_order(path: str) bool {
         case .Ok: {}
         else: { return false; }
     }
-    return r_res[0] && r_res[1] && r_res[2] && r_res[3];
+    return r_res.0 && r_res.1 && r_res.2 && r_res.3;
 }
 
 fn test_zero_len_and_lifecycle(path: str) bool {

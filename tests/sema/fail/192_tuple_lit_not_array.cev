@@ -1,0 +1,5 @@
+// EXPECT-ERROR: cannot assign tuple literal to array type '[2] i32'
+fn main() i32 {
+    const a: [2] i32 = (1, 2);
+    return a[0];
+}

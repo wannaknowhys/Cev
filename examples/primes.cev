@@ -24,7 +24,7 @@ fn main() i32 {
         count_range(25000, 50000),
         count_range(50000, 75000),
         count_range(75000, 100000));
-    const total: i64 = parts[0] + parts[1] + parts[2] + parts[3];
+    const total: i64 = parts.0 + parts.1 + parts.2 + parts.3;
     @println(total);
     if (total == 9592) { return 0; }
     return 1;

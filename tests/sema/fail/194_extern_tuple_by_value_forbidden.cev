@@ -1,0 +1,6 @@
+// EXPECT-ERROR: passing aggregate '(i32, i32)' by value across C ABI 'extern' boundary is not supported
+extern sync fn c_take(t: (i32, i32)) i32;
+
+fn main() i32 {
+    return c_take((1, 2));
+}

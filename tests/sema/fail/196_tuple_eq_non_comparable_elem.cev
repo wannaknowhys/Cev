@@ -1,0 +1,13 @@
+// EXPECT-ERROR: equality comparison is not supported for tuple '(S, i32)'
+struct S {
+    a: i32,
+}
+
+fn main() i32 {
+    const t1 = (S { a: 1 }, 2);
+    const t2 = (S { a: 1 }, 2);
+    if (t1 == t2) {
+        return 1;
+    }
+    return 0;
+}

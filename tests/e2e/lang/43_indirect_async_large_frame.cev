@@ -71,8 +71,8 @@ fn main() i32 {
     }
 
     // 3. Indirect await.all of 8KB-frame async fns
-    const res: [2] i32 = await.all(f_val(7), f_val(9));
-    if ((res[0] != 14000) || (res[1] != 18000)) {
+    const res: (i32, i32) = await.all(f_val(7), f_val(9));
+    if ((res.0 != 14000) || (res.1 != 18000)) {
         @print("FAIL_AWAIT_ALL\n");
         return 1;
     }

@@ -1,0 +1,8 @@
+// EXPECT-ERROR: slice element cannot be 'void'
+fn take(s: [] ()) void {
+    _ = s;
+}
+
+fn main() i32 {
+    return 0;
+}

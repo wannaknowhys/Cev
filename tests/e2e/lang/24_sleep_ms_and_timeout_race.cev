@@ -27,7 +27,7 @@ fn main() i32 {
         sleep_and_ret(25, 202),
         sleep_and_ret(15, 303),
     );
-    if (res[0] != 101 || res[1] != 202 || res[2] != 303) {
+    if (res.0 != 101 || res.1 != 202 || res.2 != 303) {
         @println("FAIL parallel sleep");
         return 1;
     }

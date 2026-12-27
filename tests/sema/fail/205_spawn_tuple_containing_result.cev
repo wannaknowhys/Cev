@@ -1,0 +1,13 @@
+// EXPECT-ERROR: cannot 'spawn' a function returning Result ('(i32 ! Err, i32)')
+enum Err {
+    Boom,
+}
+
+fn make_pair() (i32 ! Err, i32) {
+    return (.Ok(1), 2);
+}
+
+fn main() i32 {
+    spawn make_pair();
+    return 0;
+}

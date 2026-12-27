@@ -27,6 +27,7 @@ CevStr cev_ll_global_sym(const CevGlobalDecl *d);
 CevStr cev_ll_fn_sym(const CevFnDecl *d);
 
 void cev_ll_emit_type_to(CevBuf *out, const SemaType *t);
+void cev_ll_emit_value_type_to(CevBuf *out, const SemaType *t);
 
 const char *cev_ll_format_int_imm(CevArena *arena,
                                   CevDiagList *diags,

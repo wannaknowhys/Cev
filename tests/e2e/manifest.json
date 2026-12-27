@@ -872,6 +872,18 @@
       ],
       "expect_rc": 0,
       "expect_stdout": "block_boundary_ok\n"
+    },
+    {
+      "name": "71_tuples_unit_and_layout",
+      "file": "tests/e2e/lang/71_tuples_unit_and_layout.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "tuples_unit_layout_ok\n"
     }
   ],
   "ir_checks": [

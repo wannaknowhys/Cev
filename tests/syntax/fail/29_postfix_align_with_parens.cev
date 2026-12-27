@@ -1,0 +1,6 @@
+// EXPECT-ERROR: '.@align' takes no parentheses
+fn main() i32 {
+    const x: i32 = 1;
+    const a = x.@align();
+    return a.@cast(i32);
+}

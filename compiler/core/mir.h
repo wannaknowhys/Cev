@@ -71,7 +71,8 @@ typedef enum {
     MIR_OP_CONST_NULL,
     MIR_OP_CONST_STR,
     MIR_OP_CONST_FN,
-    MIR_OP_GLOBAL_ADDR
+    MIR_OP_GLOBAL_ADDR,
+    MIR_OP_CONST_UNIT
 } MirOperandKind;
 
 typedef struct {
@@ -106,6 +107,7 @@ typedef enum {
     MIR_BUILTIN_PRINTLN,
     MIR_BUILTIN_MODE_REQUIRE,
     MIR_BUILTIN_SIZEOF,
+    MIR_BUILTIN_ALIGNOF,
     MIR_BUILTIN_ATOMIC_LOAD,
     MIR_BUILTIN_READ_CYCLE_COUNTER,
     MIR_BUILTIN_ATOMIC_STORE,
@@ -127,6 +129,7 @@ typedef enum {
     MIR_INST_CAST,            /* dst_local = cast(src -> to_type) */
     MIR_INST_STRUCT_INIT,     /* dst_local = Struct{ field_ops... } */
     MIR_INST_ARRAY_INIT,      /* dst_local = [elem_ops...] */
+    MIR_INST_TUPLE_INIT,      /* dst_local = (elem_ops...) */
     MIR_INST_SLICE,           /* dst_local = slice(base, lo, hi) */
     MIR_INST_ENUM_INIT,       /* dst_local = Enum::Variant([payload]) */
     MIR_INST_ENUM_TAG,        /* dst_local = tag(src_place_or_op) */

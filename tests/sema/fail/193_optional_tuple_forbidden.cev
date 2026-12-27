@@ -1,0 +1,8 @@
+// EXPECT-ERROR: has no deterministic niche for optional '?(i32, bool)'
+fn take(x: ?(i32, bool)) void {
+    _ = x;
+}
+
+fn main() i32 {
+    return 0;
+}

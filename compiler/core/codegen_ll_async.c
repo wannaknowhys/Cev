@@ -225,7 +225,7 @@ void cev_llcg_emit_reentrant_reply(LlCg *cg, const MirInst *in) {
     if (cg->terminated) return;
     const SemaType *reply_ty = (cg->cur_fn != NULL) ? cg->cur_fn->resolved_reply_type : NULL;
     const char *rv = NULL;
-    bool has_val = in->as.reply.has_val && reply_ty != NULL && reply_ty->kind != STY_VOID;
+    bool has_val = in->as.reply.has_val && reply_ty != NULL && !cev_type_is_zst(reply_ty);
     if (has_val) {
         rv = cev_llcg_emit_mir_operand(cg, &in->as.reply.val);
     }
@@ -261,7 +261,7 @@ void cev_llcg_emit_reentrant_send(LlCg *cg,
     const SemaType *qe_ty = re_ty->as.reentrant.qe_type;
     const char *target_v = cev_llcg_emit_mir_operand(cg, callee_op);
     const char *arg_v = NULL;
-    bool has_qe = (arg_op_or_null != NULL && qe_ty != NULL && qe_ty->kind != STY_VOID);
+    bool has_qe = (arg_op_or_null != NULL && qe_ty != NULL && !cev_type_is_zst(qe_ty));
     if (has_qe) {
         arg_v = cev_llcg_emit_mir_operand(cg, arg_op_or_null);
     }
@@ -392,7 +392,7 @@ static const SemaType *await_branch_ret_type(const SemaType *ft) {
 static void emit_fn_return_val(LlCg *cg, bool has_val, const char *rv) {
     if (cg->terminated) return;
     if (!cg->is_frame_fn) {
-        if (!has_val || cg->cur_ret_type == NULL || cg->cur_ret_type->kind == STY_VOID) {
+        if (!has_val || cg->cur_ret_type == NULL || cev_type_is_zst(cg->cur_ret_type)) {
             cev_buf_puts(&cg->body_buf, "  ret void\n");
         } else {
             cev_ll_ret(&cg->body_buf, cev_llcg_ll_type(cg, cg->cur_ret_type), rv);
@@ -430,7 +430,7 @@ static void emit_fn_return_val(LlCg *cg, bool has_val, const char *rv) {
     cev_ll_store(&cg->body_buf, "i64", "0", p0_p, 8u);
     cev_ll_store(&cg->body_buf, "i64", "0", p1_p, 8u);
 
-    if (has_val && cg->cur_ret_type != NULL && cg->cur_ret_type->kind != STY_VOID && rv != NULL) {
+    if (has_val && cg->cur_ret_type != NULL && !cev_type_is_zst(cg->cur_ret_type) && rv != NULL) {
         if (cev_llcg_is_result_type(cg->cur_ret_type)) {
             const CevEnumDecl *ed = cg->cur_ret_type->as.enm.decl;
             if (!ed->has_payload) {
@@ -535,7 +535,7 @@ size_t cev_llcg_emit_offload_thunk(LlCg *cg,
                                  size_t out_tcap) {
     uint32_t argc = (uint32_t)ft->as.fn.param_count;
     const SemaType *ret_ty = ft->as.fn.ret_type;
-    bool has_ret = (ret_ty != NULL && ret_ty->kind != STY_VOID);
+    bool has_ret = (ret_ty != NULL && !cev_type_is_zst(ret_ty));
     size_t tid = cg->thunk_id++;
     snprintf(out_tname, out_tcap, "@__cev_blk_thunk_%zu", tid);
     cev_buf_printf(&cg->thunks_buf,
@@ -557,11 +557,13 @@ size_t cev_llcg_emit_offload_thunk(LlCg *cg,
                        args_ll, tfi++);
     }
     for (uint32_t i = 0u; i < argc; i++) {
+        size_t cur_fi = tfi++;
+        if (cev_type_is_zst(ft->as.fn.param_types[i])) continue;
         const char *pty = cev_llcg_ll_type(cg, ft->as.fn.param_types[i]);
         cev_buf_printf(&cg->thunks_buf,
                        "  %%t_afp_%u = getelementptr inbounds %s, ptr %%ap, i32 0, i32 %zu\n"
                        "  %%t_a_%u = load %s, ptr %%t_afp_%u, align 1\n",
-                       (unsigned)i, args_ll, tfi++, (unsigned)i, pty, (unsigned)i);
+                       (unsigned)i, args_ll, cur_fi, (unsigned)i, pty, (unsigned)i);
     }
     const char *rty = has_ret ? cev_llcg_ll_type(cg, ret_ty) : "void";
     if (is_extern) {
@@ -577,6 +579,7 @@ size_t cev_llcg_emit_offload_thunk(LlCg *cg,
         if (!has_ret) cev_buf_printf(&cg->thunks_buf, "  call preserve_nonecc void %s(ptr %%w_ded", tcal);
         else cev_buf_printf(&cg->thunks_buf, "  %%t_rv = call preserve_nonecc %s %s(ptr %%w_ded", rty, tcal);
         for (uint32_t i = 0u; i < argc; i++) {
+            if (cev_type_is_zst(ft->as.fn.param_types[i])) continue;
             cev_buf_printf(&cg->thunks_buf, ", %s %%t_a_%u",
                            cev_llcg_ll_type(cg, ft->as.fn.param_types[i]), (unsigned)i);
         }
@@ -653,7 +656,7 @@ void cev_llcg_emit_extern_await_step_wrapper(LlCg *cg,
     }
     for (uint32_t i = 0u; i < argc; i++) {
         if (fcount > 0u) cev_buf_puts(&tb, ", ");
-        cev_buf_puts(&tb, cev_llcg_ll_type(cg, ft->as.fn.param_types[i]));
+        cev_ll_emit_value_type_to(&tb, ft->as.fn.param_types[i]);
         CevLlLayout ly = cev_ll_type_layout(ft->as.fn.param_types[i]);
         uint64_t al = ly.align > 0u ? ly.align : 1u;
         off = cev_llcg_align_up(off, al) + ly.size;
@@ -854,6 +857,7 @@ static void emit_call_suspend(LlCg *cg, MirBlockId from_bb, const MirTerm *term)
                                    dv, rty, cal_use);
                 }
                 for (uint32_t i = 0u; i < argc; i++) {
+                    if (cev_type_is_zst(ft->as.fn.param_types[i])) continue;
                     cev_buf_printf(&cg->body_buf, ", %s %s",
                                    cev_llcg_ll_type(cg, ft->as.fn.param_types[i]), dargs[i]);
                 }
@@ -888,11 +892,13 @@ static void emit_call_suspend(LlCg *cg, MirBlockId from_bb, const MirTerm *term)
                 if (!first_f) cev_buf_puts(&aty, ", ");
                 CevLlLayout pl = cev_ll_type_layout(ft->as.fn.param_types[i]);
                 blk_sz = cev_llcg_align_up(blk_sz, pl.align) + pl.size;
-                cev_ll_emit_type_to(&aty, ft->as.fn.param_types[i]);
+                cev_ll_emit_value_type_to(&aty, ft->as.fn.param_types[i]);
                 first_f = false;
             }
             if (first_f) {
                 cev_buf_puts(&aty, "i8");
+                blk_sz = 1u;
+            } else if (blk_sz == 0u) {
                 blk_sz = 1u;
             }
             cev_buf_puts(&aty, " }");
@@ -1154,10 +1160,9 @@ static void emit_await_group(LlCg *cg, MirBlockId bb_id, const MirTerm *term) {
                 } else if (is_destruct) {
                     sret_ptr = cev_llcg_slot_ptr(cg, destruct_dsts[bi]);
                 } else if (dst != MIR_LOCAL_NONE) {
-                    const char *arr_ll = cev_llcg_ll_type(cg, cg->mir_fn->locals[dst].type);
+                    const char *tup_ll = cev_llcg_ll_type(cg, cg->mir_fn->locals[dst].type);
                     const char *ep = cev_llcg_fresh_tmp(cg);
-                    cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %s, ptr %s, i64 0, i64 %u\n",
-                                   ep, arr_ll, cev_llcg_slot_ptr(cg, dst), bi);
+                    cev_ll_gep_struct(&cg->body_buf, ep, tup_ll, cev_llcg_slot_ptr(cg, dst), (size_t)bi);
                     sret_ptr = ep;
                 }
             }
@@ -1228,10 +1233,9 @@ static void emit_await_group(LlCg *cg, MirBlockId bb_id, const MirTerm *term) {
             } else if (is_destruct) {
                 sret_ptr = cev_llcg_slot_ptr(cg, destruct_dsts[bi]);
             } else if (dst != MIR_LOCAL_NONE) {
-                const char *arr_ll = cev_llcg_ll_type(cg, cg->mir_fn->locals[dst].type);
+                const char *tup_ll = cev_llcg_ll_type(cg, cg->mir_fn->locals[dst].type);
                 const char *ep = cev_llcg_fresh_tmp(cg);
-                cev_buf_printf(&cg->body_buf, "  %s = getelementptr inbounds %s, ptr %s, i64 0, i64 %u\n",
-                               ep, arr_ll, cev_llcg_slot_ptr(cg, dst), bi);
+                cev_ll_gep_struct(&cg->body_buf, ep, tup_ll, cev_llcg_slot_ptr(cg, dst), bi);
                 sret_ptr = ep;
             }
         }
@@ -1364,7 +1368,7 @@ static void emit_await_group(LlCg *cg, MirBlockId bb_id, const MirTerm *term) {
     emit_cut_reloads(cg, cut_id);
 
     if (is_any) {
-        if (dst != MIR_LOCAL_NONE && !any_sret && any_ret_ty != NULL && any_ret_ty->kind != STY_VOID) {
+        if (dst != MIR_LOCAL_NONE && !any_sret && any_ret_ty != NULL && !cev_type_is_zst(any_ret_ty)) {
             const char *in_tag = cev_llcg_fresh_tmp(cg);
             const char *in_p = cev_llcg_fresh_tmp(cg);
             cev_ll_gep_struct2(&cg->body_buf, in_tag, "%CevFrameHdr", "%frame", CEV_FRAME_HDR_IDX_INBOX, CEV_CQE_IDX_TAG);
@@ -1376,7 +1380,7 @@ static void emit_await_group(LlCg *cg, MirBlockId bb_id, const MirTerm *term) {
     } else {
         for (uint32_t bi = 0u; bi < n; bi++) {
             const SemaType *rt = await_branch_ret_type(branches[bi].fn_type);
-            if (rt == NULL || rt->kind == STY_VOID) continue;
+            if (rt == NULL || cev_type_is_zst(rt)) continue;
             if (cev_llcg_ret_type_uses_sret(rt)) continue;
             const char *rtag = cev_llcg_fresh_tmp(cg);
             const char *rp = cev_llcg_fresh_tmp(cg);
@@ -1385,11 +1389,9 @@ static void emit_await_group(LlCg *cg, MirBlockId bb_id, const MirTerm *term) {
             if (is_destruct) {
                 emit_unpack_cqe_to_ptr(cg, cev_llcg_slot_ptr(cg, destruct_dsts[bi]), rt, rtag, rp);
             } else if (dst != MIR_LOCAL_NONE) {
-                const char *arr_ll = cev_llcg_ll_type(cg, cg->mir_fn->locals[dst].type);
+                const char *tup_ll = cev_llcg_ll_type(cg, cg->mir_fn->locals[dst].type);
                 const char *ep = cev_llcg_fresh_tmp(cg);
-                cev_buf_printf(&cg->body_buf,
-                               "  %s = getelementptr inbounds %s, ptr %s, i64 0, i64 %u\n",
-                               ep, arr_ll, cev_llcg_slot_ptr(cg, dst), bi);
+                cev_ll_gep_struct(&cg->body_buf, ep, tup_ll, cev_llcg_slot_ptr(cg, dst), (size_t)bi);
                 emit_unpack_cqe_to_ptr(cg, ep, rt, rtag, rp);
             }
         }

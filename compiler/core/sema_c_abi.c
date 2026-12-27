@@ -52,6 +52,16 @@ static bool check_c_abi_pointee(CevArena *arena,
                 ok = false;
             }
             break;
+        case STY_TUPLE:
+            for (size_t i = 0u; i < t->as.tuple.elem_count; i++) {
+                if (t->as.tuple.elems[i] != NULL &&
+                    !cev_small_ptr_vec_push(&work, t->as.tuple.elems[i])) {
+                    diags->oom = true;
+                    ok = false;
+                    break;
+                }
+            }
+            break;
         case STY_FN:
             if (!t->as.fn.is_extern) {
                 cev_diag_errorf(
@@ -157,6 +167,7 @@ bool cev_sema_check_c_abi_type(CevArena *arena,
             cev_sema_type_str(arena, diags, t));
         return false;
     case STY_STRUCT:
+    case STY_TUPLE:
         cev_diag_errorf(
             diags, span,
             "passing aggregate '%s' by value across C ABI 'extern' boundary is not supported; pass a pointer '.* ...' instead",

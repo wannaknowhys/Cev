@@ -1,7 +1,10 @@
-// EXPECT-ERROR: heterogeneous 'await.all' requires destructuring binding
+// EXPECT-ERROR: does not match tuple length
 fn f() i32 { return 1; }
 fn g() bool { return true; }
 fn main() i32 {
-    const x = await.all(f(), g());
+    const (a, b, c) = await.all(f(), g());
+    _ = a;
+    _ = b;
+    _ = c;
     return 0;
 }

@@ -107,13 +107,58 @@ static CevType *parse_type_atom(Parser *p) {
 
     if (t->kind == TOK_LPAREN) {
         advance(p);
-        CevType *inner = parse_type(p);
-        if (inner == NULL) return NULL;
-        if (!expect(p, TOK_RPAREN, "')' after parenthesized type")) {
+        if (cur(p)->kind == TOK_RPAREN) {
+            advance(p);
+            CevType *node = alloc_node(p, sizeof(CevType));
+            if (node == NULL) return NULL;
+            node->kind = TY_TUPLE;
+            node->span = span_cover(t->span, prev_tok(p)->span);
+            node->as.tuple.elems = NULL;
+            node->as.tuple.elem_count = 0u;
+            return node;
+        }
+        CevType *first = parse_type(p);
+        if (first == NULL) return NULL;
+        if (cur(p)->kind == TOK_RPAREN) {
+            advance(p);
+            first->span = span_cover(t->span, prev_tok(p)->span);
+            return first;
+        }
+        if (!expect(p, TOK_COMMA, "',' or ')' in tuple/parenthesized type")) {
             return NULL;
         }
-        inner->span = span_cover(t->span, prev_tok(p)->span);
-        return inner;
+        size_t cap = 4u;
+        size_t count = 1u;
+        CevType **elems = alloc_node(p, cap * sizeof(CevType *));
+        if (elems == NULL) return NULL;
+        elems[0] = first;
+        while (cur(p)->kind != TOK_RPAREN && cur(p)->kind != TOK_EOF) {
+            CevType *et = parse_type(p);
+            if (et == NULL) return NULL;
+            if (count == cap) {
+                size_t new_cap = cap * 2u;
+                CevType **ne = alloc_node(p, new_cap * sizeof(CevType *));
+                if (ne == NULL) return NULL;
+                memcpy(ne, elems, count * sizeof(CevType *));
+                elems = ne;
+                cap = new_cap;
+            }
+            elems[count++] = et;
+            if (match(p, TOK_COMMA)) {
+                continue;
+            }
+            break;
+        }
+        if (!expect(p, TOK_RPAREN, "')' after tuple type")) {
+            return NULL;
+        }
+        CevType *node = alloc_node(p, sizeof(CevType));
+        if (node == NULL) return NULL;
+        node->kind = TY_TUPLE;
+        node->span = span_cover(t->span, prev_tok(p)->span);
+        node->as.tuple.elems = elems;
+        node->as.tuple.elem_count = count;
+        return node;
     }
 
     if (t->kind == TOK_KW_AWAIT) {
@@ -375,7 +420,6 @@ static bool is_prefix_builtin(CevStr name) {
 
 static bool is_postfix_only_builtin_bare(CevStr name) {
     return cev_str_eq_cstr(name, "@cast") ||
-           cev_str_eq_cstr(name, "@size") ||
            cev_str_eq_cstr(name, "@tag");
 }
 
@@ -1141,6 +1185,24 @@ static CevExpr *parse_primary(Parser *p) {
 
     if (t->kind == TOK_BUILTIN) {
         advance(p);
+        if (cev_str_eq_cstr(t->text, "@size") || cev_str_eq_cstr(t->text, "@align")) {
+            bool is_align = cev_str_eq_cstr(t->text, "@align");
+            if (!expect(p, TOK_LPAREN, is_align ? "'(' after '@align'" : "'(' after '@size'")) {
+                return NULL;
+            }
+            CevType *ty = parse_type(p);
+            if (ty == NULL) return NULL;
+            if (!expect(p, TOK_RPAREN, is_align ? "')' after '@align' type" : "')' after '@size' type")) {
+                return NULL;
+            }
+            CevExpr *node = alloc_node(p, sizeof(CevExpr));
+            if (node == NULL) return NULL;
+            node->kind = is_align ? EXPR_TYPE_ALIGN : EXPR_TYPE_SIZE;
+            node->span = span_cover(t->span, prev_tok(p)->span);
+            node->as.type_query.type = ty;
+            node->as.type_query.resolved_type = NULL;
+            return node;
+        }
         if (is_postfix_only_builtin_bare(t->text)) {
             cev_diag_errorf(
                 p->diags, t->span,
@@ -1173,13 +1235,58 @@ static CevExpr *parse_primary(Parser *p) {
 
     if (t->kind == TOK_LPAREN) {
         advance(p);
-        CevExpr *inner = parse_expr(p);
-        if (inner == NULL) return NULL;
-        if (!expect(p, TOK_RPAREN, "')'")) {
+        if (cur(p)->kind == TOK_RPAREN) {
+            advance(p);
+            CevExpr *node = alloc_node(p, sizeof(CevExpr));
+            if (node == NULL) return NULL;
+            node->kind = EXPR_TUPLE_LIT;
+            node->span = span_cover(t->span, prev_tok(p)->span);
+            node->as.tuple_lit.elems = NULL;
+            node->as.tuple_lit.elem_count = 0u;
+            return node;
+        }
+        CevExpr *first = parse_expr(p);
+        if (first == NULL) return NULL;
+        if (cur(p)->kind == TOK_RPAREN) {
+            advance(p);
+            first->span = span_cover(t->span, prev_tok(p)->span);
+            return first;
+        }
+        if (!expect(p, TOK_COMMA, "',' or ')' in tuple/parenthesized expression")) {
             return NULL;
         }
-        inner->span = span_cover(t->span, prev_tok(p)->span);
-        return inner;
+        size_t cap = 4u;
+        size_t count = 1u;
+        CevExpr **elems = alloc_node(p, cap * sizeof(CevExpr *));
+        if (elems == NULL) return NULL;
+        elems[0] = first;
+        while (cur(p)->kind != TOK_RPAREN && cur(p)->kind != TOK_EOF) {
+            CevExpr *el = parse_expr(p);
+            if (el == NULL) return NULL;
+            if (count == cap) {
+                size_t new_cap = cap * 2u;
+                CevExpr **ne = alloc_node(p, new_cap * sizeof(CevExpr *));
+                if (ne == NULL) return NULL;
+                memcpy(ne, elems, count * sizeof(CevExpr *));
+                elems = ne;
+                cap = new_cap;
+            }
+            elems[count++] = el;
+            if (match(p, TOK_COMMA)) {
+                continue;
+            }
+            break;
+        }
+        if (!expect(p, TOK_RPAREN, "')' after tuple literal")) {
+            return NULL;
+        }
+        CevExpr *node = alloc_node(p, sizeof(CevExpr));
+        if (node == NULL) return NULL;
+        node->kind = EXPR_TUPLE_LIT;
+        node->span = span_cover(t->span, prev_tok(p)->span);
+        node->as.tuple_lit.elems = elems;
+        node->as.tuple_lit.elem_count = count;
+        return node;
     }
 
     if (t->kind == TOK_KW_IF) {
@@ -1293,19 +1400,107 @@ static CevExpr *parse_postfix(Parser *p) {
         if (t->kind == TOK_DOT) {
             advance(p);
             const CevToken *fld = cur(p);
-            if (fld->kind != TOK_IDENT || !is_adjacent(t, fld)) {
-                cev_diag_errorf(p->diags, fld->span, "expected field identifier immediately after '.'");
-                return NULL;
+            if (fld->kind == TOK_IDENT && is_adjacent(t, fld)) {
+                advance(p);
+                CevExpr *node = alloc_node(p, sizeof(CevExpr));
+                if (node == NULL) return NULL;
+                node->kind = EXPR_POSTFIX_FIELD;
+                node->span = span_cover(expr->span, fld->span);
+                node->as.field.target = expr;
+                node->as.field.field = fld->text;
+                expr = node;
+                continue;
             }
-            advance(p);
-            CevExpr *node = alloc_node(p, sizeof(CevExpr));
-            if (node == NULL) return NULL;
-            node->kind = EXPR_POSTFIX_FIELD;
-            node->span = span_cover(expr->span, fld->span);
-            node->as.field.target = expr;
-            node->as.field.field = fld->text;
-            expr = node;
-            continue;
+            if (fld->kind == TOK_INT_LIT && is_adjacent(t, fld)) {
+                size_t idx = 0u;
+                bool ok_idx = (fld->text.len > 0u);
+                for (size_t k = 0u; k < fld->text.len && ok_idx; k++) {
+                    char ch = fld->text.ptr[k];
+                    if (ch < '0' || ch > '9') {
+                        ok_idx = false;
+                        break;
+                    }
+                    if (idx > (SIZE_MAX - (size_t)(ch - '0')) / 10u) {
+                        ok_idx = false;
+                        break;
+                    }
+                    idx = idx * 10u + (size_t)(ch - '0');
+                }
+                if (!ok_idx) {
+                    cev_diag_errorf(p->diags, fld->span,
+                                    "invalid tuple index '%.*s' (expected plain decimal index)",
+                                    (int)fld->text.len, fld->text.ptr);
+                    return NULL;
+                }
+                advance(p);
+                CevExpr *node = alloc_node(p, sizeof(CevExpr));
+                if (node == NULL) return NULL;
+                node->kind = EXPR_POSTFIX_TUPLE_INDEX;
+                node->span = span_cover(expr->span, fld->span);
+                node->as.tuple_index.target = expr;
+                node->as.tuple_index.index = idx;
+                expr = node;
+                continue;
+            }
+            if (fld->kind == TOK_FLOAT_LIT && is_adjacent(t, fld)) {
+                /* Split nested tuple index like `t.0.1` lexed as '.' followed by FLOAT_LIT "0.1". */
+                size_t dot_pos = 0u;
+                bool found_dot = false;
+                bool ok_pair = true;
+                for (size_t k = 0u; k < fld->text.len; k++) {
+                    char ch = fld->text.ptr[k];
+                    if (ch == '.') {
+                        if (found_dot) {
+                            ok_pair = false;
+                            break;
+                        }
+                        found_dot = true;
+                        dot_pos = k;
+                    } else if (ch < '0' || ch > '9') {
+                        ok_pair = false;
+                        break;
+                    }
+                }
+                if (!found_dot || dot_pos == 0u || dot_pos + 1u >= fld->text.len) {
+                    ok_pair = false;
+                }
+                size_t idx1 = 0u, idx2 = 0u;
+                for (size_t k = 0u; k < dot_pos && ok_pair; k++) {
+                    size_t d = (size_t)(fld->text.ptr[k] - '0');
+                    if (idx1 > (SIZE_MAX - d) / 10u) { ok_pair = false; break; }
+                    idx1 = idx1 * 10u + d;
+                }
+                for (size_t k = dot_pos + 1u; k < fld->text.len && ok_pair; k++) {
+                    size_t d = (size_t)(fld->text.ptr[k] - '0');
+                    if (idx2 > (SIZE_MAX - d) / 10u) { ok_pair = false; break; }
+                    idx2 = idx2 * 10u + d;
+                }
+                if (!ok_pair) {
+                    cev_diag_errorf(p->diags, fld->span,
+                                    "invalid nested tuple index '%.*s'",
+                                    (int)fld->text.len, fld->text.ptr);
+                    return NULL;
+                }
+                advance(p);
+                CevSpan first_span = fld->span;
+                first_span.len = (uint32_t)dot_pos;
+                CevExpr *n1 = alloc_node(p, sizeof(CevExpr));
+                if (n1 == NULL) return NULL;
+                n1->kind = EXPR_POSTFIX_TUPLE_INDEX;
+                n1->span = span_cover(expr->span, first_span);
+                n1->as.tuple_index.target = expr;
+                n1->as.tuple_index.index = idx1;
+                CevExpr *n2 = alloc_node(p, sizeof(CevExpr));
+                if (n2 == NULL) return NULL;
+                n2->kind = EXPR_POSTFIX_TUPLE_INDEX;
+                n2->span = span_cover(expr->span, fld->span);
+                n2->as.tuple_index.target = n1;
+                n2->as.tuple_index.index = idx2;
+                expr = n2;
+                continue;
+            }
+            cev_diag_errorf(p->diags, fld->span, "expected field identifier or tuple index immediately after '.'");
+            return NULL;
         }
 
         if (t->kind == TOK_DOT_AT) {
@@ -1350,6 +1545,21 @@ static CevExpr *parse_postfix(Parser *p) {
                 CevExpr *node = alloc_node(p, sizeof(CevExpr));
                 if (node == NULL) return NULL;
                 node->kind = EXPR_POSTFIX_SIZE;
+                node->span = span_cover(expr->span, name->span);
+                node->as.unary.target = expr;
+                expr = node;
+                continue;
+            }
+
+            if (cev_str_eq_cstr(name->text, "align")) {
+                if (cur(p)->kind == TOK_LPAREN) {
+                    cev_diag_errorf(p->diags, cur(p)->span,
+                                    "'.@align' takes no parentheses; write expr.@align");
+                    return NULL;
+                }
+                CevExpr *node = alloc_node(p, sizeof(CevExpr));
+                if (node == NULL) return NULL;
+                node->kind = EXPR_POSTFIX_ALIGN;
                 node->span = span_cover(expr->span, name->span);
                 node->as.unary.target = expr;
                 expr = node;
@@ -1642,62 +1852,99 @@ static CevExpr *parse_expr(Parser *p) {
     return parse_binary(p);
 }
 
+static bool parse_destruct_pat(Parser *p, CevDestructPat *out, int depth) {
+    if (depth > 64) {
+        cev_diag_errorf(p->diags, cur(p)->span, "destructuring pattern nesting too deep");
+        return false;
+    }
+    const CevToken *lp = cur(p);
+    if (!expect(p, TOK_LPAREN, "'(' to start destructuring pattern")) return false;
+    memset(out, 0, sizeof(*out));
+    out->is_tuple = true;
+    if (cur(p)->kind == TOK_RPAREN) {
+        advance(p);
+        out->span = span_cover(lp->span, prev_tok(p)->span);
+        out->elems = NULL;
+        out->elem_count = 0u;
+        return true;
+    }
+    CevDestructPat stack_b[16];
+    CevDestructPat *bs = stack_b;
+    size_t cap = 16u;
+    size_t count = 0u;
+    bool saw_comma = false;
+    while (cur(p)->kind != TOK_RPAREN && cur(p)->kind != TOK_EOF) {
+        CevDestructPat elem;
+        memset(&elem, 0, sizeof(elem));
+        if (cur(p)->kind == TOK_LPAREN) {
+            if (!parse_destruct_pat(p, &elem, depth + 1)) return false;
+        } else {
+            const CevToken *bname = cur(p);
+            if (bname->kind != TOK_IDENT) {
+                cev_diag_errorf(p->diags, bname->span,
+                                "expected binding name or nested '(' in destructuring declaration");
+                return false;
+            }
+            advance(p);
+            CevType *bty = NULL;
+            CevSpan end_sp = bname->span;
+            if (match(p, TOK_COLON)) {
+                bty = parse_type(p);
+                if (bty == NULL) return false;
+                end_sp = bty->span;
+            }
+            elem.is_tuple = false;
+            elem.name = bname->text;
+            elem.span = span_cover(bname->span, end_sp);
+            elem.type = bty;
+        }
+        if (count == cap) {
+            size_t ncap = cap * 2u;
+            CevDestructPat *nb = cev_arena_alloc(p->arena, ncap * sizeof(CevDestructPat), sizeof(void *));
+            if (nb == NULL) { p->diags->oom = true; p->fatal = true; return false; }
+            memcpy(nb, bs, count * sizeof(CevDestructPat));
+            bs = nb;
+            cap = ncap;
+        }
+        bs[count++] = elem;
+        if (match(p, TOK_COMMA)) {
+            saw_comma = true;
+            continue;
+        }
+        break;
+    }
+    if (!expect(p, TOK_RPAREN, "')' after destructuring bindings")) return false;
+    if (count == 1u && !saw_comma) {
+        cev_diag_errorf(p->diags, span_cover(lp->span, prev_tok(p)->span),
+                        "single-element tuple destructuring requires a trailing comma (e.g. '(x,)')");
+        return false;
+    }
+    CevDestructPat *stored = cev_arena_alloc(p->arena, count * sizeof(CevDestructPat), sizeof(void *));
+    if (stored == NULL) { p->diags->oom = true; p->fatal = true; return false; }
+    memcpy(stored, bs, count * sizeof(CevDestructPat));
+    out->span = span_cover(lp->span, prev_tok(p)->span);
+    out->elems = stored;
+    out->elem_count = count;
+    return true;
+}
+
 static CevStmt *parse_var_stmt(Parser *p) {
     const CevToken *kw = advance(p);
     bool is_const = (kw->kind == TOK_KW_CONST);
 
-    if (match(p, TOK_LPAREN)) {
-        CevDestructBinding stack_b[16];
-        CevDestructBinding *bs = stack_b;
-        size_t cap = 16u;
-        size_t count = 0u;
-        while (cur(p)->kind != TOK_RPAREN && cur(p)->kind != TOK_EOF) {
-            const CevToken *bname = cur(p);
-            if (bname->kind != TOK_IDENT) {
-                cev_diag_errorf(p->diags, bname->span, "expected binding name in destructuring declaration");
-                return NULL;
-            }
-            advance(p);
-            CevType *bty = NULL;
-            if (match(p, TOK_COLON)) {
-                bty = parse_type(p);
-                if (bty == NULL) return NULL;
-            }
-            if (count == cap) {
-                size_t ncap = cap * 2u;
-                CevDestructBinding *nb = cev_arena_alloc(p->arena, ncap * sizeof(CevDestructBinding), sizeof(void *));
-                if (nb == NULL) { p->diags->oom = true; p->fatal = true; return NULL; }
-                memcpy(nb, bs, count * sizeof(CevDestructBinding));
-                bs = nb;
-                cap = ncap;
-            }
-            bs[count].name = bname->text;
-            bs[count].span = bname->span;
-            bs[count].type = bty;
-            bs[count].resolved_type = NULL;
-            bs[count].local_id = 0u;
-            count++;
-            if (!match(p, TOK_COMMA)) break;
-        }
-        if (!expect(p, TOK_RPAREN, "')' after destructuring bindings")) return NULL;
-        if (count == 0u) {
-            cev_diag_errorf(p->diags, kw->span, "destructuring declaration requires at least one binding");
-            return NULL;
-        }
+    if (cur(p)->kind == TOK_LPAREN) {
+        CevDestructPat pat;
+        if (!parse_destruct_pat(p, &pat, 0)) return NULL;
         if (!expect(p, TOK_ASSIGN, "'=' in destructuring declaration")) return NULL;
         CevExpr *init = parse_expr(p);
         if (init == NULL) return NULL;
         if (!expect(p, TOK_SEMI, "';' after destructuring declaration")) return NULL;
-        CevDestructBinding *stored = cev_arena_alloc(p->arena, count * sizeof(CevDestructBinding), sizeof(void *));
-        if (stored == NULL) { p->diags->oom = true; p->fatal = true; return NULL; }
-        memcpy(stored, bs, count * sizeof(CevDestructBinding));
         CevStmt *st = alloc_node(p, sizeof(CevStmt));
         if (st == NULL) return NULL;
         st->kind = STMT_DESTRUCT_VAR;
         st->span = span_cover(kw->span, prev_tok(p)->span);
         st->as.destruct_var.is_const = is_const;
-        st->as.destruct_var.bindings = stored;
-        st->as.destruct_var.binding_count = count;
+        st->as.destruct_var.pattern = pat;
         st->as.destruct_var.init = init;
         return st;
     }

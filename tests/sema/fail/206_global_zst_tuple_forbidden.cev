@@ -1,0 +1,7 @@
+// EXPECT-ERROR: global variable cannot have zero-sized type '(void, void)'
+global var z: ((), ()) = ((), ());
+
+fn main() i32 {
+    _ = z;
+    return 0;
+}

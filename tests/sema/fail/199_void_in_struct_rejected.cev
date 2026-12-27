@@ -1,0 +1,8 @@
+// EXPECT-ERROR: struct field cannot have type 'void'
+struct Bad {
+    u: (),
+}
+
+fn main() i32 {
+    return 0;
+}

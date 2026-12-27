@@ -1,0 +1,262 @@
+// E2E test: first-class anonymous tuples, () == void unification, nested destructuring,
+// uniform await.all tuple returns, tuple Result (inline + sret), reentrant tuple QE/reply,
+// and @size(T)/@align(T) + .@size/.@align layout queries.
+
+enum CalcErr {
+    Bad,
+}
+
+struct Big3 {
+    a: i64,
+    b: i64,
+    c: i64,
+}
+
+global const G_UNIT_SZ: usize = @size(());
+global const G_UNIT_AL: usize = @align(());
+global const G_VOID_SZ: usize = @size(void);
+global const G_VOID_AL: usize = @align(void);
+global const G_PAIR_SZ: usize = @size((i32, u8));
+global const G_PAIR_AL: usize = @align((i32, u8));
+global const G_PAIR_VAL: (i32, bool) = (42, true);
+global const G_MIXED_ZST: (i32, ()) = (99, ());
+
+global var g_void_hits: i32 = 0;
+global var g_side_calls: i32 = 0;
+
+sync fn bump_side(v: i32) i32 {
+    g_side_calls += 1;
+    return v;
+}
+
+sync fn sync_unit(u: (), x: i32) () {
+    const _copy: void = u;
+    g_void_hits += x;
+    return ();
+}
+
+fn async_unit(u: void, x: i32) () {
+    @yield();
+    g_void_hits += x;
+    return u;
+}
+
+fn async_zst_pair(p: ((), ())) ((), ()) {
+    const (a, b) = p;
+    @yield();
+    return (b, a);
+}
+
+fn async_mixed_zst(t: ((), i64, ())) (i64, ()) {
+    const (_, v, u) = t;
+    @yield();
+    return (v + 10, u);
+}
+
+fn async_big3(base: i64) Big3 {
+    @yield();
+    return Big3 { a: base, b: base + 1, c: base + 2 };
+}
+
+fn async_flag(x: i32) bool {
+    @yield();
+    return x > 0;
+}
+
+fn make_err() i32 ! CalcErr {
+    return .Bad;
+}
+
+fn small_tuple_res(ok: bool) (i64, i32) ! CalcErr {
+    @yield();
+    if (ok) {
+        return .Ok((100, 23));
+    }
+    return .Bad;
+}
+
+fn big_tuple_res(ok: bool) (i64, i64, i64) ! CalcErr {
+    @yield();
+    if (ok) {
+        return .Ok((11, 22, 33));
+    }
+    return .Bad;
+}
+
+reentrant fn sum_actor() ((i32, i32)) (i32, bool) {
+    var acc: i32 = 0;
+    while (true) {
+        const (op, val) = receive;
+        if (op == 0) {
+            reply (acc, true);
+            break;
+        }
+        acc += val;
+        reply (acc, false);
+    }
+}
+
+fn main() i32 {
+    // 1. () == void unification across sync, async, indirect fn ptr, and @offload
+    const u0: void = ();
+    const u1: () = u0;
+    const () = u1;
+    const () = sync_unit((), 1);
+    const () = async_unit((), 2);
+    const fp: sync fn((), i32) () = sync_unit;
+    const () = fp(u1, 4);
+    const () = @offload(sync_unit((), 8));
+    if (g_void_hits != 15) {
+        @println("FAIL unit hits=", g_void_hits);
+        return 1;
+    }
+
+    // 2. 1-tuple, N-tuple, nested tuple indexing t.0.1.0, lvalue assign, t.0.&
+    var one: (i32,) = (7,);
+    one.0 = 70;
+    const (one_v,) = one;
+    if (one_v != 70) {
+        return 2;
+    }
+
+    var nested: ((i32, i32), ((i32, bool), u8)) = ((1, 2), ((3, true), 4));
+    nested.0.1 = 20;
+    const p_elem: .* i32 = nested.1.0.0.&;
+    p_elem.* = 30;
+    if (nested.0.0 != 1 || nested.0.1 != 20 || nested.1.0.0 != 30 || @not(nested.1.0.1) || nested.1.1 != 4) {
+        return 3;
+    }
+
+    // 3. Mixed ZST & all-ZST tuples
+    const zz: ((), ()) = async_zst_pair(((), ()));
+    const (za, zb) = zz;
+    const () = za;
+    const () = zb;
+    const mz: (i64, ()) = async_mixed_zst(((), 55, ()));
+    if (mz.0 != 65) {
+        return 4;
+    }
+    const () = mz.1;
+
+    // 4. Uniform await.all tuple returns (all-void, mixed-void, hetero with >16B sret)
+    const all_void: (void, void) = await.all(async_unit((), 10), async_unit((), 20));
+    const () = all_void.0;
+    const () = all_void.1;
+    const (va, vb) = await.all(async_unit((), 30), async_unit((), 40));
+    const () = va;
+    const () = vb;
+    if (g_void_hits != 115) {
+        @println("FAIL await.all void hits=", g_void_hits);
+        return 5;
+    }
+
+    const mv: (void, bool) = await.all(async_unit((), 5), async_flag(1));
+    const () = mv.0;
+    if (@not(mv.1) || g_void_hits != 120) {
+        return 6;
+    }
+
+    const hetero = await.all(async_big3(100), async_flag(0), async_mixed_zst(((), 5, ())));
+    if (hetero.0.a != 100 || hetero.0.b != 101 || hetero.0.c != 102 || hetero.1 || hetero.2.0 != 15) {
+        return 7;
+    }
+
+    // 5. Recursive nested destructuring + explicit _ discard of T ! E
+    const ((da, db: u8), (dc, _)) = ((10, 20), (30, make_err()));
+    if (da != 10 || db != 20 || dc != 30) {
+        return 8;
+    }
+    var (mx: i64, (my,)) = (100, (200,));
+    mx += 5;
+    my += 6;
+    if (mx != 105 || my != 206) {
+        return 9;
+    }
+
+    // 6. Element-wise == / != (scalars, nested, ZST, optional ptr, NaN)
+    var target_v: i32 = 123;
+    const op1: ?.* i32 = target_v.&;
+    const op2: ?.* i32 = null;
+    if (@not((1, (true, ()), op1) == (1, (true, ()), op1))) {
+        return 10;
+    }
+    if ((1, (true, ()), op1) == (1, (true, ()), op2)) {
+        return 11;
+    }
+    if (@not((1, 2) != (1, 3))) {
+        return 12;
+    }
+    if (@not(((), ()) == ((), ()))) {
+        return 13;
+    }
+    const zero: f64 = 0.0;
+    const nan: f64 = zero / zero;
+    if ((1, nan) == (1, nan)) {
+        return 14;
+    }
+    if (@not((1, nan) != (1, nan))) {
+        return 15;
+    }
+
+    // 7. Tuple Result (<= 16B inline CQE and > 16B sret)
+    const sr_ok = small_tuple_res(true).@unwrap();
+    if (sr_ok.0 != 100 || sr_ok.1 != 23) {
+        return 16;
+    }
+    const sr_err_hit: bool = switch (small_tuple_res(false)) {
+        case .Ok(_): false,
+        case .Bad: true,
+    };
+    if (@not(sr_err_hit)) {
+        return 17;
+    }
+    const br_ok = big_tuple_res(true).@unwrap();
+    if (br_ok.0 != 11 || br_ok.1 != 22 || br_ok.2 != 33) {
+        return 18;
+    }
+    const br_err_hit: bool = switch (big_tuple_res(false)) {
+        case .Ok(_): false,
+        case .Bad: true,
+    };
+    if (@not(br_err_hit)) {
+        return 19;
+    }
+
+    // 8. Reentrant fn with tuple QE and tuple reply
+    const h = sum_actor();
+    const r1 = h((1, 10));
+    const r2 = h((1, 25));
+    const r3 = h((0, 0));
+    if (r1.0 != 10 || r1.1 || r2.0 != 35 || r2.1 || r3.0 != 35 || @not(r3.1)) {
+        return 20;
+    }
+
+    // 9. Globals, @size(T), @align(T), .@size, .@align (zero runtime eval)
+    if (G_PAIR_VAL.0 != 42 || @not(G_PAIR_VAL.1) || G_MIXED_ZST.0 != 99) {
+        return 21;
+    }
+    var sized_buf: [@size((i32, u8))] u8 = [0, 0, 0, 0, 0, 0, 0, 0];
+    sized_buf[0] = 7;
+    if (G_UNIT_SZ != 0 || G_UNIT_AL != 1 || G_VOID_SZ != 0 || G_VOID_AL != 1) {
+        return 22;
+    }
+    if (G_PAIR_SZ != 8 || G_PAIR_AL != 4 || sized_buf.@size != 8 || sized_buf.@align != 1) {
+        return 23;
+    }
+    if (@size(((), ())) != 0 || @align(((), ())) != 1 || @size((u8,)) != 1 || @align((u8,)) != 1) {
+        return 24;
+    }
+    if (@size((u8, i64)) != 16 || @align((u8, i64)) != 8 || @size(Big3) != 24 || @align(Big3) != 8) {
+        return 25;
+    }
+    const side_sz = bump_side(1).@size;
+    const side_al = bump_side(2).@align;
+    const unit_sz = u0.@size;
+    const unit_al = u0.@align;
+    if (side_sz != 4 || side_al != 4 || unit_sz != 0 || unit_al != 1 || g_side_calls != 0) {
+        return 26;
+    }
+
+    @println("tuples_unit_layout_ok");
+    return 0;
+}

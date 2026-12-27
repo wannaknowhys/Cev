@@ -361,6 +361,7 @@ static void scan_block_effects(BlockScanCtx *ctx,
             scan_mark_full_write(ctx, in->as.struct_init.dst);
             break;
         case MIR_INST_ARRAY_INIT:
+        case MIR_INST_TUPLE_INIT:
             for (uint32_t k = 0u; k < in->as.array_init.elem_count; k++) {
                 scan_op_read(ctx, &in->as.array_init.elems[k]);
             }
@@ -918,10 +919,13 @@ bool cev_frame_plan_build_mir(const MirFn *mir_fn,
                     }
                 }
             } else if (ct->as.await_group.dst != MIR_LOCAL_NONE) {
-                const SemaType *ft0 = ct->as.await_group.branches[0].fn_type;
-                const SemaType *rt = (ft0->kind == STY_REENTRANT) ? ft0->as.reentrant.reply_type : ft0->as.fn.ret_type;
-                if (rt != NULL && cev_ll_type_layout(rt).size > 16u) {
-                    bs_set(force_frame, ct->as.await_group.dst);
+                for (uint32_t k = 0u; k < ct->as.await_group.branch_count; k++) {
+                    const SemaType *ftk = ct->as.await_group.branches[k].fn_type;
+                    const SemaType *rt = (ftk->kind == STY_REENTRANT) ? ftk->as.reentrant.reply_type : ftk->as.fn.ret_type;
+                    if (rt != NULL && cev_ll_type_layout(rt).size > 16u) {
+                        bs_set(force_frame, ct->as.await_group.dst);
+                        break;
+                    }
                 }
             }
         }

@@ -96,7 +96,7 @@ bool cev_llcg_is_result_type(const SemaType *ty) {
 }
 
 bool cev_llcg_ret_type_uses_sret(const SemaType *rt) {
-    if (rt == NULL || rt->kind == STY_VOID) return false;
+    if (rt == NULL || cev_type_is_zst(rt)) return false;
     if (cev_llcg_is_result_type(rt)) {
         return cev_llcg_enum_payload_size_bytes(rt->as.enm.decl) > 16u;
     }
@@ -154,7 +154,7 @@ const char *cev_llcg_build_args_ll_type(LlCg *cg, const SemaType *fn_ty) {
     }
     for (size_t i = 0u; i < fn_ty->as.fn.param_count; i++) {
         if (!first) cev_buf_puts(&b, ", ");
-        cev_ll_emit_type_to(&b, fn_ty->as.fn.param_types[i]);
+        cev_ll_emit_value_type_to(&b, fn_ty->as.fn.param_types[i]);
         first = false;
     }
     cev_buf_puts(&b, " }");
@@ -164,7 +164,7 @@ const char *cev_llcg_build_args_ll_type(LlCg *cg, const SemaType *fn_ty) {
 uint64_t cev_llcg_reentrant_qe_offset(const SemaType *qe_ty, uint64_t *out_node_size) {
     uint64_t off = 40u;
     uint64_t sz = 64u;
-    if (qe_ty != NULL && qe_ty->kind != STY_VOID) {
+    if (qe_ty != NULL && !cev_type_is_zst(qe_ty)) {
         CevLlLayout lo = cev_ll_type_layout(qe_ty);
         uint64_t al = lo.align > 0u ? lo.align : 1u;
         off = cev_llcg_align_up(40u, al);
@@ -262,7 +262,7 @@ size_t cev_llcg_alloc_frame_fixed_slot(LlCg *cg, const SemaType *ty) {
 void cev_llcg_alloc_local_slot(LlCg *cg, size_t local_id, const SemaType *ty) {
     LlSlotInfo *info = ensure_slot(cg, local_id);
     if (info == NULL) return;
-    if (ty == NULL || ty->kind == STY_VOID) {
+    if (ty == NULL || cev_type_is_zst(ty)) {
         info->kind = LL_SLOT_ALLOCA;
         info->ll_ty = "void";
         info->size = 0u;
@@ -360,12 +360,12 @@ void cev_llcg_emit_memset_zero(LlCg *cg, const char *dst, uint64_t bytes) {
 }
 
 void cev_llcg_emit_store_val(LlCg *cg, const char *dst_ptr, const SemaType *ty, const char *val) {
-    if (ty == NULL || ty->kind == STY_VOID || val == NULL || cg->terminated) return;
+    if (ty == NULL || cev_type_is_zst(ty) || val == NULL || cg->terminated) return;
     cev_ll_store(&cg->body_buf, cev_llcg_ll_type(cg, ty), val, dst_ptr, 1u);
 }
 
 const char *cev_llcg_emit_load_val(LlCg *cg, const char *src_ptr, const SemaType *ty) {
-    if (ty == NULL || ty->kind == STY_VOID || cg->terminated) return NULL;
+    if (ty == NULL || cev_type_is_zst(ty) || cg->terminated) return NULL;
     const char *v = cev_llcg_fresh_tmp(cg);
     cev_ll_load(&cg->body_buf, v, cev_llcg_ll_type(cg, ty), src_ptr, 1u);
     return v;
@@ -634,17 +634,22 @@ static void emit_function(LlCg *cg, const CevFnDecl *fn) {
     if (!cg->is_frame_fn) {
         /* Track 1: direct register / scratch-stack preserve_nonecc function. */
         CevStr fs = cev_ll_fn_sym(fn);
+        const char *ret_ll = cev_type_is_zst(fn->resolved_ret_type)
+                                 ? "void"
+                                 : cev_llcg_ll_type(cg, fn->resolved_ret_type);
         cev_buf_printf(&cg->fns_buf, "define %spreserve_nonecc %s @cev_fn_%.*s(ptr %%w",
                        fn->is_pub ? "" : "internal ",
-                       cev_llcg_ll_type(cg, fn->resolved_ret_type),
+                       ret_ll,
                        (int)fs.len, fs.ptr);
         for (size_t i = 0u; i < fn->param_count; i++) {
+            if (cev_type_is_zst(fn->params[i].resolved_type)) continue;
             cev_buf_printf(&cg->fns_buf, ", %s %%arg_%zu",
                            cev_llcg_ll_type(cg, fn->params[i].resolved_type), i);
         }
         cev_buf_puts(&cg->fns_buf, ") {\nentry:\n");
 
         for (size_t i = 0u; i < fn->param_count; i++) {
+            if (cev_type_is_zst(fn->params[i].resolved_type)) continue;
             char arg_name[32];
             snprintf(arg_name, sizeof(arg_name), "%%arg_%zu", i);
             cev_llcg_emit_store_val(cg, cev_llcg_slot_ptr(cg, fn->params[i].local_id),
@@ -1379,6 +1384,40 @@ static const char *emit_ll_const_init(LlCg *cg, const CevExpr *e, const SemaType
         }
         cev_buf_puts(&b, " }");
         return cev_llcg_arena_dup_buf(cg, &b);
+    }
+    case EXPR_TUPLE_LIT: {
+        if (ty == NULL || ty->kind != STY_TUPLE || e->as.tuple_lit.elem_count == 0u) {
+            return "zeroinitializer";
+        }
+        CevBuf b;
+        cev_buf_init(&b, cg->arena);
+        cev_buf_puts(&b, "{ ");
+        for (size_t i = 0u; i < e->as.tuple_lit.elem_count; i++) {
+            if (i > 0u) cev_buf_puts(&b, ", ");
+            const SemaType *et = ty->as.tuple.elems[i];
+            if (et == NULL || et->kind == STY_VOID) {
+                cev_buf_puts(&b, "{} zeroinitializer");
+            } else {
+                const char *elty = cev_llcg_ll_type(cg, et);
+                const char *iv = emit_ll_const_init(cg, e->as.tuple_lit.elems[i], et);
+                cev_buf_printf(&b, "%s %s", elty, iv);
+            }
+        }
+        cev_buf_puts(&b, " }");
+        return cev_llcg_arena_dup_buf(cg, &b);
+    }
+    case EXPR_TYPE_SIZE:
+    case EXPR_TYPE_ALIGN:
+    case EXPR_POSTFIX_SIZE:
+    case EXPR_POSTFIX_ALIGN: {
+        const SemaType *qt = (e->kind == EXPR_TYPE_SIZE || e->kind == EXPR_TYPE_ALIGN)
+                                 ? e->as.type_query.resolved_type
+                                 : e->as.unary.target->sema_type;
+        CevLlLayout lo = cev_ll_type_layout(qt);
+        uint64_t val = (e->kind == EXPR_TYPE_ALIGN || e->kind == EXPR_POSTFIX_ALIGN) ? lo.align : lo.size;
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%" PRIu64, val);
+        return cev_llcg_arena_strdup(cg, buf);
     }
     default:
         return "zeroinitializer";

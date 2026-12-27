@@ -88,7 +88,38 @@ static void dump_type(const CevType *t, CevBuf *out) {
         cev_buf_putc(out, '?');
         dump_type(t->as.opt.inner, out);
         break;
+    case TY_TUPLE:
+        cev_buf_putc(out, '(');
+        for (size_t i = 0u; i < t->as.tuple.elem_count; i++) {
+            if (i > 0u) cev_buf_puts(out, ", ");
+            dump_type(t->as.tuple.elems[i], out);
+        }
+        if (t->as.tuple.elem_count == 1u) {
+            cev_buf_putc(out, ',');
+        }
+        cev_buf_putc(out, ')');
+        break;
     }
+}
+
+static void dump_destruct_pat(const CevDestructPat *pat, CevBuf *out) {
+    if (!pat->is_tuple) {
+        cev_buf_put_str(out, pat->name);
+        if (pat->type != NULL) {
+            cev_buf_puts(out, ": ");
+            dump_type(pat->type, out);
+        }
+        return;
+    }
+    cev_buf_putc(out, '(');
+    for (size_t i = 0u; i < pat->elem_count; i++) {
+        if (i > 0u) cev_buf_puts(out, ", ");
+        dump_destruct_pat(&pat->elems[i], out);
+    }
+    if (pat->elem_count == 1u) {
+        cev_buf_putc(out, ',');
+    }
+    cev_buf_putc(out, ')');
 }
 
 static void dump_stmt(const CevStmt *s, CevBuf *out, int depth) {
@@ -154,12 +185,9 @@ static void dump_stmt(const CevStmt *s, CevBuf *out, int depth) {
         cev_buf_puts(out, ")\n");
         break;
     case STMT_DESTRUCT_VAR:
-        cev_buf_puts(out, s->as.destruct_var.is_const ? "(const-destruct (" : "(var-destruct (");
-        for (size_t i = 0u; i < s->as.destruct_var.binding_count; i++) {
-            if (i > 0u) cev_buf_puts(out, ", ");
-            cev_buf_put_str(out, s->as.destruct_var.bindings[i].name);
-        }
-        cev_buf_puts(out, ")\n");
+        cev_buf_puts(out, s->as.destruct_var.is_const ? "(const-destruct " : "(var-destruct ");
+        dump_destruct_pat(&s->as.destruct_var.pattern, out);
+        cev_buf_putc(out, '\n');
         dump_expr(s->as.destruct_var.init, out, depth + 1);
         cev_buf_putc(out, '\n');
         indent(out, depth);
@@ -297,6 +325,19 @@ static void dump_expr(const CevExpr *e, CevBuf *out, int depth) {
         indent(out, depth);
         cev_buf_putc(out, ')');
         break;
+    case EXPR_TUPLE_LIT:
+        if (e->as.tuple_lit.elem_count == 0u) {
+            cev_buf_puts(out, "(unit)");
+        } else {
+            cev_buf_puts(out, "(tuple-lit\n");
+            for (size_t i = 0u; i < e->as.tuple_lit.elem_count; i++) {
+                dump_expr(e->as.tuple_lit.elems[i], out, depth + 1);
+                cev_buf_putc(out, '\n');
+            }
+            indent(out, depth);
+            cev_buf_putc(out, ')');
+        }
+        break;
     case EXPR_POSTFIX_DEREF:
         cev_buf_puts(out, "(postfix .* \n");
         dump_expr(e->as.unary.target, out, depth + 1);
@@ -350,6 +391,23 @@ static void dump_expr(const CevExpr *e, CevBuf *out, int depth) {
         indent(out, depth);
         cev_buf_putc(out, ')');
         break;
+    case EXPR_POSTFIX_ALIGN:
+        cev_buf_puts(out, "(postfix .@align\n");
+        dump_expr(e->as.unary.target, out, depth + 1);
+        cev_buf_putc(out, '\n');
+        indent(out, depth);
+        cev_buf_putc(out, ')');
+        break;
+    case EXPR_TYPE_SIZE:
+        cev_buf_puts(out, "(type-size ");
+        dump_type(e->as.type_query.type, out);
+        cev_buf_putc(out, ')');
+        break;
+    case EXPR_TYPE_ALIGN:
+        cev_buf_puts(out, "(type-align ");
+        dump_type(e->as.type_query.type, out);
+        cev_buf_putc(out, ')');
+        break;
     case EXPR_POSTFIX_TAG:
         cev_buf_puts(out, "(postfix .@tag\n");
         dump_expr(e->as.unary.target, out, depth + 1);
@@ -380,6 +438,13 @@ static void dump_expr(const CevExpr *e, CevBuf *out, int depth) {
         cev_buf_put_str(out, e->as.field.field);
         cev_buf_putc(out, '\n');
         dump_expr(e->as.field.target, out, depth + 1);
+        cev_buf_putc(out, '\n');
+        indent(out, depth);
+        cev_buf_putc(out, ')');
+        break;
+    case EXPR_POSTFIX_TUPLE_INDEX:
+        cev_buf_printf(out, "(postfix .%zu\n", e->as.tuple_index.index);
+        dump_expr(e->as.tuple_index.target, out, depth + 1);
         cev_buf_putc(out, '\n');
         indent(out, depth);
         cev_buf_putc(out, ')');

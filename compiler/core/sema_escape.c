@@ -36,6 +36,13 @@ static bool type_may_contain_ptr_depth(const SemaType *t, int depth) {
         return type_may_contain_ptr_depth(t->as.opt.inner, depth + 1);
     case STY_ARRAY:
         return type_may_contain_ptr_depth(t->as.array.elem, depth + 1);
+    case STY_TUPLE:
+        for (size_t i = 0u; i < t->as.tuple.elem_count; i++) {
+            if (type_may_contain_ptr_depth(t->as.tuple.elems[i], depth + 1)) {
+                return true;
+            }
+        }
+        return false;
     case STY_STRUCT:
         if (t->as.strct.decl == NULL) return false;
         for (size_t i = 0u; i < t->as.strct.decl->field_count; i++) {
@@ -191,6 +198,8 @@ static uint8_t expr_place_taint(EscapeCtx *ec, const CevExpr *e) {
             return 0u;
         }
         return expr_place_taint(ec, e->as.field.target);
+    case EXPR_POSTFIX_TUPLE_INDEX:
+        return expr_place_taint(ec, e->as.tuple_index.target);
     case EXPR_POSTFIX_INDEX:
         if (e->as.index.target != NULL && e->as.index.target->sema_type != NULL) {
             if (e->as.index.target->sema_type->kind == STY_ARRAY) {
@@ -226,6 +235,8 @@ static uint8_t expr_ptr_taint(EscapeCtx *ec, const CevExpr *e) {
             return expr_place_taint(ec, e->as.field.target);
         }
         return expr_ptr_taint(ec, e->as.field.target);
+    case EXPR_POSTFIX_TUPLE_INDEX:
+        return expr_ptr_taint(ec, e->as.tuple_index.target);
     case EXPR_POSTFIX_INDEX:
         if (e->as.index.target != NULL && e->as.index.target->sema_type != NULL &&
             (e->as.index.target->sema_type->kind == STY_ARRAY ||
@@ -266,6 +277,13 @@ static uint8_t expr_ptr_taint(EscapeCtx *ec, const CevExpr *e) {
         uint8_t t = 0u;
         for (size_t i = 0u; i < e->as.array_lit.elem_count; i++) {
             t |= expr_ptr_taint(ec, e->as.array_lit.elems[i]);
+        }
+        return t;
+    }
+    case EXPR_TUPLE_LIT: {
+        uint8_t t = 0u;
+        for (size_t i = 0u; i < e->as.tuple_lit.elem_count; i++) {
+            t |= expr_ptr_taint(ec, e->as.tuple_lit.elems[i]);
         }
         return t;
     }
@@ -343,6 +361,8 @@ static bool find_root_local_id(const CevExpr *e, size_t *out_id) {
             return false;
         } else if (e->kind == EXPR_POSTFIX_FIELD) {
             e = e->as.field.target;
+        } else if (e->kind == EXPR_POSTFIX_TUPLE_INDEX) {
+            e = e->as.tuple_index.target;
         } else if (e->kind == EXPR_POSTFIX_INDEX) {
             if (e->as.index.target != NULL && e->as.index.target->sema_type != NULL &&
                 e->as.index.target->sema_type->kind == STY_ARRAY) {
@@ -473,6 +493,10 @@ static const CevExpr *find_deref_base_ptr(const CevExpr *lhs) {
             lhs = lhs->as.field.target;
             continue;
         }
+        if (lhs->kind == EXPR_POSTFIX_TUPLE_INDEX) {
+            lhs = lhs->as.tuple_index.target;
+            continue;
+        }
         if (lhs->kind == EXPR_POSTFIX_INDEX) {
             if (lhs->as.index.target != NULL &&
                 lhs->as.index.target->sema_type != NULL &&
@@ -543,6 +567,43 @@ static CevAstWalkAction propagate_expr_post(const CevAstWalkCtx *wctx, CevExpr *
     return ec->diags->oom ? CEV_WALK_STOP : CEV_WALK_CONTINUE;
 }
 
+static void propagate_destruct_pat(EscapeCtx *ec,
+                                   const CevDestructPat *pat,
+                                   const CevExpr *init,
+                                   uint8_t fallback_taint) {
+    if (pat == NULL || ec->diags->oom) return;
+    if (!pat->is_tuple) {
+        if (pat->name.len == 1u && pat->name.ptr[0] == '_') return;
+        uint8_t taint = (init != NULL) ? expr_ptr_taint(ec, init) : fallback_taint;
+        if (mark_local_ptr_taint_changed(ec, pat->local_id, taint)) {
+            ec->changed = true;
+        }
+        if (init != NULL) {
+            CevSmallIdVec aliases;
+            cev_small_id_vec_init(&aliases, &ec->arena->allocator);
+            if (collect_expr_alias_targets(ec, init, &aliases)) {
+                for (size_t i = 0u; i < aliases.count && !ec->diags->oom; i++) {
+                    if (add_local_alias_changed(ec, pat->local_id, aliases.items[i])) {
+                        ec->changed = true;
+                    }
+                }
+            }
+            cev_small_id_vec_free(&aliases);
+        }
+        return;
+    }
+    uint8_t cur_taint = (init != NULL) ? expr_ptr_taint(ec, init) : fallback_taint;
+    for (size_t i = 0u; i < pat->elem_count && !ec->diags->oom; i++) {
+        const CevExpr *sub = NULL;
+        if (init != NULL && init->kind == EXPR_AWAIT_ALL && i < init->as.await_group.call_count) {
+            sub = init->as.await_group.calls[i];
+        } else if (init != NULL && init->kind == EXPR_TUPLE_LIT && i < init->as.tuple_lit.elem_count) {
+            sub = init->as.tuple_lit.elems[i];
+        }
+        propagate_destruct_pat(ec, &pat->elems[i], sub, cur_taint);
+    }
+}
+
 static CevAstWalkAction propagate_stmt_post(const CevAstWalkCtx *wctx, CevStmt *st, void *user) {
     (void)wctx;
     EscapeCtx *ec = (EscapeCtx *)user;
@@ -571,18 +632,8 @@ static CevAstWalkAction propagate_stmt_post(const CevAstWalkCtx *wctx, CevStmt *
         }
         break;
     case STMT_DESTRUCT_VAR:
-        if (st->as.destruct_var.init != NULL &&
-            st->as.destruct_var.init->kind == EXPR_AWAIT_ALL) {
-            const CevExpr *init = st->as.destruct_var.init;
-            for (size_t i = 0u; i < st->as.destruct_var.binding_count &&
-                                i < init->as.await_group.call_count && !ec->diags->oom; i++) {
-                const CevExpr *call = init->as.await_group.calls[i];
-                size_t lid = st->as.destruct_var.bindings[i].local_id;
-                uint8_t taint = expr_ptr_taint(ec, call);
-                if (mark_local_ptr_taint_changed(ec, lid, taint)) {
-                    ec->changed = true;
-                }
-            }
+        if (st->as.destruct_var.init != NULL) {
+            propagate_destruct_pat(ec, &st->as.destruct_var.pattern, st->as.destruct_var.init, 0u);
         }
         break;
     case STMT_ASSIGN:

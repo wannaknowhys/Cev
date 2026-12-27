@@ -56,6 +56,15 @@ static void dump_type(CevBuf *out, const SemaType *t) {
         cev_buf_putc(out, '?');
         dump_type(out, t->as.opt.inner);
         break;
+    case STY_TUPLE:
+        cev_buf_putc(out, '(');
+        for (size_t i = 0u; i < t->as.tuple.elem_count; i++) {
+            if (i > 0u) cev_buf_puts(out, ", ");
+            dump_type(out, t->as.tuple.elems[i]);
+        }
+        if (t->as.tuple.elem_count == 1u) cev_buf_putc(out, ',');
+        cev_buf_putc(out, ')');
+        break;
     case STY_UNTYPED_INT:   cev_buf_puts(out, "untyped_int"); break;
     case STY_UNTYPED_CHAR:  cev_buf_puts(out, "untyped_char"); break;
     case STY_UNTYPED_FLOAT: cev_buf_puts(out, "untyped_float"); break;
@@ -118,6 +127,9 @@ static void dump_operand(CevBuf *out, const MirOperand *op) {
         cev_buf_puts(out, "&@");
         cev_buf_put_str(out, op->as.global_decl->name);
         break;
+    case MIR_OP_CONST_UNIT:
+        cev_buf_puts(out, "()");
+        break;
     }
 }
 
@@ -136,6 +148,7 @@ static const char *builtin_name(MirBuiltinKind k) {
     case MIR_BUILTIN_PRINTLN:      return "@println";
     case MIR_BUILTIN_MODE_REQUIRE: return "@mode_require";
     case MIR_BUILTIN_SIZEOF:           return "@size";
+    case MIR_BUILTIN_ALIGNOF:          return "@align";
     case MIR_BUILTIN_ATOMIC_LOAD:      return "@atomic_load";
     case MIR_BUILTIN_READ_CYCLE_COUNTER: return "@__read_cycle_counter";
     case MIR_BUILTIN_ATOMIC_STORE:     return "@atomic_store";
@@ -209,6 +222,15 @@ static void dump_inst(CevBuf *out, const MirInst *in) {
             dump_operand(out, &in->as.array_init.elems[i]);
         }
         cev_buf_putc(out, ']');
+        break;
+    case MIR_INST_TUPLE_INIT:
+        cev_buf_printf(out, "_%u = (", in->as.array_init.dst);
+        for (uint32_t i = 0u; i < in->as.array_init.elem_count; i++) {
+            if (i > 0u) cev_buf_puts(out, ", ");
+            dump_operand(out, &in->as.array_init.elems[i]);
+        }
+        if (in->as.array_init.elem_count == 1u) cev_buf_putc(out, ',');
+        cev_buf_putc(out, ')');
         break;
     case MIR_INST_SLICE:
         cev_buf_printf(out, "_%u = slice(", in->as.slice.dst);

@@ -40,8 +40,8 @@ fn main() i32 {
             return 1;
         }
         time.sleep_ms(2);
-        const r: [2] i32 = await.all(run_waiter(), run_setter());
-        if ((r[0] != 1) || (r[1] != 1)) {
+        const r: (i32, i32) = await.all(run_waiter(), run_setter());
+        if ((r.0 != 1) || (r.1 != 1)) {
             @print("FAIL_SCALING\n");
             return 2;
         }
