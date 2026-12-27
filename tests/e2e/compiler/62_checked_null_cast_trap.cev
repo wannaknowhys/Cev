@@ -1,0 +1,11 @@
+// Trap test: runtime cast of 0 to non-null pointer traps in Debug and ReleaseSafe.
+sync fn zero_addr(flag: bool) usize {
+    return if (flag) 0 else 4096;
+}
+
+fn main() i32 {
+    const a: usize = zero_addr(true);
+    const p: .* u8 = a.@cast(.* u8);
+    @println(p.@cast(usize));
+    return 0;
+}

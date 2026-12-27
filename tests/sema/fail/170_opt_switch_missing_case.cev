@@ -1,0 +1,8 @@
+// EXPECT-ERROR: non-exhaustive switch over
+fn main() i32 {
+    const p: ?.* i32 = null;
+    switch (p) {
+        case null: {}
+    }
+    return 0;
+}

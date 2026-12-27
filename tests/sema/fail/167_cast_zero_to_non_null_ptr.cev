@@ -1,0 +1,6 @@
+// EXPECT-ERROR: cannot .@cast null constant 0 to non-null pointer
+fn main() i32 {
+    const p: .* u8 = 0.@cast(.* u8);
+    _ = p;
+    return 0;
+}

@@ -1,0 +1,10 @@
+// EXPECT-ERROR: occupies the canonical null sentinel
+enum BadU8 : u8 {
+    Ok = 0,
+    Full = 255,
+}
+fn main() i32 {
+    var x: ?BadU8 = null;
+    _ = x;
+    return 0;
+}

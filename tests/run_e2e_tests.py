@@ -952,6 +952,34 @@ def run_versioning_checks(cevc_path: Path, cc_path: str | None, repo_root: Path,
         print(f"[FAIL] pkg_fini_without_init_warning_and_freestanding_guardrail (lc_rc={lc_res.returncode}, lc_err={lc_res.stderr.strip()!r}, fs_rc={fs_init_res.returncode}, fs_err={fs_init_res.stderr.strip()!r})")
         failures += 1
 
+    # 8c. Non-extern function returning ?.* T emits warning; extern fn returning ?.* T does not
+    total += 1
+    opt_warn_src = out_dir / "opt_ptr_ret_warn.cev"
+    opt_warn_src.write_text(
+        "sync fn maybe_ptr() ?.* i32 { return null; }\n"
+        "fn main() i32 { _ = maybe_ptr(); return 0; }\n",
+        encoding="utf-8",
+    )
+    opt_ext_src = out_dir / "opt_ptr_ret_extern_clean.cev"
+    opt_ext_src.write_text(
+        "extern sync fn ext_maybe_ptr() ?.* void;\n"
+        "fn main() i32 { return 0; }\n",
+        encoding="utf-8",
+    )
+    ow_res = run_cmd([str(cevc_path), "--emit-ll", str(opt_warn_src)])
+    oe_res = run_cmd([str(cevc_path), "--emit-ll", str(opt_ext_src)])
+    opt_warn_ok = (
+        ow_res.returncode == 0
+        and "warning: function 'maybe_ptr' returns optional pointer '?.* i32'" in ow_res.stderr
+        and oe_res.returncode == 0
+        and "warning:" not in oe_res.stderr
+    )
+    if opt_warn_ok:
+        print("[PASS] opt_ptr_return_warning_and_extern_clean")
+    else:
+        print(f"[FAIL] opt_ptr_return_warning_and_extern_clean (ow={ow_res.returncode}:{ow_res.stderr.strip()!r}, oe={oe_res.returncode}:{oe_res.stderr.strip()!r})")
+        failures += 1
+
     # 9. Valid 64-bit little-endian target triples accepted in --emit-ll (including x86_64h, arm64e, bare-metal)
     total += 1
     bm_src = repo_root / "tests" / "e2e" / "compiler" / "18_freestanding_bare_metal.cev"

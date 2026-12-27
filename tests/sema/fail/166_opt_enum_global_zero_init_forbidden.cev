@@ -1,0 +1,9 @@
+// EXPECT-ERROR: non-zero null sentinel and requires an explicit initializer
+enum Color : u8 {
+    Red = 0,
+    Green = 1,
+}
+global var g_color: ?Color;
+fn main() i32 {
+    return 0;
+}

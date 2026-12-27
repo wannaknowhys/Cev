@@ -1,0 +1,10 @@
+// EXPECT-ERROR: integer literal is not a valid variant of enum
+enum Color : u8 {
+    Red = 0,
+    Green = 1,
+}
+fn main() i32 {
+    const c: Color = 99.@cast(Color);
+    _ = c;
+    return 0;
+}

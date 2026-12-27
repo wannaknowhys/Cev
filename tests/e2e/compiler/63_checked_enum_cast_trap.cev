@@ -1,0 +1,17 @@
+// Trap test: runtime cast of undefined integer to non-optional enum traps in Debug and ReleaseSafe.
+enum Color : u8 {
+    Red = 0,
+    Green = 1,
+    Blue = 2,
+}
+
+sync fn bad_val(flag: bool) i32 {
+    return if (flag) 256 else 1;
+}
+
+fn main() i32 {
+    const x: i32 = bad_val(true);
+    const c: Color = x.@cast(Color);
+    @println(c.@tag);
+    return 0;
+}

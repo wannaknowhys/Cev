@@ -1,0 +1,14 @@
+// Trap test: '.@unwrap()' on an error Result unconditionally traps in ALL 4 opt modes (including ReleaseFast).
+enum FailErr {
+    Boom,
+}
+
+sync fn always_fail() i32 ! FailErr {
+    return .Boom;
+}
+
+fn main() i32 {
+    const v: i32 = always_fail().@unwrap();
+    @println(v);
+    return 0;
+}

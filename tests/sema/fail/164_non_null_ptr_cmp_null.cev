@@ -1,0 +1,9 @@
+// EXPECT-ERROR: cannot compare non-null type
+fn main() i32 {
+    var x: i32 = 1;
+    const p: .* i32 = x.&;
+    if (p == null) {
+        return 1;
+    }
+    return 0;
+}

@@ -1,0 +1,6 @@
+// EXPECT-ERROR: optional '?bool' is not supported
+fn main() i32 {
+    var b: ?bool = null;
+    _ = b;
+    return 0;
+}

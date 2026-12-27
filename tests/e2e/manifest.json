@@ -723,6 +723,60 @@
       ],
       "expect_rc": 0,
       "expect_stdout": "pkg_lifecycle_ok\n"
+    },
+    {
+      "name": "59_optional_niche_ok_or_and_unwrap",
+      "file": "tests/e2e/lang/59_optional_niche_ok_or_and_unwrap.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "optional_niche_ok\n"
+    },
+    {
+      "name": "60_opt_null_unwrap_trap",
+      "file": "tests/e2e/compiler/60_opt_null_unwrap_trap.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe"
+      ],
+      "expect_nonzero": true,
+      "expect_stderr_sub": "unwrap null optional"
+    },
+    {
+      "name": "61_result_unwrap_all_modes_trap",
+      "file": "tests/e2e/compiler/61_result_unwrap_all_modes_trap.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_nonzero": true,
+      "expect_stderr_sub": "unwrap error result"
+    },
+    {
+      "name": "62_checked_null_cast_trap",
+      "file": "tests/e2e/compiler/62_checked_null_cast_trap.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe"
+      ],
+      "expect_nonzero": true,
+      "expect_stderr_sub": "null pointer cast"
+    },
+    {
+      "name": "63_checked_enum_cast_trap",
+      "file": "tests/e2e/compiler/63_checked_enum_cast_trap.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe"
+      ],
+      "expect_nonzero": true,
+      "expect_stderr_sub": "invalid enum cast"
     }
   ],
   "ir_checks": [

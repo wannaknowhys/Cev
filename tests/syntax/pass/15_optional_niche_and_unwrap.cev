@@ -1,0 +1,24 @@
+enum Color : u8 {
+    Red = 0,
+    Green = 1,
+    Blue = 2,
+}
+
+enum LookupErr {
+    NotFound,
+}
+
+struct Node {
+    val: i32,
+    next: ?.* Node,
+}
+
+fn demo(n: .* Node, c: ?Color) i32 ! LookupErr {
+    const nxt: .* Node = n.*.next.@ok_or(.NotFound)!;
+    const v: i32 = switch (c) {
+        case null: 0,
+        case .Some(col): col.@tag.@cast(i32),
+    };
+    const r: i32 ! LookupErr = .Ok(v + nxt.*.val);
+    return .Ok(r.@unwrap() + n.*.next.?.*.val);
+}

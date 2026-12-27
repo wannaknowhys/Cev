@@ -1,0 +1,6 @@
+// EXPECT-ERROR: has no deterministic niche
+fn main() i32 {
+    var x: ?u64 = null;
+    _ = x;
+    return 0;
+}

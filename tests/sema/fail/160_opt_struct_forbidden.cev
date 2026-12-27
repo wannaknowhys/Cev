@@ -1,0 +1,10 @@
+// EXPECT-ERROR: has no deterministic niche
+struct Pair {
+    a: i32,
+    b: i32,
+}
+fn main() i32 {
+    var p: ?Pair = null;
+    _ = p;
+    return 0;
+}

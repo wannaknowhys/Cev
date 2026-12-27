@@ -1,0 +1,13 @@
+// EXPECT-ERROR: occupies the canonical null sentinel
+struct Holder {
+    e: ?BadI8,
+}
+enum BadI8 : i8 {
+    Zero = 0,
+    NegOne = -1,
+}
+fn main() i32 {
+    const h: Holder = Holder { e: null };
+    _ = h;
+    return 0;
+}

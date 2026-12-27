@@ -1,0 +1,7 @@
+// Trap test: unwrapping a null optional via '.?' traps in Debug and ReleaseSafe.
+fn main() i32 {
+    var p: ?.* i32 = null;
+    const nn: .* i32 = p.?;
+    @println(nn.@cast(usize));
+    return 0;
+}

@@ -1,0 +1,6 @@
+// EXPECT-ERROR: nested optional type
+fn main() i32 {
+    var p: ??.* i32 = null;
+    _ = p;
+    return 0;
+}

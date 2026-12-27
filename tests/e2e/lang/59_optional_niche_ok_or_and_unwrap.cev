@@ -1,0 +1,182 @@
+// End-to-end verification of ?T niche optionals, non-null pointers, .?, .@ok_or, .@unwrap, and checked/folding casts.
+
+enum Color8 : u8 {
+    Red = 0,
+    Green = 1,
+    Blue = 2,
+}
+
+enum SparseI16 : i16 {
+    NegTen = -10,
+    Five = 5,
+    FortyTwo = 42,
+}
+
+enum Tagged : u8 {
+    Num: i32,
+    Pair: [2] i64,
+    Empty,
+}
+
+enum LookupErr {
+    NotFound,
+    BadCode: i32,
+}
+
+struct Node {
+    val: i32,
+    next: ?.* Node,
+}
+
+global var g_opt_ptr: ?.* i32;
+global var g_opt_color_null: ?Color8 = null;
+global var g_opt_color_val: ?Color8 = Color8.Green;
+global var g_opt_tagged_null: ?Tagged = null;
+
+sync fn add_one(x: i32) i32 {
+    return x + 1;
+}
+
+sync fn lookup_node_val(opt: ?.* Node) i32 ! LookupErr {
+    const n: .* Node = opt.@ok_or(.NotFound)!;
+    return .Ok(n.*.val);
+}
+
+sync fn ok_void_fn(flag: bool) void ! LookupErr {
+    if (@not(flag)) {
+        return .BadCode(-7);
+    }
+    return .Ok;
+}
+
+sync fn parse_color_result(raw: i32) Color8 ! LookupErr {
+    const opt_c: ?Color8 = raw.@cast(?Color8);
+    return opt_c.@ok_or(.BadCode(raw));
+}
+
+fn main() i32 {
+    // 1. Niche sizeof invariants: sizeof(?T) == sizeof(T)
+    var dummy_i: i32 = 10;
+    const p_nonnull: .* i32 = dummy_i.&;
+    const p_opt: ?.* i32 = p_nonnull;
+    if (p_opt.@size != p_nonnull.@size || p_opt.@size != 8) { return 1; }
+
+    const fn_nonnull: sync fn(i32) i32 = add_one;
+    const fn_opt: ?sync fn(i32) i32 = fn_nonnull;
+    if (fn_opt.@size != fn_nonnull.@size || fn_opt.@size != 8) { return 2; }
+
+    const c_val: Color8 = Color8.Red;
+    const c_opt: ?Color8 = c_val;
+    if (c_opt.@size != c_val.@size || c_opt.@size != 1) { return 3; }
+
+    const s_val: SparseI16 = SparseI16.NegTen;
+    const s_opt: ?SparseI16 = s_val;
+    if (s_opt.@size != s_val.@size || s_opt.@size != 2) { return 4; }
+
+    const t_val: Tagged = Tagged.Num(7);
+    const t_opt: ?Tagged = t_val;
+    if (t_opt.@size != t_val.@size) { return 5; }
+
+    // 2. Global initialization checks
+    if (g_opt_ptr != null) { return 6; }
+    if (g_opt_color_null != null) { return 7; }
+    if (g_opt_color_val == null || g_opt_color_val.? != Color8.Green) { return 8; }
+    if (g_opt_tagged_null != null) { return 9; }
+
+    // 3. Linked-list .? chaining, switch, and .@ok_or / .@unwrap
+    var n2: Node = Node { val: 20, next: null };
+    var n1: Node = Node { val: 10, next: n2.& };
+    if (n1.next.?.*.val != 20) { return 10; }
+    if (n1.next.?.*.next != null) { return 11; }
+
+    const got_ok: i32 = lookup_node_val(n1.&).@unwrap();
+    if (got_ok != 10) { return 12; }
+    switch (lookup_node_val(null)) {
+        case .Ok(_): { return 13; }
+        case .NotFound: {}
+        case .BadCode(_): { return 14; }
+    }
+    ok_void_fn(true).@unwrap();
+
+    // 4. Function pointer ?fn unwrap-call
+    var cb: ?sync fn(i32) i32 = null;
+    if (cb != null) { return 15; }
+    cb = add_one;
+    if (cb.?(41) != 42) { return 16; }
+
+    // 5. Tagged union ?Tagged switch (value + in-place pointer mutation)
+    var ot: ?Tagged = null;
+    const sw0: i32 = switch (ot) {
+        case null: 100,
+        case .Some(_): 0,
+    };
+    if (sw0 != 100) { return 17; }
+
+    ot = Tagged.Num(33);
+    switch (ot.&) {
+        case null: { return 18; }
+        case .Some(tp): {
+            switch (tp) {
+                case .Num(np): { np.* = 77; }
+                else: { return 19; }
+            }
+        }
+    }
+    switch (ot.?) {
+        case .Num(v): {
+            if (v != 77) { return 20; }
+        }
+        else: { return 21; }
+    }
+
+    // 6. int -> ?.* u8 (0 -> null, non-zero preserved) & int -> .* u8 (valid non-zero)
+    var zero_u: usize = 0;
+    const zp: ?.* u8 = zero_u.@cast(?.* u8);
+    if (zp != null) { return 22; }
+    var addr_u: usize = 4096;
+    const np_opt: ?.* u8 = addr_u.@cast(?.* u8);
+    if (np_opt == null || np_opt.@cast(usize) != 4096) { return 23; }
+    const np_nn: .* u8 = addr_u.@cast(.* u8);
+    if (np_nn.@cast(usize) != 4096) { return 24; }
+
+    // 7. int -> ?Color8 folding (defined preserved, undefined folded to canonical null)
+    const c_ok: Color8 = parse_color_result(2).@unwrap();
+    if (c_ok != Color8.Blue) { return 25; }
+    switch (parse_color_result(99)) {
+        case .Ok(_): { return 26; }
+        case .BadCode(code): {
+            if (code != 99) { return 27; }
+        }
+        else: { return 28; }
+    }
+    var wide_256: i32 = 256;
+    if (wide_256.@cast(?Color8) != null) { return 29; }
+    var neg_1: i32 = -1;
+    if (neg_1.@cast(?Color8) != null) { return 30; }
+    var u8_255: u8 = 255;
+    if (u8_255.@cast(?Color8) != null) { return 31; }
+
+    // 8. Sparse signed enum int -> ?SparseI16 folding + valid checked int -> SparseI16
+    var s_neg10: i32 = -10;
+    var s_five: u32 = 5;
+    var s_neg1: i32 = -1;
+    var s_zero: i32 = 0;
+    var s_big: i64 = 100000;
+    if (s_neg10.@cast(?SparseI16) != SparseI16.NegTen) { return 32; }
+    if (s_five.@cast(?SparseI16) != SparseI16.Five) { return 33; }
+    if (s_neg1.@cast(?SparseI16) != null) { return 34; }
+    if (s_zero.@cast(?SparseI16) != null) { return 35; }
+    if (s_big.@cast(?SparseI16) != null) { return 36; }
+    if (s_neg10.@cast(SparseI16) != SparseI16.NegTen) { return 37; }
+
+    // 9. Concrete-enum .@ok_or without contextual return type
+    const r_concrete = (null.@cast(?Color8)).@ok_or(LookupErr.NotFound);
+    switch (r_concrete) {
+        case .Ok(_): { return 38; }
+        case .NotFound: {}
+        case .BadCode(_): { return 39; }
+    }
+
+    @println("optional_niche_ok");
+    return 0;
+}
