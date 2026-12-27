@@ -1554,6 +1554,311 @@ static int case_alloc_bounded_slowpath_and_orphan_reclaim(void) {
     return 0;
 }
 
+/* User reentrant frame runtime primitives implemented in runtime/cev_rt.c (preserve_none). */
+#if defined(__clang__)
+#define TEST_PRESERVE_NONE __attribute__((preserve_none))
+#define TEST_MUSTTAIL(call_expr)                           \
+    do {                                                   \
+        _Pragma("clang diagnostic push")                   \
+        _Pragma("clang diagnostic ignored \"-Wpedantic\"") \
+        __attribute__((musttail)) return call_expr;        \
+        _Pragma("clang diagnostic pop")                    \
+    } while (0)
+
+extern TEST_PRESERVE_NONE void *cev_frame_alloc(CevWorker *w, uint64_t bytes);
+extern TEST_PRESERVE_NONE void cev_frame_free(CevWorker *w, CevFrameHdr *frame);
+extern TEST_PRESERVE_NONE void cev_worker_next(CevWorker *w, CevFrameHdr *unused);
+extern TEST_PRESERVE_NONE void cev_frame_complete(CevWorker *w, CevFrameHdr *frame, uint32_t tag, uint64_t p0, uint64_t p1);
+extern TEST_PRESERVE_NONE void cev_sq_submit_new(CevWorker *w, const CevSqe *sqe);
+extern TEST_PRESERVE_NONE void cev_reentrant_launch(CevWorker *w, CevFrameHdr *frame);
+extern TEST_PRESERVE_NONE void cev_reentrant_init_ready(CevWorker *w, CevFrameHdr *frame, uint32_t tag, uint64_t p0, uint64_t p1);
+extern TEST_PRESERVE_NONE void cev_reentrant_init_fail(CevWorker *w, CevFrameHdr *frame, uint32_t tag, uint64_t p0, uint64_t p1);
+extern TEST_PRESERVE_NONE void cev_reentrant_send(CevWorker *w, CevFrameHdr *caller, CevFrameHdr *target, CevUserMboxNode *node, uint64_t caller_slot, void *sret_ptr);
+extern TEST_PRESERVE_NONE CevUserMboxNode *cev_reentrant_recv(CevWorker *w, CevFrameHdr *frame);
+extern TEST_PRESERVE_NONE void cev_reentrant_reply(CevWorker *w, CevFrameHdr *frame, uint32_t tag, uint64_t p0, uint64_t p1);
+extern TEST_PRESERVE_NONE void cev_reentrant_exit(CevWorker *w, CevFrameHdr *frame);
+extern TEST_PRESERVE_NONE int32_t cev_reentrant_mbox_empty(CevFrameHdr *frame);
+
+typedef struct TestUserActorFrame {
+    CevFrameHdr hdr;
+    CevUserReentrantHdr uh;
+    uint64_t fail_init;
+    uint64_t acc;
+    uint64_t cur_cmd;
+    uint64_t cur_val;
+    uint64_t empty_seen;
+} TestUserActorFrame;
+
+static CevFrameHdr *g_test_user_actor = NULL;
+static CevPkgFiniNode g_test_user_actor_fini;
+static uint64_t g_test_user_final_acc = 0u;
+static uint64_t g_test_user_final_emp = 0u;
+
+static TEST_PRESERVE_NONE void test_user_actor_step(CevWorker *w, CevFrameHdr *base) {
+    TestUserActorFrame *f = (TestUserActorFrame *)base;
+    if (f->hdr.ip == 0u) {
+        if (f->fail_init != 0u) {
+            cev_reentrant_init_fail(w, base, 7u, 99u, 0u);
+            TEST_MUSTTAIL(cev_worker_next(w, NULL));
+        }
+        f->acc = 0u;
+        f->empty_seen = 0u;
+        cev_reentrant_init_ready(w, base, 0u, (uint64_t)(uintptr_t)base, 0u);
+        f->hdr.ip = 1u;
+    }
+
+    if (f->hdr.ip == 2u) {
+        /* Resumed from outbound timer CQE (proves outbound CQE bypasses inbound mailbox!). */
+        f->acc += f->cur_val;
+        cev_reentrant_reply(w, base, 0u, f->acc, f->empty_seen);
+        f->hdr.ip = 1u;
+    }
+
+    for (;;) {
+        f->hdr.ip = 1u;
+        CevUserMboxNode *node = cev_reentrant_recv(w, base);
+        if (node == NULL) {
+            TEST_MUSTTAIL(cev_worker_next(w, NULL));
+        }
+        uint64_t cmd = 0u;
+        uint64_t val = 0u;
+        memcpy(&cmd, (uint8_t *)node + 40u, sizeof(uint64_t));
+        memcpy(&val, (uint8_t *)node + 48u, sizeof(uint64_t));
+        cev_frame_free(w, (CevFrameHdr *)node);
+
+        if (cmd == 1u) {
+            /* Add immediately and reply. */
+            f->acc += val;
+            if (cev_reentrant_mbox_empty(base) != 0) {
+                f->empty_seen += 1u;
+            }
+            cev_reentrant_reply(w, base, 0u, f->acc, f->empty_seen);
+        } else if (cmd == 2u) {
+            /* Outbound async timer inside reentrant step! */
+            f->cur_cmd = cmd;
+            f->cur_val = val;
+            f->hdr.ip = 2u;
+            cev_os_timer_arm(w, base, 2u);
+            TEST_MUSTTAIL(cev_worker_next(w, NULL));
+        } else if (cmd == 9u) {
+            /* Quit: reply final accumulator and exit cleanly. */
+            uint64_t final_acc = f->acc;
+            uint64_t final_emp = f->empty_seen;
+            cev_reentrant_reply(w, base, 0u, final_acc, final_emp);
+            TEST_MUSTTAIL(cev_reentrant_exit(w, base));
+        }
+    }
+}
+
+typedef struct TestUserSenderFrame {
+    CevFrameHdr hdr;
+    uint64_t cmd;
+    uint64_t val;
+    uint64_t count;
+    uint64_t idx;
+} TestUserSenderFrame;
+
+static TEST_PRESERVE_NONE void test_user_sender_step(CevWorker *w, CevFrameHdr *base) {
+    TestUserSenderFrame *f = (TestUserSenderFrame *)base;
+    if (f->hdr.ip == 0u) {
+        f->idx = 0u;
+    } else {
+        f->idx += 1u;
+    }
+    if (f->idx < f->count) {
+        CevUserMboxNode *node = (CevUserMboxNode *)cev_frame_alloc(w, 64u);
+        memcpy((uint8_t *)node + 40u, &f->cmd, sizeof(uint64_t));
+        memcpy((uint8_t *)node + 48u, &f->val, sizeof(uint64_t));
+        f->hdr.ip = 1u;
+        cev_reentrant_send(w, base, g_test_user_actor, node, 0u, NULL);
+        TEST_MUSTTAIL(cev_worker_next(w, NULL));
+    }
+    cev_frame_complete(w, base, 0u, f->idx, 0u);
+    TEST_MUSTTAIL(cev_worker_next(w, NULL));
+}
+
+static TEST_PRESERVE_NONE void test_user_actor_fini_step(CevWorker *w, CevFrameHdr *base) {
+    if (base->ip == 0u) {
+        /* Send one last add from fini() while service frame is still alive, then quit. */
+        CevUserMboxNode *node = (CevUserMboxNode *)cev_frame_alloc(w, 64u);
+        uint64_t cmd = 1u;
+        uint64_t val = 1000u;
+        memcpy((uint8_t *)node + 40u, &cmd, sizeof(uint64_t));
+        memcpy((uint8_t *)node + 48u, &val, sizeof(uint64_t));
+        base->ip = 1u;
+        cev_reentrant_send(w, base, g_test_user_actor, node, 0u, NULL);
+        TEST_MUSTTAIL(cev_worker_next(w, NULL));
+    }
+    if (base->ip == 1u) {
+        CevUserMboxNode *node = (CevUserMboxNode *)cev_frame_alloc(w, 64u);
+        uint64_t cmd = 9u;
+        uint64_t val = 0u;
+        memcpy((uint8_t *)node + 40u, &cmd, sizeof(uint64_t));
+        memcpy((uint8_t *)node + 48u, &val, sizeof(uint64_t));
+        base->ip = 2u;
+        cev_reentrant_send(w, base, g_test_user_actor, node, 0u, NULL);
+        TEST_MUSTTAIL(cev_worker_next(w, NULL));
+    }
+    g_test_user_actor = NULL;
+    g_test_user_final_acc = base->inbox.payload[0];
+    g_test_user_final_emp = base->inbox.payload[1];
+    cev_frame_complete(w, base, 0u, base->inbox.payload[0], base->inbox.payload[1]);
+    TEST_MUSTTAIL(cev_worker_next(w, NULL));
+}
+
+static TEST_PRESERVE_NONE void test_user_actor_driver_step(CevWorker *w, CevFrameHdr *base) {
+    if (base->ip == 0u) {
+        /* Subtest 1: failing init returns error cleanly and decrements reentrant_tasks. */
+        TestUserActorFrame *bad = (TestUserActorFrame *)cev_frame_alloc(w, sizeof(TestUserActorFrame));
+        bad->hdr.step_fn = (void *)(uintptr_t)test_user_actor_step;
+        bad->hdr.parent = base;
+        bad->hdr.parent_slot = 0u;
+        bad->hdr.flags = 0u;
+        bad->uh.cur_sret = NULL;
+        bad->fail_init = 1u;
+        base->ip = 1u;
+        cev_reentrant_launch(w, &bad->hdr);
+        TEST_MUSTTAIL(cev_worker_next(w, NULL));
+    }
+    if (base->ip == 1u) {
+        if (base->inbox.tag != 7u || base->inbox.payload[0] != 99u) {
+            cev_frame_complete(w, base, 1u, 1u, 0u);
+            TEST_MUSTTAIL(cev_worker_next(w, NULL));
+        }
+        /* Subtest 2: launch persistent service actor and register fini() hook. */
+        TestUserActorFrame *good = (TestUserActorFrame *)cev_frame_alloc(w, sizeof(TestUserActorFrame));
+        good->hdr.step_fn = (void *)(uintptr_t)test_user_actor_step;
+        good->hdr.parent = base;
+        good->hdr.parent_slot = 0u;
+        good->hdr.flags = 0u;
+        good->uh.cur_sret = NULL;
+        good->fail_init = 0u;
+        base->ip = 2u;
+        cev_reentrant_launch(w, &good->hdr);
+        TEST_MUSTTAIL(cev_worker_next(w, NULL));
+    }
+    if (base->ip == 2u) {
+        if (base->inbox.tag != 0u || base->inbox.payload[0] == 0u) {
+            cev_frame_complete(w, base, 1u, 2u, 0u);
+            TEST_MUSTTAIL(cev_worker_next(w, NULL));
+        }
+        g_test_user_actor = (CevFrameHdr *)(uintptr_t)base->inbox.payload[0];
+        g_test_user_actor_fini.next = NULL;
+        g_test_user_actor_fini.step_fn = (void *)(uintptr_t)test_user_actor_fini_step;
+        g_test_user_actor_fini.frame_size = 128u;
+        cev_rt_register_fini(w, &g_test_user_actor_fini);
+
+        /* Spawn 4 concurrent senders (each sends 32 adds of 1 => +128) + 1 timer sender (+50)
+         * + 10 fire-and-forget spawn sends (caller == NULL, +10 each => +100). */
+        for (int i = 0; i < 4; ++i) {
+            CevSqe sqe;
+            memset(&sqe, 0, sizeof(sqe));
+            sqe.opcode = (uint16_t)CEV_OP_CALL_FN;
+            sqe.flags = (uint16_t)CEV_SQE_F_DETACHED;
+            sqe.target = (uint64_t)(uintptr_t)test_user_sender_step;
+            sqe.aux = sizeof(TestUserSenderFrame);
+            sqe.args[0] = 1u;  /* cmd = add */
+            sqe.args[1] = 1u;  /* val = 1 */
+            sqe.args[2] = 32u; /* count = 32 */
+            cev_sq_submit_new(w, &sqe);
+        }
+        {
+            CevSqe sqe;
+            memset(&sqe, 0, sizeof(sqe));
+            sqe.opcode = (uint16_t)CEV_OP_CALL_FN;
+            sqe.flags = (uint16_t)CEV_SQE_F_DETACHED;
+            sqe.target = (uint64_t)(uintptr_t)test_user_sender_step;
+            sqe.aux = sizeof(TestUserSenderFrame);
+            sqe.args[0] = 2u;  /* cmd = timer add */
+            sqe.args[1] = 50u; /* val = 50 */
+            sqe.args[2] = 2u;  /* count = 2 => +100 */
+            cev_sq_submit_new(w, &sqe);
+        }
+        for (int i = 0; i < 10; ++i) {
+            CevUserMboxNode *node = (CevUserMboxNode *)cev_frame_alloc(w, 64u);
+            uint64_t cmd = 1u;
+            uint64_t val = 10u;
+            memcpy((uint8_t *)node + 40u, &cmd, sizeof(uint64_t));
+            memcpy((uint8_t *)node + 48u, &val, sizeof(uint64_t));
+            cev_reentrant_send(w, NULL, g_test_user_actor, node, 0u, NULL);
+        }
+        /* Exit main while service actor remains alive (IDLE drops active_tasks to 0!). */
+        cev_frame_complete(w, base, 0u, 1234u, 0u);
+        TEST_MUSTTAIL(cev_worker_next(w, NULL));
+    }
+    cev_frame_complete(w, base, 1u, 999u, 0u);
+    TEST_MUSTTAIL(cev_worker_next(w, NULL));
+}
+
+static int case_user_reentrant_frame_lifecycle_and_concurrency(void) {
+    CevRt rt;
+    CevRtConfig cfg = {4u, 256u, 512u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
+        return fail_msg("user_reentrant: init failed");
+    }
+    g_test_user_actor = NULL;
+    g_test_user_final_acc = 0u;
+    g_test_user_final_emp = 0u;
+    CevSqe root = make_call_sqe((uint64_t)(uintptr_t)test_user_actor_driver_step,
+                                (uint16_t)CEV_SQE_F_ROOT, 0u, 0u, 0u, 0u, 0u);
+    if (cev_rt_submit(&rt, &root) != CEV_RT_OK) {
+        cev_rt_destroy(&rt);
+        return fail_msg("user_reentrant: submit failed");
+    }
+    CevCqe cqe;
+    memset(&cqe, 0, sizeof(cqe));
+    if (cev_rt_run(&rt, &cqe) != CEV_RT_OK) {
+        cev_rt_destroy(&rt);
+        return fail_msg("user_reentrant: phase 1 run failed");
+    }
+    if (cqe.tag != 0u || cqe.payload[0] != 1234u) {
+        fprintf(stderr, "[FAIL] user_reentrant: phase 1 bad cqe tag=%u p0=%llu\n",
+                cqe.tag, (unsigned long long)cqe.payload[0]);
+        cev_rt_destroy(&rt);
+        return 1;
+    }
+    /* Service actor MUST still be alive (reentrant_tasks == 1) while active_tasks == 0! */
+    if (rt.reentrant_tasks != 1 || rt.active_tasks != 0) {
+        fprintf(stderr, "[FAIL] user_reentrant: expected reentrant_tasks=1 active_tasks=0 before fini, got %lld / %lld\n",
+                (long long)rt.reentrant_tasks, (long long)rt.active_tasks);
+        cev_rt_destroy(&rt);
+        return 1;
+    }
+    /* Phase 2: fini() adds +1000 and quits service actor. Total expected = 128 + 100 + 100 + 1000 = 1328. */
+    if (cev_rt_run_fini_stack(&rt) != CEV_RT_OK) {
+        cev_rt_destroy(&rt);
+        return fail_msg("user_reentrant: phase 2 fini failed");
+    }
+    if (rt.reentrant_tasks != 0 || rt.active_tasks != 0) {
+        fprintf(stderr, "[FAIL] user_reentrant: expected 0/0 after fini, got %lld / %lld\n",
+                (long long)rt.reentrant_tasks, (long long)rt.active_tasks);
+        cev_rt_destroy(&rt);
+        return 1;
+    }
+    CevRtStats st;
+    cev_rt_get_stats(&rt, &st);
+    cev_rt_destroy(&rt);
+
+    if (g_test_user_final_acc != 1328u || g_test_user_final_emp == 0u) {
+        fprintf(stderr, "[FAIL] user_reentrant: bad final acc=%llu empty_seen=%llu (want 1328, >0)\n",
+                (unsigned long long)g_test_user_final_acc,
+                (unsigned long long)g_test_user_final_emp);
+        return 1;
+    }
+    if (st.frames_allocated != st.frames_freed) {
+        fprintf(stderr, "[FAIL] user_reentrant: slab leak alloc=%llu free=%llu\n",
+                (unsigned long long)st.frames_allocated,
+                (unsigned long long)st.frames_freed);
+        return 1;
+    }
+    printf("[PASS] user_reentrant_frame_lifecycle_and_concurrency (acc=%llu empty_seen=%llu frames=%llu)\n",
+           (unsigned long long)g_test_user_final_acc,
+           (unsigned long long)g_test_user_final_emp,
+           (unsigned long long)st.frames_allocated);
+    return 0;
+}
+#endif
+
 typedef struct {
     const char *name;
     int (*fn)(void);
@@ -1578,6 +1883,9 @@ static const RtTestCase k_rt_cases[] = {
     {"auto_cpu_workers_and_nested_blk_overflow", case_auto_cpu_workers_and_nested_blk_overflow},
     {"pkg_fini_lifo_drain_and_emergency_skip", case_pkg_fini_lifo_drain_and_emergency_skip},
     {"alloc_bounded_slowpath_and_orphan_reclaim", case_alloc_bounded_slowpath_and_orphan_reclaim},
+#if defined(__clang__)
+    {"user_reentrant_frame_lifecycle_and_concurrency", case_user_reentrant_frame_lifecycle_and_concurrency},
+#endif
 };
 
 int main(int argc, char **argv) {

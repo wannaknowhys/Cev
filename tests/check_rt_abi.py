@@ -79,6 +79,34 @@ ABI_FIELD_MAP: list[tuple[str, str, list[tuple[str, int, str | None]]]] = [
         ],
     ),
     (
+        "CevUserReentrantHdr",
+        "%CevUserReentrantHdr",
+        [
+            ("mbox_head", 0, "CEV_UREENT_HDR_IDX_MBOX_HEAD"),
+            ("local_queue", 1, "CEV_UREENT_HDR_IDX_LOCAL_QUEUE"),
+            ("cur_caller", 2, "CEV_UREENT_HDR_IDX_CUR_CALLER"),
+            ("cur_sret", 3, "CEV_UREENT_HDR_IDX_CUR_SRET"),
+            ("cur_slot", 4, "CEV_UREENT_HDR_IDX_CUR_SLOT"),
+            ("re_flags", 5, "CEV_UREENT_HDR_IDX_RE_FLAGS"),
+            ("reserved0", 6, "CEV_UREENT_HDR_IDX_RESERVED0"),
+            ("reserved1", 7, "CEV_UREENT_HDR_IDX_RESERVED1"),
+        ],
+    ),
+    (
+        "CevUserMboxNode",
+        "%CevUserMboxNode",
+        [
+            ("mbox_next", 0, "CEV_UMBOX_IDX_MBOX_NEXT"),
+            ("caller_frame", 1, "CEV_UMBOX_IDX_CALLER_FRAME"),
+            ("freelist_next", 2, "CEV_UMBOX_IDX_FREELIST_NEXT"),
+            ("reserved0", 3, "CEV_UMBOX_IDX_RESERVED0"),
+            ("size_class", 4, "CEV_UMBOX_IDX_SIZE_CLASS"),
+            ("flags", 5, "CEV_UMBOX_IDX_FLAGS"),
+            ("caller_slot", 6, "CEV_UMBOX_IDX_CALLER_SLOT"),
+            ("sret_ptr", 7, "CEV_UMBOX_IDX_SRET_PTR"),
+        ],
+    ),
+    (
         "CevRing",
         "%CevRing",
         [
@@ -132,8 +160,9 @@ ABI_FIELD_MAP: list[tuple[str, str, list[tuple[str, int, str | None]]]] = [
             ("os_state", 8, None),
             ("root_done", 9, None),
             ("slice_ticks", 10, None),
-            ("root_cqe", 11, None),
-            ("pad_tail", 12, None),
+            ("reentrant_tasks", 11, None),
+            ("root_cqe", 12, None),
+            ("pad_tail", 13, None),
         ],
     ),
     (
@@ -184,6 +213,14 @@ EXPECTED_RT_EXPORTS: dict[str, tuple[str, int]] = {
     "cev_await_all_step": ("preserve_nonecc", 2),
     "cev_await_any_alloc": ("preserve_nonecc", 0),
     "cev_await_any_step": ("preserve_nonecc", 2),
+    "cev_reentrant_launch": ("preserve_nonecc", 0),
+    "cev_reentrant_init_ready": ("preserve_nonecc", 0),
+    "cev_reentrant_init_fail": ("preserve_nonecc", 0),
+    "cev_reentrant_send": ("preserve_nonecc", 0),
+    "cev_reentrant_recv": ("preserve_nonecc", 0),
+    "cev_reentrant_reply": ("preserve_nonecc", 0),
+    "cev_reentrant_exit": ("preserve_nonecc", 1),
+    "cev_reentrant_mbox_empty": ("preserve_nonecc", 0),
     "cev_rt_worker_enter": ("ccc", 0),
     "cev_rt_host_try_push_sq": ("ccc", 0),
     "cev_rt_dedicated_run_sqe": ("ccc", 0),
@@ -572,7 +609,7 @@ def main() -> int:
                 t1 = rt_ir_metrics["stats1"]
                 assert isinstance(t1, dict)
                 print(
-                    f"[PASS] cev_rt.c emitted IR (-O2): symbols={rt_ir_metrics['symbols']}/23 "
+                    f"[PASS] cev_rt.c emitted IR (-O2): symbols={rt_ir_metrics['symbols']}/{len(EXPECTED_RT_EXPORTS)} "
                     f"mt={t1['musttail']} fsc={t1['fence_sc']} cx={t1['cmpxchg']} rmw={t1['atomicrmw']} "
                     f"acq_ld={t1['acq_ld']} sc_ld={t1['sc_ld']} rel_st={t1['rel_st']} "
                     f"alloca={t1['alloca']} memcpy_call={t1['memcpy_call']} stats0_mono_st={rt_ir_metrics['stats0_mono_st']}"
@@ -586,7 +623,7 @@ def main() -> int:
     if rt_ir_metrics and isinstance(rt_ir_metrics.get("stats1"), dict):
         t1 = rt_ir_metrics["stats1"]
         ir_tag = (
-            f" [cev_rt.c IR: syms={rt_ir_metrics['symbols']}/23 "
+            f" [cev_rt.c IR: syms={rt_ir_metrics['symbols']}/{len(EXPECTED_RT_EXPORTS)} "
             f"mt={t1['musttail']} fsc={t1['fence_sc']} cx={t1['cmpxchg']} rmw={t1['atomicrmw']} "
             f"acq={t1['acq_ld']} sc={t1['sc_ld']} rel={t1['rel_st']} "
             f"alloca={t1['alloca']} memcpy={t1['memcpy_call']} s0_st={rt_ir_metrics['stats0_mono_st']}]"

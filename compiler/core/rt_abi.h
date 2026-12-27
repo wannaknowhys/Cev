@@ -75,14 +75,36 @@
 #define CEV_RT_CFG_IDX_MAX_BLOCKING_HARD_CAP    9
 #define CEV_RT_CFG_IDX_BLOCKING_IDLE_TIMEOUT_MS 10
 
+/* %CevUserReentrantHdr = type { ptr, ptr, ptr, ptr, i16, i16, i32, i64 } */
+#define CEV_UREENT_HDR_IDX_MBOX_HEAD   0
+#define CEV_UREENT_HDR_IDX_LOCAL_QUEUE 1
+#define CEV_UREENT_HDR_IDX_CUR_CALLER  2
+#define CEV_UREENT_HDR_IDX_CUR_SRET    3
+#define CEV_UREENT_HDR_IDX_CUR_SLOT    4
+#define CEV_UREENT_HDR_IDX_RE_FLAGS    5
+#define CEV_UREENT_HDR_IDX_RESERVED0   6
+#define CEV_UREENT_HDR_IDX_RESERVED1   7
+
+/* %CevUserMboxNode = type { ptr, ptr, ptr, i32, i8, i8, i16, ptr } */
+#define CEV_UMBOX_IDX_MBOX_NEXT     0
+#define CEV_UMBOX_IDX_CALLER_FRAME  1
+#define CEV_UMBOX_IDX_FREELIST_NEXT 2
+#define CEV_UMBOX_IDX_RESERVED0     3
+#define CEV_UMBOX_IDX_SIZE_CLASS    4
+#define CEV_UMBOX_IDX_FLAGS         5
+#define CEV_UMBOX_IDX_CALLER_SLOT   6
+#define CEV_UMBOX_IDX_SRET_PTR      7
+
 #define CEV_RT_LLVM_TYPES_IR \
     "%CevSqe = type { i16, i16, i16, i16, i64, i64, i64, [4 x i64] }\n" \
     "%CevCqe = type { i64, i32, i16, i16, [2 x i64] }\n" \
     "%CevFrameHdr = type { ptr, ptr, ptr, i32, i8, i8, i16, %CevCqe }\n" \
+    "%CevUserReentrantHdr = type { ptr, ptr, ptr, ptr, i16, i16, i32, i64 }\n" \
+    "%CevUserMboxNode = type { ptr, ptr, ptr, i32, i8, i8, i16, ptr }\n" \
     "%CevAsyncFnDesc = type { ptr, i64 }\n" \
     "%CevRing = type { ptr, ptr, i64, i64, i64, [3 x i64], i64, [7 x i64] }\n" \
     "%CevWorker = type { ptr, i32, i32, [6 x ptr], i32, i32, i64, i64, i64, i64, i64, i64, i64, %CevSqe, %CevCqe, i64, i64, i64, i64 }\n" \
-    "%CevRt = type { %CevRing, %CevRing, i64, i32, i32, i32, i32, ptr, ptr, i64, [2 x i64], %CevCqe, [4 x i64] }\n" \
+    "%CevRt = type { %CevRing, %CevRing, i64, i32, i32, i32, i32, ptr, ptr, i64, i64, i64, %CevCqe, [4 x i64] }\n" \
     "%CevRtConfig = type { i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32 }\n" \
     "%CevPkgFiniNode = type { ptr, ptr, i64 }\n"
 

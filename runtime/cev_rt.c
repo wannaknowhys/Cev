@@ -114,6 +114,17 @@ _Static_assert(offsetof(CevAwaitAnyFrame, caller_sret) == 112u, "CevAwaitAnyFram
 _Static_assert(offsetof(CevAwaitAnyFrame, sret_size) == 120u, "CevAwaitAnyFrame.sret_size offset");
 _Static_assert(offsetof(CevAwaitAnyFrame, sret_stride) == 128u, "CevAwaitAnyFrame.sret_stride offset");
 
+_Static_assert(sizeof(CevUserReentrantHdr) == 48u, "CevUserReentrantHdr must be 48 bytes");
+_Static_assert(offsetof(CevUserReentrantHdr, mbox_head) == 0u, "CevUserReentrantHdr.mbox_head offset");
+_Static_assert(offsetof(CevUserReentrantHdr, local_queue) == 8u, "CevUserReentrantHdr.local_queue offset");
+_Static_assert(offsetof(CevUserReentrantHdr, cur_caller) == 16u, "CevUserReentrantHdr.cur_caller offset");
+_Static_assert(offsetof(CevUserReentrantHdr, cur_sret) == 24u, "CevUserReentrantHdr.cur_sret offset");
+_Static_assert(offsetof(CevUserReentrantHdr, cur_slot) == 32u, "CevUserReentrantHdr.cur_slot offset");
+_Static_assert(offsetof(CevUserReentrantHdr, re_flags) == 34u, "CevUserReentrantHdr.re_flags offset");
+_Static_assert(sizeof(CevUserMboxNode) == 40u, "CevUserMboxNode header must be 40 bytes");
+_Static_assert(offsetof(CevUserMboxNode, freelist_next) == offsetof(CevFrameHdr, next_ready), "CevUserMboxNode.freelist_next must match CevFrameHdr.next_ready");
+_Static_assert(offsetof(CevUserMboxNode, size_class) == offsetof(CevFrameHdr, size_class), "CevUserMboxNode.size_class must match CevFrameHdr.size_class");
+
 /* Forward declarations for mutually recursive preserve_none functions. */
 CEV_PRESERVE_NONE void cev_worker_next(CevWorker *w, CevFrameHdr *unused);
 CEV_PRESERVE_NONE void cev_reentrant_enter(CevWorker *w, CevFrameHdr *frame);
@@ -891,6 +902,211 @@ CEV_PRESERVE_NONE void cev_await_any_step(CevWorker *w, CevFrameHdr *frame) {
         CEV_MUSTTAIL(cev_worker_next(w, NULL));
     }
     CEV_MUSTTAIL(cev_reentrant_yield(w, frame));
+}
+
+/* ---------------------------------------------------------------------------
+ * User-level reentrant frames (CEV_FRM_F_USER_REENTRANT, DESIGN.md §5.3)
+ *
+ * Outbound CQEs (io_uring / IOCP / timer / @offload / child calls) bypass the
+ * inbound mailbox and resume frame->ip directly via frame->inbox because
+ * CEV_FRM_F_USER_REENTRANT is kept disjoint from any-frame CEV_FRM_F_REENTRANT.
+ *
+ * CevUserReentrantHdr at frame + 64 (48 bytes; user locals start at +112):
+ *   mbox_head:
+ *     NULL (0)      = IDLE (not counted in active_tasks)
+ *     SENTINEL (1)  = BUSY (counted in active_tasks, stack empty)
+ *     CLOSED (2)    = TERMINATED (rejects sends)
+ *     ptr           = BUSY with MPSC Treiber stack of CevUserMboxNode
+ * --------------------------------------------------------------------------- */
+
+CEV_PRESERVE_NONE void cev_reentrant_launch(CevWorker *w, CevFrameHdr *frame) {
+    CevRt *rt = w->rt;
+    CevUserReentrantHdr *uh = (CevUserReentrantHdr *)((uint8_t *)frame + 64u);
+    frame->flags = (uint8_t)(frame->flags | (uint8_t)CEV_FRM_F_USER_REENTRANT | (uint8_t)CEV_FRM_F_COUNTED);
+    uh->mbox_head = (void *)(uintptr_t)1u;
+    uh->local_queue = NULL;
+    uh->cur_caller = NULL;
+    /* Preserve uh->cur_sret written by caller before launch (for >16B init Result). */
+    uh->cur_slot = 0u;
+    uh->re_flags = 0u;
+    uh->reserved0 = 0u;
+    uh->reserved1 = 0u;
+
+    CevFrameHdr *parent = (CevFrameHdr *)frame->parent;
+    if (parent != NULL && w->is_dedicated != 0u &&
+        (parent->flags & (uint8_t)CEV_FRM_F_REENTRANT) == 0u) {
+        cev_os_ded_arm(w, parent);
+    }
+
+    (void)__atomic_fetch_add(&rt->reentrant_tasks, 1, __ATOMIC_SEQ_CST);
+    (void)__atomic_fetch_add(&rt->active_tasks, 1, __ATOMIC_SEQ_CST);
+    cev_sq_schedule_frame(w, frame);
+}
+
+CEV_PRESERVE_NONE void cev_reentrant_init_ready(CevWorker *w,
+                                                CevFrameHdr *frame,
+                                                uint32_t tag,
+                                                uint64_t p0,
+                                                uint64_t p1) {
+    CevUserReentrantHdr *uh = (CevUserReentrantHdr *)((uint8_t *)frame + 64u);
+    CevFrameHdr *creator = (CevFrameHdr *)frame->parent;
+    uint16_t slot = frame->parent_slot;
+    frame->parent = NULL;
+    frame->parent_slot = 0u;
+    uh->cur_sret = NULL;
+    uh->re_flags = (uint16_t)(uh->re_flags | 1u);
+    if (creator != NULL) {
+        cev_deliver_cqe(w, creator, tag, slot, p0, p1);
+    }
+}
+
+CEV_PRESERVE_NONE void cev_reentrant_init_fail(CevWorker *w,
+                                               CevFrameHdr *frame,
+                                               uint32_t tag,
+                                               uint64_t p0,
+                                               uint64_t p1) {
+    CevRt *rt = w->rt;
+    CevUserReentrantHdr *uh = (CevUserReentrantHdr *)((uint8_t *)frame + 64u);
+    __atomic_store_n(&uh->mbox_head, (void *)(uintptr_t)2u, __ATOMIC_RELEASE);
+
+    CevFrameHdr *creator = (CevFrameHdr *)frame->parent;
+    uint16_t slot = frame->parent_slot;
+    frame->parent = NULL;
+    cev_frame_free(w, frame);
+    if (creator != NULL) {
+        cev_deliver_cqe(w, creator, tag, slot, p0, p1);
+    }
+    (void)__atomic_fetch_sub(&rt->reentrant_tasks, 1, __ATOMIC_SEQ_CST);
+    (void)__atomic_fetch_sub(&rt->active_tasks, 1, __ATOMIC_SEQ_CST);
+}
+
+CEV_PRESERVE_NONE void cev_reentrant_send(CevWorker *w,
+                                          CevFrameHdr *caller,
+                                          CevFrameHdr *target,
+                                          CevUserMboxNode *node,
+                                          uint64_t caller_slot,
+                                          void *sret_ptr) {
+    if (caller != NULL && caller == target) {
+        cev_frame_free(w, (CevFrameHdr *)node);
+        cev_rt_trap("reentrant frame cannot call itself");
+    }
+    node->caller_frame = caller;
+    node->caller_slot = (uint16_t)caller_slot;
+    node->flags = 0u;
+    node->sret_ptr = sret_ptr;
+
+    if (caller != NULL && w->is_dedicated != 0u &&
+        (caller->flags & (uint8_t)CEV_FRM_F_REENTRANT) == 0u) {
+        cev_os_ded_arm(w, caller);
+    }
+
+    CevUserReentrantHdr *uh = (CevUserReentrantHdr *)((uint8_t *)target + 64u);
+    void *sentinel = (void *)(uintptr_t)1u;
+    void *closed = (void *)(uintptr_t)2u;
+    void *old = __atomic_load_n(&uh->mbox_head, __ATOMIC_RELAXED);
+
+    for (;;) {
+        if (old == closed) {
+            cev_frame_free(w, (CevFrameHdr *)node);
+            cev_rt_trap("send to closed reentrant frame");
+        }
+        bool was_idle = (old == NULL);
+        node->mbox_next = was_idle ? sentinel : old;
+        if (__atomic_compare_exchange_n(&uh->mbox_head, &old, (void *)node,
+                                        false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            if (was_idle) {
+                (void)__atomic_fetch_add(&w->rt->active_tasks, 1, __ATOMIC_SEQ_CST);
+                cev_sq_schedule_frame(w, target);
+            }
+            return;
+        }
+    }
+}
+
+CEV_PRESERVE_NONE CevUserMboxNode *cev_reentrant_recv(CevWorker *w, CevFrameHdr *frame) {
+    CevUserReentrantHdr *uh = (CevUserReentrantHdr *)((uint8_t *)frame + 64u);
+    void *sentinel = (void *)(uintptr_t)1u;
+    CevUserMboxNode *node = (CevUserMboxNode *)uh->local_queue;
+
+    if (node == NULL) {
+        for (;;) {
+            void *stack = __atomic_exchange_n(&uh->mbox_head, sentinel, __ATOMIC_ACQ_REL);
+            if (stack == sentinel || stack == NULL) {
+                void *expected = sentinel;
+                if (__atomic_compare_exchange_n(&uh->mbox_head, &expected, NULL,
+                                                false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    (void)__atomic_fetch_sub(&w->rt->active_tasks, 1, __ATOMIC_SEQ_CST);
+                    return NULL;
+                }
+                continue;
+            }
+            /* Batch-reverse MPSC Treiber stack into FIFO local_queue (amortized O(1)/msg). */
+            CevUserMboxNode *cur = (CevUserMboxNode *)stack;
+            CevUserMboxNode *prev = NULL;
+            for (;;) {
+                void *nxt = cur->mbox_next;
+                cur->mbox_next = prev;
+                if (nxt == sentinel || nxt == NULL) {
+                    node = cur;
+                    break;
+                }
+                prev = cur;
+                cur = (CevUserMboxNode *)nxt;
+            }
+            break;
+        }
+    }
+
+    uh->local_queue = node->mbox_next;
+    uh->cur_caller = node->caller_frame;
+    uh->cur_sret = node->sret_ptr;
+    uh->cur_slot = node->caller_slot;
+    uh->re_flags = (uint16_t)(uh->re_flags | 2u);
+    return node;
+}
+
+CEV_PRESERVE_NONE void cev_reentrant_reply(CevWorker *w,
+                                           CevFrameHdr *frame,
+                                           uint32_t tag,
+                                           uint64_t p0,
+                                           uint64_t p1) {
+    CevUserReentrantHdr *uh = (CevUserReentrantHdr *)((uint8_t *)frame + 64u);
+    CevFrameHdr *caller = (CevFrameHdr *)uh->cur_caller;
+    uint16_t slot = uh->cur_slot;
+    uh->cur_caller = NULL;
+    uh->cur_sret = NULL;
+    uh->cur_slot = 0u;
+    uh->re_flags = (uint16_t)(uh->re_flags & (uint16_t)~2u);
+    if (caller != NULL) {
+        cev_deliver_cqe(w, caller, tag, slot, p0, p1);
+    }
+}
+
+CEV_PRESERVE_NONE void cev_reentrant_exit(CevWorker *w, CevFrameHdr *frame) {
+    CevRt *rt = w->rt;
+    CevUserReentrantHdr *uh = (CevUserReentrantHdr *)((uint8_t *)frame + 64u);
+    void *sentinel = (void *)(uintptr_t)1u;
+    void *closed = (void *)(uintptr_t)2u;
+
+    void *prev = __atomic_exchange_n(&uh->mbox_head, closed, __ATOMIC_ACQ_REL);
+    if (uh->local_queue != NULL || (prev != sentinel && prev != NULL && prev != closed)) {
+        cev_rt_trap("reentrant frame exited with pending unconsumed requests in mailbox");
+    }
+
+    cev_frame_free(w, frame);
+    (void)__atomic_fetch_sub(&rt->reentrant_tasks, 1, __ATOMIC_SEQ_CST);
+    (void)__atomic_fetch_sub(&rt->active_tasks, 1, __ATOMIC_SEQ_CST);
+    CEV_MUSTTAIL(cev_worker_next(w, NULL));
+}
+
+CEV_PRESERVE_NONE int32_t cev_reentrant_mbox_empty(CevFrameHdr *frame) {
+    CevUserReentrantHdr *uh = (CevUserReentrantHdr *)((uint8_t *)frame + 64u);
+    if (uh->local_queue != NULL) {
+        return 0;
+    }
+    void *sentinel = (void *)(uintptr_t)1u;
+    void *head = __atomic_load_n(&uh->mbox_head, __ATOMIC_ACQUIRE);
+    return (head == sentinel) ? 1 : 0;
 }
 
 /* ---------------------------------------------------------------------------

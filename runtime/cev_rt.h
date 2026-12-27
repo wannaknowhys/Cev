@@ -8,7 +8,7 @@ extern "C" {
 #endif
 
 /* Runtime ABI version checked by cevc driver before compiling/linking. */
-#define CEV_RT_ABI_VERSION 2u
+#define CEV_RT_ABI_VERSION 3u
 
 /* Size-class pool covers 64, 128, 256, 512, 1024, and 2048 byte frames. */
 #define CEV_SLAB_CLASSES 6u
@@ -68,7 +68,8 @@ enum CevFrameFlags {
     CEV_FRM_F_REENTRANT = 0x04u,
     CEV_FRM_F_ANY = 0x08u,
     CEV_FRM_F_COUNTED = 0x10u,
-    CEV_FRM_F_DEDICATED = 0x20u
+    CEV_FRM_F_DEDICATED = 0x20u,
+    CEV_FRM_F_USER_REENTRANT = 0x40u
 };
 
 /* 64-byte Submission Queue Entry (one cache line). */
@@ -116,12 +117,36 @@ typedef struct CevMboxNode {
     CevCqe cqe;          /* offset 32: delivered 32-byte CQE */
 } CevMboxNode;
 
-/* 32-byte MPSC mailbox header placed at offset 64 of every reentrant frame (CEV_FRM_F_REENTRANT). */
+/* 32-byte MPSC mailbox header placed at offset 64 of every any-frame (CEV_FRM_F_REENTRANT). */
 typedef struct CevReentrantHdr {
     void *mbox_head;     /* offset 0 (frame +64): atomic MPSC stack head (NULL=IDLE, 1=SENTINEL, ptr=ACTIVE) */
     void *local_queue;   /* offset 8 (frame +72): consumer-private FIFO drain list */
     uint64_t reserved[2];/* offset 16..32 (frame +80..96) */
 } CevReentrantHdr;
+
+/* 48-byte user reentrant frame header placed at offset 64 (CEV_FRM_F_USER_REENTRANT). */
+typedef struct CevUserReentrantHdr {
+    void *mbox_head;     /* offset 0  (frame +64): NULL=IDLE, 1=SENTINEL(BUSY), 2=CLOSED, ptr=Treiber stack */
+    void *local_queue;   /* offset 8  (frame +72): consumer-private FIFO drain list (batch-reversed) */
+    void *cur_caller;    /* offset 16 (frame +80): active caller CevFrameHdr* (NULL for spawn/none) */
+    void *cur_sret;      /* offset 24 (frame +88): active >16B reply buffer (or init sret before first recv) */
+    uint16_t cur_slot;   /* offset 32 (frame +96): echoed into CevCqe.slot on reply */
+    uint16_t re_flags;   /* offset 34 (frame +98): bit 0 = init_done, bit 1 = has_req */
+    uint32_t reserved0;  /* offset 36 (frame +100) */
+    uint64_t reserved1;  /* offset 40 (frame +104..112) */
+} CevUserReentrantHdr;
+
+/* 40-byte header for slab-allocated user reentrant mailbox node; inline QE follows at align_up(40, alignof(Q)). */
+typedef struct CevUserMboxNode {
+    void *mbox_next;     /* offset 0:  atomic MPSC link (1 = SENTINEL) */
+    void *caller_frame;  /* offset 8:  suspended caller CevFrameHdr* (NULL for spawn) */
+    void *freelist_next; /* offset 16: matches CevFrameHdr.next_ready */
+    uint32_t reserved0;  /* offset 24: matches CevFrameHdr.ip */
+    uint8_t size_class;  /* offset 28: matches CevFrameHdr.size_class */
+    uint8_t flags;       /* offset 29: 0 = request-reply / spawn SQE, 1 = reserved */
+    uint16_t caller_slot;/* offset 30: echoed into CevCqe.slot on reply */
+    void *sret_ptr;      /* offset 32: >16B reply destination in caller/any-frame (NULL if <=16B / spawn) */
+} CevUserMboxNode;
 
 /* 128-byte Vyukov bounded MPMC inline ring descriptor (separate cache lines for prod/cons). */
 typedef struct CevRing {
@@ -177,7 +202,7 @@ typedef struct CevRt {
     void *os_state;            /* offset 288: opaque platform synchronization & slab chunk list */
     uint64_t root_done;        /* offset 296: atomic 1 once root_cqe has been published */
     uint64_t slice_ticks;      /* offset 304: monotonic clock ticks per worker timeslice */
-    uint64_t pad_coord;        /* offset 312..320 */
+    int64_t reentrant_tasks;   /* offset 312: atomic count of live user reentrant frames */
     CevCqe root_cqe;           /* offset 320..352: captured root task completion */
     uint64_t pad_tail[4];      /* offset 352..384 */
 } CevRt;

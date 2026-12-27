@@ -330,6 +330,9 @@ int cev_rt_run_fini_stack(CevRt *rt) {
         }
         cev_mutex_unlock(&os->aux_lock);
         if (node == NULL) {
+            if (atomic_load_explicit((_Atomic int64_t *)&rt->reentrant_tasks, memory_order_seq_cst) != 0) {
+                cev_rt_trap("leaked reentrant frame(s) after shutdown");
+            }
             return CEV_RT_OK;
         }
         if (node->step_fn == NULL) {
@@ -418,6 +421,11 @@ void cev_rt_get_stats(const CevRt *rt, CevRtStats *out_stats) {
 void cev_rt_destroy(CevRt *rt) {
     if (rt == NULL || rt->os_state == NULL) {
         return;
+    }
+    if (cev_rt_emergency_exit_code(rt) == 0 &&
+        atomic_load_explicit((_Atomic int32_t *)&rt->shutdown, memory_order_seq_cst) == 0 &&
+        atomic_load_explicit((_Atomic int64_t *)&rt->reentrant_tasks, memory_order_seq_cst) != 0) {
+        cev_rt_trap("leaked reentrant frame(s) after shutdown");
     }
     CevOsState *os = (CevOsState *)rt->os_state;
 
