@@ -973,19 +973,30 @@ native boundary → explicit conversion → dynamic value
 
 > ⚠️ 待澄清：泛型要到什么程度、有没有 comptime/宏——见 §18 Q7。
 
-### `?T` 必然 Niche 与 Canonical Null 设计原则（2026-12-22 拍板，暂只记原则、不改当前 `null` 实现）
+### `?T` 必然 Niche 与 Canonical Null 规格（2026-12-26 终定并实施）
 
-- **`?T` 必然零开销 Niche（`sizeof(?T) == sizeof(T)`）**：拒绝“同一 `?T` 暗中在 niche 与 `{ tag, payload }` 间切换”的不透明布局；跨包与 FFI ABI 布局必须 100% 确定。对满位宽且无确定性 null 哨兵的类型（如裸 `u64`、满字段 `struct`），写 `?T` 直接编译期报错并指路显式 tagged union；第一版不做 Rust 式 struct 字段借位 niche（句柄包装走类型级显式哨兵）。禁止嵌套 `??T`（与 `T ! E` 不可嵌套同理，单一空位物理上无处安放）。
-- **Canonical 单值 Null 与底层全 1（`~0`）规则**：`?T` 的 `null` 只有一个规范位模式（保证 `==`、hash、原子 CAS 与 FFI 往返退化为精确位比较），拒绝“一切非法值都算 null”的多重表示：
-  1. **内在 niche 类型取底层全 1（`~0`，无符号即最大值、有符号即 `-1`）**：`bool` 为 `0xFF`；纯 `enum` 与带载荷 tagged union 为 **tag 字段全 1**（`u8`=`255`、`i8`=`-1` 等；若 `enum` 显式将某变体赋值为全 1，则 `?Enum` 编译报错，不静默换位；带载荷 tagged union 的 `null` 态 payload 字节未定义且本身禁止默认 `==`）。
-  2. **普通指针 `.* T` 默认哨兵永远为 `0`**（hosted 与 freestanding 一律如此，不随目标配置漂移）；需要地址 0 合法的指针类型、索引句柄、Linux `Fd`（`-1`）、Win32 `Handle`（`-1`）由类型显式声明哨兵（如 `~0` / `-1`），零 freestanding `allowzero` 天窗。
-- **非法位模式与哨兵构造安全分级**：
-  - canonical 之外的非法位模式（如 `?bool` 的 `2..254`、`enum` 除全 1 外的未用 tag）不是 `null` 也不是合法值：在观察点（`switch`、解包、比较、`@tag`；解包语法不提前绑定 `!`，留待后续与 `T ! E` 正交定型）按四档构建模式处理——`Debug` / `ReleaseSafe` trap，`ReleaseFast` / `ReleaseSmall` 为调用方契约；单纯搬运（赋值、`memcpy`、传参）不观察。
-  - 从原始值构造哨兵型 `.Some(raw)` 时，编译期常量等于哨兵直接报错；运行期值同上四档检查。
+- **`?T` 必然零开销 Niche（`sizeof(?T) == sizeof(T)`）与收口类型集**：拒绝“同一 `?T` 暗中在 niche 与 `{ tag, payload }` 间切换”的不透明布局；跨包与 FFI ABI 布局必须 100% 确定。当前 `?T` 仅支持三类具有确定性内在空位的类型：**指针 `?.* T`、函数指针 `?fn(...)`（含 `sync`/`extern`）、枚举 `?Enum`（纯枚举与带载荷 tagged union）**。
+  - **明确排除 `?bool`**：避免把匿名三态糖混进类型系统；需要三态时显式定义具名 3 变体 `enum`（同样 1 字节且穷尽 `switch`）。
+  - **禁止资源失败伪装成 `?T`**：文件/套接字打开、内存分配等有失败原因的操作一律返回 `T ! E`（如 `File ! IoError`、`[] u8 ! AllocError`）；`?T` 仅表达无错误语义的合法缺失。
+  - 对满位宽或无内在 niche 类型（如裸整数、`bool`、`struct`、切片、`str`），写 `?T` 直接编译报错并指路显式 tagged union；不做 Rust 式 struct 字段借位 niche；禁止嵌套 `??T`（与 `T ! E` 不可嵌套同理）。
+- **默认非空指针/函数指针 + Canonical 单值 Null**：
+  1. **指针 `.* T` 与函数指针 `fn(...)` 默认非空**；可空必须显式写作 `?.* T` / `?fn(...)`，其 `null` 位模式**在 hosted 与 freestanding 下统一固定为 `0`**（不分裂包生态、保持 `.bss` 零初始化与 C FFI 同构；裸机若需访问硬件 `0x0` 地址如中断向量表，后续走显式整数地址 volatile 原语，不污染 `.* T` 非空语义）。
+  2. **枚举 `?Enum`（含带载荷 tagged union）取底层 tag 全 1（`~0`，无符号即最大值、有符号即 `-1`）**作为唯一 canonical `null`（若 `enum` 显式将某变体赋值为全 1，则 `?Enum` 编译报错，不静默换位；带载荷 tagged union 的 `null` 态 payload 字节未定义且本身禁止默认 `==`）。
+  3. 拒绝“一切非法值都算 null”的多重表示：canonical 之外的非法位模式（如 FFI/内存破坏写入的未用枚举 tag）不是 `null` 也不是合法值，在观察点（`switch`、`.?`、`== null`/`!= null`、`.@ok_or`）按四档构建模式处理——`Debug` / `ReleaseSafe` trap，`ReleaseFast` / `ReleaseSmall` 为调用方契约；单纯搬运不观察。
+- **构造、观察、解包与 `T ! E` 桥接**：
+  - **构造与判空**：`T -> ?T` 隐式提升（如 `var p: ?.* i32 = x.&;`、`var c: ?Color = Color.Red;`）；空值统一写 `null`；支持 `opt == null` 与 `opt != null`。
+  - **穷尽 `switch` 解包**：`switch (opt)` 支持 `case null:` 与 `case .Some(v):`（或 `case .Some(_):`），列全两者即穷尽（禁止冗余 `else:`）。
+  - **后缀强制解包 `opt.?`（四档检查）**：取出非空值 `T`；为空时 `Debug` / `ReleaseSafe` trap（`"unwrap null optional"`），`ReleaseFast` / `ReleaseSmall` 为调用方契约。支持链式后缀（如 `node.next.?.*`）。
+  - **后缀桥接 `opt.@ok_or(err)`（`?T` → `T ! E`）**：非空产 `.Ok(v)`，为 `null` 产错误值 `err`（支持从上下文 `T ! E` 推断 `.ErrVariant` 简写），可直接衔接 `T ! E` 的后缀 `!` 传播（如 `users.get(id).@ok_or(.NotFound)!`）。
+  - **`T ! E` 全档位强制解包 `res.@unwrap()`**：取出 `.Ok(v)`，若为错误变体则在**全部四档（含 `ReleaseFast` / `ReleaseSmall`）无条件 trap**（不设绕过档——OOM/IO 失败是运行期外部事件，绝不转为静默 UB）。
+  - **非 `extern` Cev 函数返回 `?.* T` 告警**：编译器对非 `extern` 函数返回 `?.* T` 产出 `warning`（`extern` C 函数不告警），在标准库实践中检验是否存在真正必须返回 `?.* T` 的场景，防止“拿空指针扛失败”回潮。
+- **数值 `.@cast` 检查与折叠规则**：
+  - **断言式强转 `int.@cast(.* T)` / `int.@cast(Enum)`**：编译期常量非法（`0` 转非空指针、未声明枚举值）直接报错；运行期值在 `Debug` / `ReleaseSafe` 检错 trap，在 `ReleaseFast` / `ReleaseSmall` 为调用方契约。
+  - **可失败转换 `int.@cast(?.* T)` / `int.@cast(?Enum)`**：`int -> ?.* T` 全值域合法（`0` 变 `null`，零开销）；`int -> ?Enum` 保留所有已声明变体值，将**一切未定义整数值统一折叠为 canonical `null`（全 1）**，使纯 Cev 转换永不产生脏位模式。
 - **`global` 零初始化与 `enum` ABI 规则**：
-  - `global var` 缺省零初始化仅对哨兵为 `0` 的 `?T`（如 `?.* T`）合法并等于 `null`；对哨兵非 `0` 的 `?T`（如 `?Fd`，全 0 为 `.Some(0)` 即 stdin），无初始值的 `global var` 直接编译报错，强制显式写 `= null` 或具体初始值。
-  - `enum` 取全 1 作 null 后，新增变体不改布局也不漂移 `null`；但变体集本身属于包 ABI 的一部分——源码级重编译靠穷尽 `switch` 兜底，二进制分发时变体集增删记为包 ABI 变更（需升包版本，工具链检查后续补齐）。
-- **LLVM 0 地址双层防护**：普通 `.* T` 不盲目贴 LLVM `nonnull` 属性（仅当类型明确排除 0 且解包为 `.Some(p)` 后才可贴）；允许地址 0 合法的目标/函数在 LLVM IR 上须配合 `null-pointer-is-valid="true"`，硬件中断向量表写入走 `volatile` 访问。哨兵语法待 `std/fs` 的 `File` 句柄真实需要时再定。
+  - `global var` 缺省零初始化仅对哨兵为 `0` 的 `?T`（`?.* T`、`?fn(...)`）合法并等于 `null`；对哨兵非 `0` 的 `?Enum`，无初始值的 `global var` 编译报错，强制显式写 `= null` 或具体初始值。
+  - `enum` 取全 1 作 null 后，新增变体不改布局也不漂移 `null`；但变体集增删在语义层记为包 ABI 变更（源码级重编译靠穷尽 `switch` 兜底，二进制分发需升包版本）。
+  - LLVM 侧不盲目对裸 `.* T` 贴 `nonnull`；仅当解包确认为非空且与目标规则一致时才利用非空信息。
 
 ### 三禁：源码层零隐式机制（2026-10-15 用户拍板）
 
@@ -1043,7 +1054,7 @@ native boundary → explicit conversion → dynamic value
   - 数组字面量与 `.len`：`[1, 2, 3]`（目标上下文推断元素类型并查范围，无上下文默认 `i32`/`f64`）；定长数组与字符串均支持 `.len`（返回 `usize`）。
   - 类型别名：`typedef ArrPtr = .* [4]i32;`（禁止循环 `typedef`）。
 - **`null`、`char` 字面量、多进制整数、复合赋值与 `.ptr`（2026-12-12 拍板）**：
-  - **`null` 空指针字面量**：无类型空指针关键字，可匹配任意指针类型与函数指针类型（`var p: .* Node = null;`、`var cb: sync fn(i32) i32 = null;`、`cb == null` / `cb != null` / `null.@cast(...)`），严禁赋值给整数或与整数比较。
+  - **`null` 可选空值字面量**：无类型空值关键字，仅匹配可选类型 `?T`（`?.* T`、`?fn(...)`、`?Enum`，如 `var p: ?.* Node = null;`、`var cb: ?sync fn(i32) i32 = null;`、`var c: ?Color = null;`、`p == null` / `p != null` / `null.@cast(?.* T)`）；非空指针 `.* T` 与非空函数指针 `fn(...)` 不接受 `null`，严禁赋值给整数或与整数比较。
   - **字符字面量 `'a'` 与前端转义解码**：前端在 `cev_core` 内将 `'...'` 与 `"..."` 中的转义序列（`\n`、`\t`、`\r`、`\0`、`\\`、`\"`、`\'`、`\xHH`；不支持 C 八进制转义）解码为精确字节值/字节数组；`'a'` 作为无类型字节/整数常量可按目标整数类型范围检查定型，无上下文时默认 `u8`。字符串字面量可包含 `\0`，`.len` 严格为解码后字节数，且 `.rodata` 末尾仍隐式补 `\0`。
   - **多进制整数字面量**：支持十进制、`0x` 十六进制、`0b` 二进制、`0o` 八进制（均支持 `_` 分隔符）。
   - **复合赋值语句**：支持全部 16 个二元算术/位运算复合赋值（`+=`、`-=`、`*=`、`/=`、`%=`、`+%=`、`-%=`、`*%=`、`+|=`、`-|=`, `*|=`, `&=`、`|=`, `^=`、`<<=`、`>>=`）；仅作语句（非表达式，禁止链式赋值），右侧表达式整体结合，`lhs` 仅求值一次，且严格遵守 `const` 不可变与零隐式数值转换规则。
