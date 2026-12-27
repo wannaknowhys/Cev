@@ -1,7 +1,7 @@
 # Cev TODO（放行边界与后续演进待办）
 
 > 与根目录 [`DESIGN.md`](DESIGN.md)、[`DONE.md`](DONE.md) 并列维护，记录已明确“暂时放行”的工程边界及后续排期任务；已完成并验证的条目按规范原文归档至 `DONE.md`。
-> 基线：GitHub Actions 8-job CI（Linux LLVM 19–22 含 LLVM 22 `--require-io-uring`、Windows Clang+MSVC 差分、macOS arm64 Homebrew LLVM、Alpine musl 静态构建、Linux ASan+UBSan 全范围）全套测试 `-Werror` 零警告通过（`133/133` RT ABI + `cev_rt.c` 产出 IR 守卫、`261/261` IR lint+verify、`36/36` syntax、`153/153` sema、`16/16` runtime、`224/224` e2e；`std/mem`、`std/fs` `io_uring`/IOCP、`std/time`、`std/cpu`、hosted/embedded 信号隔离、`@offload` 挂起亲和性）。
+> 基线：GitHub Actions 8-job CI（Linux LLVM 19–22 含 LLVM 22 `--require-io-uring`、Windows Clang+MSVC 差分、macOS arm64 Homebrew LLVM、Alpine musl 静态构建、Linux ASan+UBSan 全范围）全套测试 `-Werror` 零警告通过（`reentrant fn`、`?T` niche、包级 `init()`/`fini()`、`std/mem`、`std/io`、`std/stdio`、`std/fs` `io_uring`/IOCP、`std/log`、`std/time`、`std/cpu`、hosted/embedded 信号隔离、`@offload` 挂起亲和性）。
 
 ---
 
@@ -52,8 +52,11 @@
 
 ## 2. 后续核心演进路线
 
-- [ ] **包级 `global struct` 单例与 `init`/`fini` 逆拓扑序生命周期**（`DESIGN.md` §5 / §6.1 / §10）
-  - Package v1（`cev.pkg`、`import`、`pub`、子目录递归、单平台后缀）与单文件 `on_exit` 已落地归档；后续补齐 `global struct` 进程级单例以及按拓扑序/逆拓扑序执行的 `await pkg.init()` / `await pkg.fini()`（汇合条件：`fini` 完成 ∧ `active_tasks == 0`）。
+- [x] **包级 `global` 变量与 `init`/`fini` 逆拓扑序生命周期**（`DESIGN.md` §5 / §6.1 / §10）
+  - 已落地：包级 `global` 与按拓扑序/逆拓扑序执行的 `init()` / `fini()`（Phase 1 `active_tasks == 0` 排空 → Phase 2 LIFO `fini()`）；`global struct` 语法糖暂不引入，由编译器在包级汇总全局状态。
+
+- [x] **用户级可重入帧 `reentrant fn` 与 `std/io` / `std/stdio` / `std/log`**（`DESIGN.md` §5.3）
+  - 已落地：`reentrant fn` / `receive` / `reply` / `@mbox_empty()`、ABI v3 值拷贝内联邮箱节点、MIR 五态格 `reply` 校验、全 4 档关机泄漏 trap；基于其落地的零状态 `std/io`、进程标准流 `std/stdio`（`stdin`/`stdout`/`stderr`）与常驻热切日志服务 `std/log`。
 
 - [ ] **`move` 语义（与线性资源边界联动）**（`DESIGN.md` §8–§9）
   - 已有 `std/mem` 分配器与 `std/fs.File`（当前按单所有权契约约定、未引入借用检查器）；待扩展 `stream` / socket 等更多线性资源句柄时，统一在 `spawn` / `await.any` 与所有权转移边界落地 `move` 语义及 use-after-move 静态检查。

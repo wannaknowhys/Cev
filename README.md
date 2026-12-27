@@ -127,8 +127,8 @@ Note: On Linux containers with `seccomp` blocking `io_uring_setup`, the `io_urin
 
 ## Current Status
 
-- **Completed**: Async I/O and `std/fs` work end-to-end across Linux (`io_uring` + offload fallback), Windows (`IOCP` + offload fallback), and macOS (POSIX offload), along with the initial `std/mem` allocator foundation, C11 freestanding runtime core (`runtime/cev_rt.c`), and P0/P1 compiler and runtime safety fixes.
-- **Known limitations**: Escape checking is scoped to Route A obvious local/parameter escapes (not a full borrow checker); on POSIX hosts the runtime still links against the host `libc` (`pthread`/syscalls), while Windows pure Cev executables default to `-nostdlib` (`kernel32.dll` only); `std/` covers core `mem`, `fs`, `time`, and `cpu` so far.
+- **Completed**: Async I/O and `std/fs` (including `file_size`) work end-to-end across Linux (`io_uring` + offload fallback), Windows (`IOCP` + offload fallback), and macOS (POSIX offload); `std/mem` explicit allocator foundation; zero-overhead `?T` niche optionals; package-level `global` state and topological `init()`/`fini()`; user-level reentrant frames (`reentrant fn` / `receive` / `reply` / `@mbox_empty()`); `std/io` zero-state I/O vocabulary & error taxonomy; `std/stdio` reentrant `stdin`/`stdout`/`stderr` streams; `std/log` persistent async logging service; C11 freestanding runtime core (`runtime/cev_rt.c`).
+- **Known limitations**: Escape checking is scoped to Route A obvious local/parameter escapes (not a full borrow checker); `reentrant` handles are copyable 8-byte pointers whose two-phase shutdown relies on programmer contract (guarded by runtime `CLOSED` and shutdown-leak traps) until `move` ownership lands; on POSIX hosts the runtime still links against the host `libc` (`pthread`/syscalls), while Windows pure Cev executables default to `-nostdlib` (`kernel32.dll` only); `std/` covers `mem`, `io`, `stdio`, `fs`, `log`, `time`, and `cpu` so far.
 
 ## Documentation
 
