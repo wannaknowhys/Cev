@@ -1,0 +1,73 @@
+// End-to-end regression: block-terminated statements followed by '(' statements
+// (if / else-if / switch / bare block / labeled block / defer / while-if-break).
+
+sync fn noop() {}
+
+fn main() i32 {
+    var b: [4] u8 = [1, 2, 3, 4];
+    var p: .* u8 = b.ptr;
+    var x: i32 = 0;
+
+    if (true) { noop(); }
+    (p).* = 8;
+    if (b[0] != 8) { return 1; }
+
+    if (true) { noop(); } (p).* = 9;
+    if (b[0] != 9) { return 2; }
+
+    if (true) { noop(); }; (p).* = 10;
+    if (b[0] != 10) { return 3; }
+
+    if (x == 1) {
+        noop();
+    } else if (x == 0) {
+        noop();
+    }
+    (p).* = 11;
+    if (b[0] != 11) { return 4; }
+
+    if (x == 1) { noop(); } else noop();
+    (p).* = 12;
+    if (b[0] != 12) { return 5; }
+
+    var i: i32 = 0;
+    while (i < 2) {
+        if (i == 1) { break; }
+        (p).* = 13;
+        i += 1;
+    }
+    if (b[0] != 13) { return 6; }
+
+    switch (x) {
+        case 0: { noop(); }
+        else: { noop(); }
+    }
+    (p).* = 14;
+    if (b[0] != 14) { return 7; }
+
+    {
+        var tmp: u8 = 1;
+        _ = tmp;
+    }
+    (p).* = 15;
+    if (b[0] != 15) { return 8; }
+
+    blk: {
+        break :blk;
+    }
+    (p).* = 16;
+    if (b[0] != 16) { return 9; }
+
+    defer { noop(); }
+    (p).* = 17;
+    if (b[0] != 17) { return 10; }
+
+    // Pointer arithmetic cast-back paren store pattern from C->Cev translation
+    const base_addr: usize = b.ptr.@cast(usize);
+    if (true) { noop(); }
+    ((base_addr + 2).@cast(.* u8)).* = 99;
+    if (b[2] != 99) { return 11; }
+
+    @println("block_boundary_ok");
+    return 0;
+}

@@ -1766,6 +1766,22 @@ static CevTokenKind compound_assign_binop(CevTokenKind k) {
     }
 }
 
+static bool expr_ends_with_block(const CevExpr *e) {
+    while (e != NULL) {
+        if (e->kind == EXPR_BLOCK || e->kind == EXPR_SWITCH) {
+            return true;
+        }
+        if (e->kind == EXPR_IF) {
+            e = (e->as.if_expr.else_branch != NULL)
+                    ? e->as.if_expr.else_branch
+                    : e->as.if_expr.then_branch;
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+
 static CevStmt *parse_stmt(Parser *p) {
     if (p->fatal) return NULL;
     const CevToken *t = cur(p);
@@ -1922,6 +1938,40 @@ static CevStmt *parse_stmt(Parser *p) {
         return st;
     }
 
+    if (t->kind == TOK_KW_IF || t->kind == TOK_KW_SWITCH || t->kind == TOK_LBRACE ||
+        (t->kind == TOK_IDENT && peek(p, 1u)->kind == TOK_COLON && peek(p, 2u)->kind == TOK_LBRACE)) {
+        CevExpr *bexpr = NULL;
+        if (t->kind == TOK_KW_IF) {
+            bexpr = parse_if_expr(p);
+        } else if (t->kind == TOK_KW_SWITCH) {
+            bexpr = parse_switch_expr(p);
+        } else if (t->kind == TOK_LBRACE) {
+            bexpr = parse_block(p);
+        } else {
+            advance(p); /* label */
+            advance(p); /* ':' */
+            bexpr = parse_block(p);
+            if (bexpr != NULL) {
+                bexpr->span = span_cover(t->span, bexpr->span);
+                bexpr->as.block.has_label = true;
+                bexpr->as.block.label = t->text;
+                bexpr->as.block.label_span = t->span;
+            }
+        }
+        if (bexpr == NULL) return NULL;
+        if (expr_ends_with_block(bexpr)) {
+            match(p, TOK_SEMI);
+        } else {
+            if (!expect(p, TOK_SEMI, "';' after expression")) return NULL;
+        }
+        CevStmt *st = alloc_node(p, sizeof(CevStmt));
+        if (st == NULL) return NULL;
+        st->kind = STMT_EXPR;
+        st->span = bexpr->span;
+        st->as.expr_stmt.expr = bexpr;
+        return st;
+    }
+
     CevExpr *expr = parse_expr(p);
     if (expr == NULL) return NULL;
 
@@ -1942,11 +1992,7 @@ static CevStmt *parse_stmt(Parser *p) {
         return st;
     }
 
-    if (expr->kind == EXPR_IF || expr->kind == EXPR_BLOCK || expr->kind == EXPR_SWITCH) {
-        match(p, TOK_SEMI);
-    } else {
-        if (!expect(p, TOK_SEMI, "';' after expression")) return NULL;
-    }
+    if (!expect(p, TOK_SEMI, "';' after expression")) return NULL;
 
     CevStmt *st = alloc_node(p, sizeof(CevStmt));
     if (st == NULL) return NULL;

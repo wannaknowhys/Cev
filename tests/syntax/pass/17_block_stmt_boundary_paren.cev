@@ -1,0 +1,63 @@
+// Syntax regression for statement-position block boundaries followed by '(' statements.
+
+sync fn noop() {}
+
+fn main() i32 {
+    var b: [4] u8 = [1, 2, 3, 4];
+    var p: .* u8 = b.ptr;
+    var x: i32 = 0;
+
+    // 1. if-block followed by paren statement (newline, same-line no semi, same-line with optional semi)
+    if (true) { noop(); }
+    (p).* = 8;
+
+    if (true) { noop(); } (p).* = 9;
+    if (true) { noop(); }; (p).* = 10;
+
+    // 2. else-if chain ending in block vs ending in non-block expression (requiring ';')
+    if (x == 1) {
+        noop();
+    } else if (x == 0) {
+        noop();
+    }
+    (p).* = 11;
+
+    if (x == 1) { noop(); } else noop();
+    (p).* = 12;
+
+    // 3. while body with if-break followed by paren store (probe13)
+    var i: i32 = 0;
+    while (i < 2) {
+        if (i == 1) { break; }
+        (p).* = 13;
+        i += 1;
+    }
+
+    // 4. switch, bare block, labeled block, and defer block followed by paren store
+    switch (x) {
+        case 0: { noop(); }
+        else: { noop(); }
+    }
+    (p).* = 14;
+
+    {
+        var inner: u8 = 1;
+        _ = inner;
+    }
+    (p).* = 15;
+
+    blk: {
+        break :blk;
+    }
+    (p).* = 16;
+
+    defer { noop(); }
+    (p).* = 17;
+
+    // 5. Expression-position block/if chaining remains unaffected
+    const v: u8 = (if (true) p else p).*;
+    const v2: u8 = blk2: { break :blk2 p; }.*;
+    _ = v;
+    _ = v2;
+    return 0;
+}

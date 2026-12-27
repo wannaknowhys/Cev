@@ -862,6 +862,16 @@
       "cleanup_files": [
         "temp/e2e_69_log_1.tmp"
       ]
+    },
+    {
+      "name": "70_block_stmt_boundary_paren",
+      "file": "tests/e2e/lang/70_block_stmt_boundary_paren.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "block_boundary_ok\n"
     }
   ],
   "ir_checks": [

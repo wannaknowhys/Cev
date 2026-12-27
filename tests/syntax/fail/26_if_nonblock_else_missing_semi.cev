@@ -1,0 +1,8 @@
+// EXPECT-ERROR: expected ';' after expression
+sync fn noop() {}
+
+fn main() i32 {
+    var x: i32 = 0;
+    if (x == 1) { noop(); } else noop()
+    return 0;
+}
