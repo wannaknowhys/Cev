@@ -58,13 +58,13 @@ pub enum AllocError {
 }
 
 pub struct AllocatorVTable {
-    alloc: sync fn(.* void, usize, usize) [] u8 ! AllocError,
-    resize: sync fn(.* void, [] u8, usize, usize) bool,
-    free: sync fn(.* void, [] u8, usize),
+    alloc: sync fn(?.* void, usize, usize) [] u8 ! AllocError,
+    resize: sync fn(?.* void, [] u8, usize, usize) bool,
+    free: sync fn(?.* void, [] u8, usize),
 }
 
 pub struct Allocator {
-    ctx: .* void,
+    ctx: ?.* void,
     vtable: .* const AllocatorVTable,
 }
 

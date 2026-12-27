@@ -241,6 +241,11 @@ static void format_type_name(const SemaType *t, char *buf, size_t cap, size_t *p
                          t->as.fn.is_sync ? "sync fn(...)" : "fn(...)");
         }
         break;
+    case STY_OPT:
+        n = snprintf(buf + *pos, cap - *pos, "?");
+        if (n > 0) *pos += (size_t)n;
+        format_type_name(t->as.opt.inner, buf, cap, pos);
+        return;
     }
     if (n > 0) {
         *pos += (size_t)n;
@@ -309,6 +314,8 @@ static bool same_base_type(const SemaType *a, const SemaType *b, bool check_cons
             }
         }
         return same_base_type(a->as.fn.ret_type, b->as.fn.ret_type, true);
+    case STY_OPT:
+        return same_base_type(a->as.opt.inner, b->as.opt.inner, true);
     }
     return false;
 }
@@ -719,6 +726,242 @@ static SemaType *resolve_typedef_idx(Sema *s, size_t idx) {
     return res;
 }
 
+static bool check_opt_enum_sentinel(Sema *s, const CevEnumDecl *ed, CevSpan span) {
+    if (ed == NULL || ed->resolved_tag_type == NULL) return true;
+    const SemaType *tag_ty = ed->resolved_tag_type;
+    bool is_signed = tag_ty->as.int_ty.is_signed;
+    uint8_t bits = tag_ty->as.int_ty.is_size ? 64u : tag_ty->as.int_ty.bits;
+    uint64_t all_ones_u = (bits == 64u) ? UINT64_MAX : ((1ULL << bits) - 1ULL);
+    for (size_t i = 0u; i < ed->variant_count; i++) {
+        bool hit = is_signed ? (ed->variants[i].tag_signed == -1)
+                             : (ed->variants[i].tag_unsigned == all_ones_u);
+        if (hit) {
+            cev_diag_errorf(
+                s->diags, span,
+                "cannot form optional '?%.*s': variant '%.*s' occupies the canonical null sentinel (all-ones); use a wider tag type or an explicit tagged union",
+                (int)ed->name.len, ed->name.ptr,
+                (int)ed->variants[i].name.len, ed->variants[i].name.ptr);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool validate_type_opt_enums_depth(Sema *s, const SemaType *t, CevSpan span, int depth) {
+    if (t == NULL || depth > 64) return true;
+    switch (t->kind) {
+    case STY_OPT:
+        if (t->as.opt.inner != NULL && t->as.opt.inner->kind == STY_ENUM) {
+            if (!check_opt_enum_sentinel(s, t->as.opt.inner->as.enm.decl, span)) {
+                return false;
+            }
+        }
+        return validate_type_opt_enums_depth(s, t->as.opt.inner, span, depth + 1);
+    case STY_PTR:
+        return validate_type_opt_enums_depth(s, t->as.ptr.inner, span, depth + 1);
+    case STY_ARRAY:
+        return validate_type_opt_enums_depth(s, t->as.array.elem, span, depth + 1);
+    case STY_SLICE:
+        return validate_type_opt_enums_depth(s, t->as.slice.elem, span, depth + 1);
+    case STY_FN:
+        for (size_t i = 0u; i < t->as.fn.param_count; i++) {
+            if (!validate_type_opt_enums_depth(s, t->as.fn.param_types[i], span, depth + 1)) {
+                return false;
+            }
+        }
+        return validate_type_opt_enums_depth(s, t->as.fn.ret_type, span, depth + 1);
+    default:
+        return true;
+    }
+}
+
+static bool type_has_nonzero_opt_sentinel_depth(const SemaType *t, int depth) {
+    if (t == NULL || depth > 32) return false;
+    switch (t->kind) {
+    case STY_OPT:
+        return t->as.opt.inner != NULL && t->as.opt.inner->kind == STY_ENUM;
+    case STY_ARRAY:
+        return type_has_nonzero_opt_sentinel_depth(t->as.array.elem, depth + 1);
+    case STY_STRUCT:
+        if (t->as.strct.decl == NULL) return false;
+        for (size_t i = 0u; i < t->as.strct.decl->field_count; i++) {
+            if (type_has_nonzero_opt_sentinel_depth(t->as.strct.decl->fields[i].resolved_type, depth + 1)) {
+                return true;
+            }
+        }
+        return false;
+    default:
+        return false;
+    }
+}
+
+static SemaType *make_opt_type(Sema *s, SemaType *inner, CevSpan span) {
+    if (inner == NULL) return NULL;
+    if (inner->kind == STY_OPT) {
+        cev_diag_errorf(s->diags, span,
+                        "nested optional type '?%s' is not allowed",
+                        type_str(s, inner));
+        return NULL;
+    }
+    if (inner->kind == STY_BOOL) {
+        cev_diag_errorf(s->diags, span,
+                        "optional '?bool' is not supported; define a 3-variant enum instead");
+        return NULL;
+    }
+    if (inner->kind == STY_ENUM && inner->as.enm.decl != NULL && inner->as.enm.decl->is_result) {
+        cev_diag_errorf(s->diags, span,
+                        "optional error union '?(%s)' is not allowed",
+                        type_str(s, inner));
+        return NULL;
+    }
+    if (inner->kind != STY_PTR && inner->kind != STY_FN && inner->kind != STY_ENUM) {
+        cev_diag_errorf(s->diags, span,
+                        "type '%s' has no deterministic niche for optional '?%s'; use an explicit tagged union instead",
+                        type_str(s, inner), type_str(s, inner));
+        return NULL;
+    }
+    if (inner->kind == STY_ENUM && s->decl_types_ready) {
+        if (!check_opt_enum_sentinel(s, inner->as.enm.decl, span)) {
+            return NULL;
+        }
+    }
+    SemaType *opt = make_type(s, STY_OPT);
+    if (opt == NULL) return NULL;
+    opt->as.opt.inner = inner;
+    return opt;
+}
+
+static SemaType *make_result_type(Sema *s,
+                                  SemaType *ok_ty,
+                                  SemaType *err_ty,
+                                  CevSpan span,
+                                  CevSpan ok_span,
+                                  CevSpan err_span) {
+    if (ok_ty == NULL || err_ty == NULL) return NULL;
+    if (ok_ty->kind == STY_ENUM && ok_ty->as.enm.decl != NULL && ok_ty->as.enm.decl->is_result) {
+        cev_diag_errorf(s->diags, span,
+                        "nested error union '(%s) ! %s' is not allowed",
+                        type_str(s, ok_ty), type_str(s, err_ty));
+        return NULL;
+    }
+    if (err_ty->kind == STY_ENUM && err_ty->as.enm.decl != NULL && err_ty->as.enm.decl->is_result) {
+        cev_diag_errorf(s->diags, err_span,
+                        "error type in 'T ! E' cannot be an error union '%s'",
+                        type_str(s, err_ty));
+        return NULL;
+    }
+    if (err_ty->kind != STY_ENUM || err_ty->as.enm.decl == NULL) {
+        cev_diag_errorf(s->diags, err_span,
+                        "error type in 'T ! E' must be an enum, got '%s'",
+                        type_str(s, err_ty));
+        return NULL;
+    }
+    CevEnumDecl *err_ed = err_ty->as.enm.decl;
+    if (err_ed->variant_count == 0u) {
+        cev_diag_errorf(s->diags, err_span,
+                        "error enum '%.*s' in 'T ! E' must declare at least one variant",
+                        (int)err_ed->name.len, err_ed->name.ptr);
+        return NULL;
+    }
+    for (size_t k = 0u; k < err_ed->variant_count; k++) {
+        if (cev_str_eq_cstr(err_ed->variants[k].name, "Ok")) {
+            cev_diag_errorf(s->diags, err_span,
+                            "error enum '%.*s' in 'T ! E' cannot declare a variant named 'Ok' (reserved for result success)",
+                            (int)err_ed->name.len, err_ed->name.ptr);
+            return NULL;
+        }
+    }
+    for (size_t i = 0u; i < s->prog->enum_count; i++) {
+        CevEnumDecl *ed = s->prog->enums[i];
+        if (ed->is_result &&
+            same_base_type(ed->result_ok_type, ok_ty, true) &&
+            same_base_type(ed->result_err_type, err_ty, true)) {
+            return ed->resolved_type;
+        }
+    }
+    size_t total_vars = 1u + err_ed->variant_count;
+    CevEnumDecl *ed = cev_arena_alloc(s->arena, sizeof(CevEnumDecl), sizeof(void *));
+    CevEnumVariant *vars = cev_arena_alloc(s->arena, total_vars * sizeof(CevEnumVariant), sizeof(void *));
+    if (ed == NULL || vars == NULL) {
+        s->diags->oom = true;
+        return NULL;
+    }
+    memset(ed, 0, sizeof(*ed));
+    memset(vars, 0, total_vars * sizeof(CevEnumVariant));
+    char name_buf[48];
+    int nlen = snprintf(name_buf, sizeof(name_buf), "__cev_res_%zu", s->next_result_id++);
+    char *ncopy = cev_arena_alloc(s->arena, (size_t)nlen + 1u, 1u);
+    if (ncopy == NULL) {
+        s->diags->oom = true;
+        return NULL;
+    }
+    memcpy(ncopy, name_buf, (size_t)nlen + 1u);
+    ed->name.ptr = ncopy;
+    ed->name.len = (size_t)nlen;
+    ed->resolved_tag_type = s->ty_u32;
+    ed->variants = vars;
+    ed->variant_count = total_vars;
+    ed->is_result = true;
+    ed->result_ok_type = ok_ty;
+    ed->result_err_type = err_ty;
+    ed->span = span;
+
+    vars[0].name.ptr = "Ok";
+    vars[0].name.len = 2u;
+    vars[0].resolved_payload = (ok_ty->kind == STY_VOID) ? NULL : ok_ty;
+    vars[0].tag_signed = 0;
+    vars[0].tag_unsigned = 0u;
+    vars[0].span = ok_span;
+
+    bool any_payload = (ok_ty->kind != STY_VOID);
+    for (size_t k = 0u; k < err_ed->variant_count; k++) {
+        SemaType *vp = err_ed->variants[k].resolved_payload;
+        if (vp == NULL && err_ed->variants[k].payload_type != NULL) {
+            vp = resolve_type(s, err_ed->variants[k].payload_type);
+            if (vp == NULL) return NULL;
+        }
+        vars[1u + k].name = err_ed->variants[k].name;
+        vars[1u + k].resolved_payload = vp;
+        vars[1u + k].tag_signed = (int64_t)(1u + k);
+        vars[1u + k].tag_unsigned = (uint64_t)(1u + k);
+        vars[1u + k].span = err_ed->variants[k].span;
+        if (vp != NULL) any_payload = true;
+    }
+    ed->has_payload = any_payload;
+
+    SemaType *rt = make_type(s, STY_ENUM);
+    if (rt == NULL) return NULL;
+    rt->as.enm.decl = ed;
+    ed->resolved_type = rt;
+
+    size_t new_count = s->prog->enum_count + 1u;
+    CevEnumDecl **next_enums = cev_arena_alloc(s->arena, new_count * sizeof(CevEnumDecl *), sizeof(void *));
+    if (next_enums == NULL) {
+        s->diags->oom = true;
+        return NULL;
+    }
+    if (s->prog->enum_count > 0u) {
+        memcpy(next_enums, s->prog->enums, s->prog->enum_count * sizeof(CevEnumDecl *));
+    }
+    next_enums[s->prog->enum_count] = ed;
+    s->prog->enums = next_enums;
+    s->prog->enum_count = new_count;
+    if (s->decl_types_ready) {
+        CevTypeLayout rlo = { 0u, 1u };
+        CevLayoutStatus rst = cev_type_layout(rt, &s->arena->allocator, &rlo);
+        if (rst == CEV_LAYOUT_ERR_OOM) {
+            s->diags->oom = true;
+            return NULL;
+        }
+        if (rst != CEV_LAYOUT_OK) {
+            cev_diag_errorf(s->diags, span,
+                            "result type size overflows maximum object size");
+            return NULL;
+        }
+    }
+    return rt;
+}
+
 static SemaType *resolve_type(Sema *s, const CevType *t) {
     if (t == NULL) {
         return s->ty_void;
@@ -914,128 +1157,13 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
         if (ok_ty == NULL) return NULL;
         SemaType *err_ty = resolve_type(s, t->as.result.err_type);
         if (err_ty == NULL) return NULL;
-        if (ok_ty->kind == STY_ENUM && ok_ty->as.enm.decl != NULL && ok_ty->as.enm.decl->is_result) {
-            cev_diag_errorf(s->diags, t->span,
-                            "nested error union '(%s) ! %s' is not allowed",
-                            type_str(s, ok_ty), type_str(s, err_ty));
-            return NULL;
-        }
-        if (err_ty->kind == STY_ENUM && err_ty->as.enm.decl != NULL && err_ty->as.enm.decl->is_result) {
-            cev_diag_errorf(s->diags, t->as.result.err_type->span,
-                            "error type in 'T ! E' cannot be an error union '%s'",
-                            type_str(s, err_ty));
-            return NULL;
-        }
-        if (err_ty->kind != STY_ENUM || err_ty->as.enm.decl == NULL) {
-            cev_diag_errorf(s->diags, t->as.result.err_type->span,
-                            "error type in 'T ! E' must be an enum, got '%s'",
-                            type_str(s, err_ty));
-            return NULL;
-        }
-        CevEnumDecl *err_ed = err_ty->as.enm.decl;
-        if (err_ed->variant_count == 0u) {
-            cev_diag_errorf(s->diags, t->as.result.err_type->span,
-                            "error enum '%.*s' in 'T ! E' must declare at least one variant",
-                            (int)err_ed->name.len, err_ed->name.ptr);
-            return NULL;
-        }
-        for (size_t k = 0u; k < err_ed->variant_count; k++) {
-            if (cev_str_eq_cstr(err_ed->variants[k].name, "Ok")) {
-                cev_diag_errorf(s->diags, t->as.result.err_type->span,
-                                "error enum '%.*s' in 'T ! E' cannot declare a variant named 'Ok' (reserved for result success)",
-                                (int)err_ed->name.len, err_ed->name.ptr);
-                return NULL;
-            }
-        }
-        for (size_t i = 0u; i < s->prog->enum_count; i++) {
-            CevEnumDecl *ed = s->prog->enums[i];
-            if (ed->is_result &&
-                same_base_type(ed->result_ok_type, ok_ty, true) &&
-                same_base_type(ed->result_err_type, err_ty, true)) {
-                return ed->resolved_type;
-            }
-        }
-        size_t total_vars = 1u + err_ed->variant_count;
-        CevEnumDecl *ed = cev_arena_alloc(s->arena, sizeof(CevEnumDecl), sizeof(void *));
-        CevEnumVariant *vars = cev_arena_alloc(s->arena, total_vars * sizeof(CevEnumVariant), sizeof(void *));
-        if (ed == NULL || vars == NULL) {
-            s->diags->oom = true;
-            return NULL;
-        }
-        memset(ed, 0, sizeof(*ed));
-        memset(vars, 0, total_vars * sizeof(CevEnumVariant));
-        char name_buf[48];
-        int nlen = snprintf(name_buf, sizeof(name_buf), "__cev_res_%zu", s->next_result_id++);
-        char *ncopy = cev_arena_alloc(s->arena, (size_t)nlen + 1u, 1u);
-        if (ncopy == NULL) {
-            s->diags->oom = true;
-            return NULL;
-        }
-        memcpy(ncopy, name_buf, (size_t)nlen + 1u);
-        ed->name.ptr = ncopy;
-        ed->name.len = (size_t)nlen;
-        ed->resolved_tag_type = s->ty_u32;
-        ed->variants = vars;
-        ed->variant_count = total_vars;
-        ed->is_result = true;
-        ed->result_ok_type = ok_ty;
-        ed->result_err_type = err_ty;
-        ed->span = t->span;
-
-        vars[0].name.ptr = "Ok";
-        vars[0].name.len = 2u;
-        vars[0].resolved_payload = (ok_ty->kind == STY_VOID) ? NULL : ok_ty;
-        vars[0].tag_signed = 0;
-        vars[0].tag_unsigned = 0u;
-        vars[0].span = t->as.result.ok_type->span;
-
-        bool any_payload = (ok_ty->kind != STY_VOID);
-        for (size_t k = 0u; k < err_ed->variant_count; k++) {
-            SemaType *vp = err_ed->variants[k].resolved_payload;
-            if (vp == NULL && err_ed->variants[k].payload_type != NULL) {
-                vp = resolve_type(s, err_ed->variants[k].payload_type);
-                if (vp == NULL) return NULL;
-            }
-            vars[1u + k].name = err_ed->variants[k].name;
-            vars[1u + k].resolved_payload = vp;
-            vars[1u + k].tag_signed = (int64_t)(1u + k);
-            vars[1u + k].tag_unsigned = (uint64_t)(1u + k);
-            vars[1u + k].span = err_ed->variants[k].span;
-            if (vp != NULL) any_payload = true;
-        }
-        ed->has_payload = any_payload;
-
-        SemaType *rt = make_type(s, STY_ENUM);
-        if (rt == NULL) return NULL;
-        rt->as.enm.decl = ed;
-        ed->resolved_type = rt;
-
-        size_t new_count = s->prog->enum_count + 1u;
-        CevEnumDecl **next_enums = cev_arena_alloc(s->arena, new_count * sizeof(CevEnumDecl *), sizeof(void *));
-        if (next_enums == NULL) {
-            s->diags->oom = true;
-            return NULL;
-        }
-        if (s->prog->enum_count > 0u) {
-            memcpy(next_enums, s->prog->enums, s->prog->enum_count * sizeof(CevEnumDecl *));
-        }
-        next_enums[s->prog->enum_count] = ed;
-        s->prog->enums = next_enums;
-        s->prog->enum_count = new_count;
-        if (s->decl_types_ready) {
-            CevTypeLayout rlo = { 0u, 1u };
-            CevLayoutStatus rst = cev_type_layout(rt, &s->arena->allocator, &rlo);
-            if (rst == CEV_LAYOUT_ERR_OOM) {
-                s->diags->oom = true;
-                return NULL;
-            }
-            if (rst != CEV_LAYOUT_OK) {
-                cev_diag_errorf(s->diags, t->span,
-                                "result type size overflows maximum object size");
-                return NULL;
-            }
-        }
-        return rt;
+        return make_result_type(s, ok_ty, err_ty, t->span,
+                                t->as.result.ok_type->span, t->as.result.err_type->span);
+    }
+    case TY_OPT: {
+        SemaType *inner = resolve_type(s, t->as.opt.inner);
+        if (inner == NULL) return NULL;
+        return make_opt_type(s, inner, t->span);
     }
     }
     return NULL;
@@ -1155,7 +1283,7 @@ static bool coerce_expr(Sema *s, CevExpr *e, SemaType *target) {
     }
 
     if (e->sema_type->kind == STY_NULL) {
-        if (target->kind == STY_PTR || target->kind == STY_FN) {
+        if (target->kind == STY_OPT) {
             if (e->kind == EXPR_IF) {
                 if (!coerce_expr(s, e->as.if_expr.then_branch, target) ||
                     (e->as.if_expr.else_branch != NULL &&
@@ -1177,12 +1305,62 @@ static bool coerce_expr(Sema *s, CevExpr *e, SemaType *target) {
             e->sema_type = target;
             return true;
         }
-        cev_diag_errorf(s->diags, e->span, "cannot assign 'null' to non-pointer type '%s'",
+        if (target->kind == STY_PTR || target->kind == STY_FN) {
+            cev_diag_errorf(s->diags, e->span,
+                            "cannot assign 'null' to non-null type '%s'; use optional '?%s'",
+                            type_str(s, target), type_str(s, target));
+            return false;
+        }
+        cev_diag_errorf(s->diags, e->span, "cannot assign 'null' to non-optional type '%s'",
                         type_str(s, target));
         return false;
     }
 
     if (e->sema_type->kind == STY_UNTYPED_DOT_VARIANT) {
+        if (e->kind == EXPR_POSTFIX_OK_OR) {
+            if (target->kind != STY_ENUM || target->as.enm.decl == NULL ||
+                !target->as.enm.decl->is_result) {
+                cev_diag_errorf(s->diags, e->span,
+                                "cannot coerce '.@ok_or(...)' to non-result type '%s'",
+                                type_str(s, target));
+                return false;
+            }
+            SemaType *opt_inner = e->as.ok_or.target->sema_type->as.opt.inner;
+            SemaType *want_ok = target->as.enm.decl->result_ok_type;
+            if (want_ok->kind == STY_PTR && opt_inner->kind == STY_PTR) {
+                if (!check_ptr_compat(s, want_ok->as.ptr.inner, opt_inner->as.ptr.inner, true, e->span)) {
+                    return false;
+                }
+            } else if (!same_base_type(want_ok, opt_inner, false)) {
+                cev_diag_errorf(s->diags, e->span,
+                                "'.@ok_or' payload type '%s' does not match expected ok type '%s'",
+                                type_str(s, opt_inner), type_str(s, want_ok));
+                return false;
+            }
+            if (!coerce_expr(s, e->as.ok_or.err_expr, target->as.enm.decl->result_err_type)) {
+                return false;
+            }
+            e->sema_type = target;
+            return true;
+        }
+        if (target->kind == STY_OPT && target->as.opt.inner != NULL &&
+            target->as.opt.inner->kind == STY_ENUM) {
+            if (!coerce_expr(s, e, target->as.opt.inner)) {
+                return false;
+            }
+            CevExpr *inner_e = cev_arena_alloc(s->arena, sizeof(CevExpr), sizeof(void *));
+            if (inner_e == NULL) {
+                s->diags->oom = true;
+                return false;
+            }
+            *inner_e = *e;
+            memset(e, 0, sizeof(CevExpr));
+            e->kind = EXPR_OPT_LIFT;
+            e->span = inner_e->span;
+            e->as.unary.target = inner_e;
+            e->sema_type = target;
+            return true;
+        }
         if (target->kind != STY_ENUM || target->as.enm.decl == NULL) {
             cev_diag_errorf(s->diags, e->span,
                             "cannot coerce dot-variant expression to non-enum type '%s'",
@@ -1449,6 +1627,48 @@ static bool coerce_expr(Sema *s, CevExpr *e, SemaType *target) {
         return false;
     }
 
+    if (target->kind == STY_OPT) {
+        SemaType *t_in = target->as.opt.inner;
+        if (e->sema_type->kind == STY_OPT) {
+            SemaType *s_in = e->sema_type->as.opt.inner;
+            if (t_in->kind == STY_PTR && s_in->kind == STY_PTR) {
+                return check_ptr_compat(s, t_in->as.ptr.inner, s_in->as.ptr.inner, true, e->span);
+            }
+            if (!same_base_type(t_in, s_in, false)) {
+                cev_diag_errorf(s->diags, e->span,
+                                "type mismatch: expected '%s', got '%s' (no implicit conversion)",
+                                type_str(s, target), type_str(s, e->sema_type));
+                return false;
+            }
+            return true;
+        }
+        /* Implicit T -> ?T lifting (including safe pointer const-widening). */
+        if (t_in->kind == STY_PTR && e->sema_type->kind == STY_PTR) {
+            if (!check_ptr_compat(s, t_in->as.ptr.inner, e->sema_type->as.ptr.inner, true, e->span)) {
+                return false;
+            }
+        } else if (!same_base_type(t_in, e->sema_type, false)) {
+            cev_diag_errorf(s->diags, e->span,
+                            "type mismatch: expected '%s', got '%s' (no implicit conversion)",
+                            type_str(s, target), type_str(s, e->sema_type));
+            return false;
+        }
+        CevExpr *inner = cev_arena_alloc(s->arena, sizeof(CevExpr), sizeof(void *));
+        if (inner == NULL) {
+            s->diags->oom = true;
+            return false;
+        }
+        *inner = *e;
+        memset(e, 0, sizeof(CevExpr));
+        e->kind = EXPR_OPT_LIFT;
+        e->span = inner->span;
+        e->as.unary.target = inner;
+        e->sema_type = target;
+        e->is_lvalue = false;
+        e->is_mutable = false;
+        return true;
+    }
+
     if (target->kind == STY_PTR && e->sema_type->kind == STY_PTR) {
         return check_ptr_compat(s, target->as.ptr.inner, e->sema_type->as.ptr.inner, true, e->span);
     }
@@ -1513,7 +1733,7 @@ static bool finalize_default_type(Sema *s, CevExpr *e) {
         }
         if (ek == STY_NULL) {
             cev_diag_errorf(s->diags, e->span,
-                            "cannot infer pointer type for 'null'; add explicit type annotation");
+                            "cannot infer optional type for 'null'; add explicit type annotation");
             return false;
         }
         if (ek == STY_UNTYPED_DOT_VARIANT) {
@@ -1533,7 +1753,7 @@ static bool finalize_default_type(Sema *s, CevExpr *e) {
     }
     if (e->sema_type->kind == STY_NULL) {
         cev_diag_errorf(s->diags, e->span,
-                        "cannot infer pointer type for 'null'; add explicit type annotation");
+                        "cannot infer optional type for 'null'; add explicit type annotation");
         return false;
     }
     if (e->sema_type->kind == STY_UNTYPED_DOT_VARIANT) {
@@ -1708,18 +1928,35 @@ static SemaType *check_binary(Sema *s, CevExpr *e) {
 
     if ((op == TOK_EQ_EQ || op == TOK_NEQ) &&
         (lt->kind == STY_NULL || rt->kind == STY_NULL)) {
-        if (lt->kind == STY_NULL && (rt->kind == STY_PTR || rt->kind == STY_FN)) {
+        if (lt->kind == STY_NULL && rt->kind == STY_OPT) {
             if (!coerce_expr(s, lhs, rt)) return NULL;
             lt = lhs->sema_type;
-        } else if (rt->kind == STY_NULL && (lt->kind == STY_PTR || lt->kind == STY_FN)) {
+        } else if (rt->kind == STY_NULL && lt->kind == STY_OPT) {
             if (!coerce_expr(s, rhs, lt)) return NULL;
             rt = rhs->sema_type;
+        } else if ((lt->kind == STY_NULL && (rt->kind == STY_PTR || rt->kind == STY_FN)) ||
+                   (rt->kind == STY_NULL && (lt->kind == STY_PTR || lt->kind == STY_FN))) {
+            const SemaType *nt = (lt->kind == STY_NULL) ? rt : lt;
+            cev_diag_errorf(s->diags, e->span,
+                            "cannot compare non-null type '%s' with 'null'; use optional '?%s'",
+                            type_str(s, nt), type_str(s, nt));
+            return NULL;
         } else {
             cev_diag_errorf(s->diags, e->span,
                             "cannot compare '%s' and '%s' with '%s'",
                             type_str(s, lt), type_str(s, rt), cev_token_kind_name(op));
             return NULL;
         }
+    }
+
+    if ((op == TOK_EQ_EQ || op == TOK_NEQ) && lt->kind == STY_OPT && rt->kind != STY_OPT &&
+        !is_untyped_kind(rt->kind) && same_base_type(lt->as.opt.inner, rt, false)) {
+        if (!coerce_expr(s, rhs, lt)) return NULL;
+        rt = rhs->sema_type;
+    } else if ((op == TOK_EQ_EQ || op == TOK_NEQ) && rt->kind == STY_OPT && lt->kind != STY_OPT &&
+               !is_untyped_kind(lt->kind) && same_base_type(rt->as.opt.inner, lt, false)) {
+        if (!coerce_expr(s, lhs, rt)) return NULL;
+        lt = lhs->sema_type;
     }
 
     if (is_untyped_kind(lt->kind) && !is_untyped_kind(rt->kind)) {
@@ -1764,7 +2001,20 @@ static SemaType *check_binary(Sema *s, CevExpr *e) {
             return NULL;
         }
         if ((op == TOK_EQ_EQ || op == TOK_NEQ) &&
+            lt->kind == STY_OPT && lt->as.opt.inner->kind == STY_ENUM &&
+            lt->as.opt.inner->as.enm.decl->has_payload) {
+            bool cmp_null = (lhs->kind == EXPR_NULL || rhs->kind == EXPR_NULL);
+            if (!cmp_null) {
+                cev_diag_errorf(
+                    s->diags, e->span,
+                    "equality comparison between two payload-carrying optional enums '%s' is not defined; compare with 'null' or use 'switch'",
+                    type_str(s, lt));
+                return NULL;
+            }
+        }
+        if ((op == TOK_EQ_EQ || op == TOK_NEQ) &&
             !(is_numeric(lt) || lt->kind == STY_BOOL || lt->kind == STY_PTR || lt->kind == STY_FN ||
+              lt->kind == STY_OPT ||
               (lt->kind == STY_ENUM && !lt->as.enm.decl->has_payload))) {
             cev_diag_errorf(s->diags, e->span,
                             "equality comparison not supported for '%s'",
@@ -1848,9 +2098,12 @@ static SemaType *check_switch_expr(Sema *s, CevExpr *e) {
     ct = cond->sema_type;
 
     bool is_enum_switch = false;
+    bool is_opt_switch = false;
     bool cond_is_ptr = false;
     CevEnumDecl *ed = NULL;
     const SemaType *enum_ty = NULL;
+    SemaType *opt_inner = NULL;
+    const SemaType *opt_ty = NULL;
 
     if (ct->kind == STY_ENUM) {
         is_enum_switch = true;
@@ -1861,15 +2114,26 @@ static SemaType *check_switch_expr(Sema *s, CevExpr *e) {
         cond_is_ptr = true;
         enum_ty = ct->as.ptr.inner;
         ed = enum_ty->as.enm.decl;
+    } else if (ct->kind == STY_OPT) {
+        is_opt_switch = true;
+        opt_ty = ct;
+        opt_inner = ct->as.opt.inner;
+    } else if (ct->kind == STY_PTR && ct->as.ptr.inner->kind == STY_OPT) {
+        is_opt_switch = true;
+        cond_is_ptr = true;
+        opt_ty = ct->as.ptr.inner;
+        opt_inner = opt_ty->as.opt.inner;
     } else if (ct->kind != STY_INT) {
         cev_diag_errorf(s->diags, cond->span,
-                        "switch target must be an enum, pointer to enum, or integer type, got '%s'",
+                        "switch target must be an enum, optional '?T', pointer to enum/optional, or integer type, got '%s'",
                         type_str(s, ct));
         return NULL;
     }
     e->as.switch_expr.cond_is_ptr = cond_is_ptr;
 
     bool *covered = NULL;
+    bool opt_covered_null = false;
+    bool opt_covered_some = false;
     if (is_enum_switch && ed->variant_count > 0u) {
         covered = cev_arena_alloc(s->arena, ed->variant_count * sizeof(bool), 1u);
         if (covered == NULL) {
@@ -1917,6 +2181,74 @@ static SemaType *check_switch_expr(Sema *s, CevExpr *e) {
                 if (arm->else_bind_type == NULL) return NULL;
                 has_else_bind = true;
                 else_bind_arm = arm;
+            }
+        } else if (is_opt_switch) {
+            for (size_t j = 0u; j < arm->pat_count; j++) {
+                CevSwitchPat *pat = &arm->pats[j];
+                if (pat->kind == SPAT_NULL) {
+                    if (opt_covered_null) {
+                        cev_diag_errorf(s->diags, pat->span,
+                                        "duplicate switch case for 'null'");
+                        return NULL;
+                    }
+                    opt_covered_null = true;
+                } else if (pat->kind == SPAT_ENUM_VARIANT && !pat->has_type_name &&
+                           cev_str_eq_cstr(pat->variant_name, "Some")) {
+                    if (arm->pat_count > 1u &&
+                        (pat->bind_kind == SBIND_VAL || pat->bind_kind == SBIND_PTR)) {
+                        cev_diag_errorf(s->diags, pat->bind_span,
+                                        "cannot bind payload variable in multi-pattern case; use '_' or split into separate cases");
+                        return NULL;
+                    }
+                    if (opt_covered_some) {
+                        cev_diag_errorf(s->diags, pat->span,
+                                        "duplicate switch case for '.Some'");
+                        return NULL;
+                    }
+                    if (pat->bind_kind == SBIND_NONE) {
+                        cev_diag_errorf(s->diags, pat->span,
+                                        "optional '.Some' pattern requires a binding '.Some(v)' or '.Some(_)'");
+                        return NULL;
+                    }
+                    if (pat->bind_kind == SBIND_PTR && cond_is_ptr) {
+                        cev_diag_errorf(s->diags, pat->bind_span,
+                                        "switch target is already a pointer; write '.Some(%.*s)' without '.&'",
+                                        (int)pat->bind_name.len, pat->bind_name.ptr);
+                        return NULL;
+                    }
+                    opt_covered_some = true;
+                    if (pat->bind_kind == SBIND_VAL) {
+                        if (cond_is_ptr) {
+                            bool mut = !opt_ty->is_const && !opt_inner->is_const;
+                            SemaType *ptr_ty = make_type(s, STY_PTR);
+                            if (ptr_ty == NULL) return NULL;
+                            ptr_ty->as.ptr.inner = mut ? opt_inner : with_const(s, opt_inner);
+                            if (ptr_ty->as.ptr.inner == NULL) return NULL;
+                            pat->resolved_bind_type = ptr_ty;
+                        } else {
+                            pat->resolved_bind_type = with_const(s, opt_inner);
+                            if (pat->resolved_bind_type == NULL) return NULL;
+                        }
+                    } else if (pat->bind_kind == SBIND_PTR) {
+                        if (!cond->is_lvalue) {
+                            cev_diag_errorf(s->diags, pat->bind_span,
+                                            "cannot take pointer binding '.&' on non-lvalue switch target");
+                            return NULL;
+                        }
+                        mark_lvalue_root_addr_taken(s, cond);
+                        bool mut = cond->is_mutable && !opt_ty->is_const && !opt_inner->is_const;
+                        SemaType *ptr_ty = make_type(s, STY_PTR);
+                        if (ptr_ty == NULL) return NULL;
+                        ptr_ty->as.ptr.inner = mut ? opt_inner : with_const(s, opt_inner);
+                        if (ptr_ty->as.ptr.inner == NULL) return NULL;
+                        pat->resolved_bind_type = ptr_ty;
+                    }
+                } else {
+                    cev_diag_errorf(s->diags, pat->span,
+                                    "expected 'null' or '.Some(v)' pattern in switch on optional '%s'",
+                                    type_str(s, opt_ty));
+                    return NULL;
+                }
             }
         } else if (is_enum_switch) {
             for (size_t j = 0u; j < arm->pat_count; j++) {
@@ -2089,7 +2421,7 @@ static SemaType *check_switch_expr(Sema *s, CevExpr *e) {
                     return NULL;
                 }
             }
-        } else if (!arm->is_else && is_enum_switch && arm->pat_count == 1u) {
+        } else if (!arm->is_else && (is_enum_switch || is_opt_switch) && arm->pat_count == 1u) {
             CevSwitchPat *pat = &arm->pats[0];
             if (pat->bind_kind == SBIND_VAL || pat->bind_kind == SBIND_PTR) {
                 if (!declare_var(s, pat->bind_name, pat->resolved_bind_type, true,
@@ -2114,6 +2446,32 @@ static SemaType *check_switch_expr(Sema *s, CevExpr *e) {
         if (!has_value_arm) {
             has_value_arm = true;
             res_ty = bt;
+        } else if (res_ty->kind == STY_NULL &&
+                   (bt->kind == STY_PTR || bt->kind == STY_FN ||
+                    (bt->kind == STY_ENUM && bt->as.enm.decl != NULL && !bt->as.enm.decl->is_result))) {
+            SemaType *opt = make_opt_type(s, bt, e->span);
+            if (opt == NULL) return NULL;
+            for (size_t k = 0u; k <= i; k++) {
+                CevSwitchArm *prev = &e->as.switch_expr.arms[k];
+                if (!prev->body_is_noreturn && prev->body->sema_type != NULL &&
+                    prev->body->sema_type->kind != STY_VOID) {
+                    if (!coerce_expr(s, prev->body, opt)) return NULL;
+                }
+            }
+            res_ty = opt;
+        } else if (bt->kind == STY_NULL &&
+                   (res_ty->kind == STY_PTR || res_ty->kind == STY_FN ||
+                    (res_ty->kind == STY_ENUM && res_ty->as.enm.decl != NULL && !res_ty->as.enm.decl->is_result))) {
+            SemaType *opt = make_opt_type(s, res_ty, e->span);
+            if (opt == NULL) return NULL;
+            for (size_t k = 0u; k <= i; k++) {
+                CevSwitchArm *prev = &e->as.switch_expr.arms[k];
+                if (!prev->body_is_noreturn && prev->body->sema_type != NULL &&
+                    prev->body->sema_type->kind != STY_VOID) {
+                    if (!coerce_expr(s, prev->body, opt)) return NULL;
+                }
+            }
+            res_ty = opt;
         } else if (is_untyped_kind(res_ty->kind) && !is_untyped_kind(bt->kind)) {
             for (size_t k = 0u; k < i; k++) {
                 CevSwitchArm *prev = &e->as.switch_expr.arms[k];
@@ -2143,6 +2501,17 @@ static SemaType *check_switch_expr(Sema *s, CevExpr *e) {
                 }
             }
             res_ty = bt;
+        } else if (res_ty->kind == STY_OPT && same_base_type(res_ty->as.opt.inner, bt, false)) {
+            if (!coerce_expr(s, arm->body, res_ty)) return NULL;
+        } else if (bt->kind == STY_OPT && same_base_type(bt->as.opt.inner, res_ty, false)) {
+            for (size_t k = 0u; k < i; k++) {
+                CevSwitchArm *prev = &e->as.switch_expr.arms[k];
+                if (!prev->body_is_noreturn && prev->body->sema_type != NULL &&
+                    prev->body->sema_type->kind != STY_VOID) {
+                    if (!coerce_expr(s, prev->body, bt)) return NULL;
+                }
+            }
+            res_ty = bt;
         } else if (!same_base_type(res_ty, bt, false)) {
             cev_diag_errorf(s->diags, arm->body->span,
                             "switch branch type '%s' is incompatible with previous branch type '%s'",
@@ -2156,7 +2525,21 @@ static SemaType *check_switch_expr(Sema *s, CevExpr *e) {
         return NULL;
     }
 
-    if (is_enum_switch) {
+    if (is_opt_switch) {
+        bool all_covered = opt_covered_null && opt_covered_some;
+        if (all_covered && seen_else) {
+            cev_diag_errorf(s->diags, else_span,
+                            "redundant 'else' branch in exhaustive switch over '%s'",
+                            type_str(s, opt_ty));
+            ok = false;
+        } else if (!all_covered && !seen_else) {
+            cev_diag_errorf(s->diags, e->span,
+                            "non-exhaustive switch over '%s': missing '%s' (or add 'else:')",
+                            type_str(s, opt_ty),
+                            !opt_covered_null ? "null" : ".Some(v)");
+            ok = false;
+        }
+    } else if (is_enum_switch) {
         if (has_else_bind && !covered[0]) {
             cev_diag_errorf(s->diags, else_bind_arm->else_bind_span,
                             "binding 'else (%.*s)' requires '.Ok' to be handled explicitly in a 'case' arm",
@@ -2220,8 +2603,13 @@ static bool is_const_global_init(const CevExpr *e) {
     case EXPR_NULL:
         return true;
     case EXPR_POSTFIX_UNWRAP:
+    case EXPR_POSTFIX_OPT_UNWRAP:
+    case EXPR_POSTFIX_RESULT_TRAP:
+    case EXPR_POSTFIX_OK_OR:
     case EXPR_RESULT_LIFT:
         return false;
+    case EXPR_OPT_LIFT:
+        return is_const_global_init(e->as.unary.target);
     case EXPR_DOT_VARIANT:
         return e->as.dot_variant.enum_decl != NULL &&
                !e->as.dot_variant.enum_decl->has_payload;
@@ -2274,7 +2662,11 @@ static bool is_const_global_init(const CevExpr *e) {
 static bool is_atomic_scalar_type(const SemaType *t, bool allow_ptr_and_bool) {
     if (t == NULL) return false;
     if (t->kind == STY_INT) return true;
-    if (allow_ptr_and_bool && (t->kind == STY_BOOL || t->kind == STY_PTR)) return true;
+    if (allow_ptr_and_bool &&
+        (t->kind == STY_BOOL || t->kind == STY_PTR ||
+         (t->kind == STY_OPT && t->as.opt.inner != NULL && t->as.opt.inner->kind == STY_PTR))) {
+        return true;
+    }
     return false;
 }
 
@@ -2459,6 +2851,12 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
     case EXPR_POSTFIX_DEREF: {
         SemaType *tt = check_expr(s, e->as.unary.target);
         if (tt == NULL) return NULL;
+        if (tt->kind == STY_OPT && tt->as.opt.inner != NULL && tt->as.opt.inner->kind == STY_PTR) {
+            cev_diag_errorf(s->diags, e->span,
+                            "cannot dereference optional pointer '%s'; unwrap with '.?' or 'switch' first",
+                            type_str(s, tt));
+            return NULL;
+        }
         if (tt->kind != STY_PTR) {
             cev_diag_errorf(s->diags, e->span, "cannot dereference non-pointer type '%s'",
                             type_str(s, tt));
@@ -2486,7 +2884,56 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         return e->sema_type;
     }
     case EXPR_RESULT_LIFT:
+    case EXPR_OPT_LIFT:
         return e->sema_type;
+    case EXPR_POSTFIX_OPT_UNWRAP: {
+        CevExpr *target = e->as.unary.target;
+        SemaType *tt = check_expr(s, target);
+        if (tt == NULL) return NULL;
+        if (tt->kind != STY_OPT || tt->as.opt.inner == NULL) {
+            cev_diag_errorf(s->diags, e->span,
+                            "'.?' requires an optional type '?T', got '%s'",
+                            type_str(s, tt));
+            return NULL;
+        }
+        e->sema_type = tt->as.opt.inner;
+        return e->sema_type;
+    }
+    case EXPR_POSTFIX_RESULT_TRAP: {
+        CevExpr *target = e->as.unary.target;
+        SemaType *tt = check_expr(s, target);
+        if (tt == NULL) return NULL;
+        if (tt->kind != STY_ENUM || tt->as.enm.decl == NULL || !tt->as.enm.decl->is_result) {
+            cev_diag_errorf(s->diags, e->span,
+                            "'.@unwrap()' requires an error union 'T ! E', got '%s'",
+                            type_str(s, tt));
+            return NULL;
+        }
+        e->sema_type = tt->as.enm.decl->result_ok_type;
+        return e->sema_type;
+    }
+    case EXPR_POSTFIX_OK_OR: {
+        CevExpr *target = e->as.ok_or.target;
+        CevExpr *err_expr = e->as.ok_or.err_expr;
+        SemaType *tt = check_expr(s, target);
+        if (tt == NULL) return NULL;
+        if (tt->kind != STY_OPT || tt->as.opt.inner == NULL) {
+            cev_diag_errorf(s->diags, e->span,
+                            "'.@ok_or(...)' requires an optional type '?T', got '%s'",
+                            type_str(s, tt));
+            return NULL;
+        }
+        SemaType *et = check_expr(s, err_expr);
+        if (et == NULL) return NULL;
+        if (et->kind == STY_UNTYPED_DOT_VARIANT) {
+            e->sema_type = s->ty_untyped_dot_variant;
+            return e->sema_type;
+        }
+        SemaType *res_ty = make_result_type(s, tt->as.opt.inner, et, e->span, target->span, err_expr->span);
+        if (res_ty == NULL) return NULL;
+        e->sema_type = res_ty;
+        return e->sema_type;
+    }
     case EXPR_POSTFIX_UNWRAP: {
         CevExpr *target = e->as.unary.target;
         if (target->kind == EXPR_POSTFIX_UNWRAP) {
@@ -2503,6 +2950,17 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         }
         SemaType *tt = check_expr(s, target);
         if (tt == NULL) return NULL;
+        if (target->kind == EXPR_POSTFIX_OK_OR && tt->kind == STY_UNTYPED_DOT_VARIANT &&
+            s->cur_ret_type != NULL && s->cur_ret_type->kind == STY_ENUM &&
+            s->cur_ret_type->as.enm.decl != NULL && s->cur_ret_type->as.enm.decl->is_result) {
+            SemaType *fn_err = s->cur_ret_type->as.enm.decl->result_err_type;
+            SemaType *opt_in = target->as.ok_or.target->sema_type->as.opt.inner;
+            SemaType *res_ty = make_result_type(s, opt_in, fn_err, target->span,
+                                                target->as.ok_or.target->span,
+                                                target->as.ok_or.err_expr->span);
+            if (res_ty == NULL || !coerce_expr(s, target, res_ty)) return NULL;
+            tt = target->sema_type;
+        }
         if (tt->kind != STY_ENUM || tt->as.enm.decl == NULL || !tt->as.enm.decl->is_result) {
             cev_diag_errorf(s->diags, e->span,
                             "'!' requires an error union 'T ! E', got '%s'",
@@ -2908,11 +3366,17 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         SemaType *dst_ty = resolve_type(s, e->as.cast.type);
         if (src_ty == NULL || dst_ty == NULL) return NULL;
         if (is_untyped_kind(src_ty->kind)) {
-            if (src_ty->kind == STY_NULL && (dst_ty->kind == STY_PTR || dst_ty->kind == STY_FN)) {
+            if (src_ty->kind == STY_NULL && dst_ty->kind == STY_OPT) {
                 if (!coerce_expr(s, e->as.cast.target, dst_ty)) return NULL;
                 e->as.cast.resolved_type = dst_ty;
                 e->sema_type = dst_ty;
                 return e->sema_type;
+            }
+            if (src_ty->kind == STY_NULL && (dst_ty->kind == STY_PTR || dst_ty->kind == STY_FN)) {
+                cev_diag_errorf(s->diags, e->span,
+                                "cannot .@cast 'null' to non-null type '%s'; use optional '?%s'",
+                                type_str(s, dst_ty), type_str(s, dst_ty));
+                return NULL;
             }
             if (src_ty->kind == STY_UNTYPED_EMPTY_SLICE && dst_ty->kind == STY_SLICE) {
                 if (!coerce_expr(s, e->as.cast.target, dst_ty)) return NULL;
@@ -2932,6 +3396,66 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             if ((src_ty->kind == STY_UNTYPED_INT || src_ty->kind == STY_UNTYPED_CHAR) &&
                 dst_ty->kind == STY_PTR) {
                 if (!coerce_expr(s, e->as.cast.target, s->ty_usize)) return NULL;
+                if (e->as.cast.target->kind == EXPR_INT) {
+                    uint64_t mag = 0u;
+                    if (parse_u64_literal(e->as.cast.target->as.num_lit.text, &mag) && mag == 0u) {
+                        cev_diag_errorf(s->diags, e->span,
+                                        "cannot .@cast null constant 0 to non-null pointer '%s'; use '?%s'",
+                                        type_str(s, dst_ty), type_str(s, dst_ty));
+                        return NULL;
+                    }
+                } else if (e->as.cast.target->kind == EXPR_CHAR && e->as.cast.target->as.char_lit.value == 0u) {
+                    cev_diag_errorf(s->diags, e->span,
+                                    "cannot .@cast null constant 0 to non-null pointer '%s'; use '?%s'",
+                                    type_str(s, dst_ty), type_str(s, dst_ty));
+                    return NULL;
+                }
+                e->as.cast.resolved_type = dst_ty;
+                e->sema_type = dst_ty;
+                return e->sema_type;
+            }
+            if ((src_ty->kind == STY_UNTYPED_INT || src_ty->kind == STY_UNTYPED_CHAR) &&
+                dst_ty->kind == STY_OPT && dst_ty->as.opt.inner->kind == STY_PTR) {
+                if (!coerce_expr(s, e->as.cast.target, s->ty_usize)) return NULL;
+                e->as.cast.resolved_type = dst_ty;
+                e->sema_type = dst_ty;
+                return e->sema_type;
+            }
+            if ((src_ty->kind == STY_UNTYPED_INT || src_ty->kind == STY_UNTYPED_CHAR) &&
+                dst_ty->kind == STY_ENUM && !dst_ty->as.enm.decl->has_payload) {
+                const CevEnumDecl *ed = dst_ty->as.enm.decl;
+                if (!coerce_expr(s, e->as.cast.target, ed->resolved_tag_type)) return NULL;
+                int64_t sv = 0;
+                uint64_t uv = 0u;
+                if (extract_int_pat_value(e->as.cast.target, ed->resolved_tag_type, &sv, &uv)) {
+                    bool is_s = ed->resolved_tag_type->as.int_ty.is_signed;
+                    bool found = false;
+                    for (size_t vi = 0u; vi < ed->variant_count; vi++) {
+                        if (is_s ? (ed->variants[vi].tag_signed == sv)
+                                 : (ed->variants[vi].tag_unsigned == uv)) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        cev_diag_errorf(s->diags, e->span,
+                                        "integer literal is not a valid variant of enum '%s'",
+                                        type_str(s, dst_ty));
+                        return NULL;
+                    }
+                }
+                e->as.cast.resolved_type = dst_ty;
+                e->sema_type = dst_ty;
+                return e->sema_type;
+            }
+            if ((src_ty->kind == STY_UNTYPED_INT || src_ty->kind == STY_UNTYPED_CHAR) &&
+                dst_ty->kind == STY_OPT && dst_ty->as.opt.inner->kind == STY_ENUM &&
+                !dst_ty->as.opt.inner->as.enm.decl->has_payload) {
+                SemaType *wide_ty = (e->as.cast.target->kind == EXPR_INT &&
+                                     e->as.cast.target->as.num_lit.is_neg)
+                                        ? s->ty_i64
+                                        : s->ty_u64;
+                if (!coerce_expr(s, e->as.cast.target, wide_ty)) return NULL;
                 e->as.cast.resolved_type = dst_ty;
                 e->sema_type = dst_ty;
                 return e->sema_type;
@@ -2943,10 +3467,28 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         else if (src_ty->kind == STY_PTR && dst_ty->kind == STY_PTR) ok = true;
         else if (src_ty->kind == STY_INT && dst_ty->kind == STY_PTR) ok = true;
         else if (src_ty->kind == STY_PTR && dst_ty->kind == STY_INT) ok = true;
+        else if (src_ty->kind == STY_OPT && src_ty->as.opt.inner->kind == STY_PTR &&
+                 dst_ty->kind == STY_OPT && dst_ty->as.opt.inner->kind == STY_PTR) ok = true;
+        else if (src_ty->kind == STY_PTR &&
+                 dst_ty->kind == STY_OPT && dst_ty->as.opt.inner->kind == STY_PTR) ok = true;
+        else if (src_ty->kind == STY_INT &&
+                 dst_ty->kind == STY_OPT && dst_ty->as.opt.inner->kind == STY_PTR) ok = true;
+        else if (src_ty->kind == STY_OPT && src_ty->as.opt.inner->kind == STY_PTR &&
+                 dst_ty->kind == STY_INT) ok = true;
+        else if (src_ty->kind == STY_OPT && src_ty->as.opt.inner->kind == STY_PTR &&
+                 dst_ty->kind == STY_PTR) {
+            cev_diag_errorf(s->diags, e->span,
+                            "cannot .@cast optional pointer '%s' directly to non-null '%s'; unwrap with '.?' first",
+                            type_str(s, src_ty), type_str(s, dst_ty));
+            return NULL;
+        }
         else if (src_ty->kind == STY_ENUM && !src_ty->as.enm.decl->has_payload &&
                  dst_ty->kind == STY_INT) ok = true;
         else if (src_ty->kind == STY_INT && dst_ty->kind == STY_ENUM &&
                  !dst_ty->as.enm.decl->has_payload) ok = true;
+        else if (src_ty->kind == STY_INT &&
+                 dst_ty->kind == STY_OPT && dst_ty->as.opt.inner->kind == STY_ENUM &&
+                 !dst_ty->as.opt.inner->as.enm.decl->has_payload) ok = true;
         else if (src_ty->kind == STY_STR && dst_ty->kind == STY_SLICE &&
                  dst_ty->as.slice.elem->is_const && is_u8_type(dst_ty->as.slice.elem)) ok = true;
         else if (src_ty->kind == STY_SLICE && dst_ty->kind == STY_STR &&
@@ -3210,7 +3752,9 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                 if (!finalize_default_type(s, arg)) return NULL;
                 at = arg->sema_type;
                 if (!(is_numeric(at) || at->kind == STY_BOOL ||
-                      at->kind == STY_STR || at->kind == STY_PTR)) {
+                      at->kind == STY_STR || at->kind == STY_PTR ||
+                      (at->kind == STY_OPT && at->as.opt.inner != NULL &&
+                       at->as.opt.inner->kind == STY_PTR))) {
                     cev_diag_errorf(s->diags, arg->span,
                                     "type '%s' is not printable in %.*s",
                                     type_str(s, at), (int)name.len, name.ptr);
@@ -3618,7 +4162,21 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         }
         SemaType *et = check_expr(s, eb);
         if (et == NULL) return NULL;
-        if (is_untyped_kind(tt->kind) && !is_untyped_kind(et->kind)) {
+        if (tt->kind == STY_NULL &&
+            (et->kind == STY_PTR || et->kind == STY_FN ||
+             (et->kind == STY_ENUM && et->as.enm.decl != NULL && !et->as.enm.decl->is_result))) {
+            SemaType *opt = make_opt_type(s, et, e->span);
+            if (opt == NULL || !coerce_expr(s, tb, opt) || !coerce_expr(s, eb, opt)) return NULL;
+            tt = tb->sema_type;
+            et = eb->sema_type;
+        } else if (et->kind == STY_NULL &&
+                   (tt->kind == STY_PTR || tt->kind == STY_FN ||
+                    (tt->kind == STY_ENUM && tt->as.enm.decl != NULL && !tt->as.enm.decl->is_result))) {
+            SemaType *opt = make_opt_type(s, tt, e->span);
+            if (opt == NULL || !coerce_expr(s, tb, opt) || !coerce_expr(s, eb, opt)) return NULL;
+            tt = tb->sema_type;
+            et = eb->sema_type;
+        } else if (is_untyped_kind(tt->kind) && !is_untyped_kind(et->kind)) {
             if (!coerce_expr(s, tb, et)) return NULL;
             tt = tb->sema_type;
         } else if (is_untyped_kind(et->kind) && !is_untyped_kind(tt->kind)) {
@@ -3628,6 +4186,13 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                    (tt->kind == STY_UNTYPED_CHAR && et->kind == STY_UNTYPED_INT)) {
             e->sema_type = s->ty_untyped_int;
             return e->sema_type;
+        }
+        if (tt->kind == STY_OPT && same_base_type(tt->as.opt.inner, et, false)) {
+            if (!coerce_expr(s, eb, tt)) return NULL;
+            et = eb->sema_type;
+        } else if (et->kind == STY_OPT && same_base_type(et->as.opt.inner, tt, false)) {
+            if (!coerce_expr(s, tb, et)) return NULL;
+            tt = tb->sema_type;
         }
         if (tt->kind == STY_ENUM && tt->as.enm.decl != NULL && tt->as.enm.decl->is_result &&
             same_base_type(tt->as.enm.decl->result_err_type, et, false)) {
@@ -4117,7 +4682,25 @@ static bool check_stmt(Sema *s, CevStmt *st) {
                 target->has_value_break = true;
                 target->value_type = vt;
             } else {
-                if (is_untyped_kind(target->value_type->kind) && !is_untyped_kind(vt->kind)) {
+                if (target->value_type->kind == STY_NULL &&
+                    (vt->kind == STY_PTR || vt->kind == STY_FN ||
+                     (vt->kind == STY_ENUM && vt->as.enm.decl != NULL && !vt->as.enm.decl->is_result))) {
+                    SemaType *opt = make_opt_type(s, vt, st->span);
+                    if (opt == NULL || !coerce_block_values(s, target, opt)) return false;
+                    target->value_type = opt;
+                } else if (vt->kind == STY_NULL &&
+                           (target->value_type->kind == STY_PTR || target->value_type->kind == STY_FN ||
+                            (target->value_type->kind == STY_ENUM &&
+                             target->value_type->as.enm.decl != NULL &&
+                             !target->value_type->as.enm.decl->is_result))) {
+                    SemaType *opt = make_opt_type(s, target->value_type, st->span);
+                    if (opt == NULL || !coerce_block_values(s, target, opt)) return false;
+                    target->value_type = opt;
+                } else if (vt->kind == STY_OPT &&
+                           same_base_type(vt->as.opt.inner, target->value_type, false)) {
+                    if (!coerce_block_values(s, target, vt)) return false;
+                    target->value_type = vt;
+                } else if (is_untyped_kind(target->value_type->kind) && !is_untyped_kind(vt->kind)) {
                     if (!coerce_block_values(s, target, vt)) return false;
                     target->value_type = vt;
                 } else {
@@ -4589,6 +5172,23 @@ bool cev_sema_check(CevProgram *prog,
                             (int)td->name.len, td->name.ptr);
         }
     }
+    /* Validate ?Enum all-ones sentinel collisions across forward-referenced decls. */
+    for (size_t i = 0u; i < prog->struct_count && !diags->oom; i++) {
+        CevStructDecl *sd = prog->structs[i];
+        for (size_t j = 0u; j < sd->field_count; j++) {
+            (void)validate_type_opt_enums_depth(&s, sd->fields[j].resolved_type, sd->fields[j].span, 0);
+        }
+    }
+    for (size_t i = 0u; i < prog->enum_count && !diags->oom; i++) {
+        CevEnumDecl *ed = prog->enums[i];
+        for (size_t j = 0u; j < ed->variant_count; j++) {
+            (void)validate_type_opt_enums_depth(&s, ed->variants[j].resolved_payload, ed->variants[j].span, 0);
+        }
+    }
+    for (size_t i = 0u; i < prog->typedef_count && !diags->oom; i++) {
+        CevTypedefDecl *td = prog->typedefs[i];
+        (void)validate_type_opt_enums_depth(&s, td->resolved_type, td->span, 0);
+    }
     s.decl_types_ready = true;
 
     /* Pass 1: register all function signatures & check duplicate names */
@@ -4630,6 +5230,14 @@ bool cev_sema_check(CevProgram *prog,
         if (fn->is_extern && fn->resolved_ret_type != NULL) {
             check_c_abi_type(&s, fn->resolved_ret_type, true,
                              fn->return_type != NULL ? fn->return_type->span : fn->span);
+        } else if (!fn->is_extern && fn->resolved_ret_type != NULL &&
+                   fn->resolved_ret_type->kind == STY_OPT &&
+                   fn->resolved_ret_type->as.opt.inner != NULL &&
+                   fn->resolved_ret_type->as.opt.inner->kind == STY_PTR) {
+            cev_diag_warningf(
+                diags, fn->return_type != NULL ? fn->return_type->span : fn->span,
+                "function '%.*s' returns optional pointer '%s'; prefer 'T ! E' for fallible operations",
+                (int)fn->name.len, fn->name.ptr, type_str(&s, fn->resolved_ret_type));
         }
         for (size_t k = 0u; k < fn->param_count; k++) {
             fn->params[k].resolved_type = resolve_type(&s, fn->params[k].type);
@@ -4827,6 +5435,12 @@ bool cev_sema_check(CevProgram *prog,
                     }
                 }
             }
+        }
+        if (gd->init == NULL && ann != NULL && type_has_nonzero_opt_sentinel_depth(ann, 0)) {
+            cev_diag_errorf(
+                diags, gd->span,
+                "global variable '%.*s' of type '%s' has a non-zero null sentinel and requires an explicit initializer (e.g. '= null')",
+                (int)gd->name.len, gd->name.ptr, type_str(&s, ann));
         }
         gd->resolved_type = ann;
         if (ann != NULL) {

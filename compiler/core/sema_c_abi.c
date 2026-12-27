@@ -40,6 +40,12 @@ static bool check_c_abi_pointee(CevArena *arena,
                 ok = false;
             }
             break;
+        case STY_OPT:
+            if (!cev_small_ptr_vec_push(&work, t->as.opt.inner)) {
+                diags->oom = true;
+                ok = false;
+            }
+            break;
         case STY_ARRAY:
             if (!cev_small_ptr_vec_push(&work, t->as.array.elem)) {
                 diags->oom = true;
@@ -124,6 +130,8 @@ bool cev_sema_check_c_abi_type(CevArena *arena,
         return true;
     case STY_PTR:
         return check_c_abi_pointee(arena, diags, t->as.ptr.inner, span);
+    case STY_OPT:
+        return cev_sema_check_c_abi_type(arena, diags, t->as.opt.inner, false, span);
     case STY_ENUM:
         if (t->as.enm.decl->has_payload) {
             cev_diag_errorf(

@@ -129,10 +129,21 @@ bool cev_ast_walk_expr(CevAstWalkCtx *ctx,
         case EXPR_POSTFIX_DEREF:
         case EXPR_POSTFIX_ADDR:
         case EXPR_POSTFIX_UNWRAP:
+        case EXPR_POSTFIX_OPT_UNWRAP:
+        case EXPR_POSTFIX_RESULT_TRAP:
         case EXPR_RESULT_LIFT:
+        case EXPR_OPT_LIFT:
         case EXPR_POSTFIX_SIZE:
         case EXPR_POSTFIX_TAG:
             if (!cev_ast_walk_expr(ctx, e->as.unary.target, cb, user)) {
+                walk_pop_frame(ctx);
+                return false;
+            }
+            break;
+
+        case EXPR_POSTFIX_OK_OR:
+            if (!cev_ast_walk_expr(ctx, e->as.ok_or.target, cb, user) ||
+                !cev_ast_walk_expr(ctx, e->as.ok_or.err_expr, cb, user)) {
                 walk_pop_frame(ctx);
                 return false;
             }

@@ -5,7 +5,7 @@ struct Big {
     b: [4611686018427387904] u8,
 }
 fn main() i32 {
-    var p: .* Big = null;
+    var p: ?.* Big = null;
     _ = p;
     return 0;
 }

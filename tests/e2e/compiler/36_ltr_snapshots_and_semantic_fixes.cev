@@ -57,12 +57,12 @@ fn main() i32 {
     @println("assign:", a[1], a[2], "arr:", arr[0], arr[1], "pair:", pr.a, pr.b, "slice:", sl.len, sl[0], "print:", z, bump(z.&));
 
     // 6. else-if exhaustive return + null fn ptr
-    var cb: sync fn(i32) i32 = null;
+    var cb: ?sync fn(i32) i32 = null;
     const is_null1: i32 = if (cb == null) 1 else 0;
     cb = double_val;
     const is_null2: i32 = if (cb != null) 1 else 0;
-    const cb_res: i32 = cb(21);
-    const cast_null: sync fn(i32) i32 = null.@cast(sync fn(i32) i32);
+    const cb_res: i32 = cb.?(21);
+    const cast_null: ?sync fn(i32) i32 = null.@cast(?sync fn(i32) i32);
     const is_null3: i32 = if (cast_null == null) 1 else 0;
     @println("sem:", classify(-5), classify(0), classify(5), classify(50), is_null1, is_null2, cb_res, is_null3);
     return 0;

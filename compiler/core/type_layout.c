@@ -113,6 +113,9 @@ static bool layout_stack_push(LayoutStack *st, LayoutFrame f) {
 static bool try_eval_immediate(const SemaType *t,
                                CevTypeLayout *out,
                                CevLayoutStatus *out_status) {
+    while (t != NULL && t->kind == STY_OPT) {
+        t = t->as.opt.inner;
+    }
     if (t == NULL) {
         *out_status = CEV_LAYOUT_ERR_INVALID;
         return true;
@@ -237,12 +240,19 @@ static bool try_eval_immediate(const SemaType *t,
         }
         return false;
     }
+    case STY_OPT:
+        /* Unwrapped at entry above. */
+        *out_status = CEV_LAYOUT_ERR_INVALID;
+        return true;
     }
     *out_status = CEV_LAYOUT_ERR_INVALID;
     return true;
 }
 
 static bool push_compound_type(LayoutStack *st, const SemaType *t) {
+    while (t != NULL && t->kind == STY_OPT) {
+        t = t->as.opt.inner;
+    }
     LayoutFrame f;
     memset(&f, 0, sizeof(f));
     f.type = t;
@@ -661,7 +671,9 @@ bool cev_type_contains_by_value(const SemaType *root,
     while (!found && !work.oom && !visited.oom && work.count > 0u) {
         const SemaType *t = (const SemaType *)work.items[--work.count];
         if (t == NULL) continue;
-        if (t->kind == STY_ARRAY) {
+        if (t->kind == STY_OPT) {
+            (void)type_ptr_stack_push(&work, t->as.opt.inner);
+        } else if (t->kind == STY_ARRAY) {
             (void)type_ptr_stack_push(&work, t->as.array.elem);
         } else if (t->kind == STY_STRUCT) {
             const CevStructDecl *sd = t->as.strct.decl;

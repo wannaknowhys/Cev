@@ -20,7 +20,8 @@ typedef enum {
     STY_SLICE,
     STY_STRUCT,
     STY_ENUM,
-    STY_FN
+    STY_FN,
+    STY_OPT
 } SemaTypeKind;
 
 struct SemaType {
@@ -59,6 +60,9 @@ struct SemaType {
             SemaType *ret_type;
             CevFnDecl *decl; /* non-NULL for direct fn symbol, NULL for fn pointer type */
         } fn;
+        struct {
+            SemaType *inner;
+        } opt;
     } as;
 };
 

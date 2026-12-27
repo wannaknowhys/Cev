@@ -57,12 +57,14 @@ typedef enum {
     TOK_ASSIGN,
 
     /* Postfix / member operators */
-    TOK_DOT_STAR, /* .* */
-    TOK_DOT_AMP,  /* .& */
-    TOK_DOT_AT,   /* .@ */
-    TOK_DOT_DOT,  /* .. */
-    TOK_DOT,      /* . */
-    TOK_BANG,     /* ! */
+    TOK_DOT_STAR,     /* .* */
+    TOK_DOT_AMP,      /* .& */
+    TOK_DOT_AT,       /* .@ */
+    TOK_DOT_DOT,      /* .. */
+    TOK_DOT_QUESTION, /* .? */
+    TOK_DOT,          /* . */
+    TOK_BANG,         /* ! */
+    TOK_QUESTION,     /* ? */
 
     /* Binary operators */
     TOK_PLUS,     /* + */

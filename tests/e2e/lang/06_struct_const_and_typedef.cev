@@ -1,6 +1,6 @@
 // Verify structs, typedef aliases, null pointers, and shallow const pointer mutation.
 
-typedef NodePtr = .* Node;
+typedef NodePtr = ?.* Node;
 
 struct Vec2 {
     x: i32,
@@ -17,7 +17,7 @@ fn add_vec(a: Vec2, b: Vec2) Vec2 {
 }
 
 fn touch_const_node(n: .* const Node) {
-    n.*.next.*.val = 99;
+    n.*.next.?.*.val = 99;
 }
 
 fn main() {

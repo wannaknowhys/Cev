@@ -1,4 +1,4 @@
-// EXPECT-ERROR: cannot assign 'null' to non-pointer type
+// EXPECT-ERROR: cannot assign 'null' to non-optional type
 
 fn main() {
     var x: i32 = null;

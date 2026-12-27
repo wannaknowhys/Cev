@@ -49,6 +49,10 @@ static void dump_type(CevBuf *out, const SemaType *t) {
         if (t->as.fn.is_sync) cev_buf_puts(out, "sync ");
         cev_buf_puts(out, "fn(...)");
         break;
+    case STY_OPT:
+        cev_buf_putc(out, '?');
+        dump_type(out, t->as.opt.inner);
+        break;
     case STY_UNTYPED_INT:   cev_buf_puts(out, "untyped_int"); break;
     case STY_UNTYPED_CHAR:  cev_buf_puts(out, "untyped_char"); break;
     case STY_UNTYPED_FLOAT: cev_buf_puts(out, "untyped_float"); break;
@@ -228,6 +232,14 @@ static void dump_inst(CevBuf *out, const MirInst *in) {
     case MIR_INST_RESULT_CONV:
         cev_buf_printf(out, "_%u = result_conv ", in->as.result_conv.dst);
         dump_operand(out, &in->as.result_conv.src);
+        break;
+    case MIR_INST_OPT_IS_NULL:
+        cev_buf_printf(out, "_%u = opt_is_null ", in->as.opt_op.dst);
+        dump_operand(out, &in->as.opt_op.src);
+        break;
+    case MIR_INST_OPT_UNWRAP:
+        cev_buf_printf(out, "_%u = opt_unwrap ", in->as.opt_op.dst);
+        dump_operand(out, &in->as.opt_op.src);
         break;
     case MIR_INST_CALL_SYNC:
         if (in->as.call_sync.dst != MIR_LOCAL_NONE) {

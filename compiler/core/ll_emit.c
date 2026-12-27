@@ -82,6 +82,9 @@ void cev_ll_emit_type_to(CevBuf *out, const SemaType *t) {
             cev_buf_put_str(out, en);
         }
         break;
+    case STY_OPT:
+        cev_ll_emit_type_to(out, t->as.opt.inner);
+        break;
     default:
         cev_buf_puts(out, "i64");
         break;

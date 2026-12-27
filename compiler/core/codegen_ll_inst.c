@@ -173,11 +173,168 @@ static const char *emit_int_binop(LlCg *cg,
     }
 }
 
+static const char *emit_int_matches_enum_variant_i1(LlCg *cg,
+                                                    const SemaType *src_ty,
+                                                    const char *src_val,
+                                                    const CevEnumDecl *ed) {
+    bool src_signed = src_ty->as.int_ty.is_signed;
+    uint8_t sb = src_ty->as.int_ty.is_size ? 64u : src_ty->as.int_ty.bits;
+    const char *slty = cev_llcg_ll_type(cg, src_ty);
+    const char *v64 = src_val;
+    if (sb < 64u) {
+        const char *ext = cev_llcg_fresh_tmp(cg);
+        cev_ll_cast(&cg->body_buf, ext, src_signed ? "sext" : "zext", slty, src_val, "i64");
+        v64 = ext;
+    }
+
+    if (cev_llcg_enum_has_sequential_zero_tags(ed) && ed->variant_count > 0u) {
+        const char *ok = cev_llcg_fresh_tmp(cg);
+        cev_buf_printf(&cg->body_buf, "  %s = icmp ult i64 %s, %zu\n",
+                       ok, v64, ed->variant_count);
+        return ok;
+    }
+
+    bool tag_signed = ed->resolved_tag_type->as.int_ty.is_signed;
+    const char *acc = NULL;
+    for (size_t i = 0u; i < ed->variant_count; i++) {
+        const CevEnumVariant *v = &ed->variants[i];
+        if (!src_signed && tag_signed && v->tag_signed < 0) continue;
+        if (src_signed && !tag_signed && v->tag_unsigned > (uint64_t)INT64_MAX) continue;
+        const char *cmp = cev_llcg_fresh_tmp(cg);
+        if (tag_signed) {
+            cev_buf_printf(&cg->body_buf, "  %s = icmp eq i64 %s, %lld\n",
+                           cmp, v64, (long long)v->tag_signed);
+        } else {
+            cev_buf_printf(&cg->body_buf, "  %s = icmp eq i64 %s, %llu\n",
+                           cmp, v64, (unsigned long long)v->tag_unsigned);
+        }
+        if (acc == NULL) {
+            acc = cmp;
+        } else {
+            const char *ored = cev_llcg_fresh_tmp(cg);
+            cev_ll_binop(&cg->body_buf, ored, "or", "i1", acc, cmp);
+            acc = ored;
+        }
+    }
+    return acc != NULL ? acc : "false";
+}
+
+static void emit_opt_enum_check_tag_valid(LlCg *cg, const CevEnumDecl *ed, const char *tag_val) {
+    if (!cg->safety_checks) return;
+    const char *tag_ll = cev_llcg_ll_type(cg, ed->resolved_tag_type);
+    const char *is_null = cev_llcg_fresh_tmp(cg);
+    cev_ll_icmp(&cg->body_buf, is_null, "eq", tag_ll, tag_val, "-1");
+    const char *is_var = emit_int_matches_enum_variant_i1(cg, ed->resolved_tag_type, tag_val, ed);
+    const char *valid = cev_llcg_fresh_tmp(cg);
+    cev_ll_binop(&cg->body_buf, valid, "or", "i1", is_null, is_var);
+    const char *ok_bb = cev_llcg_fresh_lbl(cg, "opt_tag_ok");
+    const char *trap_bb = cev_llcg_fresh_lbl(cg, "opt_tag_trap");
+    cev_llcg_emit_cond_br(cg, valid, ok_bb, trap_bb);
+    cev_llcg_emit_label(cg, trap_bb);
+    cev_llcg_emit_trap_bb(cg, "@.trap.opt_tag");
+    cev_llcg_emit_label(cg, ok_bb);
+}
+
+static const char *emit_opt_is_null_i1(LlCg *cg, const SemaType *opt_ty, const char *val) {
+    const SemaType *inner = opt_ty->as.opt.inner;
+    if (inner->kind == STY_PTR || inner->kind == STY_FN) {
+        const char *res = cev_llcg_fresh_tmp(cg);
+        cev_ll_icmp(&cg->body_buf, res, "eq", "ptr", val, "null");
+        return res;
+    }
+    const CevEnumDecl *ed = inner->as.enm.decl;
+    const char *tag_ll = cev_llcg_ll_type(cg, ed->resolved_tag_type);
+    const char *tag_val = val;
+    if (ed->has_payload) {
+        const char *ev = cev_llcg_fresh_tmp(cg);
+        cev_ll_extractvalue(&cg->body_buf, ev, cev_llcg_ll_type(cg, inner), val, 0u);
+        tag_val = ev;
+    }
+    emit_opt_enum_check_tag_valid(cg, ed, tag_val);
+    const char *res = cev_llcg_fresh_tmp(cg);
+    cev_ll_icmp(&cg->body_buf, res, "eq", tag_ll, tag_val, "-1");
+    return res;
+}
+
 static const char *emit_cast_val(LlCg *cg,
                                  const SemaType *src_ty,
                                  const SemaType *dst_ty,
                                  const char *val) {
     if (src_ty == NULL || dst_ty == NULL || val == NULL) return val;
+
+    /* Optional <-> non-optional bit-identity conversions (niche representation). */
+    if (dst_ty->kind == STY_OPT) {
+        const SemaType *din = dst_ty->as.opt.inner;
+        if (src_ty->kind == STY_OPT) {
+            if (src_ty->as.opt.inner->kind == STY_PTR && din->kind == STY_PTR) return val;
+            if (src_ty->as.opt.inner->kind == STY_FN && din->kind == STY_FN) return val;
+            if (src_ty->as.opt.inner->kind == STY_ENUM && din->kind == STY_ENUM) return val;
+        }
+        if (src_ty->kind == STY_PTR && din->kind == STY_PTR) return val;
+        if (src_ty->kind == STY_FN && din->kind == STY_FN) return val;
+        if (src_ty->kind == STY_ENUM && din->kind == STY_ENUM) return val;
+        if (src_ty->kind == STY_NULL) {
+            if (din->kind == STY_PTR || din->kind == STY_FN) return "null";
+            if (din->kind == STY_ENUM) {
+                const CevEnumDecl *ed = din->as.enm.decl;
+                if (!ed->has_payload) return "-1";
+                const char *r = cev_llcg_fresh_tmp(cg);
+                cev_ll_insertvalue(&cg->body_buf, r, cev_llcg_ll_type(cg, din), "undef",
+                                   cev_llcg_ll_type(cg, ed->resolved_tag_type), "-1", 0u);
+                return r;
+            }
+        }
+        if (src_ty->kind == STY_INT && din->kind == STY_PTR) {
+            /* int -> ?.* T: 0 becomes null, all 64-bit addresses valid, zero runtime check. */
+            const char *slty = cev_llcg_ll_type(cg, src_ty);
+            uint8_t sb = src_ty->as.int_ty.is_size ? 64u : src_ty->as.int_ty.bits;
+            const char *i64v = val;
+            if (sb < 64u) {
+                const char *ext = cev_llcg_fresh_tmp(cg);
+                cev_ll_cast(&cg->body_buf, ext, src_ty->as.int_ty.is_signed ? "sext" : "zext", slty, val, "i64");
+                i64v = ext;
+            }
+            const char *r = cev_llcg_fresh_tmp(cg);
+            cev_ll_cast(&cg->body_buf, r, "inttoptr", "i64", i64v, "ptr");
+            return r;
+        }
+        if (src_ty->kind == STY_INT && din->kind == STY_ENUM && !din->as.enm.decl->has_payload) {
+            /* int -> ?Enum: preserve defined variants, fold undefined integers to canonical null (-1). */
+            const CevEnumDecl *ed = din->as.enm.decl;
+            const char *matches = emit_int_matches_enum_variant_i1(cg, src_ty, val, ed);
+            const SemaType *tag_ty = ed->resolved_tag_type;
+            const char *conv = emit_cast_val(cg, src_ty, tag_ty, val);
+            const char *tag_ll = cev_llcg_ll_type(cg, tag_ty);
+            const char *res = cev_llcg_fresh_tmp(cg);
+            cev_ll_select(&cg->body_buf, res, matches, tag_ll, conv, "-1");
+            return res;
+        }
+    }
+    if (src_ty->kind == STY_OPT) {
+        const SemaType *sin = src_ty->as.opt.inner;
+        if (sin->kind == STY_PTR && dst_ty->kind == STY_INT) {
+            return emit_cast_val(cg, sin, dst_ty, val);
+        }
+        if (sin->kind == dst_ty->kind) {
+            return val;
+        }
+    }
+
+    /* Checked int -> non-null pure Enum cast (Debug/ReleaseSafe trap, ReleaseFast/Small contract). */
+    if (src_ty->kind == STY_INT && dst_ty->kind == STY_ENUM && !dst_ty->as.enm.decl->has_payload) {
+        const CevEnumDecl *ed = dst_ty->as.enm.decl;
+        if (cg->safety_checks) {
+            const char *matches = emit_int_matches_enum_variant_i1(cg, src_ty, val, ed);
+            const char *ok_bb = cev_llcg_fresh_lbl(cg, "enum_cast_ok");
+            const char *trap_bb = cev_llcg_fresh_lbl(cg, "enum_cast_trap");
+            cev_llcg_emit_cond_br(cg, matches, ok_bb, trap_bb);
+            cev_llcg_emit_label(cg, trap_bb);
+            cev_llcg_emit_trap_bb(cg, "@.trap.enum_cast");
+            cev_llcg_emit_label(cg, ok_bb);
+        }
+        dst_ty = ed->resolved_tag_type;
+    }
+
     if (src_ty->kind == STY_ENUM && !src_ty->as.enm.decl->has_payload) {
         src_ty = src_ty->as.enm.decl->resolved_tag_type;
     }
@@ -251,6 +408,16 @@ static const char *emit_cast_val(LlCg *cg,
             cev_ll_cast(&cg->body_buf, ext, src_ty->as.int_ty.is_signed ? "sext" : "zext", slty, val, "i64");
             i64v = ext;
         }
+        if (cg->safety_checks) {
+            const char *is_z = cev_llcg_fresh_tmp(cg);
+            const char *trap_bb = cev_llcg_fresh_lbl(cg, "null_cast_trap");
+            const char *ok_bb = cev_llcg_fresh_lbl(cg, "null_cast_ok");
+            cev_ll_icmp(&cg->body_buf, is_z, "eq", "i64", i64v, "0");
+            cev_llcg_emit_cond_br(cg, is_z, trap_bb, ok_bb);
+            cev_llcg_emit_label(cg, trap_bb);
+            cev_llcg_emit_trap_bb(cg, "@.trap.null_cast");
+            cev_llcg_emit_label(cg, ok_bb);
+        }
         const char *r = cev_llcg_fresh_tmp(cg);
         cev_ll_cast(&cg->body_buf, r, "inttoptr", "i64", i64v, "ptr");
         return r;
@@ -281,6 +448,17 @@ const char *cev_llcg_emit_mir_operand(LlCg *cg, const MirOperand *op) {
     case MIR_OP_CONST_BOOL:
         return op->as.bool_val ? "1" : "0";
     case MIR_OP_CONST_NULL:
+        if (op->type != NULL && op->type->kind == STY_OPT &&
+            op->type->as.opt.inner != NULL && op->type->as.opt.inner->kind == STY_ENUM) {
+            const CevEnumDecl *ed = op->type->as.opt.inner->as.enm.decl;
+            if (!ed->has_payload) {
+                return "-1";
+            }
+            const char *r = cev_llcg_fresh_tmp(cg);
+            cev_ll_insertvalue(&cg->body_buf, r, cev_llcg_ll_type(cg, op->type->as.opt.inner), "undef",
+                               cev_llcg_ll_type(cg, ed->resolved_tag_type), "-1", 0u);
+            return r;
+        }
         return "null";
     case MIR_OP_CONST_STR: {
         const char *g = cev_llcg_intern_cstr(cg, op->as.str_val.bytes, op->as.str_val.byte_len);
@@ -486,7 +664,8 @@ static void emit_mir_print(LlCg *cg, const MirOperand *args, uint32_t argc, bool
                 dv = ext;
             }
             cev_buf_printf(&cg->body_buf, "  call void @cev_rt_print_f64(double %s)\n", dv);
-        } else if (at->kind == STY_PTR) {
+        } else if (at->kind == STY_PTR ||
+                   (at->kind == STY_OPT && at->as.opt.inner != NULL && at->as.opt.inner->kind == STY_PTR)) {
             cev_buf_printf(&cg->body_buf, "  call void @cev_rt_print_ptr(ptr %s)\n", av);
         }
     }
@@ -582,6 +761,13 @@ void cev_llcg_emit_mir_inst(LlCg *cg, const MirInst *in) {
                 else if (op == TOK_GE) pred = "oge";
                 cev_ll_fcmp(&cg->body_buf, cmp, pred, lty, lv, rv);
             } else {
+                if ((op == TOK_EQ_EQ || op == TOK_NEQ) &&
+                    lt->kind == STY_OPT && lt->as.opt.inner != NULL &&
+                    lt->as.opt.inner->kind == STY_ENUM &&
+                    !lt->as.opt.inner->as.enm.decl->has_payload) {
+                    emit_opt_enum_check_tag_valid(cg, lt->as.opt.inner->as.enm.decl, lv);
+                    emit_opt_enum_check_tag_valid(cg, lt->as.opt.inner->as.enm.decl, rv);
+                }
                 bool is_s = (lt->kind == STY_INT && lt->as.int_ty.is_signed) ||
                             (lt->kind == STY_ENUM && lt->as.enm.decl->resolved_tag_type->as.int_ty.is_signed);
                 const char *pred = "eq";
@@ -913,6 +1099,31 @@ void cev_llcg_emit_mir_inst(LlCg *cg, const MirInst *in) {
         }
         break;
     }
+    case MIR_INST_OPT_IS_NULL: {
+        const char *sv = cev_llcg_emit_mir_operand(cg, &in->as.opt_op.src);
+        const char *is_n = emit_opt_is_null_i1(cg, in->as.opt_op.opt_type, sv);
+        const char *z = cev_llcg_fresh_tmp(cg);
+        cev_ll_cast(&cg->body_buf, z, "zext", "i1", is_n, "i8");
+        cev_llcg_emit_store_val(cg, cev_llcg_slot_ptr(cg, in->as.opt_op.dst),
+                                cg->mir_fn->locals[in->as.opt_op.dst].type, z);
+        break;
+    }
+    case MIR_INST_OPT_UNWRAP: {
+        const char *sv = cev_llcg_emit_mir_operand(cg, &in->as.opt_op.src);
+        const SemaType *opt_ty = in->as.opt_op.opt_type;
+        if (cg->safety_checks) {
+            const char *is_n = emit_opt_is_null_i1(cg, opt_ty, sv);
+            const char *trap_bb = cev_llcg_fresh_lbl(cg, "opt_unwrap_trap");
+            const char *ok_bb = cev_llcg_fresh_lbl(cg, "opt_unwrap_ok");
+            cev_llcg_emit_cond_br(cg, is_n, trap_bb, ok_bb);
+            cev_llcg_emit_label(cg, trap_bb);
+            cev_llcg_emit_trap_bb(cg, "@.trap.null_unwrap");
+            cev_llcg_emit_label(cg, ok_bb);
+        }
+        cev_llcg_emit_store_val(cg, cev_llcg_slot_ptr(cg, in->as.opt_op.dst),
+                                cg->mir_fn->locals[in->as.opt_op.dst].type, sv);
+        break;
+    }
     case MIR_INST_CALL_SYNC: {
         const SemaType *ft = in->as.call_sync.fn_type;
         bool is_extern = in->as.call_sync.is_extern;
@@ -1234,7 +1445,9 @@ void cev_llcg_emit_mir_inst(LlCg *cg, const MirInst *in) {
             const SemaType *dst_ty = cg->mir_fn->locals[in->as.builtin.dst].type;
             const char *p = cev_llcg_emit_mir_operand(cg, &in->as.builtin.args[0]);
             const char *v = cev_llcg_emit_mir_operand(cg, &in->as.builtin.args[1]);
-            if (elem_ty->kind == STY_PTR) {
+            if (elem_ty->kind == STY_PTR ||
+                (elem_ty->kind == STY_OPT && elem_ty->as.opt.inner != NULL &&
+                 elem_ty->as.opt.inner->kind == STY_PTR)) {
                 const char *vi = cev_llcg_fresh_tmp(cg);
                 const char *ri = cev_llcg_fresh_tmp(cg);
                 const char *r = cev_llcg_fresh_tmp(cg);
@@ -1260,7 +1473,9 @@ void cev_llcg_emit_mir_inst(LlCg *cg, const MirInst *in) {
             const char *res = cev_llcg_fresh_tmp(cg);
             const char *ok1 = cev_llcg_fresh_tmp(cg);
             const char *ok8 = cev_llcg_fresh_tmp(cg);
-            if (elem_ty->kind == STY_PTR) {
+            if (elem_ty->kind == STY_PTR ||
+                (elem_ty->kind == STY_OPT && elem_ty->as.opt.inner != NULL &&
+                 elem_ty->as.opt.inner->kind == STY_PTR)) {
                 const char *ei = cev_llcg_fresh_tmp(cg);
                 const char *di = cev_llcg_fresh_tmp(cg);
                 cev_ll_cast(&cg->body_buf, ei, "ptrtoint", "ptr", ev, "i64");

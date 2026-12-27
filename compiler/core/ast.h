@@ -20,7 +20,8 @@ typedef enum {
     TY_ARRAY,
     TY_CONST,
     TY_FN,
-    TY_RESULT
+    TY_RESULT,
+    TY_OPT
 } CevTypeKind;
 
 struct CevType {
@@ -52,6 +53,9 @@ struct CevType {
             CevType *ok_type;
             CevType *err_type;
         } result;
+        struct {
+            CevType *inner;
+        } opt;
     } as;
 };
 
@@ -72,10 +76,14 @@ typedef enum {
     EXPR_IDENT,
     EXPR_STRUCT_LIT,     /* Name{ field: val, ... } */
     EXPR_ARRAY_LIT,      /* [e0, e1, ...] */
-    EXPR_POSTFIX_DEREF,  /* expr.* */
-    EXPR_POSTFIX_ADDR,   /* expr.& */
-    EXPR_POSTFIX_UNWRAP, /* expr! */
-    EXPR_RESULT_LIFT,    /* implicit E -> T ! E lifting inserted by sema */
+    EXPR_POSTFIX_DEREF,       /* expr.* */
+    EXPR_POSTFIX_ADDR,        /* expr.& */
+    EXPR_POSTFIX_UNWRAP,      /* expr! */
+    EXPR_POSTFIX_OPT_UNWRAP,  /* expr.? */
+    EXPR_POSTFIX_RESULT_TRAP, /* expr.@unwrap() */
+    EXPR_POSTFIX_OK_OR,       /* expr.@ok_or(err) */
+    EXPR_RESULT_LIFT,         /* implicit E -> T ! E lifting inserted by sema */
+    EXPR_OPT_LIFT,            /* implicit T -> ?T lifting inserted by sema */
     EXPR_POSTFIX_INDEX,  /* expr[index] */
     EXPR_POSTFIX_SLICE,  /* expr[lo..hi] */
     EXPR_POSTFIX_FIELD,  /* expr.field */
@@ -95,7 +103,8 @@ typedef enum {
 
 typedef enum {
     SPAT_ENUM_VARIANT = 0,
-    SPAT_EXPR
+    SPAT_EXPR,
+    SPAT_NULL
 } CevSwitchPatKind;
 
 typedef enum {
@@ -255,6 +264,10 @@ struct CevExpr {
             bool used_break;
             size_t codegen_id;
         } block;
+        struct {
+            CevExpr *target;
+            CevExpr *err_expr;
+        } ok_or;
         struct {
             CevExpr *expr;
         } await_single;

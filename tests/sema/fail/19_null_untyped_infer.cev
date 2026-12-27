@@ -1,4 +1,4 @@
-// EXPECT-ERROR: cannot infer pointer type for 'null'
+// EXPECT-ERROR: cannot infer optional type for 'null'
 
 fn main() {
     var p = null;

@@ -1086,8 +1086,12 @@ static void emit_mir_term(LlCg *cg, const MirBlock *bb) {
         break;
     }
     case MIR_TERM_TRAP:
-        cev_buf_puts(&cg->body_buf, "  unreachable\n");
-        cg->terminated = true;
+        if (term->as.trap.trap_sym != NULL) {
+            cev_llcg_emit_trap_bb(cg, term->as.trap.trap_sym);
+        } else {
+            cev_buf_puts(&cg->body_buf, "  unreachable\n");
+            cg->terminated = true;
+        }
         break;
     case MIR_TERM_YIELD: {
         uint32_t cut_id = term->as.yield_term.cut_id;

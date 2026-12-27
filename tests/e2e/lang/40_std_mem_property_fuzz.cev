@@ -240,16 +240,16 @@ struct CountingChild {
     live_bytes: usize,
 }
 
-sync fn cc_alloc(ctx: .* void, len: usize, align: usize) [] u8 ! mem.AllocError {
-    const self: .* CountingChild = ctx.@cast(.* CountingChild);
+sync fn cc_alloc(ctx: ?.* void, len: usize, align: usize) [] u8 ! mem.AllocError {
+    const self: .* CountingChild = ctx.?.@cast(.* CountingChild);
     const s: [] u8 = mem.alloc(self.*.inner, len, align)!;
     self.*.allocs += 1;
     self.*.live_bytes += s.len;
     return .Ok(s);
 }
 
-sync fn cc_resize(ctx: .* void, buf: [] u8, align: usize, new_len: usize) bool {
-    const self: .* CountingChild = ctx.@cast(.* CountingChild);
+sync fn cc_resize(ctx: ?.* void, buf: [] u8, align: usize, new_len: usize) bool {
+    const self: .* CountingChild = ctx.?.@cast(.* CountingChild);
     const ok: bool = mem.resize(self.*.inner, buf, align, new_len);
     if (ok) {
         self.*.live_bytes = (self.*.live_bytes - buf.len) + new_len;
@@ -257,8 +257,8 @@ sync fn cc_resize(ctx: .* void, buf: [] u8, align: usize, new_len: usize) bool {
     return ok;
 }
 
-sync fn cc_free(ctx: .* void, buf: [] u8, align: usize) {
-    const self: .* CountingChild = ctx.@cast(.* CountingChild);
+sync fn cc_free(ctx: ?.* void, buf: [] u8, align: usize) {
+    const self: .* CountingChild = ctx.?.@cast(.* CountingChild);
     mem.free(self.*.inner, buf, align);
     self.*.frees += 1;
     self.*.live_bytes -= buf.len;

@@ -130,6 +130,8 @@ typedef enum {
     MIR_INST_ENUM_INIT,       /* dst_local = Enum::Variant([payload]) */
     MIR_INST_ENUM_TAG,        /* dst_local = tag(src_place_or_op) */
     MIR_INST_RESULT_CONV,     /* dst_local = convert between E and T ! E, or T1 ! E -> T2 ! E */
+    MIR_INST_OPT_IS_NULL,     /* dst_local(bool) = is_null(src: ?T) (with dirty-tag check on ?Enum) */
+    MIR_INST_OPT_UNWRAP,      /* dst_local(T) = unwrap(src: ?T) (4-mode trap on null/dirty tag) */
     MIR_INST_CALL_SYNC,       /* [dst_local =] call_sync callee(args...) */
     MIR_INST_SPAWN,           /* spawn callee(args...) (fire-and-forget async task) */
     MIR_INST_BUILTIN          /* [dst_local =] builtin(kind, args...) */
@@ -210,6 +212,11 @@ typedef struct {
             const SemaType *src_type;
             const SemaType *dst_type;
         } result_conv;
+        struct {
+            MirLocalId dst;
+            MirOperand src;
+            const SemaType *opt_type;
+        } opt_op;
         struct {
             MirLocalId dst; /* MIR_LOCAL_NONE if void */
             const SemaType *fn_type;
@@ -293,6 +300,9 @@ typedef struct {
             bool has_val;
             MirOperand val;
         } ret;
+        struct {
+            const char *trap_sym; /* NULL means unreachable; non-NULL emits unconditional trap */
+        } trap;
         struct {
             uint32_t cut_id;
             MirBlockId resume_bb;

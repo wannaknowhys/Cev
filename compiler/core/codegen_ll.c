@@ -381,7 +381,12 @@ static void emit_runtime_preamble(LlCg *cg) {
             "@.trap.mod = private unnamed_addr constant [24 x i8] c\"integer modulo overflow\\00\", align 1\n"
             "@.trap.mode_offload = private unnamed_addr constant [34 x i8] c\"function requires '@offload' mode\\00\", align 1\n"
             "@.trap.oob = private unnamed_addr constant [20 x i8] c\"index out of bounds\\00\", align 1\n"
-            "@.trap.memcpy_alias = private unnamed_addr constant [13 x i8] c\"memcpy alias\\00\", align 1\n\n"
+            "@.trap.memcpy_alias = private unnamed_addr constant [13 x i8] c\"memcpy alias\\00\", align 1\n"
+            "@.trap.null_unwrap = private unnamed_addr constant [21 x i8] c\"unwrap null optional\\00\", align 1\n"
+            "@.trap.result_unwrap = private unnamed_addr constant [20 x i8] c\"unwrap error result\\00\", align 1\n"
+            "@.trap.null_cast = private unnamed_addr constant [18 x i8] c\"null pointer cast\\00\", align 1\n"
+            "@.trap.enum_cast = private unnamed_addr constant [18 x i8] c\"invalid enum cast\\00\", align 1\n"
+            "@.trap.opt_tag = private unnamed_addr constant [26 x i8] c\"invalid optional enum tag\\00\", align 1\n\n"
             "declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)\n"
             "declare void @llvm.memmove.p0.p0.i64(ptr writeonly, ptr readonly, i64, i1 immarg)\n"
             "declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)\n"
@@ -1121,8 +1126,15 @@ static const char *emit_ll_const_init(LlCg *cg, const CevExpr *e, const SemaType
     if (e == NULL) return "zeroinitializer";
     switch (e->kind) {
     case EXPR_POSTFIX_UNWRAP:
+    case EXPR_POSTFIX_OPT_UNWRAP:
+    case EXPR_POSTFIX_RESULT_TRAP:
+    case EXPR_POSTFIX_OK_OR:
     case EXPR_RESULT_LIFT:
         return "zeroinitializer";
+    case EXPR_OPT_LIFT: {
+        const SemaType *inner_ty = (ty != NULL && ty->kind == STY_OPT) ? ty->as.opt.inner : e->as.unary.target->sema_type;
+        return emit_ll_const_init(cg, e->as.unary.target, inner_ty);
+    }
     case EXPR_DOT_VARIANT: {
         if (e->as.dot_variant.enum_decl != NULL && !e->as.dot_variant.enum_decl->has_payload) {
             const CevEnumVariant *v = &e->as.dot_variant.enum_decl->variants[e->as.dot_variant.variant_idx];
@@ -1132,6 +1144,30 @@ static const char *emit_ll_const_init(LlCg *cg, const CevExpr *e, const SemaType
         return "zeroinitializer";
     }
     case EXPR_NULL:
+        if (ty != NULL && ty->kind == STY_OPT && ty->as.opt.inner != NULL &&
+            ty->as.opt.inner->kind == STY_ENUM) {
+            const CevEnumDecl *ed = ty->as.opt.inner->as.enm.decl;
+            if (!ed->has_payload) {
+                return "-1";
+            }
+            const char *tag_ll = cev_llcg_ll_type(cg, ed->resolved_tag_type);
+            uint64_t pay_sz = 1u;
+            uint64_t pay_al = 1u;
+            for (size_t j = 0u; j < ed->variant_count; j++) {
+                if (ed->variants[j].resolved_payload != NULL) {
+                    CevLlLayout pl = cev_ll_type_layout(ed->variants[j].resolved_payload);
+                    if (pl.size > pay_sz) pay_sz = pl.size;
+                    if (pl.align > pay_al) pay_al = pl.align;
+                }
+            }
+            uint64_t unit = (pay_al >= 8u) ? 8u : ((pay_al >= 4u) ? 4u : ((pay_al >= 2u) ? 2u : 1u));
+            uint64_t count = (pay_sz + unit - 1u) / unit;
+            CevBuf b;
+            cev_buf_init(&b, cg->arena);
+            cev_buf_printf(&b, "{ %s -1, [%llu x i%u] zeroinitializer }",
+                           tag_ll, (unsigned long long)count, (unsigned)(unit * 8u));
+            return cev_llcg_arena_dup_buf(cg, &b);
+        }
         return "null";
     case EXPR_BOOL:
         return e->as.bool_lit.value ? "1" : "0";

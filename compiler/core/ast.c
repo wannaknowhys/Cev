@@ -73,6 +73,10 @@ static void dump_type(const CevType *t, CevBuf *out) {
         cev_buf_puts(out, " ! ");
         dump_type(t->as.result.err_type, out);
         break;
+    case TY_OPT:
+        cev_buf_putc(out, '?');
+        dump_type(t->as.opt.inner, out);
+        break;
     }
 }
 
@@ -293,6 +297,30 @@ static void dump_expr(const CevExpr *e, CevBuf *out, int depth) {
         indent(out, depth);
         cev_buf_putc(out, ')');
         break;
+    case EXPR_OPT_LIFT:
+    case EXPR_POSTFIX_OPT_UNWRAP:
+        cev_buf_puts(out, "(postfix .?\n");
+        dump_expr(e->as.unary.target, out, depth + 1);
+        cev_buf_putc(out, '\n');
+        indent(out, depth);
+        cev_buf_putc(out, ')');
+        break;
+    case EXPR_POSTFIX_RESULT_TRAP:
+        cev_buf_puts(out, "(postfix .@unwrap\n");
+        dump_expr(e->as.unary.target, out, depth + 1);
+        cev_buf_putc(out, '\n');
+        indent(out, depth);
+        cev_buf_putc(out, ')');
+        break;
+    case EXPR_POSTFIX_OK_OR:
+        cev_buf_puts(out, "(postfix .@ok_or\n");
+        dump_expr(e->as.ok_or.target, out, depth + 1);
+        cev_buf_putc(out, '\n');
+        dump_expr(e->as.ok_or.err_expr, out, depth + 1);
+        cev_buf_putc(out, '\n');
+        indent(out, depth);
+        cev_buf_putc(out, ')');
+        break;
     case EXPR_POSTFIX_SIZE:
         cev_buf_puts(out, "(postfix .@size\n");
         dump_expr(e->as.unary.target, out, depth + 1);
@@ -403,7 +431,9 @@ static void dump_expr(const CevExpr *e, CevBuf *out, int depth) {
                 for (size_t j = 0u; j < arm->pat_count; j++) {
                     const CevSwitchPat *pat = &arm->pats[j];
                     cev_buf_putc(out, ' ');
-                    if (pat->kind == SPAT_ENUM_VARIANT) {
+                    if (pat->kind == SPAT_NULL) {
+                        cev_buf_puts(out, "null");
+                    } else if (pat->kind == SPAT_ENUM_VARIANT) {
                         if (pat->has_type_name) {
                             cev_buf_put_str(out, pat->type_name);
                         }

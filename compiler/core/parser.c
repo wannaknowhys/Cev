@@ -92,7 +92,7 @@ static CevExpr *parse_block(Parser *p);
 static CevStmt *parse_stmt(Parser *p);
 
 static bool can_start_type(CevTokenKind k) {
-    return k == TOK_KW_CONST || k == TOK_DOT_STAR || k == TOK_LBRACKET ||
+    return k == TOK_KW_CONST || k == TOK_DOT_STAR || k == TOK_QUESTION || k == TOK_LBRACKET ||
            k == TOK_IDENT || k == TOK_KW_FN || k == TOK_KW_SYNC || k == TOK_KW_EXTERN ||
            k == TOK_KW_AWAIT || k == TOK_LPAREN;
 }
@@ -221,6 +221,20 @@ static CevType *parse_type_atom(Parser *p) {
         node->kind = TY_CONST;
         node->span = span_cover(t->span, inner->span);
         node->as.const_qual.inner = inner;
+        return node;
+    }
+
+    if (t->kind == TOK_QUESTION) {
+        advance(p);
+        CevType *inner = parse_type_atom(p);
+        if (inner == NULL) {
+            return NULL;
+        }
+        CevType *node = alloc_node(p, sizeof(CevType));
+        if (node == NULL) return NULL;
+        node->kind = TY_OPT;
+        node->span = span_cover(t->span, inner->span);
+        node->as.opt.inner = inner;
         return node;
     }
 
@@ -524,6 +538,13 @@ static bool parse_switch_pat(Parser *p, CevSwitchPat *out) {
             end_span = prev_tok(p)->span;
         }
         out->span = span_cover(start_span, end_span);
+        return true;
+    }
+
+    if (t->kind == TOK_KW_NULL) {
+        advance(p);
+        out->kind = SPAT_NULL;
+        out->span = t->span;
         return true;
     }
 
@@ -1141,7 +1162,7 @@ static CevExpr *parse_primary(Parser *p) {
 
 static bool is_postfix_token(CevTokenKind k) {
     return k == TOK_DOT_STAR || k == TOK_DOT_AMP || k == TOK_DOT_AT ||
-           k == TOK_BANG || k == TOK_LBRACKET || k == TOK_DOT ||
+           k == TOK_DOT_QUESTION || k == TOK_BANG || k == TOK_LBRACKET || k == TOK_DOT ||
            k == TOK_LPAREN;
 }
 
@@ -1165,12 +1186,14 @@ static CevExpr *parse_postfix(Parser *p) {
             return NULL;
         }
 
-        if (t->kind == TOK_DOT_STAR || t->kind == TOK_DOT_AMP || t->kind == TOK_BANG) {
+        if (t->kind == TOK_DOT_STAR || t->kind == TOK_DOT_AMP ||
+            t->kind == TOK_BANG || t->kind == TOK_DOT_QUESTION) {
             advance(p);
             CevExpr *node = alloc_node(p, sizeof(CevExpr));
             if (node == NULL) return NULL;
             if (t->kind == TOK_DOT_STAR) node->kind = EXPR_POSTFIX_DEREF;
             else if (t->kind == TOK_DOT_AMP) node->kind = EXPR_POSTFIX_ADDR;
+            else if (t->kind == TOK_DOT_QUESTION) node->kind = EXPR_POSTFIX_OPT_UNWRAP;
             else node->kind = EXPR_POSTFIX_UNWRAP;
             node->span = span_cover(expr->span, t->span);
             node->as.unary.target = expr;
@@ -1304,6 +1327,33 @@ static CevExpr *parse_postfix(Parser *p) {
                 if (node == NULL) return NULL;
                 node->kind = EXPR_POSTFIX_TAG;
                 node->span = span_cover(expr->span, name->span);
+                node->as.unary.target = expr;
+                expr = node;
+                continue;
+            }
+
+            if (cev_str_eq_cstr(name->text, "ok_or")) {
+                if (!expect(p, TOK_LPAREN, "'(' after '.@ok_or'")) return NULL;
+                CevExpr *err_expr = parse_expr(p);
+                if (err_expr == NULL) return NULL;
+                if (!expect(p, TOK_RPAREN, "')' after '.@ok_or' error argument")) return NULL;
+                CevExpr *node = alloc_node(p, sizeof(CevExpr));
+                if (node == NULL) return NULL;
+                node->kind = EXPR_POSTFIX_OK_OR;
+                node->span = span_cover(expr->span, prev_tok(p)->span);
+                node->as.ok_or.target = expr;
+                node->as.ok_or.err_expr = err_expr;
+                expr = node;
+                continue;
+            }
+
+            if (cev_str_eq_cstr(name->text, "unwrap")) {
+                if (!expect(p, TOK_LPAREN, "'(' after '.@unwrap'")) return NULL;
+                if (!expect(p, TOK_RPAREN, "')' after '.@unwrap('")) return NULL;
+                CevExpr *node = alloc_node(p, sizeof(CevExpr));
+                if (node == NULL) return NULL;
+                node->kind = EXPR_POSTFIX_RESULT_TRAP;
+                node->span = span_cover(expr->span, prev_tok(p)->span);
                 node->as.unary.target = expr;
                 expr = node;
                 continue;

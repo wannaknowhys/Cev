@@ -23,8 +23,8 @@ struct D19 { l: D18, r: D18, }
 struct D20 { l: D19, r: D19, }
 
 fn main() i32 {
-    const p: .* D20 = null;
-    const sz: usize = p.*.@size;
+    const p: ?.* D20 = null;
+    const sz: usize = p.?.*.@size;
     if (sz == 1048576) {
         return 0;
     }

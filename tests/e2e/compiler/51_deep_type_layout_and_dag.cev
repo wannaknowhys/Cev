@@ -119,17 +119,17 @@ struct Dag34 { l: Dag33, r: Dag33, }
 struct Dag35 { l: Dag34, r: Dag34, }
 enum MyErr { A: u16, B: [5] u8 }
 fn main() i32 {
-    const p_chain: .* Chain80 = null;
-    const sz_chain: usize = p_chain.*.@size;
+    const p_chain: ?.* Chain80 = null;
+    const sz_chain: usize = p_chain.?.*.@size;
     // Chain0=4 (align 4), each Chain_i adds u8 padded to align 4 => +4 => 4 + 80*4 = 324
     if (sz_chain != 324) { return 1; }
-    const p_dag: .* Dag35 = null;
-    const sz_dag: usize = p_dag.*.@size;
+    const p_dag: ?.* Dag35 = null;
+    const sz_dag: usize = p_dag.?.*.@size;
     // 2^35 = 34359738368
     if (sz_dag != 34359738368) { return 2; }
-    const p_err: .* MyErr = null;
+    const p_err: ?.* MyErr = null;
     // tag u32 (4) + [3 x i16] (6) => 10 padded to align 4 => 12
-    if (p_err.*.@size != 12) { return 3; }
+    if (p_err.?.*.@size != 12) { return 3; }
     @println("deep_layout_ok");
     return 0;
 }

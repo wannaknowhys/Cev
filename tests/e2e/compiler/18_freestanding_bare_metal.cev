@@ -34,7 +34,7 @@ sync fn decode_status(st: BootStatus) u32 {
     };
 }
 
-extern sync fn kmain(seed: u32, out_reg: .* MmioReg) u32 {
+extern sync fn kmain(seed: u32, out_reg: ?.* MmioReg) u32 {
     var table: [4]u32 = [1, 2, 3, 4];
     var h: u32 = seed;
     var i: usize = 0;
@@ -44,7 +44,7 @@ extern sync fn kmain(seed: u32, out_reg: .* MmioReg) u32 {
     }
     const s: i32 = sum_checked(8);
     if (out_reg != null) {
-        out_reg.*.val = h +% s.@cast(u32);
+        out_reg.?.*.val = h +% s.@cast(u32);
     }
     var st: BootStatus = BootStatus.Ok;
     if (h == 0) {

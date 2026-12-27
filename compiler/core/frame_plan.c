@@ -386,6 +386,11 @@ static void scan_block_effects(BlockScanCtx *ctx,
             scan_op_read(ctx, &in->as.result_conv.src);
             scan_mark_full_write(ctx, in->as.result_conv.dst);
             break;
+        case MIR_INST_OPT_IS_NULL:
+        case MIR_INST_OPT_UNWRAP:
+            scan_op_read(ctx, &in->as.opt_op.src);
+            scan_mark_full_write(ctx, in->as.opt_op.dst);
+            break;
         case MIR_INST_CALL_SYNC:
             scan_op_read(ctx, &in->as.call_sync.callee);
             for (uint32_t k = 0u; k < in->as.call_sync.arg_count; k++) {

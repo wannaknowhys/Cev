@@ -374,7 +374,11 @@ static bool lex_one(Lexer *lx) {
         if (next == '&') { advance_char(lx); return push_token(lx, TOK_DOT_AMP, start_pos, line, col); }
         if (next == '@') { advance_char(lx); return push_token(lx, TOK_DOT_AT, start_pos, line, col); }
         if (next == '.') { advance_char(lx); return push_token(lx, TOK_DOT_DOT, start_pos, line, col); }
+        if (next == '?') { advance_char(lx); return push_token(lx, TOK_DOT_QUESTION, start_pos, line, col); }
         return push_token(lx, TOK_DOT, start_pos, line, col);
+
+    case '?':
+        return push_token(lx, TOK_QUESTION, start_pos, line, col);
 
     case '+':
         if (next == '=') { advance_char(lx); return push_token(lx, TOK_PLUS_EQ, start_pos, line, col); }
@@ -575,8 +579,10 @@ const char *cev_token_kind_name(CevTokenKind kind) {
     case TOK_DOT_AMP: return ".&";
     case TOK_DOT_AT: return ".@";
     case TOK_DOT_DOT: return "..";
+    case TOK_DOT_QUESTION: return ".?";
     case TOK_DOT: return ".";
     case TOK_BANG: return "!";
+    case TOK_QUESTION: return "?";
     case TOK_PLUS: return "+";
     case TOK_MINUS: return "-";
     case TOK_STAR: return "*";

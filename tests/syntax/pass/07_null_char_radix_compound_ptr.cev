@@ -1,10 +1,10 @@
 struct Node {
     val: i32,
-    next: .* Node,
+    next: ?.* Node,
 }
 
 fn demo(arr: .* [4]u8) i32 {
-    const p: .* u8 = arr.*.ptr;
+    const p: ?.* u8 = arr.*.ptr;
     const c: u8 = '\x41';
     const b: i32 = 0b1010_0101;
     const o: i32 = 0o755;
@@ -28,7 +28,7 @@ fn demo(arr: .* [4]u8) i32 {
     u *|= 2;
     var n: Node = Node{ val: x + b + o, next: null };
     const s: str = "hi\n\t\r\"\'\\\x21\0";
-    const sp: .* const u8 = s.ptr;
+    const sp: ?.* const u8 = s.ptr;
     if (n.next == null && sp != null && p != null) {
         return n.val + u.@cast(i32);
     }

@@ -3,7 +3,7 @@
 
 struct Node {
     val: i32,
-    next: .* Node,
+    next: ?.* Node,
 }
 
 fn byte_at(p: .* const u8, off: usize) u8 {
@@ -13,9 +13,9 @@ fn byte_at(p: .* const u8, off: usize) u8 {
 fn main() {
     var n2: Node = Node{ val: 20, next: null };
     var n1: Node = Node{ val: 10, next: n2.& };
-    var p: .* Node = if (true) n1.& else null;
-    var empty: .* Node = if (false) n1.& else null;
-    @println("null_chk:", p != null, p.*.next != null, p.*.next.*.next == null, empty == null);
+    var p: ?.* Node = if (true) n1.& else null;
+    var empty: ?.* Node = if (false) n1.& else null;
+    @println("null_chk:", p != null, p.?.*.next != null, p.?.*.next.?.*.next == null, empty == null);
 
     const ch_def = 'A';
     const ch_nl: u8 = '\n';

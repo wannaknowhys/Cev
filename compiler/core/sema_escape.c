@@ -32,6 +32,8 @@ static bool type_may_contain_ptr_depth(const SemaType *t, int depth) {
     case STY_SLICE:
     case STY_STR:
         return true;
+    case STY_OPT:
+        return type_may_contain_ptr_depth(t->as.opt.inner, depth + 1);
     case STY_ARRAY:
         return type_may_contain_ptr_depth(t->as.array.elem, depth + 1);
     case STY_STRUCT:
@@ -179,7 +181,10 @@ static uint8_t expr_place_taint(EscapeCtx *ec, const CevExpr *e) {
     case EXPR_IDENT:
         return e->as.ident.is_local ? (uint8_t)CEV_TAINT_LOCAL : 0u;
     case EXPR_POSTFIX_UNWRAP:
+    case EXPR_POSTFIX_OPT_UNWRAP:
+    case EXPR_POSTFIX_RESULT_TRAP:
     case EXPR_RESULT_LIFT:
+    case EXPR_OPT_LIFT:
         return expr_place_taint(ec, e->as.unary.target);
     case EXPR_POSTFIX_FIELD:
         if (e->as.field.is_pkg_global || e->as.field.is_pkg_fn || e->as.field.is_enum_val) {
@@ -238,8 +243,14 @@ static uint8_t expr_ptr_taint(EscapeCtx *ec, const CevExpr *e) {
         }
         return 0u;
     case EXPR_POSTFIX_UNWRAP:
+    case EXPR_POSTFIX_OPT_UNWRAP:
+    case EXPR_POSTFIX_RESULT_TRAP:
     case EXPR_RESULT_LIFT:
+    case EXPR_OPT_LIFT:
         return expr_ptr_taint(ec, e->as.unary.target);
+    case EXPR_POSTFIX_OK_OR:
+        return expr_ptr_taint(ec, e->as.ok_or.target) |
+               expr_ptr_taint(ec, e->as.ok_or.err_expr);
     case EXPR_DOT_VARIANT:
         return e->as.dot_variant.has_arg ? expr_ptr_taint(ec, e->as.dot_variant.arg) : 0u;
     case EXPR_POSTFIX_CAST:
@@ -390,8 +401,15 @@ static bool collect_expr_alias_targets(EscapeCtx *ec,
             ok = cev_small_ptr_vec_push(&work, e->as.cast.target);
             break;
         case EXPR_POSTFIX_UNWRAP:
+        case EXPR_POSTFIX_OPT_UNWRAP:
+        case EXPR_POSTFIX_RESULT_TRAP:
         case EXPR_RESULT_LIFT:
+        case EXPR_OPT_LIFT:
             ok = cev_small_ptr_vec_push(&work, e->as.unary.target);
+            break;
+        case EXPR_POSTFIX_OK_OR:
+            ok = cev_small_ptr_vec_push(&work, e->as.ok_or.target) &&
+                 cev_small_ptr_vec_push(&work, e->as.ok_or.err_expr);
             break;
         case EXPR_DOT_VARIANT:
             if (e->as.dot_variant.has_arg) {
