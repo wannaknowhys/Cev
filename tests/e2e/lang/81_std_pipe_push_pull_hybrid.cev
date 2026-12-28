@@ -326,5 +326,82 @@ fn main() i32 {
         else: { return 62; }
     }
 
+    // 7. .Flush: buffered_filter holds sub-cap remainder until .Flush flushes it
+    var out7: buf.Buf = buf.new(a);
+    defer { buf.deinit(out7.&); }
+    const head7: pipe.Node = pipe.buffered_filter(a, 5);
+    const n7: [2] pipe.Node = [
+        head7,
+        pipe.buf_drain(out7.&),
+    ];
+    var p7: pipe.Pipe = switch (pipe.build(n7[..])) {
+        case .Ok(p): p,
+        else: { return 70; }
+    };
+    defer { pipe.close(p7.&); }
+    switch (head7(.OnChunk("ab"))) {
+        case .Ok(_): {}
+        else: { return 71; }
+    }
+    if (out7.len != 0) {
+        return 72;
+    }
+    switch (head7(.Flush)) {
+        case .Ok(_): {}
+        else: { return 73; }
+    }
+    if (@not(s.eql(buf.as_str(out7.&), "ab"))) {
+        return 74;
+    }
+
+    // 8. .Stop short-circuit: after limit_filter(5) stops, upstream source
+    // must not be driven further. Counting via chunk size 3 over 16 bytes:
+    // pushes are "012","345"(truncated to 2 -> Stop); if source kept
+    // pushing, tee drains would still show only "01234", so instead drive
+    // limit_filter manually and assert reply sequence Continue->Stop and
+    // that a further chunk is not forwarded downstream.
+    var out8: buf.Buf = buf.new(a);
+    defer { buf.deinit(out8.&); }
+    const head8: pipe.Node = pipe.limit_filter(5);
+    const n8: [2] pipe.Node = [
+        head8,
+        pipe.buf_drain(out8.&),
+    ];
+    var p8: pipe.Pipe = switch (pipe.build(n8[..])) {
+        case .Ok(p): p,
+        else: { return 80; }
+    };
+    defer { pipe.close(p8.&); }
+    switch (head8(.OnChunk("012"))) {
+        case .Ok(rep): {
+            switch (rep) {
+                case .Continue: {}
+                else: { return 81; }
+            }
+        }
+        else: { return 81; }
+    }
+    switch (head8(.OnChunk("345"))) {
+        case .Ok(rep): {
+            switch (rep) {
+                case .Stop: {}
+                else: { return 82; }
+            }
+        }
+        else: { return 82; }
+    }
+    switch (head8(.OnChunk("678"))) {
+        case .Ok(rep): {
+            switch (rep) {
+                case .Stop: {}
+                else: { return 83; }
+            }
+        }
+        else: { return 83; }
+    }
+    if (@not(s.eql(buf.as_str(out8.&), "01234"))) {
+        return 84;
+    }
+
     return 0;
 }
