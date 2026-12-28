@@ -1,0 +1,250 @@
+// E2E verification for Step 3B:
+// - Full 15-variant std/reflect.TypeNode static reflection (@type / @type_of)
+// - Transparent typedefs, pointer/slice constness, recursive struct graphs, unevaluated @type_of
+// - Dual execution: identical sync fn (std/buf + std/fmt + std/path + std/reflect)
+//   running at @comptime(mem.comptime_alloc) and at runtime with byte-for-byte identical output
+// - Canonical TypeNode pointer identity across @comptime -> runtime boundary
+// - Precomputed global const arrays/structs + DCE of comptime-only private helpers
+
+const reflect = import "std/reflect";
+const mem = import "std/mem";
+const str = import "std/str";
+const buf = import "std/buf";
+const fmt = import "std/fmt";
+const path = import "std/path";
+
+typedef UserId = u64;
+
+enum Color: i16 {
+    Red = -5,
+    Green = 0,
+    Blue = 7,
+}
+
+enum MyErr {
+    Bad,
+    Full,
+}
+
+enum Shape {
+    Unit,
+    Circle: f64,
+}
+
+struct User {
+    id: UserId,
+    name: str,
+    age: u32,
+    color: Color,
+}
+
+struct RecList {
+    val: i32,
+    next: ?.* RecList,
+}
+
+struct BannerCfg {
+    title: str,
+    total: u32,
+}
+
+sync fn describe_struct(a: mem.Allocator, t: .* const reflect.TypeNode) str ! mem.AllocError {
+    var b = buf.new(a);
+    switch (t.*) {
+        case .Struct(st): {
+            fmt.append_str(b.&, st.name)!;
+            buf.push_byte(b.&, '(')!;
+            var i: usize = 0;
+            while (i < st.fields.len) {
+                if (i > 0) {
+                    buf.push_byte(b.&, ',')!;
+                }
+                const f = st.fields[i];
+                fmt.append_str(b.&, f.name)!;
+                buf.push_byte(b.&, '@')!;
+                fmt.append_u64(b.&, f.offset.@cast(u64))!;
+                i += 1;
+            }
+            buf.push_byte(b.&, ')')!;
+            return .Ok(buf.as_str(b.&));
+        }
+        else: {
+            return .Ok("not_struct");
+        }
+    }
+}
+
+sync fn format_report(a: mem.Allocator) str ! mem.AllocError {
+    var b = buf.new(a);
+    const p = path.join_posix(a, "/var/app", "../etc/cev.conf")!;
+    fmt.append_str(b.&, buf.as_str(p.&))!;
+    buf.push_byte(b.&, '|')!;
+    fmt.append_f64(b.&, 3.14159)!;
+    buf.push_byte(b.&, '|')!;
+    fmt.append_hex_u64(b.&, 0xCAFE)!;
+    return .Ok(buf.as_str(b.&));
+}
+
+sync fn find_field_type_or_void(t: .* const reflect.TypeNode, name: str) .* const reflect.TypeNode {
+    switch (t.*) {
+        case .Struct(st): {
+            var i: usize = 0;
+            while (i < st.fields.len) {
+                if (str.eql(st.fields[i].name, name)) {
+                    return st.fields[i].field_type;
+                }
+                i += 1;
+            }
+            return @type(void);
+        }
+        else: {
+            return @type(void);
+        }
+    }
+}
+
+// Private comptime-only helpers: must be 100% pruned from runtime IR with zero unused warning.
+sync fn gen_squares() [8] u32 {
+    var out: [8] u32 = [0, 0, 0, 0, 0, 0, 0, 0];
+    var i: usize = 0;
+    while (i < 8) {
+        const v: u32 = i.@cast(u32);
+        out[i] = v * v;
+        i += 1;
+    }
+    return out;
+}
+
+sync fn sum_squares() u32 {
+    var total: u32 = 0;
+    var i: usize = 0;
+    while (i < 8) {
+        total += SQUARES[i];
+        i += 1;
+    }
+    return total;
+}
+
+global const SQUARES: [8] u32 = @comptime(gen_squares());
+global const USER_DESC_GLOBAL: str = @comptime(describe_struct(mem.comptime_alloc, @type(User)).@unwrap());
+global const USER_TY_GLOBAL: .* const reflect.TypeNode = @type(User);
+global const BANNER: BannerCfg = BannerCfg {
+    title: @comptime(format_report(mem.comptime_alloc).@unwrap()),
+    total: @comptime(sum_squares()),
+};
+
+sync fn _side_effect_bump(p: .* i32) i32 {
+    p.* = p.* + 1;
+    return p.*;
+}
+
+fn main() i32 {
+    // 1. Canonical pointer identity, transparent typedef, () == void
+    if (@type(UserId) != @type(u64)) { return 1; }
+    if (@type(User) != USER_TY_GLOBAL) { return 2; }
+    if (@type(()) != @type(void)) { return 3; }
+
+    // 2. @type_of does NOT evaluate its argument
+    var counter: i32 = 0;
+    const t_se = @type_of(_side_effect_bump(counter.&));
+    if (counter != 0 || t_se != @type(i32)) { return 4; }
+
+    // 3. Pointer / Slice / Array constness & descriptors
+    if (@type(.* i32) == @type(.* const i32)) { return 5; }
+    if (@type([] u8) == @type([] const u8)) { return 6; }
+    switch (@type([4] const u16).*) {
+        case .Array(ar): {
+            if (ar.len != 4 || @not(ar.elem_const) || ar.elem != @type(u16)) { return 7; }
+        }
+        else: { return 8; }
+    }
+    switch (@type(usize).*) {
+        case .Int(it): {
+            if (it.bits != 64 || it.signed || @not(it.is_size)) { return 9; }
+        }
+        else: { return 10; }
+    }
+    switch (@type(f32).*) {
+        case .Float(bits): { if (bits != 32) { return 11; } }
+        else: { return 12; }
+    }
+
+    // 4. Recursive struct graph identity
+    const list_t = @type(RecList);
+    const next_t = find_field_type_or_void(list_t, "next");
+    switch (next_t.*) {
+        case .Optional(opt_in): {
+            switch (opt_in.*) {
+                case .Pointer(pt): {
+                    if (pt.pointee != list_t || pt.pointee_const) { return 13; }
+                }
+                else: { return 14; }
+            }
+        }
+        else: { return 15; }
+    }
+
+    // 5. Enum (pure + custom signed tags & payload), Result, Fn, Reentrant, Tuple
+    switch (@type(Color).*) {
+        case .Enum(en): {
+            if (@not(str.eql(en.name, "Color")) || en.variants.len != 3) { return 16; }
+            if (en.variants[0].tag_value != -5 || en.variants[2].tag_value != 7) { return 17; }
+            if (en.variants[0].payload != null) { return 18; }
+        }
+        else: { return 19; }
+    }
+    switch (@type(Shape).*) {
+        case .Enum(en): {
+            if (en.variants[1].payload == null || en.variants[1].payload.? != @type(f64)) { return 20; }
+        }
+        else: { return 21; }
+    }
+    switch (@type(i32 ! MyErr).*) {
+        case .Result(rt): {
+            if (rt.ok != @type(i32) || rt.err != @type(MyErr)) { return 22; }
+        }
+        else: { return 23; }
+    }
+    switch (@type(sync fn(i32, str) bool).*) {
+        case .Fn(ft): {
+            if (ft.kind != .Sync || ft.params.len != 2 || ft.params[0] != @type(i32) || ft.ret != @type(bool)) { return 24; }
+        }
+        else: { return 25; }
+    }
+    switch (@type(reentrant(i32) str).*) {
+        case .Reentrant(re): {
+            if (re.qe_type != @type(i32) || re.reply_type != @type(str)) { return 26; }
+        }
+        else: { return 27; }
+    }
+    switch (@type((i32, str, ())).*) {
+        case .Tuple(tt): {
+            if (tt.elems.len != 3 || tt.elems[0].elem_type != @type(i32) ||
+                tt.elems[1].elem_type != @type(str) || tt.elems[2].elem_type != @type(void)) {
+                return 28;
+            }
+        }
+        else: { return 29; }
+    }
+
+    // 6. Dual execution byte-for-byte identity (@comptime vs runtime)
+    const ct_desc: str = @comptime(describe_struct(mem.comptime_alloc, @type(User)).@unwrap());
+    const ct_rep: str = @comptime(format_report(mem.comptime_alloc).@unwrap());
+    var arena = mem.arena_init(mem.mi_allocator());
+    defer { mem.arena_deinit(arena.&); }
+    const aa = mem.arena_allocator(arena.&);
+    const rt_desc: str = describe_struct(aa, @type(User)).@unwrap();
+    const rt_rep: str = format_report(aa).@unwrap();
+    if (@not(str.eql(ct_desc, rt_desc)) || @not(str.eql(USER_DESC_GLOBAL, rt_desc))) { return 30; }
+    if (@not(str.eql(ct_rep, rt_rep)) || @not(str.eql(BANNER.title, rt_rep))) { return 31; }
+
+    // 7. Pointer identity of TypeNode returned from @comptime matches runtime @type(...)
+    const age_t = @comptime(find_field_type_or_void(@type(User), "age"));
+    if (age_t != @type(u32)) { return 32; }
+
+    // 8. Precomputed global const array & chained comptime sum (0+1+4+9+16+25+36+49 = 140)
+    if (SQUARES[0] != 0 || SQUARES[3] != 9 || SQUARES[7] != 49 || BANNER.total != 140) { return 33; }
+
+    @println("reflect_comptime_ok");
+    return 0;
+}

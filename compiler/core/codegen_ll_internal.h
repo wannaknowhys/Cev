@@ -2,6 +2,7 @@
 #define CEV_CODEGEN_LL_INTERNAL_H
 
 #include "codegen_ll.h"
+#include "comptime.h"
 #include "frame_plan.h"
 #include "ll_emit.h"
 #include "mir.h"
@@ -33,6 +34,11 @@ typedef struct {
     size_t frame_field_idx; /* valid for LL_SLOT_FRAME_FIXED */
     uint64_t pool_offset;   /* valid for LL_SLOT_SHADOW */
 } LlSlotInfo;
+
+typedef struct {
+    const SemaType *ty;
+    const char *sym;
+} LlTypeNodeEntry;
 
 typedef struct {
     CevArena *arena;
@@ -76,6 +82,10 @@ typedef struct {
     size_t lbl_id;
     size_t str_id;
     size_t thunk_id;
+    size_t ct_id;
+    LlTypeNodeEntry *tn_entries;
+    size_t tn_count;
+    size_t tn_cap;
 } LlCg;
 
 /* --- Core LlCg helpers (defined in codegen_ll.c) --- */
@@ -106,6 +116,8 @@ const char *cev_llcg_slot_ptr(LlCg *cg, size_t slot);
 const char *cev_llcg_shadow_frame_ptr(LlCg *cg, size_t local_id);
 void cev_llcg_record_resume_ip(LlCg *cg, size_t ip);
 const char *cev_llcg_intern_cstr(LlCg *cg, const uint8_t *bytes, size_t len);
+const char *cev_llcg_intern_type_node(LlCg *cg, const SemaType *ty);
+const char *cev_llcg_emit_comptime_val_global(LlCg *cg, const CevComptimeVal *val);
 void cev_llcg_emit_trap_bb(LlCg *cg, const char *trap_sym);
 void cev_llcg_emit_memcpy_bytes(LlCg *cg, const char *dst, const char *src, uint64_t bytes);
 void cev_llcg_emit_memset_zero(LlCg *cg, const char *dst, uint64_t bytes);

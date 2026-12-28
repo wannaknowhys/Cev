@@ -1,0 +1,8 @@
+// EXPECT-ERROR: comptime division by zero
+sync fn divide(a: i32, b: i32) i32 {
+    return a / b;
+}
+
+fn main() i32 {
+    return @comptime(divide(10, 0));
+}

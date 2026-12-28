@@ -161,6 +161,10 @@ typedef struct {
     CevFnDecl **fns;
     size_t fn_count;
     size_t fn_cap;
+
+    bool uses_reflect;
+    bool has_reflect_pkg;
+    uint32_t reflect_pkg_id;
 } PkgMerger;
 
 #define MERGER_PUSH(m, arr, cnt, cap, elem_t, val) \
@@ -252,6 +256,9 @@ static bool merge_parsed_file(PkgMerger *m,
         fn->file_id = file_id;
         fn->link_name = fn->is_extern ? fn->name : make_link_name(arena, diags, prefix, fn->name);
         MERGER_PUSH(m, fns, fn_count, fn_cap, CevFnDecl *, fn);
+    }
+    if (file_prog->uses_reflect) {
+        m->uses_reflect = true;
     }
     if (out_file_id != NULL) {
         *out_file_id = file_id;
@@ -360,6 +367,10 @@ static bool resolve_pkg_imports(PkgMerger *m, uint32_t pkg_id, size_t file_start
                 }
                 imp->target_pkg_id = existing_id;
                 imp->resolved = true;
+                if (cev_str_eq_cstr(imp->spec, "std/reflect")) {
+                    m->has_reflect_pkg = true;
+                    m->reflect_pkg_id = existing_id;
+                }
                 continue;
             }
 
@@ -408,6 +419,10 @@ static bool resolve_pkg_imports(PkgMerger *m, uint32_t pkg_id, size_t file_start
             /* Re-fetch imp pointer because m->files may have reallocated during recursion */
             m->files[fi].imports[ii].target_pkg_id = new_pkg_id;
             m->files[fi].imports[ii].resolved = true;
+            if (cev_str_eq_cstr(m->files[fi].imports[ii].spec, "std/reflect")) {
+                m->has_reflect_pkg = true;
+                m->reflect_pkg_id = new_pkg_id;
+            }
         }
     }
     return diags->count == 0u && !diags->oom;
@@ -461,6 +476,71 @@ static bool load_packages_and_merge(CevUnit *unit) {
     m.pkgs[0].visiting = false;
     m.pkgs[0].done = true;
 
+    if (!m.has_reflect_pkg && cev_str_eq_cstr(m.pkgs[0].name, "reflect")) {
+        m.has_reflect_pkg = true;
+        m.reflect_pkg_id = 0u;
+    }
+    if (m.uses_reflect && !m.has_reflect_pkg && unit->pkg_loader != NULL) {
+        CevLoadedPkg loaded;
+        memset(&loaded, 0, sizeof(loaded));
+        char err_buf[512];
+        err_buf[0] = '\0';
+        CevStr spec = cev_str_from("std/reflect", 11u);
+        if (unit->pkg_loader(unit->pkg_loader_ctx, m.pkgs[0].canonical_dir, spec,
+                             &loaded, err_buf, sizeof(err_buf)) &&
+            loaded.canonical_dir != NULL && loaded.canonical_dir[0] != '\0' &&
+            loaded.file_count > 0u) {
+            bool found = false;
+            uint32_t existing_id = 0u;
+            for (size_t pi = 0u; pi < m.pkg_count; pi++) {
+                if (m.pkgs[pi].canonical_dir != NULL &&
+                    strcmp(m.pkgs[pi].canonical_dir, loaded.canonical_dir) == 0) {
+                    found = true;
+                    existing_id = (uint32_t)pi;
+                    break;
+                }
+            }
+            if (found) {
+                m.has_reflect_pkg = true;
+                m.reflect_pkg_id = existing_id;
+            } else {
+                uint32_t new_pkg_id = (uint32_t)m.pkg_count;
+                char *dir_copy = arena_dup_cstr(arena, diags, loaded.canonical_dir);
+                char *name_copy = arena_dup_cstr(arena, diags,
+                                                 loaded.pkg_name != NULL ? loaded.pkg_name : "reflect");
+                if (dir_copy == NULL || name_copy == NULL) {
+                    return false;
+                }
+                PkgBuildEntry pe;
+                memset(&pe, 0, sizeof(pe));
+                pe.pkg_id = new_pkg_id;
+                pe.canonical_dir = dir_copy;
+                pe.name = cev_str_from(name_copy, strlen(name_copy));
+                pe.mangle_prefix = make_mangle_prefix(arena, diags, new_pkg_id, name_copy);
+                pe.visiting = true;
+                pe.done = false;
+                MERGER_PUSH(&m, pkgs, pkg_count, pkg_cap, PkgBuildEntry, pe);
+                size_t sub_fstart = m.file_count;
+                for (size_t sf = 0u; sf < loaded.file_count; sf++) {
+                    if (!parse_and_merge_source(&m, new_pkg_id,
+                                                loaded.files[sf].filename,
+                                                loaded.files[sf].src,
+                                                loaded.files[sf].src_len)) {
+                        return false;
+                    }
+                }
+                size_t sub_fend = m.file_count;
+                if (!resolve_pkg_imports(&m, new_pkg_id, sub_fstart, sub_fend)) {
+                    return false;
+                }
+                m.pkgs[new_pkg_id].visiting = false;
+                m.pkgs[new_pkg_id].done = true;
+                m.has_reflect_pkg = true;
+                m.reflect_pkg_id = new_pkg_id;
+            }
+        }
+    }
+
     /* Copy PkgInfo array */
     CevPkgInfo *pkg_infos = cev_arena_alloc(arena, m.pkg_count * sizeof(CevPkgInfo), sizeof(void *));
     if (pkg_infos == NULL) {
@@ -473,6 +553,9 @@ static bool load_packages_and_merge(CevUnit *unit) {
         pkg_infos[i].mangle_prefix = m.pkgs[i].mangle_prefix;
     }
 
+    unit->prog.uses_reflect = m.uses_reflect;
+    unit->prog.has_reflect_pkg = m.has_reflect_pkg;
+    unit->prog.reflect_pkg_id = m.reflect_pkg_id;
     unit->prog.files = m.files;
     unit->prog.file_count = m.file_count;
     unit->prog.pkgs = pkg_infos;

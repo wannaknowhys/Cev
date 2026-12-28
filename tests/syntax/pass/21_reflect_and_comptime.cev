@@ -1,0 +1,15 @@
+const mem = import "std/mem";
+
+sync fn add(a: i32, b: i32) i32 {
+    return a + b;
+}
+
+fn main() i32 {
+    const t1 = @type(i32);
+    const t2 = @type_of(add(1, 2));
+    const v = @comptime(add(3, 4));
+    _ = t1;
+    _ = t2;
+    _ = mem.align_forward(1, 8);
+    return v - 7;
+}

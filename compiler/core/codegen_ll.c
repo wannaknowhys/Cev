@@ -1171,6 +1171,15 @@ static uint64_t parse_u64_lit_ll(CevStr text) {
     return parse_const_u64_text(text);
 }
 
+static void cev_llcg_emit_blob_def(LlCg *cg,
+                                   const char *sym,
+                                   bool is_const,
+                                   const CevComptimeBlob *blob,
+                                   const char *const *sub_syms);
+static const char *cev_llcg_format_reloc(LlCg *cg,
+                                         const CevComptimeReloc *r,
+                                         const char *const *sub_syms);
+
 static const char *emit_ll_const_init(LlCg *cg, const CevExpr *e, const SemaType *ty) {
     if (e == NULL) return "zeroinitializer";
     switch (e->kind) {
@@ -1425,21 +1434,340 @@ static const char *emit_ll_const_init(LlCg *cg, const CevExpr *e, const SemaType
         snprintf(buf, sizeof(buf), "%" PRIu64, val);
         return cev_llcg_arena_strdup(cg, buf);
     }
+    case EXPR_TYPE_INFO:
+    case EXPR_TYPE_OF: {
+        const SemaType *qt = (e->kind == EXPR_TYPE_INFO)
+                                 ? e->as.type_query.resolved_type
+                                 : e->as.unary.target->sema_type;
+        return cev_llcg_intern_type_node(cg, qt);
+    }
+    case EXPR_BUILTIN_CALL: {
+        if (cev_str_eq_cstr(e->as.builtin.name, "@comptime") && e->comptime_val != NULL) {
+            const CevComptimeVal *cv = e->comptime_val;
+            if (ty == NULL || cev_type_is_zst(ty)) return "zeroinitializer";
+            if (ty->kind == STY_BOOL) {
+                return (cv->root.size > 0u && cv->root.bytes[0] != 0u) ? "1" : "0";
+            }
+            if (ty->kind == STY_INT) {
+                uint64_t raw = 0u;
+                uint64_t nb = ty->as.int_ty.bits / 8u;
+                for (uint64_t b = 0u; b < nb && b < cv->root.size; b++) {
+                    raw |= ((uint64_t)cv->root.bytes[b]) << (b * 8u);
+                }
+                int64_t sv = (ty->as.int_ty.bits == 8u) ? (int64_t)(int8_t)raw
+                           : (ty->as.int_ty.bits == 16u) ? (int64_t)(int16_t)raw
+                           : (ty->as.int_ty.bits == 32u) ? (int64_t)(int32_t)raw
+                           : (int64_t)raw;
+                return cev_ll_format_int_imm(cg->arena, cg->diags, ty, sv, raw);
+            }
+            if (ty->kind == STY_FLOAT) {
+                double dv = 0.0;
+                if (ty->as.float_ty.bits == 32u && cv->root.size >= 4u) {
+                    uint32_t u = (uint32_t)cv->root.bytes[0] | ((uint32_t)cv->root.bytes[1] << 8) |
+                                 ((uint32_t)cv->root.bytes[2] << 16) | ((uint32_t)cv->root.bytes[3] << 24);
+                    float fv = 0.0f;
+                    memcpy(&fv, &u, 4u);
+                    dv = (double)fv;
+                } else if (cv->root.size >= 8u) {
+                    uint64_t u = 0u;
+                    for (unsigned b = 0u; b < 8u; b++) u |= ((uint64_t)cv->root.bytes[b]) << (b * 8u);
+                    memcpy(&dv, &u, 8u);
+                }
+                return cev_ll_format_double_hex(cg->arena, cg->diags, dv, ty->as.float_ty.bits == 32u);
+            }
+            if (ty->kind == STY_STR || ty->kind == STY_SLICE) {
+                const char **sub_syms = NULL;
+                if (cv->blob_count > 0u) {
+                    sub_syms = cev_arena_alloc(cg->arena, cv->blob_count * sizeof(const char *), sizeof(void *));
+                    if (sub_syms == NULL) {
+                        cg->diags->oom = true;
+                        return "zeroinitializer";
+                    }
+                    for (size_t i = 0u; i < cv->blob_count; i++) {
+                        char nm[48];
+                        snprintf(nm, sizeof(nm), "@cev_ct_%zu", cg->ct_id++);
+                        sub_syms[i] = cev_llcg_arena_strdup(cg, nm);
+                    }
+                    for (size_t i = 0u; i < cv->blob_count; i++) {
+                        cev_llcg_emit_blob_def(cg, sub_syms[i], true, &cv->blobs[i], sub_syms);
+                    }
+                }
+                uint64_t slen = 0u;
+                for (unsigned b = 0u; b < 8u && (8u + b) < cv->root.size; b++) {
+                    slen |= ((uint64_t)cv->root.bytes[8u + b]) << (b * 8u);
+                }
+                const char *ptr_expr = "null";
+                if (cv->root.reloc_count > 0u && cv->root.relocs[0].offset == 0u) {
+                    ptr_expr = cev_llcg_format_reloc(cg, &cv->root.relocs[0], sub_syms);
+                } else {
+                    uint64_t raw_p = 0u;
+                    for (unsigned b = 0u; b < 8u && b < cv->root.size; b++) {
+                        raw_p |= ((uint64_t)cv->root.bytes[b]) << (b * 8u);
+                    }
+                    CevBuf pb;
+                    cev_buf_init(&pb, cg->arena);
+                    cev_buf_printf(&pb, "inttoptr (i64 %llu to ptr)", (unsigned long long)raw_p);
+                    ptr_expr = cev_llcg_arena_dup_buf(cg, &pb);
+                }
+                CevBuf b;
+                cev_buf_init(&b, cg->arena);
+                cev_buf_printf(&b, "{ ptr %s, i64 %llu }", ptr_expr, (unsigned long long)slen);
+                return cev_llcg_arena_dup_buf(cg, &b);
+            }
+            if (ty->kind == STY_PTR || (ty->kind == STY_OPT && ty->as.opt.inner->kind == STY_PTR)) {
+                if (cv->root.reloc_count > 0u && cv->root.relocs[0].offset == 0u) {
+                    const char **sub_syms = NULL;
+                    if (cv->blob_count > 0u) {
+                        sub_syms = cev_arena_alloc(cg->arena, cv->blob_count * sizeof(const char *), sizeof(void *));
+                        if (sub_syms == NULL) { cg->diags->oom = true; return "null"; }
+                        for (size_t i = 0u; i < cv->blob_count; i++) {
+                            char nm[48];
+                            snprintf(nm, sizeof(nm), "@cev_ct_%zu", cg->ct_id++);
+                            sub_syms[i] = cev_llcg_arena_strdup(cg, nm);
+                        }
+                        for (size_t i = 0u; i < cv->blob_count; i++) {
+                            cev_llcg_emit_blob_def(cg, sub_syms[i], true, &cv->blobs[i], sub_syms);
+                        }
+                    }
+                    return cev_llcg_format_reloc(cg, &cv->root.relocs[0], sub_syms);
+                }
+                return "null";
+            }
+        }
+        return "zeroinitializer";
+    }
     default:
         return "zeroinitializer";
     }
+}
+
+static const char *cev_llcg_format_reloc(LlCg *cg,
+                                         const CevComptimeReloc *r,
+                                         const char *const *sub_syms) {
+    const char *base_sym = "null";
+    switch (r->kind) {
+    case CT_RELOC_BLOB:
+        base_sym = (sub_syms != NULL) ? sub_syms[r->blob_idx] : "null";
+        break;
+    case CT_RELOC_TYPE_NODE:
+        base_sym = cev_llcg_intern_type_node(cg, r->type_target);
+        break;
+    case CT_RELOC_GLOBAL: {
+        CevBuf b;
+        cev_buf_init(&b, cg->arena);
+        cev_buf_puts(&b, "@cev_g_");
+        cev_buf_put_str(&b, cev_ll_global_sym(r->global_target));
+        base_sym = cev_llcg_arena_dup_buf(cg, &b);
+        break;
+    }
+    case CT_RELOC_CSTR:
+        base_sym = cev_llcg_intern_cstr(cg, r->str_bytes, r->str_len);
+        break;
+    }
+    if (r->addend == 0u) return base_sym;
+    CevBuf b;
+    cev_buf_init(&b, cg->arena);
+    cev_buf_printf(&b, "getelementptr (i8, ptr %s, i64 %llu)", base_sym, (unsigned long long)r->addend);
+    return cev_llcg_arena_dup_buf(cg, &b);
+}
+
+static void emit_c_bytes_literal(CevBuf *out, const uint8_t *bytes, uint64_t len) {
+    cev_buf_puts(out, "c\"");
+    for (uint64_t i = 0u; i < len; i++) {
+        uint8_t c = bytes[i];
+        if (c >= 32u && c <= 126u && c != '"' && c != '\\') {
+            cev_buf_putc(out, (char)c);
+        } else {
+            cev_buf_printf(out, "\\%02X", (unsigned)c);
+        }
+    }
+    cev_buf_putc(out, '"');
+}
+
+static void cev_llcg_emit_blob_def(LlCg *cg,
+                                   const char *sym,
+                                   bool is_const,
+                                   const CevComptimeBlob *blob,
+                                   const char *const *sub_syms) {
+    uint64_t al = blob->align > 0u ? blob->align : 1u;
+    if (blob->size == 0u) {
+        cev_buf_printf(&cg->globals_buf, "%s = internal %s [1 x i8] zeroinitializer, align %" PRIu64 "\n",
+                       sym, is_const ? "constant" : "global", al);
+        return;
+    }
+    if (blob->reloc_count == 0u) {
+        CevBuf def;
+        cev_buf_init(&def, cg->arena);
+        cev_buf_printf(&def, "%s = internal %s [%" PRIu64 " x i8] ",
+                       sym, is_const ? "constant" : "global", blob->size);
+        emit_c_bytes_literal(&def, blob->bytes, blob->size);
+        cev_buf_printf(&def, ", align %" PRIu64 "\n", al);
+        cev_buf_put_str(&cg->globals_buf, cev_buf_finish(&def));
+        return;
+    }
+    /* Resolve all relocation targets BEFORE appending this definition to globals_buf. */
+    const char **rsyms = cev_arena_alloc(cg->arena, blob->reloc_count * sizeof(const char *), sizeof(void *));
+    if (rsyms == NULL) {
+        cg->diags->oom = true;
+        return;
+    }
+    for (size_t i = 0u; i < blob->reloc_count; i++) {
+        rsyms[i] = cev_llcg_format_reloc(cg, &blob->relocs[i], sub_syms);
+    }
+
+    CevBuf ty_b, val_b;
+    cev_buf_init(&ty_b, cg->arena);
+    cev_buf_init(&val_b, cg->arena);
+    cev_buf_puts(&ty_b, "<{ ");
+    cev_buf_puts(&val_b, "<{ ");
+
+    uint64_t pos = 0u;
+    bool first = true;
+    for (size_t i = 0u; i < blob->reloc_count; i++) {
+        uint64_t ro = blob->relocs[i].offset;
+        if (ro > pos) {
+            uint64_t gap = ro - pos;
+            if (!first) { cev_buf_puts(&ty_b, ", "); cev_buf_puts(&val_b, ", "); }
+            cev_buf_printf(&ty_b, "[%" PRIu64 " x i8]", gap);
+            cev_buf_printf(&val_b, "[%" PRIu64 " x i8] ", gap);
+            emit_c_bytes_literal(&val_b, blob->bytes + pos, gap);
+            first = false;
+        }
+        if (!first) { cev_buf_puts(&ty_b, ", "); cev_buf_puts(&val_b, ", "); }
+        cev_buf_puts(&ty_b, "ptr");
+        cev_buf_printf(&val_b, "ptr %s", rsyms[i]);
+        first = false;
+        pos = ro + 8u;
+    }
+    if (pos < blob->size) {
+        uint64_t tail = blob->size - pos;
+        if (!first) { cev_buf_puts(&ty_b, ", "); cev_buf_puts(&val_b, ", "); }
+        cev_buf_printf(&ty_b, "[%" PRIu64 " x i8]", tail);
+        cev_buf_printf(&val_b, "[%" PRIu64 " x i8] ", tail);
+        emit_c_bytes_literal(&val_b, blob->bytes + pos, tail);
+    }
+    cev_buf_puts(&ty_b, " }>");
+    cev_buf_puts(&val_b, " }>");
+
+    CevStr ts = cev_buf_finish(&ty_b);
+    CevStr vs = cev_buf_finish(&val_b);
+    cev_buf_printf(&cg->globals_buf, "%s = internal %s %.*s %.*s, align %" PRIu64 "\n",
+                   sym, is_const ? "constant" : "global",
+                   (int)ts.len, ts.ptr, (int)vs.len, vs.ptr, al);
+}
+
+const char *cev_llcg_intern_type_node(LlCg *cg, const SemaType *ty) {
+    for (size_t i = 0u; i < cg->tn_count; i++) {
+        if (cev_type_canonical_eq(cg->tn_entries[i].ty, ty)) {
+            return cg->tn_entries[i].sym;
+        }
+    }
+    if (cg->tn_count == cg->tn_cap) {
+        size_t nc = cg->tn_cap == 0u ? 16u : cg->tn_cap * 2u;
+        LlTypeNodeEntry *ne = cev_arena_alloc(cg->arena, nc * sizeof(LlTypeNodeEntry), sizeof(void *));
+        if (ne == NULL) {
+            cg->diags->oom = true;
+            return "null";
+        }
+        if (cg->tn_count > 0u) {
+            memcpy(ne, cg->tn_entries, cg->tn_count * sizeof(LlTypeNodeEntry));
+        }
+        cg->tn_entries = ne;
+        cg->tn_cap = nc;
+    }
+    size_t id = cg->tn_count++;
+    char nm[48];
+    snprintf(nm, sizeof(nm), "@cev_tn_%zu", id);
+    const char *sym = cev_llcg_arena_strdup(cg, nm);
+    cg->tn_entries[id].ty = ty;
+    cg->tn_entries[id].sym = sym;
+
+    CevComptimeVal val;
+    if (!cev_reflect_build_type_node_val(cg->prog, ty, cg->arena, cg->diags, &val)) {
+        return sym;
+    }
+    const char **sub_syms = NULL;
+    if (val.blob_count > 0u) {
+        sub_syms = cev_arena_alloc(cg->arena, val.blob_count * sizeof(const char *), sizeof(void *));
+        if (sub_syms == NULL) {
+            cg->diags->oom = true;
+            return sym;
+        }
+        for (size_t i = 0u; i < val.blob_count; i++) {
+            char snm[48];
+            snprintf(snm, sizeof(snm), "@cev_tn_%zu_b%zu", id, i);
+            sub_syms[i] = cev_llcg_arena_strdup(cg, snm);
+        }
+        for (size_t i = 0u; i < val.blob_count; i++) {
+            cev_llcg_emit_blob_def(cg, sub_syms[i], true, &val.blobs[i], sub_syms);
+        }
+    }
+    cev_llcg_emit_blob_def(cg, sym, true, &val.root, sub_syms);
+    return sym;
+}
+
+const char *cev_llcg_emit_comptime_val_global(LlCg *cg, const CevComptimeVal *val) {
+    const char **sub_syms = NULL;
+    if (val->blob_count > 0u) {
+        sub_syms = cev_arena_alloc(cg->arena, val->blob_count * sizeof(const char *), sizeof(void *));
+        if (sub_syms == NULL) {
+            cg->diags->oom = true;
+            return "null";
+        }
+        for (size_t i = 0u; i < val->blob_count; i++) {
+            char snm[48];
+            snprintf(snm, sizeof(snm), "@cev_ct_%zu", cg->ct_id++);
+            sub_syms[i] = cev_llcg_arena_strdup(cg, snm);
+        }
+        for (size_t i = 0u; i < val->blob_count; i++) {
+            cev_llcg_emit_blob_def(cg, sub_syms[i], true, &val->blobs[i], sub_syms);
+        }
+    }
+    char rnm[48];
+    snprintf(rnm, sizeof(rnm), "@cev_ct_%zu", cg->ct_id++);
+    const char *rsym = cev_llcg_arena_strdup(cg, rnm);
+    cev_llcg_emit_blob_def(cg, rsym, true, &val->root, sub_syms);
+    return rsym;
 }
 
 static void emit_user_globals(LlCg *cg, const CevProgram *prog) {
     for (size_t i = 0u; i < prog->global_count; i++) {
         const CevGlobalDecl *gd = prog->globals[i];
         if (gd->resolved_type == NULL) continue;
+        CevStr gn = cev_ll_global_sym(gd);
+        if (gd->init != NULL && gd->init->kind == EXPR_BUILTIN_CALL &&
+            cev_str_eq_cstr(gd->init->as.builtin.name, "@comptime") &&
+            gd->init->comptime_val != NULL) {
+            const CevComptimeVal *val = gd->init->comptime_val;
+            const char **sub_syms = NULL;
+            if (val->blob_count > 0u) {
+                sub_syms = cev_arena_alloc(cg->arena, val->blob_count * sizeof(const char *), sizeof(void *));
+                if (sub_syms == NULL) {
+                    cg->diags->oom = true;
+                    return;
+                }
+                for (size_t bi = 0u; bi < val->blob_count; bi++) {
+                    char snm[48];
+                    snprintf(snm, sizeof(snm), "@cev_ct_%zu", cg->ct_id++);
+                    sub_syms[bi] = cev_llcg_arena_strdup(cg, snm);
+                }
+                for (size_t bi = 0u; bi < val->blob_count; bi++) {
+                    cev_llcg_emit_blob_def(cg, sub_syms[bi], true, &val->blobs[bi], sub_syms);
+                }
+            }
+            CevBuf gsym_b;
+            cev_buf_init(&gsym_b, cg->arena);
+            cev_buf_puts(&gsym_b, "@cev_g_");
+            cev_buf_put_str(&gsym_b, gn);
+            const char *gsym = cev_llcg_arena_dup_buf(cg, &gsym_b);
+            cev_llcg_emit_blob_def(cg, gsym, gd->is_const, &val->root, sub_syms);
+            continue;
+        }
         const char *lty = cev_llcg_ll_type(cg, gd->resolved_type);
         uint64_t al = cev_ll_type_layout(gd->resolved_type).align;
         const char *init_str = (gd->init != NULL)
                                    ? emit_ll_const_init(cg, gd->init, gd->resolved_type)
                                    : "zeroinitializer";
-        CevStr gn = cev_ll_global_sym(gd);
         cev_buf_printf(&cg->globals_buf,
                        "@cev_g_%.*s = internal %s %s %s, align %" PRIu64 "\n",
                        (int)gn.len, gn.ptr,

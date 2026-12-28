@@ -1,0 +1,111 @@
+// std/reflect: Static read-only type reflection descriptors (TypeNode).
+// Pure sync, zero OS dependencies, 100% freestanding-compatible.
+//
+// Core invariant:
+//   Types never enter runtime; type descriptions (.* const TypeNode in .rodata)
+//   may be inspected identically at @comptime and at runtime via the same sync fn.
+//   Canonical typedefs are transparent (TypeNode reflects the underlying type).
+//   All struct fields are listed honestly (Cev has no field-level private modifier).
+
+pub struct IntType {
+    bits: u16,
+    signed: bool,
+    is_size: bool,
+}
+
+pub struct PointerType {
+    pointee: .* const TypeNode,
+    pointee_const: bool,
+}
+
+pub struct SliceType {
+    elem: .* const TypeNode,
+    elem_const: bool,
+}
+
+pub struct ArrayType {
+    elem: .* const TypeNode,
+    len: usize,
+    elem_const: bool,
+}
+
+pub struct TypeField {
+    name: str,
+    field_type: .* const TypeNode,
+    offset: usize,
+}
+
+pub struct StructType {
+    name: str,
+    fields: [] const TypeField,
+    size: usize,
+    align: usize,
+}
+
+pub struct TypeVariant {
+    name: str,
+    tag_value: i64,
+    payload: ?.* const TypeNode,
+}
+
+pub struct EnumType {
+    name: str,
+    tag: IntType,
+    variants: [] const TypeVariant,
+    size: usize,
+    align: usize,
+}
+
+pub struct ResultType {
+    ok: .* const TypeNode,
+    err: .* const TypeNode,
+    size: usize,
+    align: usize,
+}
+
+pub enum FnKind {
+    Async,
+    Sync,
+    ExternSync,
+    ExternAwait,
+}
+
+pub struct FnType {
+    kind: FnKind,
+    params: [] const .* const TypeNode,
+    ret: .* const TypeNode,
+}
+
+pub struct ReentrantType {
+    qe_type: .* const TypeNode,
+    reply_type: .* const TypeNode,
+}
+
+pub struct TupleElem {
+    elem_type: .* const TypeNode,
+    offset: usize,
+}
+
+pub struct TupleType {
+    elems: [] const TupleElem,
+    size: usize,
+    align: usize,
+}
+
+pub enum TypeNode {
+    Void,
+    Bool,
+    Int: IntType,
+    Float: u16,
+    Str,
+    Pointer: PointerType,
+    Slice: SliceType,
+    Array: ArrayType,
+    Struct: StructType,
+    Enum: EnumType,
+    Result: ResultType,
+    Fn: FnType,
+    Reentrant: ReentrantType,
+    Optional: .* const TypeNode,
+    Tuple: TupleType,
+}

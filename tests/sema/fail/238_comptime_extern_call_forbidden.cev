@@ -1,0 +1,10 @@
+// EXPECT-ERROR: cannot call extern function 'c_fn' inside '@comptime(...)'
+extern sync fn c_fn() i32;
+
+sync fn wrap() i32 {
+    return c_fn();
+}
+
+fn main() i32 {
+    return @comptime(wrap());
+}

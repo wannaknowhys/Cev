@@ -2247,6 +2247,17 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
     case EXPR_TYPE_SIZE:
     case EXPR_TYPE_ALIGN:
         return lower_layout_query(b, e, e->kind == EXPR_TYPE_ALIGN, e->as.type_query.resolved_type);
+    case EXPR_TYPE_INFO:
+    case EXPR_TYPE_OF: {
+        MirOperand op;
+        memset(&op, 0, sizeof(op));
+        op.kind = MIR_OP_TYPE_INFO;
+        op.type = e->sema_type;
+        op.as.type_info_target = (e->kind == EXPR_TYPE_INFO)
+                                     ? e->as.type_query.resolved_type
+                                     : e->as.unary.target->sema_type;
+        return op;
+    }
     case EXPR_POSTFIX_TAG: {
         MirOperand src = lower_expr(b, e->as.unary.target);
         if (b->oom || is_terminated(b)) return empty;
@@ -2265,6 +2276,17 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
         return lower_call(b, e, false);
     case EXPR_BUILTIN_CALL: {
         CevStr n = e->as.builtin.name;
+        if (cev_str_eq_cstr(n, "@comptime")) {
+            if (e->comptime_val != NULL) {
+                MirOperand op;
+                memset(&op, 0, sizeof(op));
+                op.kind = MIR_OP_COMPTIME_VAL;
+                op.type = e->sema_type;
+                op.as.comptime_val = e->comptime_val;
+                return op;
+            }
+            return lower_expr(b, e->as.builtin.args[0]);
+        }
         if (cev_str_eq_cstr(n, "@mbox_empty")) {
             MirLocalId dst = new_temp(b, e->sema_type);
             MirInst in;
@@ -3278,6 +3300,73 @@ bool cev_mir_lower_fn(const CevFnDecl *decl,
         }
     }
 
+    return !b.oom;
+}
+
+bool cev_mir_lower_expr_as_fn(const CevExpr *expr,
+                              const CevFnDecl *enclosing_fn,
+                              CevArena *arena,
+                              CevDiagList *diags,
+                              MirFn *out_fn) {
+    if (expr == NULL || arena == NULL || diags == NULL || out_fn == NULL) {
+        return false;
+    }
+    memset(out_fn, 0, sizeof(*out_fn));
+
+    CevFnDecl *synth = cev_arena_alloc(arena, sizeof(CevFnDecl), sizeof(void *));
+    if (synth == NULL) {
+        diags->oom = true;
+        return false;
+    }
+    memset(synth, 0, sizeof(*synth));
+    synth->name = cev_str_from("__comptime_expr", 15u);
+    synth->is_sync = true;
+    synth->resolved_ret_type = expr->sema_type;
+    synth->span = expr->span;
+    if (enclosing_fn != NULL) {
+        synth->pkg_id = enclosing_fn->pkg_id;
+        synth->file_id = enclosing_fn->file_id;
+        synth->local_count = enclosing_fn->local_count;
+        synth->local_types = enclosing_fn->local_types;
+        synth->local_flags = enclosing_fn->local_flags;
+    }
+
+    out_fn->decl = synth;
+    out_fn->is_extern_ccc = false;
+    out_fn->is_frame_fn = false;
+    out_fn->user_local_count = (uint32_t)synth->local_count;
+
+    MirBuilder b;
+    memset(&b, 0, sizeof(b));
+    b.arena = arena;
+    b.diags = diags;
+    b.fn = out_fn;
+    b.cur_bb = MIR_BLOCK_NONE;
+
+    uint32_t init_cap = (uint32_t)(synth->local_count > 16u ? synth->local_count : 16u);
+    out_fn->locals = mir_alloc(&b, (size_t)init_cap * sizeof(MirLocal), sizeof(void *));
+    if (out_fn->locals == NULL) return false;
+    out_fn->local_cap = init_cap;
+    out_fn->local_count = (uint32_t)synth->local_count;
+    for (size_t i = 0u; i < synth->local_count; i++) {
+        MirLocal *loc = &out_fn->locals[i];
+        loc->id = (MirLocalId)i;
+        loc->type = synth->local_types[i];
+        loc->kind = MIR_LOCAL_USER;
+        loc->flags = ((synth->local_flags[i] & CEV_LOCAL_ADDR_TAKEN) != 0u)
+                         ? MIR_LOCAL_FLAG_ADDR_TAKEN
+                         : MIR_LOCAL_FLAG_NONE;
+        loc->name = cev_str_from("", 0u);
+    }
+
+    b.cur_bb = new_block(&b);
+    if (b.oom) return false;
+
+    MirOperand rv = lower_expr(&b, expr);
+    if (!b.oom && !is_terminated(&b)) {
+        bool has_val = (expr->sema_type != NULL && !cev_type_is_zst(expr->sema_type));
+        emit_return_exit(&b, has_val, rv, expr->span);
+    }
     return !b.oom;
 }
 

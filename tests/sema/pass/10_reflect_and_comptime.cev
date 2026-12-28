@@ -1,0 +1,27 @@
+// Auto-loads std/reflect even without explicit import; verifies @type, @type_of, and @comptime.
+
+struct Pair {
+    a: i32,
+    b: u64,
+}
+
+sync fn sum_up_to(n: i32) i32 {
+    var acc: i32 = 0;
+    var i: i32 = 1;
+    while (i <= n) {
+        acc += i;
+        i += 1;
+    }
+    return acc;
+}
+
+global const TRI_10: i32 = @comptime(sum_up_to(10));
+
+fn main() i32 {
+    const t_pair = @type(Pair);
+    const t_val = @type_of(TRI_10);
+    if (t_pair == t_val) { return 1; }
+    const x: u8 = @comptime(1 + 2);
+    if (x != 3) { return 2; }
+    return TRI_10 - 55;
+}

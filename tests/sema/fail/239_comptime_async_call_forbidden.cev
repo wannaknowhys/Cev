@@ -1,0 +1,9 @@
+// EXPECT-ERROR: async suspension or non-sync control flow is not allowed inside '@comptime(...)'
+fn async_work() i32 {
+    @yield();
+    return 1;
+}
+
+fn main() i32 {
+    return @comptime(async_work());
+}

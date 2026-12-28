@@ -167,3 +167,42 @@ pub sync fn copy_overlapping(dst: [] u8, src: [] const u8) usize {
     @memmove(dst.ptr, src.ptr, n);
     return n;
 }
+
+// Compile-time allocator handle recognized by the @comptime MIR interpreter.
+// Sema rejects direct references to `comptime_alloc` outside `@comptime(...)`;
+// the vtable stubs trap unconditionally in all build modes as defense-in-depth.
+sync fn comptime_vtable_alloc(ctx: ?.* void, len: usize, align: usize) [] u8 ! AllocError {
+    _ = ctx;
+    _ = len;
+    _ = align;
+    const fail: [] u8 ! AllocError = .OutOfMemory;
+    return .Ok(fail.@unwrap());
+}
+
+sync fn comptime_vtable_resize(ctx: ?.* void, buf: [] u8, align: usize, new_len: usize) bool {
+    _ = ctx;
+    _ = buf;
+    _ = align;
+    _ = new_len;
+    const fail: bool ! AllocError = .OutOfMemory;
+    return fail.@unwrap();
+}
+
+sync fn comptime_vtable_free(ctx: ?.* void, buf: [] u8, align: usize) {
+    _ = ctx;
+    _ = buf;
+    _ = align;
+    const fail: void ! AllocError = .OutOfMemory;
+    fail.@unwrap();
+}
+
+global const COMPTIME_VTABLE: AllocatorVTable = AllocatorVTable {
+    alloc: comptime_vtable_alloc,
+    resize: comptime_vtable_resize,
+    free: comptime_vtable_free,
+};
+
+pub global const comptime_alloc: Allocator = Allocator {
+    ctx: null,
+    vtable: COMPTIME_VTABLE.&,
+};

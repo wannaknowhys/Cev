@@ -1,0 +1,6 @@
+// EXPECT-ERROR: cannot reference runtime local variable 'x' inside '@comptime(...)'
+fn main() i32 {
+    const x: i32 = 5;
+    const y: i32 = @comptime(x + 1);
+    return y;
+}

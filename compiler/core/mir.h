@@ -72,7 +72,9 @@ typedef enum {
     MIR_OP_CONST_STR,
     MIR_OP_CONST_FN,
     MIR_OP_GLOBAL_ADDR,
-    MIR_OP_CONST_UNIT
+    MIR_OP_CONST_UNIT,
+    MIR_OP_TYPE_INFO,
+    MIR_OP_COMPTIME_VAL
 } MirOperandKind;
 
 typedef struct {
@@ -92,6 +94,8 @@ typedef struct {
         int64_t i64_val;
         const CevFnDecl *fn_decl;
         const CevGlobalDecl *global_decl;
+        const SemaType *type_info_target;
+        const CevComptimeVal *comptime_val;
     } as;
     bool num_is_neg;
 } MirOperand;
@@ -396,6 +400,12 @@ bool cev_mir_lower_fn(const CevFnDecl *decl,
                       CevArena *arena,
                       CevDiagList *diags,
                       MirFn *out_fn);
+
+bool cev_mir_lower_expr_as_fn(const CevExpr *expr,
+                              const CevFnDecl *enclosing_fn,
+                              CevArena *arena,
+                              CevDiagList *diags,
+                              MirFn *out_fn);
 
 bool cev_mir_lower_program(const CevProgram *prog,
                            CevArena *arena,

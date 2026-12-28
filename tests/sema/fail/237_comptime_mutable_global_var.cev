@@ -1,0 +1,10 @@
+// EXPECT-ERROR: cannot access mutable 'global var' 'g_count' inside '@comptime(...)'
+global var g_count: i32 = 10;
+
+sync fn read_g() i32 {
+    return g_count;
+}
+
+fn main() i32 {
+    return @comptime(read_g());
+}

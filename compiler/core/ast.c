@@ -408,6 +408,18 @@ static void dump_expr(const CevExpr *e, CevBuf *out, int depth) {
         dump_type(e->as.type_query.type, out);
         cev_buf_putc(out, ')');
         break;
+    case EXPR_TYPE_INFO:
+        cev_buf_puts(out, "(type-info ");
+        dump_type(e->as.type_query.type, out);
+        cev_buf_putc(out, ')');
+        break;
+    case EXPR_TYPE_OF:
+        cev_buf_puts(out, "(type-of\n");
+        dump_expr(e->as.unary.target, out, depth + 1);
+        cev_buf_putc(out, '\n');
+        indent(out, depth);
+        cev_buf_putc(out, ')');
+        break;
     case EXPR_POSTFIX_TAG:
         cev_buf_puts(out, "(postfix .@tag\n");
         dump_expr(e->as.unary.target, out, depth + 1);

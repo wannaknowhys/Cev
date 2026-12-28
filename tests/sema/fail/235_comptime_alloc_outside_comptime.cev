@@ -1,0 +1,8 @@
+// EXPECT-ERROR: 'std/mem.comptime_alloc' can only be used inside '@comptime(...)'
+const mem = import "std/mem";
+
+fn main() i32 {
+    const a = mem.comptime_alloc;
+    _ = a;
+    return 0;
+}

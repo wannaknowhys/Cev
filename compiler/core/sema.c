@@ -3,6 +3,7 @@
 #include "sema_c_abi.h"
 #include "sema_escape.h"
 #include "sema_callgraph.h"
+#include "comptime.h"
 #include "num_lit.h"
 #include "type_layout.h"
 
@@ -15,6 +16,7 @@ typedef struct {
     SemaType *type;
     bool is_const;
     size_t local_id;
+    size_t comptime_depth;
     CevSpan span;
     bool check_unused;
     bool used;
@@ -61,6 +63,7 @@ typedef struct {
     const CevExpr *allow_mode_require_expr;
     const CevExpr *allow_sync_spawn_call;
     size_t cur_receive_count;
+    size_t in_comptime_depth;
     uint8_t *typedef_state; /* 0 = unvisited, 1 = visiting, 2 = done */
     bool decl_types_ready;  /* true once Pass 0 has resolved all struct/enum/typedef decls */
 
@@ -554,6 +557,7 @@ static bool declare_var(Sema *s,
     v->type = type;
     v->is_const = is_const;
     v->local_id = lid;
+    v->comptime_depth = s->in_comptime_depth;
     v->span = span;
     v->check_unused = false;
     v->used = false;
@@ -1421,6 +1425,15 @@ static bool coerce_expr(Sema *s, CevExpr *e, SemaType *target) {
         return false;
     }
 
+    if (e->kind == EXPR_BUILTIN_CALL && cev_str_eq_cstr(e->as.builtin.name, "@comptime") &&
+        e->as.builtin.arg_count == 1u) {
+        if (!coerce_expr(s, e->as.builtin.args[0], target)) {
+            return false;
+        }
+        e->sema_type = e->as.builtin.args[0]->sema_type;
+        return true;
+    }
+
     if (e->kind == EXPR_ARRAY_LIT && e->sema_type->kind == STY_ARRAY &&
         is_untyped_kind(e->sema_type->as.array.elem->kind)) {
         if (target->kind != STY_ARRAY) {
@@ -1944,6 +1957,12 @@ static bool coerce_expr(Sema *s, CevExpr *e, SemaType *target) {
 
 static bool finalize_default_type(Sema *s, CevExpr *e) {
     if (e == NULL || e->sema_type == NULL) return false;
+    if (e->kind == EXPR_BUILTIN_CALL && cev_str_eq_cstr(e->as.builtin.name, "@comptime") &&
+        e->as.builtin.arg_count == 1u) {
+        if (!finalize_default_type(s, e->as.builtin.args[0])) return false;
+        e->sema_type = e->as.builtin.args[0]->sema_type;
+        return true;
+    }
     if (e->kind == EXPR_ARRAY_LIT && e->sema_type->kind == STY_ARRAY) {
         SemaTypeKind ek = e->sema_type->as.array.elem->kind;
         if (ek == STY_UNTYPED_INT || ek == STY_UNTYPED_CHAR || ek == STY_UNTYPED_FLOAT) {
@@ -2899,9 +2918,13 @@ static bool is_const_global_init(const CevExpr *e) {
     case EXPR_NULL:
     case EXPR_TYPE_SIZE:
     case EXPR_TYPE_ALIGN:
+    case EXPR_TYPE_INFO:
+    case EXPR_TYPE_OF:
     case EXPR_POSTFIX_SIZE:
     case EXPR_POSTFIX_ALIGN:
         return true;
+    case EXPR_BUILTIN_CALL:
+        return cev_str_eq_cstr(e->as.builtin.name, "@comptime");
     case EXPR_POSTFIX_UNWRAP:
     case EXPR_POSTFIX_OPT_UNWRAP:
     case EXPR_POSTFIX_RESULT_TRAP:
@@ -2964,6 +2987,60 @@ static bool is_const_global_init(const CevExpr *e) {
     }
 }
 
+static bool is_comptime_alloc_global(const CevProgram *prog, const CevGlobalDecl *gd) {
+    if (prog == NULL || gd == NULL || gd->pkg_id >= prog->pkg_count) return false;
+    return cev_str_eq_cstr(prog->pkgs[gd->pkg_id].name, "mem") &&
+           cev_str_eq_cstr(gd->name, "comptime_alloc");
+}
+
+static bool resolve_reflect_types(Sema *s) {
+    CevProgram *prog = s->prog;
+    if (!prog->has_reflect_pkg) return true;
+    uint32_t rpkg = prog->reflect_pkg_id;
+    CevReflectTypes *rt = &prog->reflect;
+    memset(rt, 0, sizeof(*rt));
+
+    for (size_t i = 0u; i < prog->enum_count; i++) {
+        CevEnumDecl *ed = prog->enums[i];
+        if (ed->pkg_id != rpkg) continue;
+        if (cev_str_eq_cstr(ed->name, "TypeNode")) rt->type_node_enum = ed;
+        else if (cev_str_eq_cstr(ed->name, "FnKind")) rt->fn_kind_enum = ed;
+    }
+    for (size_t i = 0u; i < prog->struct_count; i++) {
+        CevStructDecl *sd = prog->structs[i];
+        if (sd->pkg_id != rpkg) continue;
+        if (cev_str_eq_cstr(sd->name, "IntType")) rt->int_type_st = sd;
+        else if (cev_str_eq_cstr(sd->name, "PointerType")) rt->pointer_type_st = sd;
+        else if (cev_str_eq_cstr(sd->name, "SliceType")) rt->slice_type_st = sd;
+        else if (cev_str_eq_cstr(sd->name, "ArrayType")) rt->array_type_st = sd;
+        else if (cev_str_eq_cstr(sd->name, "TypeField")) rt->type_field_st = sd;
+        else if (cev_str_eq_cstr(sd->name, "StructType")) rt->struct_type_st = sd;
+        else if (cev_str_eq_cstr(sd->name, "TypeVariant")) rt->type_variant_st = sd;
+        else if (cev_str_eq_cstr(sd->name, "EnumType")) rt->enum_type_st = sd;
+        else if (cev_str_eq_cstr(sd->name, "ResultType")) rt->result_type_st = sd;
+        else if (cev_str_eq_cstr(sd->name, "FnType")) rt->fn_type_st = sd;
+        else if (cev_str_eq_cstr(sd->name, "ReentrantType")) rt->reentrant_type_st = sd;
+        else if (cev_str_eq_cstr(sd->name, "TupleElem")) rt->tuple_elem_st = sd;
+        else if (cev_str_eq_cstr(sd->name, "TupleType")) rt->tuple_type_st = sd;
+    }
+    if (rt->type_node_enum != NULL && rt->fn_kind_enum != NULL &&
+        rt->int_type_st != NULL && rt->pointer_type_st != NULL &&
+        rt->slice_type_st != NULL && rt->array_type_st != NULL &&
+        rt->type_field_st != NULL && rt->struct_type_st != NULL &&
+        rt->type_variant_st != NULL && rt->enum_type_st != NULL &&
+        rt->result_type_st != NULL && rt->fn_type_st != NULL &&
+        rt->reentrant_type_st != NULL && rt->tuple_elem_st != NULL &&
+        rt->tuple_type_st != NULL && rt->type_node_enum->resolved_type != NULL) {
+        SemaType *tn_const = with_const(s, rt->type_node_enum->resolved_type);
+        SemaType *ptr_ty = make_type(s, STY_PTR);
+        if (tn_const == NULL || ptr_ty == NULL) return false;
+        ptr_ty->as.ptr.inner = tn_const;
+        rt->type_node_ptr_ty = ptr_ty;
+        rt->resolved = true;
+    }
+    return true;
+}
+
 static bool is_atomic_scalar_type(const SemaType *t, bool allow_ptr_and_bool) {
     if (t == NULL) return false;
     if (t->kind == STY_INT) return true;
@@ -3008,6 +3085,12 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
     case EXPR_IDENT: {
         SemaVar *v = lookup_var(s, e->as.ident.name);
         if (v != NULL) {
+            if (s->in_comptime_depth > 0u && v->comptime_depth < s->in_comptime_depth) {
+                cev_diag_errorf(s->diags, e->span,
+                                "cannot reference runtime local variable '%.*s' inside '@comptime(...)'",
+                                (int)e->as.ident.name.len, e->as.ident.name.ptr);
+                return NULL;
+            }
             e->as.ident.is_local = true;
             e->as.ident.local_id = v->local_id;
             e->sema_type = v->type;
@@ -3017,6 +3100,11 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         }
         CevGlobalDecl *gd = lookup_global(s, e->as.ident.name);
         if (gd != NULL && gd->resolved_type != NULL) {
+            if (is_comptime_alloc_global(s->prog, gd) && s->in_comptime_depth == 0u) {
+                cev_diag_errorf(s->diags, e->span,
+                                "'std/mem.comptime_alloc' can only be used inside '@comptime(...)'");
+                return NULL;
+            }
             e->as.ident.is_local = false;
             e->as.ident.is_global = true;
             e->as.ident.global_decl = gd;
@@ -3595,6 +3683,11 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                                         (int)gd->name.len, gd->name.ptr, (int)pn.len, pn.ptr);
                         return NULL;
                     }
+                    if (is_comptime_alloc_global(s->prog, gd) && s->in_comptime_depth == 0u) {
+                        cev_diag_errorf(s->diags, e->span,
+                                        "'std/mem.comptime_alloc' can only be used inside '@comptime(...)'");
+                        return NULL;
+                    }
                     e->as.field.is_pkg_global = true;
                     e->as.field.global_decl = gd;
                     e->sema_type = gd->resolved_type;
@@ -3940,6 +4033,44 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             }
         }
         e->sema_type = s->ty_usize;
+        return e->sema_type;
+    }
+    case EXPR_TYPE_INFO: {
+        if (!s->prog->reflect.resolved || s->prog->reflect.type_node_ptr_ty == NULL) {
+            cev_diag_errorf(s->diags, e->span,
+                            "'@type(...)' requires the standard library package 'std/reflect'");
+            return NULL;
+        }
+        SemaType *qt = resolve_type(s, e->as.type_query.type);
+        if (qt == NULL) return NULL;
+        e->as.type_query.resolved_type = qt;
+        if (s->decl_types_ready) {
+            CevTypeLayout qlo = { 0u, 1u };
+            CevLayoutStatus qst = cev_type_layout(qt, &s->arena->allocator, &qlo);
+            if (qst == CEV_LAYOUT_ERR_OOM) {
+                s->diags->oom = true;
+                return NULL;
+            }
+            if (qst != CEV_LAYOUT_OK) {
+                cev_diag_errorf(s->diags, e->span,
+                                "cannot reflect type '%s' (%s)",
+                                type_str(s, qt), cev_layout_status_name(qst));
+                return NULL;
+            }
+        }
+        e->sema_type = s->prog->reflect.type_node_ptr_ty;
+        return e->sema_type;
+    }
+    case EXPR_TYPE_OF: {
+        if (!s->prog->reflect.resolved || s->prog->reflect.type_node_ptr_ty == NULL) {
+            cev_diag_errorf(s->diags, e->span,
+                            "'@type_of(...)' requires the standard library package 'std/reflect'");
+            return NULL;
+        }
+        SemaType *tt = check_expr(s, e->as.unary.target);
+        if (tt == NULL) return NULL;
+        if (!finalize_default_type(s, e->as.unary.target)) return NULL;
+        e->sema_type = s->prog->reflect.type_node_ptr_ty;
         return e->sema_type;
     }
     case EXPR_POSTFIX_TAG: {
@@ -4317,7 +4448,21 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                     "builtin '@__sleep_ms' requires hosted runtime (not available with '--runtime=none' / '--freestanding')");
                 return NULL;
             }
+            if (cev_str_eq_cstr(name, "@comptime")) {
             if (e->as.builtin.arg_count != 1u) {
+                cev_diag_errorf(s->diags, e->span,
+                                "'@comptime' expects 1 argument, got %zu",
+                                e->as.builtin.arg_count);
+                return NULL;
+            }
+            s->in_comptime_depth++;
+            SemaType *ct = check_expr(s, e->as.builtin.args[0]);
+            s->in_comptime_depth--;
+            if (ct == NULL) return NULL;
+            e->sema_type = ct;
+            return e->sema_type;
+        }
+        if (e->as.builtin.arg_count != 1u) {
                 cev_diag_errorf(s->diags, e->span,
                                 "builtin '@__sleep_ms' expects 1 argument (ms: u64), got %zu",
                                 e->as.builtin.arg_count);
@@ -4487,7 +4632,21 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                                 "'@mode_require' must be the first statement of a function body");
                 return NULL;
             }
+            if (cev_str_eq_cstr(name, "@comptime")) {
             if (e->as.builtin.arg_count != 1u) {
+                cev_diag_errorf(s->diags, e->span,
+                                "'@comptime' expects 1 argument, got %zu",
+                                e->as.builtin.arg_count);
+                return NULL;
+            }
+            s->in_comptime_depth++;
+            SemaType *ct = check_expr(s, e->as.builtin.args[0]);
+            s->in_comptime_depth--;
+            if (ct == NULL) return NULL;
+            e->sema_type = ct;
+            return e->sema_type;
+        }
+        if (e->as.builtin.arg_count != 1u) {
                 cev_diag_errorf(s->diags, e->span,
                                 "builtin '@mode_require' expects 1 argument, got %zu",
                                 e->as.builtin.arg_count);
@@ -4524,7 +4683,21 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                     "builtin '@offload' requires hosted runtime (not available with '--runtime=none' / '--freestanding')");
                 return NULL;
             }
+            if (cev_str_eq_cstr(name, "@comptime")) {
             if (e->as.builtin.arg_count != 1u) {
+                cev_diag_errorf(s->diags, e->span,
+                                "'@comptime' expects 1 argument, got %zu",
+                                e->as.builtin.arg_count);
+                return NULL;
+            }
+            s->in_comptime_depth++;
+            SemaType *ct = check_expr(s, e->as.builtin.args[0]);
+            s->in_comptime_depth--;
+            if (ct == NULL) return NULL;
+            e->sema_type = ct;
+            return e->sema_type;
+        }
+        if (e->as.builtin.arg_count != 1u) {
                 cev_diag_errorf(s->diags, e->span,
                                 "builtin '@offload' expects 1 call expression argument, got %zu",
                                 e->as.builtin.arg_count);
@@ -4576,6 +4749,20 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                 return NULL;
             }
             e->sema_type = s->ty_bool;
+            return e->sema_type;
+        }
+        if (cev_str_eq_cstr(name, "@comptime")) {
+            if (e->as.builtin.arg_count != 1u) {
+                cev_diag_errorf(s->diags, e->span,
+                                "'@comptime' expects 1 argument, got %zu",
+                                e->as.builtin.arg_count);
+                return NULL;
+            }
+            s->in_comptime_depth++;
+            SemaType *ct = check_expr(s, e->as.builtin.args[0]);
+            s->in_comptime_depth--;
+            if (ct == NULL) return NULL;
+            e->sema_type = ct;
             return e->sema_type;
         }
         if (e->as.builtin.arg_count != 1u) {
@@ -5883,6 +6070,9 @@ bool cev_sema_check(CevProgram *prog,
         (void)validate_type_opt_enums_depth(&s, td->resolved_type, td->span, 0);
     }
     s.decl_types_ready = true;
+    if (!resolve_reflect_types(&s)) {
+        return false;
+    }
 
     /* Pass 1: register all function signatures & check duplicate names */
     if (prog->pkg_count == 0u) {
@@ -6181,7 +6371,7 @@ bool cev_sema_check(CevProgram *prog,
         }
     }
 
-    /* Pass 1b: register and validate top-level global declarations */
+    /* Pass 1b-i: register top-level global names & explicit type annotations across all packages */
     for (size_t i = 0u; i < prog->global_count; i++) {
         CevGlobalDecl *gd = prog->globals[i];
         s.cur_pkg_id = gd->pkg_id;
@@ -6218,41 +6408,53 @@ bool cev_sema_check(CevProgram *prog,
                 ann = NULL;
             }
         }
-        if (gd->init != NULL) {
-            s.cur_fn = NULL;
-            if (check_expr(&s, gd->init) != NULL) {
-                if (!is_const_global_init(gd->init)) {
-                    cev_diag_errorf(diags, gd->init->span,
-                                    "global initializer must be a compile-time constant expression");
-                } else if (ann != NULL) {
-                    (void)coerce_expr(&s, gd->init, ann);
-                } else if (finalize_default_type(&s, gd->init)) {
-                    ann = gd->init->sema_type;
-                    if (ann->kind == STY_VOID) {
+        gd->resolved_type = ann;
+    }
+    /* Pass 1b-ii: validate global initializers (imported packages before importers, forward within each pkg) */
+    for (size_t pkg_rev = prog->pkg_count; pkg_rev > 0u; pkg_rev--) {
+        uint32_t target_pid = (uint32_t)(pkg_rev - 1u);
+        for (size_t i = 0u; i < prog->global_count; i++) {
+            CevGlobalDecl *gd = prog->globals[i];
+            if (gd->pkg_id != target_pid) continue;
+            s.cur_pkg_id = gd->pkg_id;
+            s.cur_file_id = gd->file_id;
+            SemaType *ann = gd->resolved_type;
+            if (gd->init != NULL) {
+                s.cur_fn = NULL;
+                if (check_expr(&s, gd->init) != NULL) {
+                    if (!is_const_global_init(gd->init)) {
                         cev_diag_errorf(diags, gd->init->span,
-                                        "cannot initialize global with 'void' expression");
-                        ann = NULL;
-                    } else if (cev_type_is_zst(ann)) {
-                        cev_diag_errorf(diags, gd->init->span,
-                                        "cannot initialize global with zero-sized type '%s'",
-                                        type_str(&s, ann));
-                        ann = NULL;
+                                        "global initializer must be a compile-time constant expression");
+                    } else if (ann != NULL) {
+                        (void)coerce_expr(&s, gd->init, ann);
+                    } else if (finalize_default_type(&s, gd->init)) {
+                        ann = gd->init->sema_type;
+                        if (ann->kind == STY_VOID) {
+                            cev_diag_errorf(diags, gd->init->span,
+                                            "cannot initialize global with 'void' expression");
+                            ann = NULL;
+                        } else if (cev_type_is_zst(ann)) {
+                            cev_diag_errorf(diags, gd->init->span,
+                                            "cannot initialize global with zero-sized type '%s'",
+                                            type_str(&s, ann));
+                            ann = NULL;
+                        }
                     }
                 }
             }
-        }
-        if (gd->init == NULL && ann != NULL && type_has_nonzero_opt_sentinel_depth(ann, 0)) {
-            cev_diag_errorf(
-                diags, gd->span,
-                "global variable '%.*s' of type '%s' has a non-zero null sentinel and requires an explicit initializer (e.g. '= null')",
-                (int)gd->name.len, gd->name.ptr, type_str(&s, ann));
-        }
-        gd->resolved_type = ann;
-        if (ann != NULL) {
-            SemaType *pt = make_type(&s, STY_PTR);
-            if (pt == NULL) return false;
-            pt->as.ptr.inner = ann;
-            gd->ptr_type = pt;
+            if (gd->init == NULL && ann != NULL && type_has_nonzero_opt_sentinel_depth(ann, 0)) {
+                cev_diag_errorf(
+                    diags, gd->span,
+                    "global variable '%.*s' of type '%s' has a non-zero null sentinel and requires an explicit initializer (e.g. '= null')",
+                    (int)gd->name.len, gd->name.ptr, type_str(&s, ann));
+            }
+            gd->resolved_type = ann;
+            if (ann != NULL) {
+                SemaType *pt = make_type(&s, STY_PTR);
+                if (pt == NULL) return false;
+                pt->as.ptr.inner = ann;
+                gd->ptr_type = pt;
+            }
         }
     }
 
@@ -6379,7 +6581,11 @@ bool cev_sema_check(CevProgram *prog,
     if (diags->error_count != 0u || diags->oom) {
         return false;
     }
-    /* Pass 3c: whole-unit function reachability DCE & unused private function warnings */
+    /* Pass 3c: evaluate all @comptime(...) expressions via layout-exact CFG-MIR sync interpreter */
+    if (!cev_comptime_eval_program(prog, arena, diags)) {
+        return false;
+    }
+    /* Pass 3d: whole-unit function reachability DCE & unused private function warnings */
     cev_sema_run_reachability_pass(prog, arena, diags, whole_program_exe);
     return diags->error_count == 0u && !diags->oom;
 }

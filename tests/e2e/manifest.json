@@ -1003,9 +1003,50 @@
       ],
       "expect_rc": 0,
       "expect_stdout": "inline_fn_ok\n"
+    },
+    {
+      "name": "84_reflect_typenode_and_comptime",
+      "file": "tests/e2e/lang/84_reflect_typenode_and_comptime.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "reflect_comptime_ok\n"
     }
   ],
   "ir_checks": [
+    {
+      "name": "Reflect & @comptime DCE: comptime-only private helpers pruned and TypeNodes deduplicated",
+      "file": "tests/e2e/lang/84_reflect_typenode_and_comptime.cev",
+      "contains": [
+        "@cev_tn_",
+        "@cev_g_SQUARES"
+      ],
+      "not_contains": [
+        "@cev_fn_gen_squares",
+        "@cev_fn_sum_squares"
+      ]
+    },
+    {
+      "name": "Freestanding reflect & @comptime: zero @cev_rt_/@cev_os_ symbols and zero runtime build_tag",
+      "file": "tests/e2e/compiler/85_freestanding_reflect_comptime.cev",
+      "extra_args": [
+        "--freestanding"
+      ],
+      "contains": [
+        "define i32 @kmain()",
+        "@cev_tn_",
+        "@cev_g_REG_TAG"
+      ],
+      "not_contains": [
+        "@cev_rt_",
+        "@cev_os_",
+        "@cev_fn_build_tag"
+      ]
+    },
     {
       "name": "Inline fn frontend expansion: zero standalone @cev_fn_ symbols emitted for sync and async inline fns",
       "file": "tests/e2e/lang/83_inline_fn_frontend_expansion.cev",

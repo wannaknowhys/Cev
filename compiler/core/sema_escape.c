@@ -597,6 +597,9 @@ static FnEscapeSummary sum_val_flow(SummaryCtx *sc, const CevExpr *e) {
     }
     case EXPR_BUILTIN_CALL: {
         FnEscapeSummary f = zero;
+        if (cev_str_eq_cstr(e->as.builtin.name, "@comptime")) {
+            return zero;
+        }
         if (cev_str_eq_cstr(e->as.builtin.name, "@offload") ||
             type_may_contain_ptr(e->sema_type)) {
             for (size_t i = 0u; i < e->as.builtin.arg_count; i++) {
@@ -1049,6 +1052,9 @@ static uint8_t expr_ptr_taint(EscapeCtx *ec, const CevExpr *e) {
     }
     case EXPR_BUILTIN_CALL: {
         uint8_t t = 0u;
+        if (cev_str_eq_cstr(e->as.builtin.name, "@comptime")) {
+            return 0u;
+        }
         if (cev_str_eq_cstr(e->as.builtin.name, "@offload") ||
             type_may_contain_ptr(e->sema_type)) {
             for (size_t i = 0u; i < e->as.builtin.arg_count; i++) {

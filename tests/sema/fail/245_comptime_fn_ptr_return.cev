@@ -1,0 +1,13 @@
+// EXPECT-ERROR: comptime result cannot materialize function pointer
+sync fn f() i32 {
+    return 1;
+}
+
+sync fn get_f() sync fn() i32 {
+    return f;
+}
+
+fn main() i32 {
+    const fp = @comptime(get_f());
+    return fp();
+}

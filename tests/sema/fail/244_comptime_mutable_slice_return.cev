@@ -1,0 +1,12 @@
+// EXPECT-ERROR: comptime result cannot expose mutable slice
+const mem = import "std/mem";
+
+sync fn leak_mut(a: mem.Allocator) [] u8 {
+    return mem.alloc_bytes(a, 16).@unwrap();
+}
+
+fn main() i32 {
+    const s = @comptime(leak_mut(mem.comptime_alloc));
+    _ = s;
+    return 0;
+}

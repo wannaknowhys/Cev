@@ -1,0 +1,9 @@
+// EXPECT-ERROR: comptime recursion depth limit exceeded
+sync fn deep(n: i32) i32 {
+    if (n <= 0) { return 0; }
+    return deep(n - 1) + 1;
+}
+
+fn main() i32 {
+    return @comptime(deep(500));
+}

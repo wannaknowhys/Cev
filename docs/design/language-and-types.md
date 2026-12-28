@@ -368,3 +368,17 @@ native boundary → explicit conversion → dynamic value
   - **自适应可用性**：Pass 3a 在调用图上做传递闭包分析（`inline_is_async`）——若 `inline fn` 体内及传递调用的内联子链中**不含非 `spawn` 异步操作**（无 `@yield`/`@offload`/`await.all`/`await.any`/`reentrant` 调用/异步 `fn` / `extern await fn`），则视为纯同步内联函数，可无缝从 `sync fn`、普通 `fn`、`reentrant fn`、错误 `handler`、`on_exit` 及 `--freestanding` 调用；若含传递异步操作，则允许在普通 `fn` / `reentrant fn` 中调用（挂起点融合至调用方 Frame），但在 `sync fn`、错误 `handler`、`on_exit` 或 `--freestanding` 中调用编译报错。
   - **`spawn` 纯度穿透**：若 `inline fn` 内部使用 `spawn`，允许从普通 `sync fn` / `fn` 调用，但 `sync_spawn_purity_pass` 沿内联边向上传递，禁止 `extern sync fn` 导出回调、`on_exit` 与错误 `handler` 传递调用。
   - **严格禁令**：① 禁止 `inline -> inline` 直接或互递归循环（编译报错）；② 禁止取 `inline fn` 作为函数指针值（无独立符号地址）；③ 禁止对 `inline fn` 直接使用 `spawn`、`await.all`、`await.any` 或 `@offload`（需挂起根帧或独立调度的场景请显式封装为普通 `fn`）。
+
+### 13.7 只读静态反射 `TypeNode` 与 MIR 同步 `@comptime`（2026-12-28 拍板定稿）
+
+- **两条核心护栏**：
+  1. **「类型不进运行时，类型的描述进运行时」**：类型本身（未来 `comptime T`）仅存于编译期前端，绝不进入运行时 MIR/LLVM IR 或存入运行时变量/结构；类型的描述（`.* const reflect.TypeNode`）是普通 `.rodata` 只读数据，编译期 `@comptime` 与运行时代码共用同一份 `sync fn` 遍历（未反射类型零 `.rodata` 开销，DCE 友好）。
+  2. **引擎解耦预留类型合成**：`ComptimeVal` 求值引擎与表达层解耦，不预设 `comptime` 仅限函数体内产运行时值，为未来 Step 3C 参数化容器（`Vec(T)`/`Map(K, V)`）及按第二场景拍板的类型合成（结构化物化 vs 声明级 `@emit`）留出零返工接缝。
+- **全覆盖只读 `TypeNode`（`std/reflect`，纯 `sync` 且 100% 支持 `--freestanding`）**：
+  - 入口原语 **`@type(T)`** 与 **`@type_of(expr)`**（绝不对 `expr` 求值，同 `expr.@size`），均返回规范去重后的 `.* const reflect.TypeNode`（出现 `@type`/`@type_of` 时编译器自动加载 `std/reflect` 并按路径去重）。
+  - **15 变体全覆盖当前全部实体类型构造子**：`Void`（`()` 同构）、`Bool`、`Int`（`IntType { bits, signed, is_size }`）、`Float: u16`、`Str`、`Pointer`（`PointerType { pointee, pointee_const }`；可空性归 `Optional`，不双重表达）、`Slice`（`SliceType { elem, elem_const }`）、`Array`（`ArrayType { elem, len, elem_const }`）、`Struct`（`StructType { name, fields, size, align }`）、`Enum`（`EnumType { name, tag, variants, size, align }`，含符号精确的 `tag_value` 与 `?.* const TypeNode` 载荷）、`Result`（`ResultType { ok, err, size, align }`）、`Fn`（`FnType { kind: FnKind, params, ret }`）、`Reentrant`（`ReentrantType { qe_type, reply_type }`）、`Optional: .* const TypeNode`、`Tuple`（`TupleType { elems, size, align }`）。
+  - **规范图身份、透明 `typedef` 与字段规则**：同一规范类型全程序共享唯一 `.rodata` 地址（递归 `struct`/`enum` 成图自指，且 `@comptime` 返回的 `.* const TypeNode` 与运行期 `@type(T)` 指针严格相等）；`typedef` 保持透明（反射底层规范类型，字段级语义名由 `TypeField.name` 承载）；当前语言无字段级私有修饰符，`StructType.fields` 如实全量列出全部字段（备忘：未来若引入字段可见性，其动机应为 API 契约稳定信号而非安全边界）。
+- **显式分期 `@comptime(expr)` 与 `std/mem.comptime_alloc`**：
+  - **同一份 `sync fn` 双执行**：`@comptime(expr)` 强制在编译期经布局精确的 CFG-MIR 同步解释器求值并物化进 `.rodata`（可用于表达式、`global const`/`global var` 初始化及 `--freestanding`）；普通调用走运行时执行，两路使用完全相同的 `std/buf`/`std/fmt`/`std/path`/`std/str`/`std/reflect` 代码并保证结果逐字节一致；仅在 `@comptime` 中使用的私有辅助函数在运行期 IR 中 100% DCE 剪除且不触发未使用告警。
+  - **`std/mem.comptime_alloc`**：标准 `mem.Allocator` 常量句柄，仅允许在 `@comptime(...)` 内引用（运行期直接引用编译报错，vtable 桩在全部四档亦无条件 trap），内部接入编译期内存池；仅结果可达的只读数据块物化进 `.rodata`，中间临时分配与已释放缓冲全部丢弃。
+  - **纯度、安全与预算硬红线**：① 禁止引用外层运行期局部、读写可变 `global var`、调用 `extern` 函数、异步函数/`spawn`/`await`/`reentrant`、`@print`/`@println` 等非确定性操作；② 整数溢出、除零、数组/切片越界、空可选解包、错误 `.@unwrap()`、`@memcpy` 重叠与非法枚举 cast 在 `@comptime` 下**不分 `-O` 档位一律编译报错**；③ 固定硬预算上限（单次求值最多 `1,000,000` MIR 步、最大调用深度 `128`、最大编译期内存 `16 MiB`），超限报带源码位置的编译错误；④ **物化护栏**：严禁结果暴露指向只读 `.rodata` 的可变指针 `.* T` 或非空可变切片 `[] T`，严禁暴露悬垂/栈局部指针、函数指针或 `reentrant` 句柄（应返回 `str`、`[] const T`、`.* const T` 或纯值类型）。

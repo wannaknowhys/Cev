@@ -1,0 +1,34 @@
+// Freestanding verification for Step 3B:
+// @type, @type_of, std/reflect, and @comptime(mem.comptime_alloc) emit zero @cev_rt_/@cev_os_ symbols.
+
+const reflect = import "std/reflect";
+const mem = import "std/mem";
+const buf = import "std/buf";
+const fmt = import "std/fmt";
+
+struct Reg {
+    addr: u64,
+    mask: u32,
+}
+
+sync fn build_tag(a: mem.Allocator, t: .* const reflect.TypeNode) str ! mem.AllocError {
+    var b = buf.new(a);
+    switch (t.*) {
+        case .Struct(st): {
+            fmt.append_str(b.&, st.name)!;
+            buf.push_byte(b.&, ':')!;
+            fmt.append_u64(b.&, st.size.@cast(u64))!;
+            return .Ok(buf.as_str(b.&));
+        }
+        else: {
+            return .Ok("?");
+        }
+    }
+}
+
+global const REG_TAG: str = @comptime(build_tag(mem.comptime_alloc, @type(Reg)).@unwrap());
+
+extern sync fn kmain() i32 {
+    if (@type(Reg) == @type(u64)) { return 1; }
+    return REG_TAG.len.@cast(i32);
+}

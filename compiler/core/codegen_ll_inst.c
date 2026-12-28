@@ -500,6 +500,15 @@ const char *cev_llcg_emit_mir_operand(LlCg *cg, const MirOperand *op) {
     }
     case MIR_OP_CONST_UNIT:
         return "zeroinitializer";
+    case MIR_OP_TYPE_INFO:
+        return cev_llcg_intern_type_node(cg, op->as.type_info_target);
+    case MIR_OP_COMPTIME_VAL: {
+        if (op->type == NULL || cev_type_is_zst(op->type)) {
+            return "zeroinitializer";
+        }
+        const char *gsym = cev_llcg_emit_comptime_val_global(cg, op->as.comptime_val);
+        return cev_llcg_emit_load_val(cg, gsym, op->type);
+    }
     }
     return "0";
 }

@@ -1,0 +1,9 @@
+// EXPECT-ERROR: builtin is not allowed inside '@comptime(...)'
+sync fn noisy() i32 {
+    @println("hi");
+    return 1;
+}
+
+fn main() i32 {
+    return @comptime(noisy());
+}

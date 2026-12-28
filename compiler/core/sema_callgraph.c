@@ -135,7 +135,10 @@ static CevAstWalkAction color_expr_pre(const CevAstWalkCtx *wctx, CevExpr *e, vo
     case EXPR_IDENT:
     case EXPR_BLOCK:
     case EXPR_AWAIT_SINGLE:
+    case EXPR_TYPE_INFO:
         break;
+    case EXPR_TYPE_OF:
+        return CEV_WALK_SKIP_CHILDREN;
     case EXPR_POSTFIX_FIELD:
         cu->info->own_ops++;
         if (e->as.field.is_pkg_fn || e->as.field.is_pkg_global || e->as.field.is_enum_val) {
@@ -143,6 +146,9 @@ static CevAstWalkAction color_expr_pre(const CevAstWalkCtx *wctx, CevExpr *e, vo
         }
         break;
     case EXPR_BUILTIN_CALL:
+        if (cev_str_eq_cstr(e->as.builtin.name, "@comptime")) {
+            return CEV_WALK_SKIP_CHILDREN;
+        }
         cu->info->own_ops++;
         if (cev_str_eq_cstr(e->as.builtin.name, "@yield") ||
             cev_str_eq_cstr(e->as.builtin.name, "@__sleep_ms") ||
@@ -693,6 +699,10 @@ static CevAstWalkAction sync_spawn_expr_pre(const CevAstWalkCtx *wctx, CevExpr *
     (void)wctx;
     SyncSpawnWalkUser *su = (SyncSpawnWalkUser *)user;
     if (su->diags->oom) return CEV_WALK_STOP;
+    if (e->kind == EXPR_TYPE_OF ||
+        (e->kind == EXPR_BUILTIN_CALL && cev_str_eq_cstr(e->as.builtin.name, "@comptime"))) {
+        return CEV_WALK_SKIP_CHILDREN;
+    }
     if (e->kind == EXPR_POSTFIX_FIELD &&
         (e->as.field.is_pkg_fn || e->as.field.is_pkg_global || e->as.field.is_enum_val)) {
         return CEV_WALK_SKIP_CHILDREN;
@@ -886,6 +896,10 @@ static void ref_collector_add(FnRefCollector *rc, const CevFnDecl *fn) {
 static CevAstWalkAction fn_ref_expr_pre(const CevAstWalkCtx *wctx, CevExpr *e, void *user) {
     (void)wctx;
     FnRefCollector *rc = (FnRefCollector *)user;
+    if (e->kind == EXPR_TYPE_OF ||
+        (e->kind == EXPR_BUILTIN_CALL && cev_str_eq_cstr(e->as.builtin.name, "@comptime"))) {
+        return CEV_WALK_SKIP_CHILDREN;
+    }
     if (e->sema_type != NULL &&
         e->sema_type->kind == STY_FN &&
         e->sema_type->as.fn.decl != NULL) {
@@ -988,7 +1002,7 @@ void cev_sema_run_reachability_pass(CevProgram *prog,
     for (size_t i = 0u; i < prog->fn_count; i++) {
         CevFnDecl *fn = prog->fns[i];
         fn->is_reachable = (visited[i] != 0u);
-        if (fn->body != NULL && !fn->is_reachable &&
+        if (fn->body != NULL && !fn->is_reachable && !fn->used_in_comptime &&
             fn->pkg_id == 0u && !fn->is_pub && !fn->is_extern) {
             if (fn->name.len == 0u || fn->name.ptr[0] != '_') {
                 cev_diag_warningf(diags, fn->span,

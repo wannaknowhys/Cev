@@ -130,6 +130,14 @@ static void dump_operand(CevBuf *out, const MirOperand *op) {
     case MIR_OP_CONST_UNIT:
         cev_buf_puts(out, "()");
         break;
+    case MIR_OP_TYPE_INFO:
+        cev_buf_puts(out, "@type(");
+        dump_type(out, op->as.type_info_target);
+        cev_buf_putc(out, ')');
+        break;
+    case MIR_OP_COMPTIME_VAL:
+        cev_buf_puts(out, "@comptime(...)");
+        break;
     }
 }
 

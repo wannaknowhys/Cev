@@ -8,6 +8,7 @@ typedef struct {
     size_t pos;
     CevArena *arena;
     CevDiagList *diags;
+    bool uses_reflect;
     bool fatal;
 } Parser;
 
@@ -415,7 +416,8 @@ static bool is_prefix_builtin(CevStr name) {
            cev_str_eq_cstr(name, "@memcpy") ||
            cev_str_eq_cstr(name, "@memmove") ||
            cev_str_eq_cstr(name, "@offload") ||
-           cev_str_eq_cstr(name, "@mode_require");
+           cev_str_eq_cstr(name, "@mode_require") ||
+           cev_str_eq_cstr(name, "@comptime");
 }
 
 static bool is_postfix_only_builtin_bare(CevStr name) {
@@ -1185,22 +1187,49 @@ static CevExpr *parse_primary(Parser *p) {
 
     if (t->kind == TOK_BUILTIN) {
         advance(p);
-        if (cev_str_eq_cstr(t->text, "@size") || cev_str_eq_cstr(t->text, "@align")) {
+        if (cev_str_eq_cstr(t->text, "@size") ||
+            cev_str_eq_cstr(t->text, "@align") ||
+            cev_str_eq_cstr(t->text, "@type")) {
             bool is_align = cev_str_eq_cstr(t->text, "@align");
-            if (!expect(p, TOK_LPAREN, is_align ? "'(' after '@align'" : "'(' after '@size'")) {
+            bool is_type = cev_str_eq_cstr(t->text, "@type");
+            const char *lp_msg = is_type ? "'(' after '@type'"
+                                         : (is_align ? "'(' after '@align'" : "'(' after '@size'");
+            const char *rp_msg = is_type ? "')' after '@type' type"
+                                         : (is_align ? "')' after '@align' type" : "')' after '@size' type");
+            if (!expect(p, TOK_LPAREN, lp_msg)) {
                 return NULL;
             }
             CevType *ty = parse_type(p);
             if (ty == NULL) return NULL;
-            if (!expect(p, TOK_RPAREN, is_align ? "')' after '@align' type" : "')' after '@size' type")) {
+            if (!expect(p, TOK_RPAREN, rp_msg)) {
                 return NULL;
+            }
+            if (is_type) {
+                p->uses_reflect = true;
             }
             CevExpr *node = alloc_node(p, sizeof(CevExpr));
             if (node == NULL) return NULL;
-            node->kind = is_align ? EXPR_TYPE_ALIGN : EXPR_TYPE_SIZE;
+            node->kind = is_type ? EXPR_TYPE_INFO : (is_align ? EXPR_TYPE_ALIGN : EXPR_TYPE_SIZE);
             node->span = span_cover(t->span, prev_tok(p)->span);
             node->as.type_query.type = ty;
             node->as.type_query.resolved_type = NULL;
+            return node;
+        }
+        if (cev_str_eq_cstr(t->text, "@type_of")) {
+            if (!expect(p, TOK_LPAREN, "'(' after '@type_of'")) {
+                return NULL;
+            }
+            CevExpr *arg = parse_expr(p);
+            if (arg == NULL) return NULL;
+            if (!expect(p, TOK_RPAREN, "')' after '@type_of' expression")) {
+                return NULL;
+            }
+            p->uses_reflect = true;
+            CevExpr *node = alloc_node(p, sizeof(CevExpr));
+            if (node == NULL) return NULL;
+            node->kind = EXPR_TYPE_OF;
+            node->span = span_cover(t->span, prev_tok(p)->span);
+            node->as.unary.target = arg;
             return node;
         }
         if (is_postfix_only_builtin_bare(t->text)) {
@@ -2908,11 +2937,13 @@ bool cev_parse(const CevTokenList *tokens,
     memset(out_prog, 0, sizeof(*out_prog));
 
     Parser p;
+    memset(&p, 0, sizeof(p));
     p.tokens = tokens->items;
     p.count = tokens->count;
     p.pos = 0u;
     p.arena = arena;
     p.diags = diags;
+    p.uses_reflect = false;
     p.fatal = false;
 
     size_t imp_cap = 4u, imp_count = 0u;
@@ -3074,6 +3105,7 @@ bool cev_parse(const CevTokenList *tokens,
 
     out_prog->imports = imports;
     out_prog->import_count = imp_count;
+    out_prog->uses_reflect = p.uses_reflect;
     out_prog->structs = structs;
     out_prog->struct_count = st_count;
     out_prog->enums = enums;

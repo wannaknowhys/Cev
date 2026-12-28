@@ -13,6 +13,7 @@ typedef struct CevEnumDecl CevEnumDecl;
 typedef struct CevGlobalDecl CevGlobalDecl;
 typedef struct CevFnDecl CevFnDecl;
 typedef struct SemaType SemaType;
+typedef struct CevComptimeVal CevComptimeVal;
 
 typedef enum {
     TY_NAMED = 0,
@@ -105,6 +106,8 @@ typedef enum {
     EXPR_POSTFIX_TAG,    /* expr.@tag */
     EXPR_TYPE_SIZE,      /* @size(Type) */
     EXPR_TYPE_ALIGN,     /* @align(Type) */
+    EXPR_TYPE_INFO,      /* @type(Type) -> .* const reflect.TypeNode */
+    EXPR_TYPE_OF,        /* @type_of(expr) -> .* const reflect.TypeNode */
     EXPR_CALL,           /* callee(args...) */
     EXPR_BUILTIN_CALL,   /* @name(args...) */
     EXPR_BINARY,         /* lhs op rhs */
@@ -166,6 +169,7 @@ struct CevExpr {
     CevExprKind kind;
     CevSpan span;
     SemaType *sema_type;
+    CevComptimeVal *comptime_val; /* populated by comptime evaluator for @comptime(expr) */
     bool is_lvalue;
     bool is_mutable;
     union {
@@ -425,6 +429,7 @@ struct CevFnDecl {
     bool requires_offload;
     bool lower_as_frame; /* false = Track 1 register preserve_nonecc, true = Track 2 Heap Frame */
     bool is_reachable;   /* populated by sema Pass 3c reachability DCE */
+    bool used_in_comptime; /* populated by Pass 3c comptime eval to suppress unused-fn warning */
     size_t fn_index;     /* 0-based index in prog->fns, populated by Pass 3c */
     CevParam *params;
     size_t param_count;
@@ -550,8 +555,32 @@ typedef struct {
 } CevPkgInfo;
 
 typedef struct {
+    bool resolved;
+    CevEnumDecl *type_node_enum;
+    CevEnumDecl *fn_kind_enum;
+    CevStructDecl *int_type_st;
+    CevStructDecl *pointer_type_st;
+    CevStructDecl *slice_type_st;
+    CevStructDecl *array_type_st;
+    CevStructDecl *type_field_st;
+    CevStructDecl *struct_type_st;
+    CevStructDecl *type_variant_st;
+    CevStructDecl *enum_type_st;
+    CevStructDecl *result_type_st;
+    CevStructDecl *fn_type_st;
+    CevStructDecl *reentrant_type_st;
+    CevStructDecl *tuple_elem_st;
+    CevStructDecl *tuple_type_st;
+    SemaType *type_node_ptr_ty; /* .* const reflect.TypeNode */
+} CevReflectTypes;
+
+typedef struct {
     CevImportDecl *imports; /* single-file parse output */
     size_t import_count;
+    bool uses_reflect;      /* true if @type(...) or @type_of(...) appears in AST */
+    bool has_reflect_pkg;
+    uint32_t reflect_pkg_id;
+    CevReflectTypes reflect;
     CevFileInfo *files;
     size_t file_count;
     CevPkgInfo *pkgs;
