@@ -1,0 +1,15 @@
+inline fn add1(x: i32) i32 {
+    return x + 1;
+}
+
+pub inline fn noop() {
+}
+
+sync fn caller(a: i32) i32 {
+    noop();
+    return add1(a);
+}
+
+fn main() i32 {
+    return caller(1) - 2;
+}

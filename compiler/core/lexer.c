@@ -135,6 +135,7 @@ static CevTokenKind keyword_or_ident(CevStr text) {
     if (cev_str_eq_cstr(text, "import")) return TOK_KW_IMPORT;
     if (cev_str_eq_cstr(text, "fn")) return TOK_KW_FN;
     if (cev_str_eq_cstr(text, "sync")) return TOK_KW_SYNC;
+    if (cev_str_eq_cstr(text, "inline")) return TOK_KW_INLINE;
     if (cev_str_eq_cstr(text, "reentrant")) return TOK_KW_REENTRANT;
     if (cev_str_eq_cstr(text, "receive")) return TOK_KW_RECEIVE;
     if (cev_str_eq_cstr(text, "reply")) return TOK_KW_REPLY;
@@ -546,6 +547,7 @@ const char *cev_token_kind_name(CevTokenKind kind) {
     case TOK_KW_IMPORT: return "import";
     case TOK_KW_FN: return "fn";
     case TOK_KW_SYNC: return "sync";
+    case TOK_KW_INLINE: return "inline";
     case TOK_KW_REENTRANT: return "reentrant";
     case TOK_KW_RECEIVE: return "receive";
     case TOK_KW_REPLY: return "reply";

@@ -7,34 +7,34 @@ pub global const SEP: u8 = '\\';
 pub global const LIST_SEP: u8 = ';';
 pub global const HOST_FLAVOR: Flavor = Flavor.Windows;
 
-pub sync fn is_absolute(p: str) bool {
+pub inline fn is_absolute(p: str) bool {
     return is_absolute_for(.Windows, p);
 }
 
-pub sync fn basename(p: str) str {
+pub inline fn basename(p: str) str {
     return basename_for(.Windows, p);
 }
 
-pub sync fn dirname(p: str) str {
+pub inline fn dirname(p: str) str {
     return dirname_for(.Windows, p);
 }
 
-pub sync fn extension(p: str) str {
+pub inline fn extension(p: str) str {
     return extension_for(.Windows, p);
 }
 
-pub sync fn stem(p: str) str {
+pub inline fn stem(p: str) str {
     return stem_for(.Windows, p);
 }
 
-pub sync fn normalize(alloc: mem.Allocator, p: str) buf.Buf ! mem.AllocError {
+pub inline fn normalize(alloc: mem.Allocator, p: str) buf.Buf ! mem.AllocError {
     return normalize_for(.Windows, alloc, p);
 }
 
-pub sync fn join(alloc: mem.Allocator, a: str, b: str) buf.Buf ! mem.AllocError {
+pub inline fn join(alloc: mem.Allocator, a: str, b: str) buf.Buf ! mem.AllocError {
     return join_for(.Windows, alloc, a, b);
 }
 
-pub sync fn relative(alloc: mem.Allocator, base: str, target: str) buf.Buf ! PathError {
+pub inline fn relative(alloc: mem.Allocator, base: str, target: str) buf.Buf ! PathError {
     return relative_for(.Windows, alloc, base, target);
 }

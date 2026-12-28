@@ -1,0 +1,17 @@
+// EXPECT-ERROR: cannot call async 'inline fn' 'outer_async' from 'sync fn' 'caller'
+inline fn inner_async() i32 {
+    @yield();
+    return 1;
+}
+
+inline fn outer_async() i32 {
+    return inner_async() + 1;
+}
+
+sync fn caller() i32 {
+    return outer_async();
+}
+
+fn main() i32 {
+    return caller();
+}

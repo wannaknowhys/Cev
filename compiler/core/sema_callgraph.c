@@ -18,6 +18,7 @@ typedef struct {
     size_t own_ops;
     bool has_loop;
     bool has_async_op;
+    bool has_non_spawn_async_op; /* true for await/@yield/reentrant/extern await/non-sync callee (excludes bare spawn) */
     size_t *callees;
     size_t callee_count;
     size_t callee_cap;
@@ -148,6 +149,7 @@ static CevAstWalkAction color_expr_pre(const CevAstWalkCtx *wctx, CevExpr *e, vo
             cev_str_eq_cstr(e->as.builtin.name, "@__io_submit") ||
             cev_str_eq_cstr(e->as.builtin.name, "@offload")) {
             cu->info->has_async_op = true;
+            cu->info->has_non_spawn_async_op = true;
         }
         break;
     case EXPR_AWAIT_ALL:
@@ -155,6 +157,7 @@ static CevAstWalkAction color_expr_pre(const CevAstWalkCtx *wctx, CevExpr *e, vo
     case EXPR_RECEIVE:
         cu->info->own_ops++;
         cu->info->has_async_op = true;
+        cu->info->has_non_spawn_async_op = true;
         break;
     default:
         cu->info->own_ops++;
@@ -164,17 +167,25 @@ static CevAstWalkAction color_expr_pre(const CevAstWalkCtx *wctx, CevExpr *e, vo
 }
 
 static CevAstWalkAction color_expr_post(const CevAstWalkCtx *wctx, CevExpr *e, void *user) {
-    (void)wctx;
     ColorWalkUser *cu = (ColorWalkUser *)user;
     if (cu->diags->oom) return CEV_WALK_STOP;
 
     if (e->kind == EXPR_CALL && !e->as.call.is_enum_init) {
+        const CevAstWalkFrame *parent = cev_ast_walk_parent(wctx, 0u);
+        if (parent != NULL &&
+            parent->kind == CEV_WALK_NODE_STMT &&
+            parent->as.stmt->kind == STMT_SPAWN &&
+            parent->as.stmt->as.spawn_stmt.call == e) {
+            return CEV_WALK_CONTINUE;
+        }
         if (e->as.call.is_offloaded) {
             cu->info->has_async_op = true;
+            cu->info->has_non_spawn_async_op = true;
         }
         if (e->as.call.callee->sema_type != NULL &&
             e->as.call.callee->sema_type->kind == STY_REENTRANT) {
             cu->info->has_async_op = true;
+            cu->info->has_non_spawn_async_op = true;
         } else if (e->as.call.callee->sema_type != NULL &&
                    e->as.call.callee->sema_type->kind == STY_FN) {
             const CevFnDecl *callee = e->as.call.callee->sema_type->as.fn.decl;
@@ -182,10 +193,14 @@ static CevAstWalkAction color_expr_post(const CevAstWalkCtx *wctx, CevExpr *e, v
                 if (callee->is_extern) {
                     if (!callee->is_sync) {
                         cu->info->has_async_op = true;
+                        cu->info->has_non_spawn_async_op = true;
                     }
                 } else {
                     if (callee->is_reentrant) {
                         cu->info->has_async_op = true;
+                        cu->info->has_non_spawn_async_op = true;
+                    } else if (!callee->is_sync && !callee->is_inline) {
+                        cu->info->has_non_spawn_async_op = true;
                     }
                     size_t cidx = find_fn_index(cu->prog, callee);
                     if (cidx < cu->prog->fn_count) {
@@ -197,6 +212,7 @@ static CevAstWalkAction color_expr_post(const CevAstWalkCtx *wctx, CevExpr *e, v
                 }
             } else if (!e->as.call.callee->sema_type->as.fn.is_sync) {
                 cu->info->has_async_op = true;
+                cu->info->has_non_spawn_async_op = true;
             }
         }
     } else if (e->kind == EXPR_POSTFIX_UNWRAP && e->as.unary.resolved_handler != NULL) {
@@ -346,6 +362,32 @@ static size_t color_compute_cost(const CevProgram *prog,
     return cost;
 }
 
+static bool inline_detect_cycle(const CevProgram *prog,
+                                const FnColorInfo *infos,
+                                uint8_t *state,
+                                size_t idx) {
+    const CevFnDecl *fn = prog->fns[idx];
+    if (!fn->is_inline) {
+        return false;
+    }
+    if (state[idx] == 1u) {
+        return true;
+    }
+    if (state[idx] == 2u) {
+        return false;
+    }
+    state[idx] = 1u;
+    bool in_cycle = false;
+    for (size_t i = 0u; i < infos[idx].callee_count; i++) {
+        size_t c = infos[idx].callees[i];
+        if (prog->fns[c]->is_inline && inline_detect_cycle(prog, infos, state, c)) {
+            in_cycle = true;
+        }
+    }
+    state[idx] = 2u;
+    return in_cycle;
+}
+
 void cev_sema_run_coloring_pass(CevProgram *prog, CevArena *arena, CevDiagList *diags) {
     if (prog->fn_count == 0u) return;
 
@@ -360,8 +402,16 @@ void cev_sema_run_coloring_pass(CevProgram *prog, CevArena *arena, CevDiagList *
 
     for (size_t i = 0u; i < prog->fn_count; i++) {
         CevFnDecl *fn = prog->fns[i];
-        if (fn->is_extern || fn->is_sync) {
+        if (fn->is_extern && fn->body == NULL) {
             fn->lower_as_frame = false;
+            continue;
+        }
+        if (fn->is_sync) {
+            fn->lower_as_frame = false;
+            if (fn->body != NULL) {
+                color_walk_fn_body(prog, &infos[i], fn->body, arena, diags);
+                if (diags->oom) return;
+            }
             continue;
         }
         if (cev_str_eq_cstr(fn->name, "main")) {
@@ -372,16 +422,18 @@ void cev_sema_run_coloring_pass(CevProgram *prog, CevArena *arena, CevDiagList *
                 return;
             }
             if (fn->is_reentrant) {
-            fn->lower_as_frame = true;
-            infos[i].has_async_op = true;
-        }
-        color_walk_fn_body(prog, &infos[i], fn->body, arena, diags);
+                fn->lower_as_frame = true;
+                infos[i].has_async_op = true;
+                infos[i].has_non_spawn_async_op = true;
+            }
+            color_walk_fn_body(prog, &infos[i], fn->body, arena, diags);
             if (diags->oom) return;
             continue;
         }
         if (fn->is_reentrant) {
             fn->lower_as_frame = true;
             infos[i].has_async_op = true;
+            infos[i].has_non_spawn_async_op = true;
         }
         color_walk_fn_body(prog, &infos[i], fn->body, arena, diags);
         if (diags->oom) return;
@@ -389,6 +441,80 @@ void cev_sema_run_coloring_pass(CevProgram *prog, CevArena *arena, CevDiagList *
             infos[i].own_ops > (size_t)CEV_COLOR_COST_LIMIT) {
             fn->lower_as_frame = true;
         }
+    }
+
+    /* Inline fn recursion check (pure inline->inline cycles cannot terminate expansion). */
+    for (size_t i = 0u; i < prog->fn_count; i++) {
+        CevFnDecl *fn = prog->fns[i];
+        if (!fn->is_inline) continue;
+        memset(state, 0, prog->fn_count * sizeof(uint8_t));
+        if (inline_detect_cycle(prog, infos, state, i)) {
+            cev_diag_errorf(diags, fn->span,
+                            "recursive 'inline fn' '%.*s' is not allowed",
+                            (int)fn->name.len, fn->name.ptr);
+        }
+    }
+    if (diags->error_count != 0u) {
+        return;
+    }
+
+    /* Transitive async-effect propagation for adaptive 'inline fn'. */
+    for (size_t i = 0u; i < prog->fn_count; i++) {
+        CevFnDecl *fn = prog->fns[i];
+        if (fn->is_inline && infos[i].has_non_spawn_async_op) {
+            fn->inline_is_async = true;
+        }
+    }
+    {
+        bool inline_changed = true;
+        while (inline_changed) {
+            inline_changed = false;
+            for (size_t i = 0u; i < prog->fn_count; i++) {
+                CevFnDecl *fn = prog->fns[i];
+                if (!fn->is_inline || fn->inline_is_async) continue;
+                for (size_t k = 0u; k < infos[i].callee_count; k++) {
+                    const CevFnDecl *callee = prog->fns[infos[i].callees[k]];
+                    if (callee->is_inline && callee->inline_is_async) {
+                        fn->inline_is_async = true;
+                        inline_changed = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /* Reject sync fn / handler calling an inline fn with transitive async effects. */
+    for (size_t i = 0u; i < prog->fn_count; i++) {
+        const CevFnDecl *fn = prog->fns[i];
+        if (!fn->is_sync) continue;
+        const FnColorInfo *fi = &infos[i];
+        for (size_t e_i = 0u; e_i < fi->non_offload_count; e_i++) {
+            const CevFnDecl *target = prog->fns[fi->non_offload_edges[e_i].callee_idx];
+            if (target->is_inline && target->inline_is_async) {
+                if (fn->is_handler) {
+                    cev_diag_errorf_note(
+                        diags,
+                        fi->non_offload_edges[e_i].call_span,
+                        target->span,
+                        "async 'inline fn' declared here",
+                        "cannot call async 'inline fn' '%.*s' from error handler",
+                        (int)target->name.len, target->name.ptr);
+                } else {
+                    cev_diag_errorf_note(
+                        diags,
+                        fi->non_offload_edges[e_i].call_span,
+                        target->span,
+                        "async 'inline fn' declared here",
+                        "cannot call async 'inline fn' '%.*s' from 'sync fn' '%.*s'",
+                        (int)target->name.len, target->name.ptr,
+                        (int)fn->name.len, fn->name.ptr);
+                }
+            }
+        }
+    }
+    if (diags->error_count != 0u) {
+        return;
     }
 
     /*
@@ -423,7 +549,7 @@ void cev_sema_run_coloring_pass(CevProgram *prog, CevArena *arena, CevDiagList *
         } else {
             for (size_t i = 0u; i < prog->fn_count; i++) {
                 const CevFnDecl *fn = prog->fns[i];
-                if (!fn->is_extern && !fn->is_sync && !fn->requires_offload) {
+                if (!fn->is_extern && !fn->is_sync && !fn->is_inline && !fn->requires_offload) {
                     visited[i] = 1u;
                     queue[qt++] = i;
                 }
@@ -582,7 +708,7 @@ static CevAstWalkAction sync_spawn_expr_post(const CevAstWalkCtx *wctx, CevExpr 
         e->as.call.callee->sema_type != NULL &&
         e->as.call.callee->sema_type->kind == STY_FN) {
         const CevFnDecl *callee = e->as.call.callee->sema_type->as.fn.decl;
-        if (callee != NULL && callee->is_sync && callee->body != NULL) {
+        if (callee != NULL && (callee->is_sync || callee->is_inline) && callee->body != NULL) {
             size_t cidx = find_fn_index(su->prog, callee);
             if (cidx < su->prog->fn_count) {
                 sync_spawn_add_callee(su->info, cidx, e->span, su->arena, su->diags);
@@ -642,7 +768,7 @@ void cev_sema_run_sync_spawn_purity_pass(const CevProgram *prog,
     bool any_spawn = false;
     for (size_t i = 0u; i < prog->fn_count; i++) {
         const CevFnDecl *fn = prog->fns[i];
-        if (!fn->is_sync || fn->body == NULL) {
+        if ((!fn->is_sync && !fn->is_inline) || fn->body == NULL) {
             continue;
         }
         SyncSpawnWalkUser su;
@@ -712,6 +838,15 @@ void cev_sema_run_sync_spawn_purity_pass(const CevProgram *prog,
                     "'spawn' occurs here",
                     "exported 'extern sync fn' '%.*s' cannot transitively call 'spawn' (C callbacks may run outside Cev runtime worker threads)",
                     (int)fn->name.len, fn->name.ptr);
+            }
+        } else if (fn->is_handler) {
+            if (!is_direct[i]) {
+                cev_diag_errorf_note(
+                    diags,
+                    entry_call_span[i],
+                    origin_span[i],
+                    "'spawn' occurs here",
+                    "error handler cannot transitively call 'spawn'");
             }
         } else if (fn->pkg_id == 0u && cev_str_eq_cstr(fn->name, "on_exit")) {
             /* Direct spawn in on_exit is already rejected during Pass 2 */

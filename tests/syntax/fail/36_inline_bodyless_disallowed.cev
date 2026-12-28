@@ -1,0 +1,2 @@
+// EXPECT-ERROR: non-extern function 'bad' must have a body
+inline fn bad();

@@ -674,6 +674,8 @@ void cev_ast_dump_buf(const CevProgram *prog, CevBuf *out) {
             cev_buf_puts(out, fn->is_sync ? "(extern-sync-fn " : "(extern-fn ");
         } else if (fn->is_reentrant) {
             cev_buf_puts(out, "(reentrant-fn ");
+        } else if (fn->is_inline) {
+            cev_buf_puts(out, "(inline-fn ");
         } else {
             cev_buf_puts(out, fn->is_sync ? "(sync-fn " : "(fn ");
         }

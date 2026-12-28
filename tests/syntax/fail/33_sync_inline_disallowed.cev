@@ -1,0 +1,4 @@
+// EXPECT-ERROR: 'inline fn' cannot be declared 'sync'
+sync inline fn bad() i32 {
+    return 1;
+}

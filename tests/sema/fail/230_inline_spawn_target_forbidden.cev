@@ -1,0 +1,9 @@
+// EXPECT-ERROR: cannot 'spawn' an 'inline fn'
+inline fn worker() {
+    @yield();
+}
+
+fn main() i32 {
+    spawn worker();
+    return 0;
+}

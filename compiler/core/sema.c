@@ -3046,6 +3046,12 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                                 (int)fn->name.len, fn->name.ptr);
                 return NULL;
             }
+            if (fn->is_inline) {
+                cev_diag_errorf(s->diags, e->span,
+                                "cannot take 'inline fn' '%.*s' as a function pointer value",
+                                (int)fn->name.len, fn->name.ptr);
+                return NULL;
+            }
             if (!fn->is_sync && !fn->is_extern) {
                 fn->lower_as_frame = true;
             }
@@ -3623,6 +3629,12 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                                         (int)fn->name.len, fn->name.ptr);
                         return NULL;
                     }
+                    if (fn->is_inline) {
+                        cev_diag_errorf(s->diags, e->span,
+                                        "cannot take 'inline fn' '%.*s' as a function pointer value",
+                                        (int)fn->name.len, fn->name.ptr);
+                        return NULL;
+                    }
                     e->as.field.is_pkg_fn = true;
                     e->as.field.fn_decl = fn;
                     SemaType *ft = make_fn_decl_type(s, fn);
@@ -4142,7 +4154,9 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             cev_diag_errorf(s->diags, e->as.call.callee->span, "called object is not a function");
             return NULL;
         }
-        if (s->cur_fn != NULL && s->cur_fn->is_sync && !ct->as.fn.is_sync && e != s->allow_sync_spawn_call) {
+        if (s->cur_fn != NULL && s->cur_fn->is_sync && !ct->as.fn.is_sync &&
+            !(ct->as.fn.decl != NULL && ct->as.fn.decl->is_inline) &&
+            e != s->allow_sync_spawn_call) {
             if (ct->as.fn.decl != NULL) {
                 cev_diag_errorf_note(
                     s->diags, e->span, ct->as.fn.decl->span,
@@ -4491,6 +4505,12 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                                 (int)s->cur_fn->name.len, s->cur_fn->name.ptr);
                 return NULL;
             }
+            if (s->cur_fn != NULL && s->cur_fn->is_inline) {
+                cev_diag_errorf(s->diags, e->span,
+                                "cannot use '@mode_require(offload)' inside 'inline fn' '%.*s'",
+                                (int)s->cur_fn->name.len, s->cur_fn->name.ptr);
+                return NULL;
+            }
             if (s->cur_fn != NULL) {
                 s->cur_fn->requires_offload = true;
             }
@@ -4527,6 +4547,16 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             if (carg->as.call.is_enum_init) {
                 cev_diag_errorf(s->diags, carg->span,
                                 "'@offload' requires a function call, not an enum constructor");
+                return NULL;
+            }
+            if (carg->as.call.callee->sema_type != NULL &&
+                carg->as.call.callee->sema_type->kind == STY_FN &&
+                carg->as.call.callee->sema_type->as.fn.decl != NULL &&
+                carg->as.call.callee->sema_type->as.fn.decl->is_inline) {
+                cev_diag_errorf(s->diags, carg->span,
+                                "cannot use '@offload' on 'inline fn' '%.*s'; wrap it in a regular 'fn'",
+                                (int)carg->as.call.callee->sema_type->as.fn.decl->name.len,
+                                carg->as.call.callee->sema_type->as.fn.decl->name.ptr);
                 return NULL;
             }
             carg->as.call.is_offloaded = true;
@@ -4677,6 +4707,11 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         if (!check_block_expr(s, e, true)) return NULL;
         return e->sema_type;
     case EXPR_AWAIT_SINGLE: {
+        if (s->runtime_mode == CEV_RT_NONE) {
+            cev_diag_errorf(s->diags, e->span,
+                            "cannot use 'await' with '--runtime=none' / '--freestanding'");
+            return NULL;
+        }
         if (s->cur_fn != NULL && s->cur_fn->is_sync) {
             cev_diag_errorf(s->diags, e->span, "cannot use 'await' inside 'sync' function '%.*s'",
                             (int)s->cur_fn->name.len, s->cur_fn->name.ptr);
@@ -4740,6 +4775,11 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
     case EXPR_AWAIT_ANY: {
         bool is_any = (e->kind == EXPR_AWAIT_ANY);
         const char *kw = is_any ? "await.any" : "await.all";
+        if (s->runtime_mode == CEV_RT_NONE) {
+            cev_diag_errorf(s->diags, e->span,
+                            "cannot use '%s' with '--runtime=none' / '--freestanding'", kw);
+            return NULL;
+        }
         if (s->cur_fn != NULL && s->cur_fn->is_sync) {
             cev_diag_errorf(s->diags, e->span, "cannot use '%s' inside 'sync' function '%.*s'",
                             kw, (int)s->cur_fn->name.len, s->cur_fn->name.ptr);
@@ -4781,6 +4821,12 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                 (ct->kind != STY_REENTRANT && (ct->kind != STY_FN || ct->as.fn.is_sync))) {
                 cev_diag_errorf(s->diags, c->span,
                                 "'%s' requires async, reentrant handle, or 'extern await fn' calls (cannot pass sync function)", kw);
+                return NULL;
+            }
+            if (ct->kind == STY_FN && ct->as.fn.decl != NULL && ct->as.fn.decl->is_inline) {
+                cev_diag_errorf(s->diags, c->span,
+                                "cannot pass 'inline fn' '%.*s' directly to '%s'; wrap it in a regular 'fn'",
+                                (int)ct->as.fn.decl->name.len, ct->as.fn.decl->name.ptr, kw);
                 return NULL;
             }
             /* Escape checks for await.any run in post-pass monotone fixpoint. */
@@ -5234,6 +5280,12 @@ static bool check_stmt(Sema *s, CevStmt *st) {
         if (ct->kind == STY_FN && ct->as.fn.decl != NULL && ct->as.fn.decl->is_reentrant) {
             cev_diag_errorf(s->diags, call->span,
                             "cannot 'spawn' a 'reentrant fn' constructor (the returned handle would be leaked); call it directly to obtain a handle");
+            return false;
+        }
+        if (ct->kind == STY_FN && ct->as.fn.decl != NULL && ct->as.fn.decl->is_inline) {
+            cev_diag_errorf(s->diags, call->span,
+                            "cannot 'spawn' an 'inline fn' '%.*s'; wrap it in a regular 'fn'",
+                            (int)ct->as.fn.decl->name.len, ct->as.fn.decl->name.ptr);
             return false;
         }
         if (type_contains_result(spawn_res_ty)) {
@@ -6029,6 +6081,12 @@ bool cev_sema_check(CevProgram *prog,
                                 is_main_name ? "entry function" : "lifecycle hook",
                                 (int)fn->name.len, fn->name.ptr);
             }
+            if (fn->is_inline) {
+                cev_diag_errorf(diags, fn->span,
+                                "%s '%.*s' cannot be declared 'inline'",
+                                is_main_name ? "entry function" : "lifecycle hook",
+                                (int)fn->name.len, fn->name.ptr);
+            }
             if (fn->is_pub) {
                 cev_diag_errorf(diags, fn->span,
                                 "%s '%.*s' cannot be declared 'pub'",
@@ -6041,10 +6099,10 @@ bool cev_sema_check(CevProgram *prog,
             }
         }
         if (s.runtime_mode == CEV_RT_NONE) {
-            if (!fn->is_sync) {
+            if (!fn->is_sync && !fn->is_inline) {
                 cev_diag_errorf(
                     diags, fn->span,
-                    "async function '%.*s' is not allowed with '--runtime=none' / '--freestanding' (declare as 'sync fn')",
+                    "async function '%.*s' is not allowed with '--runtime=none' / '--freestanding' (declare as 'sync fn' or 'inline fn')",
                     (int)fn->name.len, fn->name.ptr);
             }
             if (cev_str_eq_cstr(fn->name, "on_exit") || is_pkg_lifecycle_name(fn->name)) {

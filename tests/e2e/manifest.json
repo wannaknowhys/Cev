@@ -991,9 +991,49 @@
       ],
       "expect_rc": 0,
       "expect_stdout": "std_fs_2c_ok\n"
+    },
+    {
+      "name": "83_inline_fn_frontend_expansion",
+      "file": "tests/e2e/lang/83_inline_fn_frontend_expansion.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "inline_fn_ok\n"
     }
   ],
   "ir_checks": [
+    {
+      "name": "Inline fn frontend expansion: zero standalone @cev_fn_ symbols emitted for sync and async inline fns",
+      "file": "tests/e2e/lang/83_inline_fn_frontend_expansion.cev",
+      "contains": [
+        "@cev_fn_main_step(",
+        "@cev_fn_echo_srv_step(",
+        "@cev_fn_sync_caller("
+      ],
+      "not_contains": [
+        "@cev_fn_inc_once",
+        "@cev_fn_add_args",
+        "@cev_fn_inner_helper",
+        "@cev_fn_outer_helper",
+        "@cev_fn_async_accum",
+        "@cev_fn_with_defers",
+        "@cev_fn_ret_tuple",
+        "@cev_fn_ret_void_tuple",
+        "@cev_fn_ret_pair",
+        "@cev_fn_always_branch_ret",
+        "_as_bytes(",
+        "_is_ascii_space(",
+        "_trim_ascii(",
+        "_starts_with(",
+        "_as_str(",
+        "_append_str(",
+        "_append_bool("
+      ]
+    },
     {
       "name": "Freestanding std Step 2A: mem(TrapAllocator)/str/buf/fmt/path emit zero @cev_rt_/@cev_os_ symbols",
       "file": "tests/e2e/compiler/78_freestanding_std_step2a.cev",
@@ -1005,7 +1045,11 @@
       ],
       "not_contains": [
         "@cev_rt_",
-        "@cev_os_"
+        "@cev_os_",
+        "_as_bytes(",
+        "_as_str(",
+        "_append_str(",
+        "_push_byte("
       ]
     },
     {

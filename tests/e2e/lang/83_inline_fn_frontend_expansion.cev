@@ -1,0 +1,177 @@
+// E2E verification for Step 3A pure-frontend expanded adaptive 'inline fn':
+// - Zero standalone LLVM IR symbols emitted (verified via manifest ir_checks)
+// - Single-eval left-to-right arguments
+// - Adaptive sync/async: same inline fn called from sync fn, fn, reentrant fn
+// - Async inline fn with @yield() inside loop & calling another async fn fuses into caller frame
+// - defer, errdefer, early return, named block break, and ! + package handler isolation
+// - Tuple / ZST (void, void) / struct returns + migrated cross-package std inline leaves
+
+const mem = import "std/mem";
+const str = import "std/str";
+const buf = import "std/buf";
+const fmt = import "std/fmt";
+const path = import "std/path";
+
+enum InnerErr { Bad, Worst }
+enum OuterErr { Mapped, Other }
+
+handler (InnerErr) OuterErr {
+    return .Mapped;
+}
+
+struct Pair {
+    lo: i32,
+    hi: i32,
+}
+
+inline fn inc_once(p: .* i32) i32 {
+    p.* = p.* + 1;
+    return p.*;
+}
+
+inline fn add_args(a: i32, b: i32) i32 {
+    return (a * 10) + b;
+}
+
+inline fn inner_helper(x: i32) i32 {
+    if (x < 0) {
+        return 0;
+    }
+    return x * 2;
+}
+
+inline fn outer_helper(x: i32) i32 {
+    const tagged: i32 = blk: {
+        if (x == 99) {
+            break :blk 500;
+        }
+        break :blk inner_helper(x) + 1;
+    };
+    return tagged;
+}
+
+fn async_leaf(v: i32) i32 {
+    @yield();
+    return v + 3;
+}
+
+inline fn async_accum(n: i32) i32 {
+    var sum: i32 = 0;
+    var i: i32 = 0;
+    while (i < n) {
+        @yield();
+        const step = async_leaf(i);
+        sum = sum + step;
+        i = i + 1;
+    }
+    return sum;
+}
+
+sync fn maybe_inner(fail: bool) i32 ! InnerErr {
+    if (fail) {
+        return .Bad;
+    }
+    return .Ok(7);
+}
+
+inline fn with_defers(log: .* i32, fail: bool) i32 ! OuterErr {
+    defer { log.* = log.* + 10; }
+    errdefer { log.* = log.* + 100; }
+    const v = maybe_inner(fail)!;
+    return .Ok(v + 5);
+}
+
+inline fn ret_tuple(a: i32, b: i32) (i32, i32) {
+    return (a + b, a - b);
+}
+
+inline fn ret_void_tuple() (void, void) {
+    return ((), ());
+}
+
+inline fn ret_pair(a: i32, b: i32) Pair {
+    return Pair { lo: a, hi: b };
+}
+
+inline fn always_branch_ret(c: bool) i32 {
+    if (c) {
+        return 11;
+    } else {
+        return 22;
+    }
+}
+
+sync fn sync_caller(x: i32) i32 {
+    return outer_helper(x);
+}
+
+reentrant fn echo_srv() (i32) i32 {
+    while (true) {
+        const v = receive;
+        if (v < 0) {
+            reply 0;
+            break;
+        }
+        reply outer_helper(v);
+    }
+}
+
+fn main() i32 {
+    // 1. Single-eval left-to-right arguments
+    var c: i32 = 0;
+    const r1 = add_args(inc_once(c.&), inc_once(c.&));
+    if (r1 != 12 || c != 2) { return 1; }
+
+    // 2. Sync caller calling nested inline fn (including named block break)
+    if (sync_caller(5) != 11) { return 2; }
+    if (sync_caller(-3) != 1) { return 3; }
+    if (sync_caller(99) != 500) { return 4; }
+
+    // 3. Async inline fn with live locals across @yield() and nested async fn call
+    // sum_{i=0..4} (i + 3) = 3 + 4 + 5 + 6 + 7 = 25
+    const s = async_accum(5);
+    if (s != 25) { return 5; }
+
+    // 4. defer + errdefer + ! handler inside inline fn (isolated from caller)
+    var log: i32 = 0;
+    const ok_res = with_defers(log.&, false);
+    switch (ok_res) {
+        case .Ok(v): { if (v != 12 || log != 10) { return 6; } }
+        case .Mapped: { return 7; }
+        case .Other: { return 8; }
+    }
+    log = 0;
+    const err_res = with_defers(log.&, true);
+    switch (err_res) {
+        case .Ok(_): { return 9; }
+        case .Mapped: { if (log != 110) { return 10; } }
+        case .Other: { return 11; }
+    }
+
+    // 5. Tuple + ZST tuple + struct + all-paths-return inline fn
+    const (t0, t1) = ret_tuple(9, 4);
+    if (t0 != 13 || t1 != 5) { return 12; }
+    const (_, _) = ret_void_tuple();
+    const pr = ret_pair(3, 8);
+    if (pr.lo != 3 || pr.hi != 8) { return 13; }
+    if (always_branch_ret(true) != 11 || always_branch_ret(false) != 22) { return 14; }
+
+    // 6. Reentrant fn calling inline fn with early return after receive
+    const h = echo_srv();
+    if (h(4) != 9) { return 15; }
+    if (h(-1) != 0) { return 16; }
+
+    // 7. Cross-package migrated std inline leaves (str, buf, fmt, path)
+    var backing: [256] u8;
+    var fba = mem.fixed_buffer_init(backing[..]);
+    const alloc = mem.fixed_buffer_allocator(fba.&);
+    var b = buf.new(alloc);
+    defer { buf.deinit(b.&); }
+    fmt.append_str(b.&, str.trim_ascii("  inline_ok  ")).@unwrap();
+    buf.push_byte(b.&, ':').@unwrap();
+    fmt.append_bool(b.&, str.starts_with(path.basename("dir/file.cev"), "file")).@unwrap();
+    if (@not(str.eql(buf.as_str(b.&), "inline_ok:true"))) { return 17; }
+
+    @println("inline_fn_ok");
+    return 0;
+}

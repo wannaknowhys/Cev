@@ -17,7 +17,7 @@ global const MAX_U64: u64 = 18446744073709551615;
 global const MAX_I64_MAG: u64 = 9223372036854775807;
 global const MIN_I64_MAG: u64 = 9223372036854775808;
 
-pub sync fn as_bytes(s: str) [] const u8 {
+pub inline fn as_bytes(s: str) [] const u8 {
     return s;
 }
 
@@ -59,7 +59,7 @@ pub sync fn compare(a: str, b: str) i32 {
     return 0;
 }
 
-pub sync fn is_ascii_space(b: u8) bool {
+pub inline fn is_ascii_space(b: u8) bool {
     return (b == ' ') || (b == '\t') || (b == '\n') || (b == '\r') || (b == 11) || (b == 12);
 }
 
@@ -79,18 +79,18 @@ pub sync fn trim_end_ascii(s: str) str {
     return s[0..hi];
 }
 
-pub sync fn trim_ascii(s: str) str {
+pub inline fn trim_ascii(s: str) str {
     return trim_end_ascii(trim_start_ascii(s));
 }
 
-pub sync fn starts_with(s: str, prefix: str) bool {
+pub inline fn starts_with(s: str, prefix: str) bool {
     if (prefix.len > s.len) {
         return false;
     }
     return eql(s[0..prefix.len], prefix);
 }
 
-pub sync fn ends_with(s: str, suffix: str) bool {
+pub inline fn ends_with(s: str, suffix: str) bool {
     if (suffix.len > s.len) {
         return false;
     }
@@ -144,7 +144,7 @@ pub sync fn last_index_of(s: str, needle: str) (usize, bool) {
     return (0, false);
 }
 
-pub sync fn lines(s: str) LineIter {
+pub inline fn lines(s: str) LineIter {
     return LineIter {
         src: s,
         pos: 0,

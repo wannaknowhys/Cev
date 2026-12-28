@@ -1,0 +1,5 @@
+// EXPECT-ERROR: 'inline fn' cannot be combined with 'sync', 'extern', 'reentrant'
+inline reentrant fn bad() (i32) i32 {
+    const v = receive;
+    reply v;
+}

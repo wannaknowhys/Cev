@@ -1,0 +1,9 @@
+// EXPECT-ERROR: cannot use '@mode_require(offload)' inside 'inline fn' 'bad'
+inline fn bad() i32 {
+    @mode_require(offload);
+    return 1;
+}
+
+fn main() i32 {
+    return bad();
+}

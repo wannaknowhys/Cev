@@ -418,6 +418,8 @@ struct CevFnDecl {
     bool is_sync;
     bool is_extern;
     bool is_reentrant;
+    bool is_inline;       /* true for frontend-expanded 'inline fn' (adaptive sync/async) */
+    bool inline_is_async; /* populated by sema_callgraph: transitive async effect of inline fn */
     bool is_handler;      /* true for package-local 'handler (e: E_in) E_out / trap' */
     bool is_handler_trap; /* true when target is 'trap' */
     bool requires_offload;

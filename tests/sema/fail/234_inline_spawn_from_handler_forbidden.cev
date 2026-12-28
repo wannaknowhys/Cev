@@ -1,0 +1,21 @@
+// EXPECT-ERROR: error handler cannot transitively call 'spawn'
+enum E1 { A }
+enum E2 { B }
+
+fn bg() {
+    @yield();
+}
+
+inline fn fire_bg() {
+    spawn bg();
+}
+
+handler (e: E1) E2 {
+    _ = e;
+    fire_bg();
+    return .B;
+}
+
+fn main() i32 {
+    return 0;
+}

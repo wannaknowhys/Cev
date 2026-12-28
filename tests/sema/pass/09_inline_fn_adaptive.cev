@@ -1,0 +1,47 @@
+// Adaptive inline fn: pure-sync inline fn callable from sync fn, handler, on_exit, and fn;
+// async inline fn callable from fn; inline fn with spawn callable from sync fn and fn.
+
+enum E1 { A }
+enum E2 { B }
+
+inline fn pure_add(a: i32, b: i32) i32 {
+    return a + b;
+}
+
+inline fn pure_nested(x: i32) i32 {
+    return pure_add(x, 1);
+}
+
+inline fn async_yield_inc(x: i32) i32 {
+    @yield();
+    return pure_nested(x);
+}
+
+fn bg_task() {
+    @yield();
+}
+
+inline fn spawn_helper() {
+    spawn bg_task();
+}
+
+handler (e: E1) E2 {
+    _ = e;
+    _ = pure_nested(3);
+    return .B;
+}
+
+sync fn on_exit(code: i32) i32 {
+    return pure_nested(code) - 1;
+}
+
+sync fn sync_user(x: i32) i32 {
+    spawn_helper();
+    return pure_nested(x);
+}
+
+fn main() i32 {
+    const a = sync_user(1);
+    const b = async_yield_inc(a);
+    return b - 3;
+}

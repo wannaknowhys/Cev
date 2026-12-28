@@ -2309,17 +2309,28 @@ static CevFnDecl *parse_fn_decl(Parser *p) {
     bool is_extern = false;
     bool is_sync = false;
     bool is_reentrant = false;
+    bool is_inline = false;
     if (cur(p)->kind == TOK_KW_AWAIT) {
         cev_diag_errorf(p->diags, cur(p)->span,
                         "cannot use 'await' on non-extern function (normal 'fn' is already async; use 'extern await fn' for blocking C functions)");
         return NULL;
     }
-    if (cur(p)->kind == TOK_KW_REENTRANT) {
+    if (cur(p)->kind == TOK_KW_INLINE) {
+        is_inline = true;
+        advance(p);
+        if (cur(p)->kind == TOK_KW_SYNC || cur(p)->kind == TOK_KW_EXTERN ||
+            cur(p)->kind == TOK_KW_REENTRANT || cur(p)->kind == TOK_KW_AWAIT) {
+            cev_diag_errorf(p->diags, cur(p)->span,
+                            "'inline fn' cannot be combined with 'sync', 'extern', 'reentrant', or 'await' (it adapts to its caller context)");
+            return NULL;
+        }
+    } else if (cur(p)->kind == TOK_KW_REENTRANT) {
         is_reentrant = true;
         advance(p);
-        if (cur(p)->kind == TOK_KW_SYNC || cur(p)->kind == TOK_KW_EXTERN || cur(p)->kind == TOK_KW_AWAIT) {
+        if (cur(p)->kind == TOK_KW_SYNC || cur(p)->kind == TOK_KW_EXTERN ||
+            cur(p)->kind == TOK_KW_AWAIT || cur(p)->kind == TOK_KW_INLINE) {
             cev_diag_errorf(p->diags, cur(p)->span,
-                            "'reentrant fn' cannot be combined with 'sync', 'extern', or 'await'");
+                            "'reentrant fn' cannot be combined with 'sync', 'extern', 'inline', or 'await'");
             return NULL;
         }
     } else if (cur(p)->kind == TOK_KW_EXTERN) {
@@ -2347,6 +2358,11 @@ static CevFnDecl *parse_fn_decl(Parser *p) {
         if (cur(p)->kind == TOK_KW_REENTRANT) {
             cev_diag_errorf(p->diags, cur(p)->span,
                             "'reentrant fn' cannot be declared 'sync'");
+            return NULL;
+        }
+        if (cur(p)->kind == TOK_KW_INLINE) {
+            cev_diag_errorf(p->diags, cur(p)->span,
+                            "'inline fn' cannot be declared 'sync' (write 'inline fn'; it adapts to sync and async callers)");
             return NULL;
         }
     }
@@ -2491,6 +2507,7 @@ static CevFnDecl *parse_fn_decl(Parser *p) {
     fn->is_sync = is_sync;
     fn->is_extern = is_extern;
     fn->is_reentrant = is_reentrant;
+    fn->is_inline = is_inline;
     fn->requires_offload = false;
     fn->lower_as_frame = false;
     fn->params = params;
@@ -2827,7 +2844,8 @@ static CevFnDecl *parse_handler_decl(Parser *p) {
 
 static bool is_toplevel_sync_tok(CevTokenKind k) {
     return k == TOK_EOF || k == TOK_KW_PUB || k == TOK_KW_CONST ||
-           k == TOK_KW_FN || k == TOK_KW_SYNC || k == TOK_KW_REENTRANT || k == TOK_KW_EXTERN ||
+           k == TOK_KW_FN || k == TOK_KW_SYNC || k == TOK_KW_INLINE ||
+           k == TOK_KW_REENTRANT || k == TOK_KW_EXTERN ||
            k == TOK_KW_STRUCT || k == TOK_KW_ENUM ||
            k == TOK_KW_TYPEDEF || k == TOK_KW_GLOBAL;
 }

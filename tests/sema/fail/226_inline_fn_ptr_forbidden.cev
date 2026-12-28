@@ -1,0 +1,9 @@
+// EXPECT-ERROR: cannot take 'inline fn' 'add1' as a function pointer value
+inline fn add1(x: i32) i32 {
+    return x + 1;
+}
+
+fn main() i32 {
+    const f = add1;
+    return f(1);
+}

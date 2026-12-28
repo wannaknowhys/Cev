@@ -15,7 +15,7 @@ pub struct Buf {
     alloc: mem.Allocator,
 }
 
-pub sync fn new(alloc: mem.Allocator) Buf {
+pub inline fn new(alloc: mem.Allocator) Buf {
     return Buf {
         data: [],
         len: 0,
@@ -43,7 +43,7 @@ pub sync fn deinit(b: .* Buf) {
     b.*.len = 0;
 }
 
-pub sync fn clear(b: .* Buf) {
+pub inline fn clear(b: .* Buf) {
     b.*.len = 0;
 }
 
@@ -106,21 +106,21 @@ pub sync fn push(b: .* Buf, bytes: [] const u8) void ! mem.AllocError {
     return .Ok;
 }
 
-pub sync fn push_str(b: .* Buf, s: str) void ! mem.AllocError {
+pub inline fn push_str(b: .* Buf, s: str) void ! mem.AllocError {
     return push(b, s);
 }
 
-pub sync fn push_byte(b: .* Buf, c: u8) void ! mem.AllocError {
+pub inline fn push_byte(b: .* Buf, c: u8) void ! mem.AllocError {
     reserve(b, 1)!;
     b.*.data[b.*.len] = c;
     b.*.len += 1;
     return .Ok;
 }
 
-pub sync fn as_slice(b: .* const Buf) [] const u8 {
+pub inline fn as_slice(b: .* const Buf) [] const u8 {
     return b.*.data[0..b.*.len];
 }
 
-pub sync fn as_str(b: .* const Buf) str {
+pub inline fn as_str(b: .* const Buf) str {
     return b.*.data[0..b.*.len].@cast(str);
 }

@@ -26,14 +26,40 @@ typedef struct MirScope {
     struct MirScope *parent;
 } MirScope;
 
+typedef struct MirInlineFrame {
+    const CevFnDecl *decl;
+    MirLocalId *local_map;
+    size_t local_map_len;
+    MirBlockId return_bb;
+    MirLocalId return_local;
+    MirScope *fn_scope;
+    struct MirInlineFrame *parent;
+} MirInlineFrame;
+
 typedef struct {
     CevArena *arena;
     CevDiagList *diags;
     MirFn *fn;
     MirBlockId cur_bb;
     MirScope *scope_top;
+    MirInlineFrame *inline_top;
     bool oom;
 } MirBuilder;
+
+static MirLocalId map_local(const MirBuilder *b, size_t ast_local_id) {
+    if (b->inline_top != NULL && ast_local_id < b->inline_top->local_map_len) {
+        return b->inline_top->local_map[ast_local_id];
+    }
+    return (MirLocalId)ast_local_id;
+}
+
+static const CevFnDecl *active_fn_decl(const MirBuilder *b) {
+    return (b->inline_top != NULL) ? b->inline_top->decl : b->fn->decl;
+}
+
+static bool is_user_local(const MirBuilder *b, MirLocalId id) {
+    return id < b->fn->local_count && b->fn->locals[id].kind != MIR_LOCAL_TEMP;
+}
 
 static void *mir_alloc(MirBuilder *b, size_t size, size_t align) {
     void *p = cev_arena_alloc(b->arena, size, align);
@@ -314,12 +340,36 @@ static void record_defer(MirBuilder *b, const CevStmt *st, bool is_errdefer) {
     sc->defer_count++;
 }
 
+static void emit_return_exit(MirBuilder *b, bool has_val, MirOperand val, CevSpan span) {
+    if (b->oom || is_terminated(b)) {
+        return;
+    }
+    if (b->inline_top != NULL) {
+        if (has_val && b->inline_top->return_local != MIR_LOCAL_NONE) {
+            emit_assign_local(b, b->inline_top->return_local, val, span);
+        }
+        emit_br(b, b->inline_top->return_bb, span);
+        return;
+    }
+    MirTerm rt;
+    memset(&rt, 0, sizeof(rt));
+    rt.kind = MIR_TERM_RETURN;
+    rt.span = span;
+    rt.as.ret.has_val = has_val;
+    rt.as.ret.val = val;
+    set_term(b, rt);
+}
+
 static bool has_active_errdefers(const MirBuilder *b) {
+    const MirScope *stop = (b->inline_top != NULL) ? b->inline_top->fn_scope : NULL;
     for (const MirScope *sc = b->scope_top; sc != NULL; sc = sc->parent) {
         for (size_t i = 0u; i < sc->defer_count; i++) {
             if (sc->defers[i].is_errdefer) {
                 return true;
             }
+        }
+        if (stop != NULL && sc == stop) {
+            break;
         }
     }
     return false;
@@ -341,16 +391,24 @@ static void emit_scope_defers(MirBuilder *b, const MirScope *sc, bool include_er
 }
 
 static MirScope *find_target_scope(MirBuilder *b, size_t target_id) {
+    const MirScope *stop = (b->inline_top != NULL) ? b->inline_top->fn_scope : NULL;
     for (MirScope *sc = b->scope_top; sc != NULL; sc = sc->parent) {
         if ((sc->kind == MIR_SCOPE_BLOCK || sc->kind == MIR_SCOPE_WHILE) &&
             sc->target_id == target_id) {
             return sc;
+        }
+        if (stop != NULL && sc == stop) {
+            break;
         }
     }
     return NULL;
 }
 
 static void emit_defers_up_to(MirBuilder *b, const MirScope *stop, bool inclusive, bool include_errdefers) {
+    if (stop == NULL && b->inline_top != NULL) {
+        stop = b->inline_top->fn_scope;
+        inclusive = true;
+    }
     for (MirScope *sc = b->scope_top; sc != NULL; sc = sc->parent) {
         if (!inclusive && sc == stop) {
             break;
@@ -375,7 +433,7 @@ static MirPlace lower_place(MirBuilder *b, const CevExpr *e, bool snapshot_indic
     switch (e->kind) {
     case EXPR_IDENT:
         if (e->as.ident.is_local) {
-            return make_local_place(b, (MirLocalId)e->as.ident.local_id);
+            return make_local_place(b, map_local(b, e->as.ident.local_id));
         }
         if (e->as.ident.is_global && e->as.ident.global_decl != NULL) {
             MirOperand addr_op;
@@ -504,6 +562,104 @@ static MirPlace lower_place(MirBuilder *b, const CevExpr *e, bool snapshot_indic
     return make_local_place(b, loc);
 }
 
+static MirOperand lower_inline_call(MirBuilder *b, const CevExpr *e, const CevFnDecl *callee) {
+    MirOperand empty;
+    memset(&empty, 0, sizeof(empty));
+
+    uint32_t argc = (uint32_t)e->as.call.arg_count;
+    MirOperand *args = NULL;
+    if (argc > 0u) {
+        args = mir_alloc(b, (size_t)argc * sizeof(MirOperand), sizeof(void *));
+        if (args == NULL) return empty;
+        for (uint32_t i = 0u; i < argc; i++) {
+            MirOperand av = lower_expr(b, e->as.call.args[i]);
+            if (b->oom || is_terminated(b)) return empty;
+            if (i + 1u < argc && av.kind == MIR_OP_LOCAL && is_user_local(b, av.as.local)) {
+                MirLocalId snap = operand_to_local(b, av, e->as.call.args[i]->span, true);
+                av = make_local_op(b, snap);
+            }
+            args[i] = av;
+        }
+    }
+
+    MirLocalId *lmap = NULL;
+    if (callee->local_count > 0u) {
+        lmap = mir_alloc(b, callee->local_count * sizeof(MirLocalId), sizeof(void *));
+        if (lmap == NULL) return empty;
+        for (size_t i = 0u; i < callee->local_count; i++) {
+            const SemaType *lt = (callee->local_types != NULL) ? callee->local_types[i] : NULL;
+            MirLocalId nid = new_temp(b, lt);
+            if (nid == MIR_LOCAL_NONE) return empty;
+            b->fn->locals[nid].kind = MIR_LOCAL_USER;
+            if (callee->local_flags != NULL && (callee->local_flags[i] & CEV_LOCAL_ADDR_TAKEN) != 0u) {
+                b->fn->locals[nid].flags |= MIR_LOCAL_FLAG_ADDR_TAKEN;
+            }
+            lmap[i] = nid;
+        }
+    }
+
+    for (uint32_t i = 0u; i < argc && i < (uint32_t)callee->param_count; i++) {
+        size_t pid = callee->params[i].local_id;
+        if (lmap != NULL && pid < callee->local_count) {
+            MirLocalId dst_p = lmap[pid];
+            b->fn->locals[dst_p].name = callee->params[i].name;
+            if (!cev_type_is_zst(callee->params[i].resolved_type)) {
+                emit_assign_local(b, dst_p, args[i], e->as.call.args[i]->span);
+            }
+        }
+    }
+
+    const SemaType *ret_ty = callee->resolved_ret_type;
+    bool has_ret = (ret_ty != NULL && !cev_type_is_zst(ret_ty));
+    MirLocalId ret_local = has_ret ? new_temp(b, ret_ty) : MIR_LOCAL_NONE;
+    MirBlockId ret_bb = new_block(b);
+    if (b->oom) return empty;
+
+    MirScope fn_sc;
+    MirScope *prev_sc = push_scope(b, &fn_sc, MIR_SCOPE_FN, 0u, MIR_BLOCK_NONE, MIR_BLOCK_NONE, MIR_LOCAL_NONE);
+
+    MirInlineFrame frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.decl = callee;
+    frame.local_map = lmap;
+    frame.local_map_len = callee->local_count;
+    frame.return_bb = ret_bb;
+    frame.return_local = ret_local;
+    frame.fn_scope = &fn_sc;
+    frame.parent = b->inline_top;
+    b->inline_top = &frame;
+
+    if (callee->body != NULL) {
+        for (size_t i = 0u; i < callee->body->as.block.stmt_count; i++) {
+            if (b->oom || is_terminated(b)) break;
+            lower_stmt(b, callee->body->as.block.stmts[i]);
+        }
+    }
+
+    if (!b->oom && !is_terminated(b)) {
+        emit_defers_up_to(b, &fn_sc, true, false);
+        if (!b->oom && !is_terminated(b)) {
+            emit_br(b, ret_bb, e->span);
+        }
+    }
+
+    b->inline_top = frame.parent;
+    pop_scope(b, prev_sc);
+    b->cur_bb = ret_bb;
+
+    if (has_ret && ret_local != MIR_LOCAL_NONE) {
+        return make_local_op(b, ret_local);
+    }
+    if (ret_ty != NULL) {
+        MirOperand u;
+        memset(&u, 0, sizeof(u));
+        u.kind = MIR_OP_CONST_UNIT;
+        u.type = ret_ty;
+        return u;
+    }
+    return empty;
+}
+
 static MirOperand lower_call(MirBuilder *b, const CevExpr *e, bool forced_offload) {
     MirOperand empty;
     memset(&empty, 0, sizeof(empty));
@@ -529,6 +685,9 @@ static MirOperand lower_call(MirBuilder *b, const CevExpr *e, bool forced_offloa
     const SemaType *ft = callee_expr->sema_type;
     bool is_reent_handle = (ft->kind == STY_REENTRANT);
     const CevFnDecl *decl = is_reent_handle ? NULL : ft->as.fn.decl;
+    if (decl != NULL && decl->is_inline) {
+        return lower_inline_call(b, e, decl);
+    }
     bool is_extern = is_reent_handle ? false : ft->as.fn.is_extern;
     bool is_offloaded = forced_offload || e->as.call.is_offloaded;
     bool is_direct = !is_reent_handle &&
@@ -564,7 +723,7 @@ static MirOperand lower_call(MirBuilder *b, const CevExpr *e, bool forced_offloa
         for (uint32_t i = 0u; i < argc; i++) {
             MirOperand av = lower_expr(b, e->as.call.args[i]);
             if (b->oom || is_terminated(b)) return empty;
-            if (i + 1u < argc && av.kind == MIR_OP_LOCAL && av.as.local < b->fn->user_local_count) {
+            if (i + 1u < argc && av.kind == MIR_OP_LOCAL && is_user_local(b, av.as.local)) {
                 MirLocalId snap = operand_to_local(b, av, e->as.call.args[i]->span, true);
                 av = make_local_op(b, snap);
             }
@@ -666,7 +825,7 @@ static MirOperand lower_await_group(MirBuilder *b,
                 MirOperand av = lower_expr(b, call->as.call.args[ai]);
                 if (b->oom || is_terminated(b)) return empty;
                 if ((ai + 1u < argc || bi + 1u < n) &&
-                    av.kind == MIR_OP_LOCAL && av.as.local < b->fn->user_local_count) {
+                    av.kind == MIR_OP_LOCAL && is_user_local(b, av.as.local)) {
                     MirLocalId snap = operand_to_local(b, av, call->as.call.args[ai]->span, true);
                     av = make_local_op(b, snap);
                 }
@@ -877,7 +1036,7 @@ static MirOperand lower_switch(MirBuilder *b, const CevExpr *sw) {
                     memset(&ci, 0, sizeof(ci));
                     ci.kind = MIR_INST_CAST;
                     ci.span = pat->bind_span;
-                    ci.as.cast.dst = (MirLocalId)pat->local_id;
+                    ci.as.cast.dst = map_local(b, pat->local_id);
                     ci.as.cast.from_type = val_ty;
                     ci.as.cast.to_type = pat->resolved_bind_type;
                     ci.as.cast.src = make_local_op(b, opt_val_loc);
@@ -890,7 +1049,7 @@ static MirOperand lower_switch(MirBuilder *b, const CevExpr *sw) {
                     memset(&ao, 0, sizeof(ao));
                     ao.kind = MIR_INST_ADDR_OF;
                     ao.span = pat->bind_span;
-                    ao.as.addr_of.dst = (MirLocalId)pat->local_id;
+                    ao.as.addr_of.dst = map_local(b, pat->local_id);
                     ao.as.addr_of.src = cond_place;
                     emit_inst(b, ao);
                 }
@@ -1037,7 +1196,7 @@ static MirOperand lower_switch(MirBuilder *b, const CevExpr *sw) {
             memset(&rc, 0, sizeof(rc));
             rc.kind = MIR_INST_RESULT_CONV;
             rc.span = arm->else_bind_span;
-            rc.as.result_conv.dst = (MirLocalId)arm->else_local_id;
+            rc.as.result_conv.dst = map_local(b, arm->else_local_id);
             rc.as.result_conv.src = make_local_op(b, ctmp);
             rc.as.result_conv.src_type = val_ty;
             rc.as.result_conv.dst_type = arm->else_bind_type;
@@ -1057,7 +1216,7 @@ static MirOperand lower_switch(MirBuilder *b, const CevExpr *sw) {
                     memset(&ld, 0, sizeof(ld));
                     ld.kind = MIR_INST_LOAD;
                     ld.span = pat->bind_span;
-                    ld.as.load.dst = (MirLocalId)pat->local_id;
+                    ld.as.load.dst = map_local(b, pat->local_id);
                     ld.as.load.src = pay_place;
                     emit_inst(b, ld);
                 } else {
@@ -1068,7 +1227,7 @@ static MirOperand lower_switch(MirBuilder *b, const CevExpr *sw) {
                     memset(&ao, 0, sizeof(ao));
                     ao.kind = MIR_INST_ADDR_OF;
                     ao.span = pat->bind_span;
-                    ao.as.addr_of.dst = (MirLocalId)pat->local_id;
+                    ao.as.addr_of.dst = map_local(b, pat->local_id);
                     ao.as.addr_of.src = pay_place;
                     emit_inst(b, ao);
                 }
@@ -1419,7 +1578,7 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
     }
     case EXPR_IDENT: {
         if (e->as.ident.is_local) {
-            return make_local_op(b, (MirLocalId)e->as.ident.local_id);
+            return make_local_op(b, map_local(b, e->as.ident.local_id));
         }
         if (e->as.ident.is_global && e->as.ident.global_decl != NULL) {
             MirPlace p = lower_place(b, e, false);
@@ -1947,7 +2106,7 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
             call_h.as.call_sync.is_direct = true;
             emit_inst(b, call_h);
 
-            MirLocalId ret_loc = new_temp(b, b->fn->decl->resolved_ret_type);
+            MirLocalId ret_loc = new_temp(b, active_fn_decl(b)->resolved_ret_type);
             MirInst lift;
             memset(&lift, 0, sizeof(lift));
             lift.kind = MIR_INST_RESULT_CONV;
@@ -1955,21 +2114,13 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
             lift.as.result_conv.dst = ret_loc;
             lift.as.result_conv.src = make_local_op(b, err_out_loc);
             lift.as.result_conv.src_type = err_out_ty;
-            lift.as.result_conv.dst_type = b->fn->decl->resolved_ret_type;
+            lift.as.result_conv.dst_type = active_fn_decl(b)->resolved_ret_type;
             emit_inst(b, lift);
 
             emit_defers_up_to(b, NULL, true, true);
-            if (!b->oom && !is_terminated(b)) {
-                MirTerm rt;
-                memset(&rt, 0, sizeof(rt));
-                rt.kind = MIR_TERM_RETURN;
-                rt.span = e->span;
-                rt.as.ret.has_val = true;
-                rt.as.ret.val = make_local_op(b, ret_loc);
-                set_term(b, rt);
-            }
+            emit_return_exit(b, true, make_local_op(b, ret_loc), e->span);
         } else {
-            MirLocalId ret_loc = new_temp(b, b->fn->decl->resolved_ret_type);
+            MirLocalId ret_loc = new_temp(b, active_fn_decl(b)->resolved_ret_type);
             MirInst rci;
             memset(&rci, 0, sizeof(rci));
             rci.kind = MIR_INST_RESULT_CONV;
@@ -1977,19 +2128,11 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
             rci.as.result_conv.dst = ret_loc;
             rci.as.result_conv.src = make_local_op(b, res_loc);
             rci.as.result_conv.src_type = target->sema_type;
-            rci.as.result_conv.dst_type = b->fn->decl->resolved_ret_type;
+            rci.as.result_conv.dst_type = active_fn_decl(b)->resolved_ret_type;
             emit_inst(b, rci);
 
             emit_defers_up_to(b, NULL, true, true);
-            if (!b->oom && !is_terminated(b)) {
-                MirTerm rt;
-                memset(&rt, 0, sizeof(rt));
-                rt.kind = MIR_TERM_RETURN;
-                rt.span = e->span;
-                rt.as.ret.has_val = true;
-                rt.as.ret.val = make_local_op(b, ret_loc);
-                set_term(b, rt);
-            }
+            emit_return_exit(b, true, make_local_op(b, ret_loc), e->span);
         }
 
         /* Ok path: extract Ok payload (or return unit for void ! E). */
@@ -2429,7 +2572,7 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
         MirOperand lv = lower_expr(b, e->as.binary.lhs);
         if (b->oom || is_terminated(b)) return empty;
         if (!cev_type_is_zst(e->as.binary.lhs->sema_type) &&
-            lv.kind == MIR_OP_LOCAL && lv.as.local < b->fn->user_local_count) {
+            lv.kind == MIR_OP_LOCAL && is_user_local(b, lv.as.local)) {
             MirLocalId snap = operand_to_local(b, lv, e->as.binary.lhs->span, true);
             lv = make_local_op(b, snap);
         }
@@ -2525,7 +2668,7 @@ static void lower_destruct_pat(MirBuilder *b,
     if (pat == NULL || b->oom || is_terminated(b)) return;
     if (!pat->is_tuple) {
         if (pat->name.len == 1u && pat->name.ptr[0] == '_') return;
-        MirLocalId lid = (MirLocalId)pat->local_id;
+        MirLocalId lid = map_local(b, pat->local_id);
         if (lid < b->fn->local_count) {
             b->fn->locals[lid].name = pat->name;
             if (!is_const) {
@@ -2606,7 +2749,7 @@ static void lower_stmt(MirBuilder *b, const CevStmt *st) {
         break;
     }
     case STMT_VAR: {
-        MirLocalId lid = (MirLocalId)st->as.var_decl.local_id;
+        MirLocalId lid = map_local(b, st->as.var_decl.local_id);
         if (lid < b->fn->local_count) {
             b->fn->locals[lid].name = st->as.var_decl.name;
             if (!st->as.var_decl.is_const) {
@@ -2700,11 +2843,11 @@ static void lower_stmt(MirBuilder *b, const CevStmt *st) {
             }
         }
         if (has_val && has_active_errdefers(b) &&
-            b->fn->decl->resolved_ret_type != NULL &&
-            b->fn->decl->resolved_ret_type->kind == STY_ENUM &&
-            b->fn->decl->resolved_ret_type->as.enm.decl != NULL &&
-            b->fn->decl->resolved_ret_type->as.enm.decl->is_result) {
-            const CevEnumDecl *ret_decl = b->fn->decl->resolved_ret_type->as.enm.decl;
+            active_fn_decl(b)->resolved_ret_type != NULL &&
+            active_fn_decl(b)->resolved_ret_type->kind == STY_ENUM &&
+            active_fn_decl(b)->resolved_ret_type->as.enm.decl != NULL &&
+            active_fn_decl(b)->resolved_ret_type->as.enm.decl->is_result) {
+            const CevEnumDecl *ret_decl = active_fn_decl(b)->resolved_ret_type->as.enm.decl;
             MirLocalId tag_loc = new_temp(b, ret_decl->resolved_tag_type);
             MirInst ti;
             memset(&ti, 0, sizeof(ti));
@@ -2736,39 +2879,15 @@ static void lower_stmt(MirBuilder *b, const CevStmt *st) {
 
             b->cur_bb = ok_bb;
             emit_defers_up_to(b, NULL, true, false);
-            if (!b->oom && !is_terminated(b)) {
-                MirTerm rt;
-                memset(&rt, 0, sizeof(rt));
-                rt.kind = MIR_TERM_RETURN;
-                rt.span = st->span;
-                rt.as.ret.has_val = true;
-                rt.as.ret.val = rv;
-                set_term(b, rt);
-            }
+            emit_return_exit(b, true, rv, st->span);
 
             b->cur_bb = err_bb;
             emit_defers_up_to(b, NULL, true, true);
-            if (!b->oom && !is_terminated(b)) {
-                MirTerm rt;
-                memset(&rt, 0, sizeof(rt));
-                rt.kind = MIR_TERM_RETURN;
-                rt.span = st->span;
-                rt.as.ret.has_val = true;
-                rt.as.ret.val = rv;
-                set_term(b, rt);
-            }
+            emit_return_exit(b, true, rv, st->span);
             break;
         }
         emit_defers_up_to(b, NULL, true, false);
-        if (!b->oom && !is_terminated(b)) {
-            MirTerm rt;
-            memset(&rt, 0, sizeof(rt));
-            rt.kind = MIR_TERM_RETURN;
-            rt.span = st->span;
-            rt.as.ret.has_val = has_val;
-            rt.as.ret.val = rv;
-            set_term(b, rt);
-        }
+        emit_return_exit(b, has_val, rv, st->span);
         break;
     }
     case STMT_DEFER:
@@ -2807,7 +2926,7 @@ static void lower_stmt(MirBuilder *b, const CevStmt *st) {
             for (uint32_t i = 0u; i < argc; i++) {
                 MirOperand av = lower_expr(b, call->as.call.args[i]);
                 if (b->oom || is_terminated(b)) break;
-                if (i + 1u < argc && av.kind == MIR_OP_LOCAL && av.as.local < b->fn->user_local_count) {
+                if (i + 1u < argc && av.kind == MIR_OP_LOCAL && is_user_local(b, av.as.local)) {
                     MirLocalId snap = operand_to_local(b, av, call->as.call.args[i]->span, true);
                     av = make_local_op(b, snap);
                 }
@@ -3174,7 +3293,7 @@ bool cev_mir_lower_program(const CevProgram *prog,
 
     uint32_t count = 0u;
     for (size_t i = 0u; i < prog->fn_count; i++) {
-        if (prog->fns[i]->body != NULL && prog->fns[i]->is_reachable) {
+        if (prog->fns[i]->body != NULL && prog->fns[i]->is_reachable && !prog->fns[i]->is_inline) {
             count++;
         }
     }
@@ -3191,7 +3310,7 @@ bool cev_mir_lower_program(const CevProgram *prog,
 
     uint32_t idx = 0u;
     for (size_t i = 0u; i < prog->fn_count; i++) {
-        if (prog->fns[i]->body == NULL) {
+        if (prog->fns[i]->body == NULL || prog->fns[i]->is_inline) {
             continue;
         }
         if (!prog->fns[i]->is_reachable) {

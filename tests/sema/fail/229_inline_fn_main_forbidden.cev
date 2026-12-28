@@ -1,0 +1,4 @@
+// EXPECT-ERROR: entry function 'main' cannot be declared 'inline'
+inline fn main() i32 {
+    return 0;
+}

@@ -1,0 +1,8 @@
+// EXPECT-ERROR: cannot use '@offload' on 'inline fn' 'work'
+inline fn work() i32 {
+    return 1;
+}
+
+fn main() i32 {
+    return @offload(work());
+}

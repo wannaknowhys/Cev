@@ -1,0 +1,2 @@
+// EXPECT-ERROR: 'inline fn' cannot be combined with 'sync', 'extern'
+inline extern fn bad();

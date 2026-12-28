@@ -350,3 +350,21 @@ native boundary → explicit conversion → dynamic value
   - **下标与嵌套解构**：支持 `.0`、`.1` 等索引访问（左值元组支持 `t.0 = v` 与 `t.0.&`），并支持嵌套连写 `t.0.1`（parser 拆分 `.` 后的纯十进制无指数浮点 token）；支持任意元组表达式的**递归嵌套解构绑定** `const/var (...) = expr;`（含 `const () = expr;`、`const (x,) = expr;`、`const ((a, b), _) = expr;`、逐位可选类型标注，以及 `_` 显式忽略含 `T ! E` 元素）。
   - **逐元素 `==` / `!=`**：支持递归按位短路判等（ZST `void`/`()` 恒等）；若任意元素类型本身不支持 `==`（如带载荷 `enum`、`struct`、切片等），编译报错。
   - **类型边界**：`?(A, B)` 禁止（v1 无字段借位 niche）；`(A, B) ! E` 放行（`<= 16B` 走内联 `CevCqe`，`> 16B` 走 `sret`）；`extern sync/await fn` 禁止按值传/返元组（同 `struct`）；Route A 逃逸检查穿透元组字面量与 `t.0.&`；`await.all(...)` 统一返回元组 `(T0, T1, ...)`（全 `void` 返回 `(void, void, ...)` 绝不折叠，见 §5）。
+
+### 13.6 纯前端展开自适应 `inline fn`（2026-12-28 拍板定稿）
+
+- **定位与核心边界**：
+  - `inline fn` 是**纯前端展开原语**（而非传递 LLVM `alwaysinline` 的后端建议）：编译器在 CFG-MIR 降级期（`mir_lower.c`，早于 `frame_plan` 与 `codegen_ll`）将调用点原地展开，**绝不为 `inline fn` 发射独立的 LLVM IR 函数符号**，也不会为异步 `inline fn` 分配额外的堆 Frame（其内部挂起点直接融入调用方状态机）。
+  - 为未来 Step 3C 实例优先 `inline fn` 泛化与可变元组包展开奠定前端语义基石。
+- **语法与声明约束**：
+  - 声明形式为 `inline fn name(params) RetType { ... }` 或 `pub inline fn name(params) RetType { ... }`，必须携带函数体（禁止无体 `;` 声明）。
+  - **禁止与执行模式修饰符混用**：禁止 `inline sync fn`、`sync inline fn`、`inline extern fn`、`inline reentrant fn`、`inline await fn`（`inline fn` 根据自身函数体与调用方上下文自动适配）。
+  - **禁止用于特殊生命周期入口**：禁止 `inline fn main`、`init`、`fini`、`on_exit`，并禁止在 `inline fn` 体内使用 `@mode_require(offload)`。
+- **纯前端卫生展开语义**：
+  - **定义点卫生解析**：Sema 在 `inline fn` 定义所在包作用域内完成名字与类型检查（捕获定义包自身的 `import`、私有辅助函数、`global` 与包局部错误 `handler`），不向调用方泄漏或被调用方局部遮蔽。
+  - **严格实参单次求值**：展开前按严格从左到右顺序对全部实参求值一次并绑定至独立形参局部槽，绝不重复求值副作用实参。
+  - **控制流与清理隔离**：函数体内的 `return` 与 `expr!` 错误传播仅退出当前内联调用（展开本内联帧内的 `defer`/`errdefer` 后写入结果槽并跳转至内联出口块），绝不穿透或误触发外层调用方的 `return`/`errdefer`/具名标签。
+- **自适应 `sync`/`async` 与静态护栏**：
+  - **自适应可用性**：Pass 3a 在调用图上做传递闭包分析（`inline_is_async`）——若 `inline fn` 体内及传递调用的内联子链中**不含非 `spawn` 异步操作**（无 `@yield`/`@offload`/`await.all`/`await.any`/`reentrant` 调用/异步 `fn` / `extern await fn`），则视为纯同步内联函数，可无缝从 `sync fn`、普通 `fn`、`reentrant fn`、错误 `handler`、`on_exit` 及 `--freestanding` 调用；若含传递异步操作，则允许在普通 `fn` / `reentrant fn` 中调用（挂起点融合至调用方 Frame），但在 `sync fn`、错误 `handler`、`on_exit` 或 `--freestanding` 中调用编译报错。
+  - **`spawn` 纯度穿透**：若 `inline fn` 内部使用 `spawn`，允许从普通 `sync fn` / `fn` 调用，但 `sync_spawn_purity_pass` 沿内联边向上传递，禁止 `extern sync fn` 导出回调、`on_exit` 与错误 `handler` 传递调用。
+  - **严格禁令**：① 禁止 `inline -> inline` 直接或互递归循环（编译报错）；② 禁止取 `inline fn` 作为函数指针值（无独立符号地址）；③ 禁止对 `inline fn` 直接使用 `spawn`、`await.all`、`await.any` 或 `@offload`（需挂起根帧或独立调度的场景请显式封装为普通 `fn`）。

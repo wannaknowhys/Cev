@@ -1,0 +1,18 @@
+// EXPECT-ERROR: cannot call async 'inline fn' 'y_fn' from error handler
+enum E1 { A }
+enum E2 { B }
+
+inline fn y_fn() i32 {
+    @yield();
+    return 1;
+}
+
+handler (e: E1) E2 {
+    _ = e;
+    _ = y_fn();
+    return .B;
+}
+
+fn main() i32 {
+    return 0;
+}
