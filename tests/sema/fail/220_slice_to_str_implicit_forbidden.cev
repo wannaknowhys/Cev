@@ -1,0 +1,7 @@
+// EXPECT-ERROR: type mismatch: expected 'str', got '[] const u8'
+fn main() i32 {
+    const arr: [2] u8 = [65, 66];
+    const b: [] const u8 = arr[..];
+    const s: str = b;
+    return s.len.@cast(i32);
+}

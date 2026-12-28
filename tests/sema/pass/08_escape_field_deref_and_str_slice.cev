@@ -1,0 +1,60 @@
+// Sema pass: unidirectional str -> [] const u8 coercion & shell/content 2-bit escape summary.
+const mem = import "std/mem";
+
+global const G_BYTES: [] const u8 = "global_str_to_slice";
+
+struct FakeBuf {
+    data: [] u8,
+    len: usize,
+}
+
+struct FakeVec {
+    data: [] i32,
+    len: usize,
+}
+
+sync fn take_bytes(b: [] const u8) usize {
+    return b.len;
+}
+
+sync fn as_str(b: .* const FakeBuf) str {
+    return b.*.data[0..b.*.len].@cast(str);
+}
+
+sync fn wrap_as_str(b: .* const FakeBuf) str {
+    return as_str(b);
+}
+
+sync fn vec_get(v: .* const FakeVec, i: usize) ?.* i32 {
+    if (i >= v.*.len) {
+        return null;
+    }
+    return v.*.data[i].&;
+}
+
+sync fn make_heap_str(a: mem.Allocator) str ! mem.AllocError {
+    const raw: [] u8 = mem.alloc(a, 4, 1)!;
+    var b: FakeBuf = FakeBuf { data: raw, len: 4 };
+    // Must succeed: `b` is a local shell, but `as_str` only loads heap-backed `b.*.data`.
+    return .Ok(wrap_as_str(b.&));
+}
+
+sync fn make_vec_elem(v_data: [] i32) ?.* i32 {
+    var v: FakeVec = FakeVec { data: v_data, len: v_data.len };
+    // Must succeed: `vec_get` returns pointer to element inside `v.*.data`, not `v`'s stack shell.
+    return vec_get(v.&, 0);
+}
+
+fn main() i32 {
+    const s: str = "hello";
+    const bs: [] const u8 = s;
+    const n: usize = take_bytes("world") + take_bytes(s) + bs.len + G_BYTES.len;
+    _ = n;
+    var arr: [2] i32 = [10, 20];
+    const p: ?.* i32 = make_vec_elem(arr[..]);
+    _ = p;
+    const a: mem.Allocator = mem.mi_allocator();
+    const sr = make_heap_str(a);
+    _ = sr;
+    return 0;
+}

@@ -1864,6 +1864,14 @@ static bool coerce_expr(Sema *s, CevExpr *e, SemaType *target) {
         return check_ptr_compat(s, target->as.ptr.inner, e->sema_type->as.ptr.inner, true, e->span);
     }
 
+    if (target->kind == STY_SLICE && e->sema_type->kind == STY_STR) {
+        const SemaType *te = target->as.slice.elem;
+        if (te != NULL && te->is_const && te->kind == STY_INT &&
+            !te->as.int_ty.is_signed && te->as.int_ty.bits == 8u) {
+            return true;
+        }
+    }
+
     if (target->kind == STY_SLICE && e->sema_type->kind == STY_SLICE) {
         const SemaType *te = target->as.slice.elem;
         const SemaType *se = e->sema_type->as.slice.elem;
@@ -6223,6 +6231,7 @@ bool cev_sema_check(CevProgram *prog,
     }
 
     /* Pass 2: check function bodies */
+    bool any_body_type_err = (diags->error_count != 0u);
     for (size_t i = 0u; i < prog->fn_count; i++) {
         CevFnDecl *fn = prog->fns[i];
         if (fn->resolved_ret_type == NULL || ((fn->is_extern || fn->is_handler) && fn->body == NULL)) continue;
@@ -6231,7 +6240,7 @@ bool cev_sema_check(CevProgram *prog,
         s.cur_fn = fn;
         s.cur_ret_type = fn->resolved_ret_type;
         s.cur_receive_count = 0u;
-        size_t fn_diags_before = diags->count;
+        size_t errs_before_body = diags->error_count;
         if (!push_scope(&s)) return false;
         for (size_t k = 0u; k < fn->param_count; k++) {
             if (fn->params[k].resolved_type != NULL) {
@@ -6262,12 +6271,17 @@ bool cev_sema_check(CevProgram *prog,
                                 "non-void function '%.*s' may exit without returning a value",
                                 (int)fn->name.len, fn->name.ptr);
             }
-            if (diags->count == fn_diags_before && !diags->oom) {
-                cev_sema_check_fn_escapes(s.arena, s.diags, fn);
-            }
+        }
+        if (diags->error_count > errs_before_body) {
+            any_body_type_err = true;
         }
         pop_scope(&s);
         s.cur_fn = NULL;
+    }
+
+    if (!any_body_type_err && !diags->oom) {
+        /* Pass 2b: Route A escape analysis with inter-procedural shell/content summaries. */
+        cev_sema_check_program_escapes(arena, diags, prog);
     }
 
     if (diags->error_count != 0u || diags->oom) {

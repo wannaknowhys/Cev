@@ -1,0 +1,21 @@
+// EXPECT-ERROR: cannot return pointer or slice referencing a local variable
+struct FakeBuf {
+    data: [] u8,
+    len: usize,
+}
+
+sync fn as_str(b: .* const FakeBuf) str {
+    return b.*.data[0..b.*.len].@cast(str);
+}
+
+sync fn bad_stack_backed() str {
+    var arr: [8] u8 = [65, 66, 67, 68, 69, 70, 71, 72];
+    var b: FakeBuf = FakeBuf { data: arr[..], len: 8 };
+    // Even though as_str has DEREF flow, `b` itself stores a local stack slice `arr[..]`.
+    return as_str(b.&);
+}
+
+fn main() i32 {
+    _ = bad_stack_backed();
+    return 0;
+}

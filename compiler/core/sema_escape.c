@@ -14,8 +14,15 @@ typedef struct {
 } LocalAliasList;
 
 typedef struct {
+    uint64_t direct_mask; /* param k (0..63) value/shell address flows to return */
+    uint64_t deref_mask;  /* pointer/slice loaded through dereference of param k flows to return */
+} FnEscapeSummary;
+
+typedef struct {
     CevArena *arena;
     CevDiagList *diags;
+    const CevProgram *prog;
+    const FnEscapeSummary *summaries;
     const SemaType *cur_ret_type;
     uint8_t *local_ptr_taint;
     size_t local_ptr_taint_cap;
@@ -23,6 +30,27 @@ typedef struct {
     size_t local_aliases_cap;
     bool changed;
 } EscapeCtx;
+
+typedef struct {
+    CevArena *arena;
+    CevDiagList *diags;
+    const CevProgram *prog;
+    const FnEscapeSummary *summaries;
+    FnEscapeSummary *local_flows;
+    size_t local_flows_cap;
+    LocalAliasList *local_aliases;
+    size_t local_aliases_cap;
+    FnEscapeSummary ret_flow;
+    bool changed;
+} SummaryCtx;
+
+static size_t find_fn_index(const CevProgram *prog, const CevFnDecl *fn) {
+    if (prog == NULL || fn == NULL) return 0u;
+    for (size_t i = 0u; i < prog->fn_count; i++) {
+        if (prog->fns[i] == fn) return i;
+    }
+    return prog->fn_count;
+}
 
 static bool type_may_contain_ptr_depth(const SemaType *t, int depth) {
     if (t == NULL) return false;
@@ -69,6 +97,48 @@ static bool type_may_contain_ptr(const SemaType *t) {
     return type_may_contain_ptr_depth(t, 0);
 }
 
+static bool add_alias_to_table(CevArena *arena,
+                               CevDiagList *diags,
+                               LocalAliasList **table,
+                               size_t *table_cap,
+                               size_t ptr_local_id,
+                               size_t target_local_id) {
+    if (ptr_local_id >= *table_cap) {
+        size_t new_cap = *table_cap == 0u ? 32u : *table_cap * 2u;
+        while (new_cap <= ptr_local_id) new_cap *= 2u;
+        LocalAliasList *na = cev_arena_alloc(arena, new_cap * sizeof(LocalAliasList), sizeof(void *));
+        if (na == NULL) {
+            diags->oom = true;
+            return false;
+        }
+        memset(na, 0, new_cap * sizeof(LocalAliasList));
+        if (*table != NULL && *table_cap > 0u) {
+            memcpy(na, *table, *table_cap * sizeof(LocalAliasList));
+        }
+        *table = na;
+        *table_cap = new_cap;
+    }
+    LocalAliasList *al = &(*table)[ptr_local_id];
+    for (size_t i = 0u; i < al->count; i++) {
+        if (al->ids[i] == target_local_id) return false;
+    }
+    if (al->count == al->cap) {
+        size_t nc = al->cap == 0u ? 4u : al->cap * 2u;
+        size_t *ni = cev_arena_alloc(arena, nc * sizeof(size_t), sizeof(size_t));
+        if (ni == NULL) {
+            diags->oom = true;
+            return false;
+        }
+        if (al->count > 0u) {
+            memcpy(ni, al->ids, al->count * sizeof(size_t));
+        }
+        al->ids = ni;
+        al->cap = nc;
+    }
+    al->ids[al->count++] = target_local_id;
+    return true;
+}
+
 static bool mark_local_ptr_taint_changed(EscapeCtx *ec, size_t local_id, uint8_t bits) {
     if (bits == 0u) return false;
     if (local_id >= ec->local_ptr_taint_cap) {
@@ -90,43 +160,6 @@ static bool mark_local_ptr_taint_changed(EscapeCtx *ec, size_t local_id, uint8_t
     uint8_t next = (uint8_t)(prev | bits);
     ec->local_ptr_taint[local_id] = next;
     return next != prev;
-}
-
-static bool add_local_alias_changed(EscapeCtx *ec, size_t ptr_local_id, size_t target_local_id) {
-    if (ptr_local_id >= ec->local_aliases_cap) {
-        size_t new_cap = ec->local_aliases_cap == 0u ? 32u : ec->local_aliases_cap * 2u;
-        while (new_cap <= ptr_local_id) new_cap *= 2u;
-        LocalAliasList *na = cev_arena_alloc(ec->arena, new_cap * sizeof(LocalAliasList), sizeof(void *));
-        if (na == NULL) {
-            ec->diags->oom = true;
-            return false;
-        }
-        memset(na, 0, new_cap * sizeof(LocalAliasList));
-        if (ec->local_aliases != NULL && ec->local_aliases_cap > 0u) {
-            memcpy(na, ec->local_aliases, ec->local_aliases_cap * sizeof(LocalAliasList));
-        }
-        ec->local_aliases = na;
-        ec->local_aliases_cap = new_cap;
-    }
-    LocalAliasList *al = &ec->local_aliases[ptr_local_id];
-    for (size_t i = 0u; i < al->count; i++) {
-        if (al->ids[i] == target_local_id) return false;
-    }
-    if (al->count == al->cap) {
-        size_t nc = al->cap == 0u ? 4u : al->cap * 2u;
-        size_t *ni = cev_arena_alloc(ec->arena, nc * sizeof(size_t), sizeof(size_t));
-        if (ni == NULL) {
-            ec->diags->oom = true;
-            return false;
-        }
-        if (al->count > 0u) {
-            memcpy(ni, al->ids, al->count * sizeof(size_t));
-        }
-        al->ids = ni;
-        al->cap = nc;
-    }
-    al->ids[al->count++] = target_local_id;
-    return true;
 }
 
 static uint8_t get_local_ptr_taint(const EscapeCtx *ec, size_t local_id) {
@@ -153,10 +186,13 @@ static CevAstWalkAction break_val_stmt_pre(const CevAstWalkCtx *wctx, CevStmt *s
 }
 
 /* Collect every `break :blk <val>` expression targeting `block_expr` across nested stmts/exprs. */
-static bool collect_block_break_values(EscapeCtx *ec, const CevExpr *block_expr, CevSmallPtrVec *out_vals) {
+static bool collect_block_break_values(CevArena *arena,
+                                       CevDiagList *diags,
+                                       const CevExpr *block_expr,
+                                       CevSmallPtrVec *out_vals) {
     if (block_expr == NULL || block_expr->kind != EXPR_BLOCK) return true;
     CevAstWalkCtx wctx;
-    cev_ast_walk_ctx_init(&wctx, &ec->arena->allocator);
+    cev_ast_walk_ctx_init(&wctx, &arena->allocator);
     BreakValCollectCtx bc;
     bc.target_id = block_expr->as.block.codegen_id;
     bc.out_vals = out_vals;
@@ -174,13 +210,693 @@ static bool collect_block_break_values(EscapeCtx *ec, const CevExpr *block_expr,
 
     bool ok = bc.ok && !wctx.oom && !out_vals->oom;
     if (!ok) {
-        ec->diags->oom = true;
+        diags->oom = true;
     }
     cev_ast_walk_ctx_free(&wctx);
     return ok;
 }
 
+static bool find_root_local_id(const CevExpr *e, size_t *out_id) {
+    while (e != NULL) {
+        if (e->kind == EXPR_IDENT) {
+            if (e->as.ident.is_local) {
+                *out_id = e->as.ident.local_id;
+                return true;
+            }
+            return false;
+        } else if (e->kind == EXPR_POSTFIX_FIELD) {
+            e = e->as.field.target;
+        } else if (e->kind == EXPR_POSTFIX_TUPLE_INDEX) {
+            e = e->as.tuple_index.target;
+        } else if (e->kind == EXPR_POSTFIX_INDEX) {
+            if (e->as.index.target != NULL && e->as.index.target->sema_type != NULL &&
+                e->as.index.target->sema_type->kind == STY_ARRAY) {
+                e = e->as.index.target;
+            } else {
+                return false;
+            }
+        } else if (e->kind == EXPR_POSTFIX_UNWRAP || e->kind == EXPR_RESULT_LIFT) {
+            e = e->as.unary.target;
+        } else {
+            return false;
+        }
+    }
+    return false;
+}
+
+static bool collect_alias_targets_from(CevArena *arena,
+                                       CevDiagList *diags,
+                                       const LocalAliasList *aliases,
+                                       size_t aliases_cap,
+                                       const CevExpr *root,
+                                       CevSmallIdVec *out) {
+    if (root == NULL) return true;
+    CevSmallPtrVec work;
+    cev_small_ptr_vec_init(&work, &arena->allocator);
+    bool ok = true;
+
+    if (!cev_small_ptr_vec_push(&work, root)) {
+        ok = false;
+    }
+
+    while (ok && work.count > 0u) {
+        const CevExpr *e = (const CevExpr *)work.items[--work.count];
+        if (e == NULL) continue;
+        switch (e->kind) {
+        case EXPR_POSTFIX_ADDR: {
+            size_t rid = 0u;
+            if (find_root_local_id(e->as.unary.target, &rid)) {
+                if (!cev_small_id_vec_push_unique(out, rid)) {
+                    ok = false;
+                }
+            }
+            break;
+        }
+        case EXPR_IDENT:
+            if (e->as.ident.is_local &&
+                e->as.ident.local_id < aliases_cap &&
+                aliases != NULL) {
+                const LocalAliasList *al = &aliases[e->as.ident.local_id];
+                for (size_t i = 0u; i < al->count; i++) {
+                    if (!cev_small_id_vec_push_unique(out, al->ids[i])) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            break;
+        case EXPR_POSTFIX_CAST:
+            ok = cev_small_ptr_vec_push(&work, e->as.cast.target);
+            break;
+        case EXPR_POSTFIX_UNWRAP:
+        case EXPR_POSTFIX_OPT_UNWRAP:
+        case EXPR_POSTFIX_RESULT_TRAP:
+        case EXPR_RESULT_LIFT:
+        case EXPR_OPT_LIFT:
+            ok = cev_small_ptr_vec_push(&work, e->as.unary.target);
+            break;
+        case EXPR_POSTFIX_OK_OR:
+            ok = cev_small_ptr_vec_push(&work, e->as.ok_or.target) &&
+                 cev_small_ptr_vec_push(&work, e->as.ok_or.err_expr);
+            break;
+        case EXPR_DOT_VARIANT:
+            if (e->as.dot_variant.has_arg) {
+                ok = cev_small_ptr_vec_push(&work, e->as.dot_variant.arg);
+            }
+            break;
+        case EXPR_IF:
+            ok = cev_small_ptr_vec_push(&work, e->as.if_expr.then_branch) &&
+                 cev_small_ptr_vec_push(&work, e->as.if_expr.else_branch);
+            break;
+        case EXPR_SWITCH:
+            for (size_t i = 0u; ok && i < e->as.switch_expr.arm_count; i++) {
+                ok = cev_small_ptr_vec_push(&work, e->as.switch_expr.arms[i].body);
+            }
+            break;
+        case EXPR_BLOCK: {
+            if (e->as.block.stmt_count > 0u) {
+                const CevStmt *last = e->as.block.stmts[e->as.block.stmt_count - 1u];
+                if (last != NULL && last->kind == STMT_EXPR) {
+                    ok = cev_small_ptr_vec_push(&work, last->as.expr_stmt.expr);
+                }
+            }
+            if (ok) {
+                CevSmallPtrVec bvals;
+                cev_small_ptr_vec_init(&bvals, &arena->allocator);
+                if (!collect_block_break_values(arena, diags, e, &bvals)) {
+                    ok = false;
+                } else {
+                    for (size_t i = 0u; ok && i < bvals.count; i++) {
+                        ok = cev_small_ptr_vec_push(&work, bvals.items[i]);
+                    }
+                }
+                cev_small_ptr_vec_free(&bvals);
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
+
+    if (!ok || work.oom || out->oom) {
+        diags->oom = true;
+        ok = false;
+    }
+    cev_small_ptr_vec_free(&work);
+    return ok;
+}
+
+static const CevExpr *find_deref_base_ptr(const CevExpr *lhs) {
+    while (lhs != NULL) {
+        if (lhs->kind == EXPR_POSTFIX_DEREF) {
+            return lhs->as.unary.target;
+        }
+        if (lhs->kind == EXPR_POSTFIX_FIELD) {
+            if (lhs->as.field.target != NULL &&
+                lhs->as.field.target->sema_type != NULL &&
+                lhs->as.field.target->sema_type->kind == STY_PTR) {
+                return lhs->as.field.target;
+            }
+            lhs = lhs->as.field.target;
+            continue;
+        }
+        if (lhs->kind == EXPR_POSTFIX_TUPLE_INDEX) {
+            lhs = lhs->as.tuple_index.target;
+            continue;
+        }
+        if (lhs->kind == EXPR_POSTFIX_INDEX) {
+            if (lhs->as.index.target != NULL &&
+                lhs->as.index.target->sema_type != NULL &&
+                lhs->as.index.target->sema_type->kind == STY_PTR) {
+                return lhs->as.index.target;
+            }
+            lhs = lhs->as.index.target;
+            continue;
+        }
+        break;
+    }
+    return NULL;
+}
+
+/* =========================================================================
+ * Phase A: Inter-procedural 2-bit parameter return-flow summary
+ *   direct_mask: param pointer/shell address itself flows to return value
+ *   deref_mask:  pointer/slice loaded from inside *param flows to return value
+ * ========================================================================= */
+
+static FnEscapeSummary flow_or(FnEscapeSummary a, FnEscapeSummary b) {
+    FnEscapeSummary r;
+    r.direct_mask = a.direct_mask | b.direct_mask;
+    r.deref_mask = a.deref_mask | b.deref_mask;
+    return r;
+}
+
+static bool mark_local_flow_changed(SummaryCtx *sc, size_t local_id, FnEscapeSummary f) {
+    if (f.direct_mask == 0u && f.deref_mask == 0u) return false;
+    if (local_id >= sc->local_flows_cap) {
+        size_t new_cap = sc->local_flows_cap == 0u ? 32u : sc->local_flows_cap * 2u;
+        while (new_cap <= local_id) new_cap *= 2u;
+        FnEscapeSummary *nf = cev_arena_alloc(sc->arena, new_cap * sizeof(FnEscapeSummary), sizeof(uint64_t));
+        if (nf == NULL) {
+            sc->diags->oom = true;
+            return false;
+        }
+        memset(nf, 0, new_cap * sizeof(FnEscapeSummary));
+        if (sc->local_flows != NULL && sc->local_flows_cap > 0u) {
+            memcpy(nf, sc->local_flows, sc->local_flows_cap * sizeof(FnEscapeSummary));
+        }
+        sc->local_flows = nf;
+        sc->local_flows_cap = new_cap;
+    }
+    FnEscapeSummary prev = sc->local_flows[local_id];
+    FnEscapeSummary next = flow_or(prev, f);
+    sc->local_flows[local_id] = next;
+    return next.direct_mask != prev.direct_mask || next.deref_mask != prev.deref_mask;
+}
+
+static FnEscapeSummary get_local_flow(const SummaryCtx *sc, size_t local_id) {
+    FnEscapeSummary zero = { 0u, 0u };
+    if (local_id >= sc->local_flows_cap || sc->local_flows == NULL) return zero;
+    return sc->local_flows[local_id];
+}
+
+static FnEscapeSummary sum_val_flow(SummaryCtx *sc, const CevExpr *e);
+
+static FnEscapeSummary sum_deref_arg_flow(SummaryCtx *sc, const CevExpr *ptr) {
+    FnEscapeSummary out = { 0u, 0u };
+    if (ptr == NULL) return out;
+    FnEscapeSummary pf = sum_val_flow(sc, ptr);
+    out.deref_mask |= pf.direct_mask | pf.deref_mask;
+
+    CevSmallIdVec targets;
+    cev_small_id_vec_init(&targets, &sc->arena->allocator);
+    if (collect_alias_targets_from(sc->arena, sc->diags, sc->local_aliases, sc->local_aliases_cap, ptr, &targets)) {
+        for (size_t i = 0u; i < targets.count; i++) {
+            out = flow_or(out, get_local_flow(sc, targets.items[i]));
+        }
+    }
+    cev_small_id_vec_free(&targets);
+    return out;
+}
+
+static FnEscapeSummary sum_place_flow(SummaryCtx *sc, const CevExpr *e) {
+    FnEscapeSummary zero = { 0u, 0u };
+    if (e == NULL) return zero;
+    switch (e->kind) {
+    case EXPR_IDENT:
+        return zero;
+    case EXPR_POSTFIX_UNWRAP:
+    case EXPR_POSTFIX_OPT_UNWRAP:
+    case EXPR_POSTFIX_RESULT_TRAP:
+    case EXPR_RESULT_LIFT:
+    case EXPR_OPT_LIFT:
+        return sum_place_flow(sc, e->as.unary.target);
+    case EXPR_POSTFIX_FIELD:
+        if (e->as.field.is_pkg_global || e->as.field.is_pkg_fn || e->as.field.is_enum_val) {
+            return zero;
+        }
+        return sum_place_flow(sc, e->as.field.target);
+    case EXPR_POSTFIX_TUPLE_INDEX:
+        return sum_place_flow(sc, e->as.tuple_index.target);
+    case EXPR_POSTFIX_INDEX:
+        if (e->as.index.target != NULL && e->as.index.target->sema_type != NULL) {
+            if (e->as.index.target->sema_type->kind == STY_ARRAY) {
+                return sum_place_flow(sc, e->as.index.target);
+            }
+            if (e->as.index.target->sema_type->kind == STY_PTR ||
+                e->as.index.target->sema_type->kind == STY_SLICE) {
+                return sum_val_flow(sc, e->as.index.target);
+            }
+        }
+        return zero;
+    case EXPR_POSTFIX_DEREF:
+        return sum_val_flow(sc, e->as.unary.target);
+    default:
+        return zero;
+    }
+}
+
+static FnEscapeSummary sum_val_flow(SummaryCtx *sc, const CevExpr *e) {
+    FnEscapeSummary zero = { 0u, 0u };
+    if (e == NULL) return zero;
+    switch (e->kind) {
+    case EXPR_IDENT:
+        return e->as.ident.is_local ? get_local_flow(sc, e->as.ident.local_id) : zero;
+    case EXPR_POSTFIX_ADDR:
+        return sum_place_flow(sc, e->as.unary.target);
+    case EXPR_POSTFIX_DEREF:
+        return sum_deref_arg_flow(sc, e->as.unary.target);
+    case EXPR_POSTFIX_FIELD:
+        if (e->as.field.is_pkg_global || e->as.field.is_pkg_fn || e->as.field.is_enum_val) {
+            return zero;
+        }
+        if (e->as.field.target != NULL && e->as.field.target->sema_type != NULL &&
+            e->as.field.target->sema_type->kind == STY_ARRAY &&
+            cev_str_eq_cstr(e->as.field.field, "ptr")) {
+            return sum_place_flow(sc, e->as.field.target);
+        }
+        return sum_val_flow(sc, e->as.field.target);
+    case EXPR_POSTFIX_TUPLE_INDEX:
+        return sum_val_flow(sc, e->as.tuple_index.target);
+    case EXPR_POSTFIX_INDEX:
+        if (e->as.index.target != NULL && e->as.index.target->sema_type != NULL) {
+            if (e->as.index.target->sema_type->kind == STY_ARRAY) {
+                return sum_val_flow(sc, e->as.index.target);
+            }
+            if (e->as.index.target->sema_type->kind == STY_SLICE ||
+                e->as.index.target->sema_type->kind == STY_PTR) {
+                FnEscapeSummary m = sum_val_flow(sc, e->as.index.target);
+                FnEscapeSummary d = { 0u, m.direct_mask | m.deref_mask };
+                return d;
+            }
+        }
+        return zero;
+    case EXPR_POSTFIX_SLICE:
+        if (e->as.slice.target != NULL && e->as.slice.target->sema_type != NULL) {
+            if (e->as.slice.target->sema_type->kind == STY_ARRAY) {
+                return sum_place_flow(sc, e->as.slice.target);
+            }
+            return sum_val_flow(sc, e->as.slice.target);
+        }
+        return zero;
+    case EXPR_POSTFIX_UNWRAP:
+    case EXPR_POSTFIX_OPT_UNWRAP:
+    case EXPR_POSTFIX_RESULT_TRAP:
+    case EXPR_RESULT_LIFT:
+    case EXPR_OPT_LIFT:
+        return sum_val_flow(sc, e->as.unary.target);
+    case EXPR_POSTFIX_OK_OR:
+        return flow_or(sum_val_flow(sc, e->as.ok_or.target),
+                       sum_val_flow(sc, e->as.ok_or.err_expr));
+    case EXPR_DOT_VARIANT:
+        return e->as.dot_variant.has_arg ? sum_val_flow(sc, e->as.dot_variant.arg) : zero;
+    case EXPR_POSTFIX_CAST:
+        return sum_val_flow(sc, e->as.cast.target);
+    case EXPR_STRUCT_LIT: {
+        FnEscapeSummary f = zero;
+        for (size_t i = 0u; i < e->as.struct_lit.field_count; i++) {
+            f = flow_or(f, sum_val_flow(sc, e->as.struct_lit.fields[i].value));
+        }
+        return f;
+    }
+    case EXPR_ARRAY_LIT: {
+        FnEscapeSummary f = zero;
+        for (size_t i = 0u; i < e->as.array_lit.elem_count; i++) {
+            f = flow_or(f, sum_val_flow(sc, e->as.array_lit.elems[i]));
+        }
+        return f;
+    }
+    case EXPR_TUPLE_LIT: {
+        FnEscapeSummary f = zero;
+        for (size_t i = 0u; i < e->as.tuple_lit.elem_count; i++) {
+            f = flow_or(f, sum_val_flow(sc, e->as.tuple_lit.elems[i]));
+        }
+        return f;
+    }
+    case EXPR_CALL: {
+        FnEscapeSummary f = zero;
+        if (!e->as.call.is_enum_init &&
+            e->as.call.callee != NULL &&
+            e->as.call.callee->sema_type != NULL &&
+            e->as.call.callee->sema_type->kind == STY_FN) {
+            const CevFnDecl *callee = e->as.call.callee->sema_type->as.fn.decl;
+            if (callee != NULL && !callee->is_extern && callee->body != NULL &&
+                type_may_contain_ptr(e->sema_type)) {
+                size_t cidx = find_fn_index(sc->prog, callee);
+                if (cidx < sc->prog->fn_count) {
+                    const FnEscapeSummary *csum = &sc->summaries[cidx];
+                    for (size_t i = 0u; i < e->as.call.arg_count; i++) {
+                        if (i >= 64u || (csum->direct_mask & (1ULL << i)) != 0u) {
+                            f = flow_or(f, sum_val_flow(sc, e->as.call.args[i]));
+                        }
+                        if (i < 64u && (csum->deref_mask & (1ULL << i)) != 0u) {
+                            f = flow_or(f, sum_deref_arg_flow(sc, e->as.call.args[i]));
+                        }
+                    }
+                    return f;
+                }
+            }
+        }
+        if (e->as.call.is_enum_init || type_may_contain_ptr(e->sema_type)) {
+            for (size_t i = 0u; i < e->as.call.arg_count; i++) {
+                f = flow_or(f, sum_val_flow(sc, e->as.call.args[i]));
+            }
+        }
+        return f;
+    }
+    case EXPR_AWAIT_SINGLE:
+        return sum_val_flow(sc, e->as.await_single.expr);
+    case EXPR_AWAIT_ALL:
+    case EXPR_AWAIT_ANY: {
+        FnEscapeSummary f = zero;
+        for (size_t i = 0u; i < e->as.await_group.call_count; i++) {
+            f = flow_or(f, sum_val_flow(sc, e->as.await_group.calls[i]));
+        }
+        return f;
+    }
+    case EXPR_BUILTIN_CALL: {
+        FnEscapeSummary f = zero;
+        if (cev_str_eq_cstr(e->as.builtin.name, "@offload") ||
+            type_may_contain_ptr(e->sema_type)) {
+            for (size_t i = 0u; i < e->as.builtin.arg_count; i++) {
+                f = flow_or(f, sum_val_flow(sc, e->as.builtin.args[i]));
+            }
+        }
+        return f;
+    }
+    case EXPR_IF:
+        return flow_or(sum_val_flow(sc, e->as.if_expr.then_branch),
+                       sum_val_flow(sc, e->as.if_expr.else_branch));
+    case EXPR_SWITCH: {
+        FnEscapeSummary f = zero;
+        for (size_t i = 0u; i < e->as.switch_expr.arm_count; i++) {
+            f = flow_or(f, sum_val_flow(sc, e->as.switch_expr.arms[i].body));
+        }
+        return f;
+    }
+    case EXPR_BLOCK: {
+        FnEscapeSummary f = zero;
+        if (e->as.block.stmt_count > 0u) {
+            const CevStmt *last = e->as.block.stmts[e->as.block.stmt_count - 1u];
+            if (last != NULL && last->kind == STMT_EXPR) {
+                f = flow_or(f, sum_val_flow(sc, last->as.expr_stmt.expr));
+            }
+        }
+        CevSmallPtrVec bvals;
+        cev_small_ptr_vec_init(&bvals, &sc->arena->allocator);
+        if (collect_block_break_values(sc->arena, sc->diags, e, &bvals)) {
+            for (size_t i = 0u; i < bvals.count; i++) {
+                f = flow_or(f, sum_val_flow(sc, (const CevExpr *)bvals.items[i]));
+            }
+        }
+        cev_small_ptr_vec_free(&bvals);
+        return f;
+    }
+    default:
+        return zero;
+    }
+}
+
+static void sum_propagate_destruct(SummaryCtx *sc,
+                                   const CevDestructPat *pat,
+                                   const CevExpr *init,
+                                   FnEscapeSummary fallback) {
+    if (pat == NULL || sc->diags->oom) return;
+    if (!pat->is_tuple) {
+        if (pat->name.len == 1u && pat->name.ptr[0] == '_') return;
+        FnEscapeSummary fl = (init != NULL) ? sum_val_flow(sc, init) : fallback;
+        if (mark_local_flow_changed(sc, pat->local_id, fl)) {
+            sc->changed = true;
+        }
+        if (init != NULL) {
+            CevSmallIdVec aliases;
+            cev_small_id_vec_init(&aliases, &sc->arena->allocator);
+            if (collect_alias_targets_from(sc->arena, sc->diags, sc->local_aliases, sc->local_aliases_cap, init, &aliases)) {
+                for (size_t i = 0u; i < aliases.count && !sc->diags->oom; i++) {
+                    if (add_alias_to_table(sc->arena, sc->diags, &sc->local_aliases, &sc->local_aliases_cap,
+                                           pat->local_id, aliases.items[i])) {
+                        sc->changed = true;
+                    }
+                }
+            }
+            cev_small_id_vec_free(&aliases);
+        }
+        return;
+    }
+    FnEscapeSummary cur_fl = (init != NULL) ? sum_val_flow(sc, init) : fallback;
+    for (size_t i = 0u; i < pat->elem_count && !sc->diags->oom; i++) {
+        const CevExpr *sub = NULL;
+        if (init != NULL && init->kind == EXPR_AWAIT_ALL && i < init->as.await_group.call_count) {
+            sub = init->as.await_group.calls[i];
+        } else if (init != NULL && init->kind == EXPR_TUPLE_LIT && i < init->as.tuple_lit.elem_count) {
+            sub = init->as.tuple_lit.elems[i];
+        }
+        sum_propagate_destruct(sc, &pat->elems[i], sub, cur_fl);
+    }
+}
+
+static CevAstWalkAction sum_expr_post(const CevAstWalkCtx *wctx, CevExpr *e, void *user) {
+    (void)wctx;
+    SummaryCtx *sc = (SummaryCtx *)user;
+    if (sc->diags->oom || e->kind != EXPR_SWITCH) return sc->diags->oom ? CEV_WALK_STOP : CEV_WALK_CONTINUE;
+
+    const CevExpr *cond = e->as.switch_expr.cond;
+    FnEscapeSummary cond_fl = sum_val_flow(sc, cond);
+    FnEscapeSummary cond_addr_fl = sum_place_flow(sc, cond);
+    CevSmallIdVec cond_aliases;
+    cev_small_id_vec_init(&cond_aliases, &sc->arena->allocator);
+    if (!collect_alias_targets_from(sc->arena, sc->diags, sc->local_aliases, sc->local_aliases_cap, cond, &cond_aliases)) {
+        cev_small_id_vec_free(&cond_aliases);
+        return CEV_WALK_STOP;
+    }
+    size_t cond_root = 0u;
+    bool cond_has_root = find_root_local_id(cond, &cond_root);
+
+    for (size_t i = 0u; i < e->as.switch_expr.arm_count && !sc->diags->oom; i++) {
+        const CevSwitchArm *arm = &e->as.switch_expr.arms[i];
+        if (arm->is_else && arm->else_has_bind &&
+            !(arm->else_bind_name.len == 1u && arm->else_bind_name.ptr[0] == '_')) {
+            if (mark_local_flow_changed(sc, arm->else_local_id, cond_fl)) sc->changed = true;
+            for (size_t ai = 0u; ai < cond_aliases.count && !sc->diags->oom; ai++) {
+                if (add_alias_to_table(sc->arena, sc->diags, &sc->local_aliases, &sc->local_aliases_cap,
+                                       arm->else_local_id, cond_aliases.items[ai])) {
+                    sc->changed = true;
+                }
+            }
+        } else if (!arm->is_else && arm->pat_count == 1u) {
+            const CevSwitchPat *pat = &arm->pats[0];
+            if (pat->bind_kind == SBIND_VAL) {
+                if (mark_local_flow_changed(sc, pat->local_id, cond_fl)) sc->changed = true;
+                for (size_t ai = 0u; ai < cond_aliases.count && !sc->diags->oom; ai++) {
+                    if (add_alias_to_table(sc->arena, sc->diags, &sc->local_aliases, &sc->local_aliases_cap,
+                                           pat->local_id, cond_aliases.items[ai])) {
+                        sc->changed = true;
+                    }
+                }
+            } else if (pat->bind_kind == SBIND_PTR) {
+                if (mark_local_flow_changed(sc, pat->local_id, cond_addr_fl)) sc->changed = true;
+                if (cond_has_root &&
+                    add_alias_to_table(sc->arena, sc->diags, &sc->local_aliases, &sc->local_aliases_cap,
+                                       pat->local_id, cond_root)) {
+                    sc->changed = true;
+                }
+            }
+        }
+    }
+    cev_small_id_vec_free(&cond_aliases);
+    return sc->diags->oom ? CEV_WALK_STOP : CEV_WALK_CONTINUE;
+}
+
+static CevAstWalkAction sum_stmt_post(const CevAstWalkCtx *wctx, CevStmt *st, void *user) {
+    (void)wctx;
+    SummaryCtx *sc = (SummaryCtx *)user;
+    if (sc->diags->oom) return CEV_WALK_STOP;
+    switch (st->kind) {
+    case STMT_VAR:
+        if (st->as.var_decl.init != NULL) {
+            const CevExpr *init = st->as.var_decl.init;
+            if (mark_local_flow_changed(sc, st->as.var_decl.local_id, sum_val_flow(sc, init))) {
+                sc->changed = true;
+            }
+            CevSmallIdVec aliases;
+            cev_small_id_vec_init(&aliases, &sc->arena->allocator);
+            if (collect_alias_targets_from(sc->arena, sc->diags, sc->local_aliases, sc->local_aliases_cap, init, &aliases)) {
+                for (size_t i = 0u; i < aliases.count && !sc->diags->oom; i++) {
+                    if (add_alias_to_table(sc->arena, sc->diags, &sc->local_aliases, &sc->local_aliases_cap,
+                                           st->as.var_decl.local_id, aliases.items[i])) {
+                        sc->changed = true;
+                    }
+                }
+            }
+            cev_small_id_vec_free(&aliases);
+        }
+        break;
+    case STMT_DESTRUCT_VAR:
+        if (st->as.destruct_var.init != NULL) {
+            FnEscapeSummary zero = { 0u, 0u };
+            sum_propagate_destruct(sc, &st->as.destruct_var.pattern, st->as.destruct_var.init, zero);
+        }
+        break;
+    case STMT_ASSIGN:
+        if (st->as.assign.op == TOK_ASSIGN) {
+            const CevExpr *lhs = st->as.assign.lhs;
+            const CevExpr *rhs = st->as.assign.rhs;
+            FnEscapeSummary fl = sum_val_flow(sc, rhs);
+            CevSmallIdVec rhs_aliases;
+            cev_small_id_vec_init(&rhs_aliases, &sc->arena->allocator);
+            if (!collect_alias_targets_from(sc->arena, sc->diags, sc->local_aliases, sc->local_aliases_cap, rhs, &rhs_aliases)) {
+                cev_small_id_vec_free(&rhs_aliases);
+                return CEV_WALK_STOP;
+            }
+            size_t root_id = 0u;
+            if (find_root_local_id(lhs, &root_id)) {
+                if (mark_local_flow_changed(sc, root_id, fl)) sc->changed = true;
+                for (size_t i = 0u; i < rhs_aliases.count && !sc->diags->oom; i++) {
+                    if (add_alias_to_table(sc->arena, sc->diags, &sc->local_aliases, &sc->local_aliases_cap,
+                                           root_id, rhs_aliases.items[i])) {
+                        sc->changed = true;
+                    }
+                }
+            } else {
+                const CevExpr *base_ptr = find_deref_base_ptr(lhs);
+                if (base_ptr != NULL && (fl.direct_mask != 0u || fl.deref_mask != 0u || rhs_aliases.count > 0u)) {
+                    CevSmallIdVec dst_targets;
+                    cev_small_id_vec_init(&dst_targets, &sc->arena->allocator);
+                    if (collect_alias_targets_from(sc->arena, sc->diags, sc->local_aliases, sc->local_aliases_cap, base_ptr, &dst_targets)) {
+                        for (size_t i = 0u; i < dst_targets.count && !sc->diags->oom; i++) {
+                            if (mark_local_flow_changed(sc, dst_targets.items[i], fl)) sc->changed = true;
+                            for (size_t j = 0u; j < rhs_aliases.count && !sc->diags->oom; j++) {
+                                if (add_alias_to_table(sc->arena, sc->diags, &sc->local_aliases, &sc->local_aliases_cap,
+                                                       dst_targets.items[i], rhs_aliases.items[j])) {
+                                    sc->changed = true;
+                                }
+                            }
+                        }
+                    }
+                    cev_small_id_vec_free(&dst_targets);
+                }
+            }
+            cev_small_id_vec_free(&rhs_aliases);
+        }
+        break;
+    case STMT_RETURN:
+        if (st->as.ret.value != NULL) {
+            FnEscapeSummary rf = sum_val_flow(sc, st->as.ret.value);
+            sc->ret_flow = flow_or(sc->ret_flow, rf);
+        }
+        break;
+    default:
+        break;
+    }
+    return sc->diags->oom ? CEV_WALK_STOP : CEV_WALK_CONTINUE;
+}
+
+static void compute_program_summaries(CevArena *arena,
+                                      CevDiagList *diags,
+                                      const CevProgram *prog,
+                                      FnEscapeSummary *summaries) {
+    CevAstWalkCtx wctx;
+    cev_ast_walk_ctx_init(&wctx, &arena->allocator);
+    CevAstWalkCallbacks cb;
+    memset(&cb, 0, sizeof(cb));
+    cb.on_expr_post = sum_expr_post;
+    cb.on_stmt_post = sum_stmt_post;
+
+    bool any_changed = true;
+    size_t max_iters = prog->fn_count + 4u;
+    for (size_t iter = 0u; iter < max_iters && any_changed && !diags->oom; iter++) {
+        any_changed = false;
+        for (size_t fi = 0u; fi < prog->fn_count && !diags->oom; fi++) {
+            const CevFnDecl *fn = prog->fns[fi];
+            if (fn == NULL || fn->body == NULL || fn->is_extern || fn->is_reentrant) continue;
+            if (!type_may_contain_ptr(fn->resolved_ret_type)) continue;
+
+            SummaryCtx sc;
+            memset(&sc, 0, sizeof(sc));
+            sc.arena = arena;
+            sc.diags = diags;
+            sc.prog = prog;
+            sc.summaries = summaries;
+
+            for (size_t k = 0u; k < fn->param_count && k < 64u && !diags->oom; k++) {
+                if (fn->params[k].resolved_type != NULL &&
+                    type_may_contain_ptr(fn->params[k].resolved_type)) {
+                    FnEscapeSummary pf = { (1ULL << k), 0u };
+                    (void)mark_local_flow_changed(&sc, fn->params[k].local_id, pf);
+                }
+            }
+            do {
+                sc.changed = false;
+                wctx.stopped = false;
+                if (!cev_ast_walk_expr(&wctx, fn->body, &cb, &sc)) {
+                    diags->oom = true;
+                    break;
+                }
+            } while (sc.changed && !diags->oom);
+
+            FnEscapeSummary prev = summaries[fi];
+            FnEscapeSummary next = flow_or(prev, sc.ret_flow);
+            if (next.direct_mask != prev.direct_mask || next.deref_mask != prev.deref_mask) {
+                summaries[fi] = next;
+                any_changed = true;
+            }
+        }
+    }
+    cev_ast_walk_ctx_free(&wctx);
+}
+
+/* =========================================================================
+ * Phase B: Per-function Route A taint + alias fixpoint and escape checks
+ * ========================================================================= */
+
 static uint8_t expr_ptr_taint(EscapeCtx *ec, const CevExpr *e);
+
+/*
+ * Content taint of a dereferenced pointer `*ptr`:
+ * - Does NOT inherit the shell address taint of `ptr` itself (e.g. `b.&` on a local `Buf`).
+ * - DOES inherit the stored pointer taint of every local target aliased by `ptr`
+ *   (so stack-backed `Buf { data: local_arr[..] }` still propagates CEV_TAINT_LOCAL).
+ * - Preserves CEV_TAINT_PARAM if `ptr` itself came from a function parameter (for await.any).
+ */
+static uint8_t expr_deref_arg_taint(EscapeCtx *ec, const CevExpr *ptr) {
+    if (ptr == NULL) return 0u;
+    uint8_t t = 0u;
+    if ((expr_ptr_taint(ec, ptr) & CEV_TAINT_PARAM) != 0u) {
+        t |= CEV_TAINT_PARAM;
+    }
+    CevSmallIdVec targets;
+    cev_small_id_vec_init(&targets, &ec->arena->allocator);
+    if (!collect_alias_targets_from(ec->arena, ec->diags, ec->local_aliases, ec->local_aliases_cap, ptr, &targets)) {
+        cev_small_id_vec_free(&targets);
+        return (uint8_t)(CEV_TAINT_LOCAL | CEV_TAINT_PARAM);
+    }
+    for (size_t i = 0u; i < targets.count; i++) {
+        t |= get_local_ptr_taint(ec, targets.items[i]);
+    }
+    cev_small_id_vec_free(&targets);
+    return t;
+}
 
 static uint8_t expr_place_taint(EscapeCtx *ec, const CevExpr *e) {
     if (e == NULL) return 0u;
@@ -225,6 +941,8 @@ static uint8_t expr_ptr_taint(EscapeCtx *ec, const CevExpr *e) {
         return e->as.ident.is_local ? get_local_ptr_taint(ec, e->as.ident.local_id) : 0u;
     case EXPR_POSTFIX_ADDR:
         return expr_place_taint(ec, e->as.unary.target);
+    case EXPR_POSTFIX_DEREF:
+        return expr_deref_arg_taint(ec, e->as.unary.target);
     case EXPR_POSTFIX_FIELD:
         if (e->as.field.is_pkg_global || e->as.field.is_pkg_fn || e->as.field.is_enum_val) {
             return 0u;
@@ -289,6 +1007,29 @@ static uint8_t expr_ptr_taint(EscapeCtx *ec, const CevExpr *e) {
     }
     case EXPR_CALL: {
         uint8_t t = 0u;
+        if (!e->as.call.is_enum_init &&
+            ec->prog != NULL && ec->summaries != NULL &&
+            e->as.call.callee != NULL &&
+            e->as.call.callee->sema_type != NULL &&
+            e->as.call.callee->sema_type->kind == STY_FN) {
+            const CevFnDecl *callee = e->as.call.callee->sema_type->as.fn.decl;
+            if (callee != NULL && !callee->is_extern && !callee->is_reentrant &&
+                callee->body != NULL && type_may_contain_ptr(e->sema_type)) {
+                size_t cidx = find_fn_index(ec->prog, callee);
+                if (cidx < ec->prog->fn_count) {
+                    const FnEscapeSummary *sum = &ec->summaries[cidx];
+                    for (size_t i = 0u; i < e->as.call.arg_count; i++) {
+                        if (i >= 64u || (sum->direct_mask & (1ULL << i)) != 0u) {
+                            t |= expr_ptr_taint(ec, e->as.call.args[i]);
+                        }
+                        if (i < 64u && (sum->deref_mask & (1ULL << i)) != 0u) {
+                            t |= expr_deref_arg_taint(ec, e->as.call.args[i]);
+                        }
+                    }
+                    return t;
+                }
+            }
+        }
         if (e->as.call.is_enum_init || type_may_contain_ptr(e->sema_type)) {
             for (size_t i = 0u; i < e->as.call.arg_count; i++) {
                 t |= expr_ptr_taint(ec, e->as.call.args[i]);
@@ -336,7 +1077,7 @@ static uint8_t expr_ptr_taint(EscapeCtx *ec, const CevExpr *e) {
         }
         CevSmallPtrVec bvals;
         cev_small_ptr_vec_init(&bvals, &ec->arena->allocator);
-        if (!collect_block_break_values(ec, e, &bvals)) {
+        if (!collect_block_break_values(ec->arena, ec->diags, e, &bvals)) {
             cev_small_ptr_vec_free(&bvals);
             return (uint8_t)(CEV_TAINT_LOCAL | CEV_TAINT_PARAM);
         }
@@ -351,166 +1092,6 @@ static uint8_t expr_ptr_taint(EscapeCtx *ec, const CevExpr *e) {
     }
 }
 
-static bool find_root_local_id(const CevExpr *e, size_t *out_id) {
-    while (e != NULL) {
-        if (e->kind == EXPR_IDENT) {
-            if (e->as.ident.is_local) {
-                *out_id = e->as.ident.local_id;
-                return true;
-            }
-            return false;
-        } else if (e->kind == EXPR_POSTFIX_FIELD) {
-            e = e->as.field.target;
-        } else if (e->kind == EXPR_POSTFIX_TUPLE_INDEX) {
-            e = e->as.tuple_index.target;
-        } else if (e->kind == EXPR_POSTFIX_INDEX) {
-            if (e->as.index.target != NULL && e->as.index.target->sema_type != NULL &&
-                e->as.index.target->sema_type->kind == STY_ARRAY) {
-                e = e->as.index.target;
-            } else {
-                return false;
-            }
-        } else if (e->kind == EXPR_POSTFIX_UNWRAP || e->kind == EXPR_RESULT_LIFT) {
-            e = e->as.unary.target;
-        } else {
-            return false;
-        }
-    }
-    return false;
-}
-
-static bool collect_expr_alias_targets(EscapeCtx *ec,
-                                       const CevExpr *root,
-                                       CevSmallIdVec *out) {
-    if (root == NULL) return true;
-    CevSmallPtrVec work;
-    cev_small_ptr_vec_init(&work, &ec->arena->allocator);
-    bool ok = true;
-
-    if (!cev_small_ptr_vec_push(&work, root)) {
-        ok = false;
-    }
-
-    while (ok && work.count > 0u) {
-        const CevExpr *e = (const CevExpr *)work.items[--work.count];
-        if (e == NULL) continue;
-        switch (e->kind) {
-        case EXPR_POSTFIX_ADDR: {
-            size_t rid = 0u;
-            if (find_root_local_id(e->as.unary.target, &rid)) {
-                if (!cev_small_id_vec_push_unique(out, rid)) {
-                    ok = false;
-                }
-            }
-            break;
-        }
-        case EXPR_IDENT:
-            if (e->as.ident.is_local &&
-                e->as.ident.local_id < ec->local_aliases_cap &&
-                ec->local_aliases != NULL) {
-                const LocalAliasList *al = &ec->local_aliases[e->as.ident.local_id];
-                for (size_t i = 0u; i < al->count; i++) {
-                    if (!cev_small_id_vec_push_unique(out, al->ids[i])) {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            break;
-        case EXPR_POSTFIX_CAST:
-            ok = cev_small_ptr_vec_push(&work, e->as.cast.target);
-            break;
-        case EXPR_POSTFIX_UNWRAP:
-        case EXPR_POSTFIX_OPT_UNWRAP:
-        case EXPR_POSTFIX_RESULT_TRAP:
-        case EXPR_RESULT_LIFT:
-        case EXPR_OPT_LIFT:
-            ok = cev_small_ptr_vec_push(&work, e->as.unary.target);
-            break;
-        case EXPR_POSTFIX_OK_OR:
-            ok = cev_small_ptr_vec_push(&work, e->as.ok_or.target) &&
-                 cev_small_ptr_vec_push(&work, e->as.ok_or.err_expr);
-            break;
-        case EXPR_DOT_VARIANT:
-            if (e->as.dot_variant.has_arg) {
-                ok = cev_small_ptr_vec_push(&work, e->as.dot_variant.arg);
-            }
-            break;
-        case EXPR_IF:
-            ok = cev_small_ptr_vec_push(&work, e->as.if_expr.then_branch) &&
-                 cev_small_ptr_vec_push(&work, e->as.if_expr.else_branch);
-            break;
-        case EXPR_SWITCH:
-            for (size_t i = 0u; ok && i < e->as.switch_expr.arm_count; i++) {
-                ok = cev_small_ptr_vec_push(&work, e->as.switch_expr.arms[i].body);
-            }
-            break;
-        case EXPR_BLOCK: {
-            if (e->as.block.stmt_count > 0u) {
-                const CevStmt *last = e->as.block.stmts[e->as.block.stmt_count - 1u];
-                if (last != NULL && last->kind == STMT_EXPR) {
-                    ok = cev_small_ptr_vec_push(&work, last->as.expr_stmt.expr);
-                }
-            }
-            if (ok) {
-                CevSmallPtrVec bvals;
-                cev_small_ptr_vec_init(&bvals, &ec->arena->allocator);
-                if (!collect_block_break_values(ec, e, &bvals)) {
-                    ok = false;
-                } else {
-                    for (size_t i = 0u; ok && i < bvals.count; i++) {
-                        ok = cev_small_ptr_vec_push(&work, bvals.items[i]);
-                    }
-                }
-                cev_small_ptr_vec_free(&bvals);
-            }
-            break;
-        }
-        default:
-            break;
-        }
-    }
-
-    if (!ok || work.oom || out->oom) {
-        ec->diags->oom = true;
-        ok = false;
-    }
-    cev_small_ptr_vec_free(&work);
-    return ok;
-}
-
-static const CevExpr *find_deref_base_ptr(const CevExpr *lhs) {
-    while (lhs != NULL) {
-        if (lhs->kind == EXPR_POSTFIX_DEREF) {
-            return lhs->as.unary.target;
-        }
-        if (lhs->kind == EXPR_POSTFIX_FIELD) {
-            if (lhs->as.field.target != NULL &&
-                lhs->as.field.target->sema_type != NULL &&
-                lhs->as.field.target->sema_type->kind == STY_PTR) {
-                return lhs->as.field.target;
-            }
-            lhs = lhs->as.field.target;
-            continue;
-        }
-        if (lhs->kind == EXPR_POSTFIX_TUPLE_INDEX) {
-            lhs = lhs->as.tuple_index.target;
-            continue;
-        }
-        if (lhs->kind == EXPR_POSTFIX_INDEX) {
-            if (lhs->as.index.target != NULL &&
-                lhs->as.index.target->sema_type != NULL &&
-                lhs->as.index.target->sema_type->kind == STY_PTR) {
-                return lhs->as.index.target;
-            }
-            lhs = lhs->as.index.target;
-            continue;
-        }
-        break;
-    }
-    return NULL;
-}
-
 static CevAstWalkAction propagate_expr_post(const CevAstWalkCtx *wctx, CevExpr *e, void *user) {
     (void)wctx;
     EscapeCtx *ec = (EscapeCtx *)user;
@@ -523,7 +1104,7 @@ static CevAstWalkAction propagate_expr_post(const CevAstWalkCtx *wctx, CevExpr *
     uint8_t cond_addr_taint = expr_place_taint(ec, cond);
     CevSmallIdVec cond_aliases;
     cev_small_id_vec_init(&cond_aliases, &ec->arena->allocator);
-    if (!collect_expr_alias_targets(ec, cond, &cond_aliases)) {
+    if (!collect_alias_targets_from(ec->arena, ec->diags, ec->local_aliases, ec->local_aliases_cap, cond, &cond_aliases)) {
         cev_small_id_vec_free(&cond_aliases);
         return CEV_WALK_STOP;
     }
@@ -538,7 +1119,8 @@ static CevAstWalkAction propagate_expr_post(const CevAstWalkCtx *wctx, CevExpr *
                 ec->changed = true;
             }
             for (size_t ai = 0u; ai < cond_aliases.count && !ec->diags->oom; ai++) {
-                if (add_local_alias_changed(ec, arm->else_local_id, cond_aliases.items[ai])) {
+                if (add_alias_to_table(ec->arena, ec->diags, &ec->local_aliases, &ec->local_aliases_cap,
+                                       arm->else_local_id, cond_aliases.items[ai])) {
                     ec->changed = true;
                 }
             }
@@ -549,7 +1131,8 @@ static CevAstWalkAction propagate_expr_post(const CevAstWalkCtx *wctx, CevExpr *
                     ec->changed = true;
                 }
                 for (size_t ai = 0u; ai < cond_aliases.count && !ec->diags->oom; ai++) {
-                    if (add_local_alias_changed(ec, pat->local_id, cond_aliases.items[ai])) {
+                    if (add_alias_to_table(ec->arena, ec->diags, &ec->local_aliases, &ec->local_aliases_cap,
+                                           pat->local_id, cond_aliases.items[ai])) {
                         ec->changed = true;
                     }
                 }
@@ -557,7 +1140,9 @@ static CevAstWalkAction propagate_expr_post(const CevAstWalkCtx *wctx, CevExpr *
                 if (mark_local_ptr_taint_changed(ec, pat->local_id, cond_addr_taint)) {
                     ec->changed = true;
                 }
-                if (cond_has_root && add_local_alias_changed(ec, pat->local_id, cond_root)) {
+                if (cond_has_root &&
+                    add_alias_to_table(ec->arena, ec->diags, &ec->local_aliases, &ec->local_aliases_cap,
+                                       pat->local_id, cond_root)) {
                     ec->changed = true;
                 }
             }
@@ -581,9 +1166,10 @@ static void propagate_destruct_pat(EscapeCtx *ec,
         if (init != NULL) {
             CevSmallIdVec aliases;
             cev_small_id_vec_init(&aliases, &ec->arena->allocator);
-            if (collect_expr_alias_targets(ec, init, &aliases)) {
+            if (collect_alias_targets_from(ec->arena, ec->diags, ec->local_aliases, ec->local_aliases_cap, init, &aliases)) {
                 for (size_t i = 0u; i < aliases.count && !ec->diags->oom; i++) {
-                    if (add_local_alias_changed(ec, pat->local_id, aliases.items[i])) {
+                    if (add_alias_to_table(ec->arena, ec->diags, &ec->local_aliases, &ec->local_aliases_cap,
+                                           pat->local_id, aliases.items[i])) {
                         ec->changed = true;
                     }
                 }
@@ -619,12 +1205,13 @@ static CevAstWalkAction propagate_stmt_post(const CevAstWalkCtx *wctx, CevStmt *
             }
             CevSmallIdVec aliases;
             cev_small_id_vec_init(&aliases, &ec->arena->allocator);
-            if (!collect_expr_alias_targets(ec, init, &aliases)) {
+            if (!collect_alias_targets_from(ec->arena, ec->diags, ec->local_aliases, ec->local_aliases_cap, init, &aliases)) {
                 cev_small_id_vec_free(&aliases);
                 return CEV_WALK_STOP;
             }
             for (size_t i = 0u; i < aliases.count && !ec->diags->oom; i++) {
-                if (add_local_alias_changed(ec, st->as.var_decl.local_id, aliases.items[i])) {
+                if (add_alias_to_table(ec->arena, ec->diags, &ec->local_aliases, &ec->local_aliases_cap,
+                                       st->as.var_decl.local_id, aliases.items[i])) {
                     ec->changed = true;
                 }
             }
@@ -643,7 +1230,7 @@ static CevAstWalkAction propagate_stmt_post(const CevAstWalkCtx *wctx, CevStmt *
             uint8_t taint = expr_ptr_taint(ec, rhs);
             CevSmallIdVec rhs_aliases;
             cev_small_id_vec_init(&rhs_aliases, &ec->arena->allocator);
-            if (!collect_expr_alias_targets(ec, rhs, &rhs_aliases)) {
+            if (!collect_alias_targets_from(ec->arena, ec->diags, ec->local_aliases, ec->local_aliases_cap, rhs, &rhs_aliases)) {
                 cev_small_id_vec_free(&rhs_aliases);
                 return CEV_WALK_STOP;
             }
@@ -653,7 +1240,8 @@ static CevAstWalkAction propagate_stmt_post(const CevAstWalkCtx *wctx, CevStmt *
                     ec->changed = true;
                 }
                 for (size_t i = 0u; i < rhs_aliases.count && !ec->diags->oom; i++) {
-                    if (add_local_alias_changed(ec, root_id, rhs_aliases.items[i])) {
+                    if (add_alias_to_table(ec->arena, ec->diags, &ec->local_aliases, &ec->local_aliases_cap,
+                                           root_id, rhs_aliases.items[i])) {
                         ec->changed = true;
                     }
                 }
@@ -662,7 +1250,7 @@ static CevAstWalkAction propagate_stmt_post(const CevAstWalkCtx *wctx, CevStmt *
                 if (base_ptr != NULL && (taint != 0u || rhs_aliases.count > 0u)) {
                     CevSmallIdVec dst_targets;
                     cev_small_id_vec_init(&dst_targets, &ec->arena->allocator);
-                    if (!collect_expr_alias_targets(ec, base_ptr, &dst_targets)) {
+                    if (!collect_alias_targets_from(ec->arena, ec->diags, ec->local_aliases, ec->local_aliases_cap, base_ptr, &dst_targets)) {
                         cev_small_id_vec_free(&dst_targets);
                         cev_small_id_vec_free(&rhs_aliases);
                         return CEV_WALK_STOP;
@@ -672,7 +1260,8 @@ static CevAstWalkAction propagate_stmt_post(const CevAstWalkCtx *wctx, CevStmt *
                             ec->changed = true;
                         }
                         for (size_t j = 0u; j < rhs_aliases.count && !ec->diags->oom; j++) {
-                            if (add_local_alias_changed(ec, dst_targets.items[i], rhs_aliases.items[j])) {
+                            if (add_alias_to_table(ec->arena, ec->diags, &ec->local_aliases, &ec->local_aliases_cap,
+                                                   dst_targets.items[i], rhs_aliases.items[j])) {
                                 ec->changed = true;
                             }
                         }
@@ -746,14 +1335,18 @@ static CevAstWalkAction verify_stmt_post(const CevAstWalkCtx *wctx, CevStmt *st,
     return CEV_WALK_CONTINUE;
 }
 
-void cev_sema_check_fn_escapes(CevArena *arena,
-                               CevDiagList *diags,
-                               const CevFnDecl *fn) {
+static void check_fn_escapes(CevArena *arena,
+                             CevDiagList *diags,
+                             const CevProgram *prog,
+                             const FnEscapeSummary *summaries,
+                             const CevFnDecl *fn) {
     if (fn == NULL || fn->body == NULL) return;
     EscapeCtx ec;
     memset(&ec, 0, sizeof(ec));
     ec.arena = arena;
     ec.diags = diags;
+    ec.prog = prog;
+    ec.summaries = summaries;
     ec.cur_ret_type = fn->resolved_ret_type;
 
     for (size_t k = 0u; k < fn->param_count && !diags->oom; k++) {
@@ -793,4 +1386,27 @@ void cev_sema_check_fn_escapes(CevArena *arena,
     }
 
     cev_ast_walk_ctx_free(&wctx);
+}
+
+void cev_sema_check_program_escapes(CevArena *arena,
+                                    CevDiagList *diags,
+                                    const CevProgram *prog) {
+    if (prog == NULL || prog->fn_count == 0u) return;
+
+    FnEscapeSummary *summaries = cev_arena_alloc(
+        arena, prog->fn_count * sizeof(FnEscapeSummary), sizeof(uint64_t));
+    if (summaries == NULL) {
+        diags->oom = true;
+        return;
+    }
+    memset(summaries, 0, prog->fn_count * sizeof(FnEscapeSummary));
+
+    compute_program_summaries(arena, diags, prog, summaries);
+    if (diags->oom) return;
+
+    for (size_t i = 0u; i < prog->fn_count && !diags->oom; i++) {
+        const CevFnDecl *fn = prog->fns[i];
+        if (fn->resolved_ret_type == NULL || fn->body == NULL) continue;
+        check_fn_escapes(arena, diags, prog, summaries, fn);
+    }
 }

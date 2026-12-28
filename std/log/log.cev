@@ -118,7 +118,7 @@ fn write_direct(st: .* LogState, bytes: [] const u8) void ! io.IoError {
             else (e): {
                 st.*.io_errors += 1;
                 close_active_file(st);
-                write_stderr_best_effort("[WARN][std/log] file write failed, falling back to stderr\n".@cast([] const u8));
+                write_stderr_best_effort("[WARN][std/log] file write failed, falling back to stderr\n");
                 write_stderr_best_effort(bytes);
                 return e;
             }
@@ -159,13 +159,13 @@ fn append_bytes(st: .* LogState, buf: [] u8, data: [] const u8) {
 }
 
 fn append_header(st: .* LogState, buf: [] u8, lvl: Level, tag: str) {
-    append_bytes(st, buf, level_prefix(lvl).@cast([] const u8));
+    append_bytes(st, buf, level_prefix(lvl));
     if (tag.len > 0) {
-        append_bytes(st, buf, "[".@cast([] const u8));
-        append_bytes(st, buf, tag.@cast([] const u8));
-        append_bytes(st, buf, "] ".@cast([] const u8));
+        append_bytes(st, buf, "[");
+        append_bytes(st, buf, tag);
+        append_bytes(st, buf, "] ");
     } else {
-        append_bytes(st, buf, " ".@cast([] const u8));
+        append_bytes(st, buf, " ");
     }
 }
 
@@ -201,14 +201,14 @@ reentrant fn log_server() (LogCmd) void ! io.IoError {
         switch (cmd) {
             case .Record(rec): {
                 append_header(st.&, buf[0..LOG_BUF_CAP], rec.lvl, rec.tag);
-                append_bytes(st.&, buf[0..LOG_BUF_CAP], rec.msg.@cast([] const u8));
-                append_bytes(st.&, buf[0..LOG_BUF_CAP], "\n".@cast([] const u8));
+                append_bytes(st.&, buf[0..LOG_BUF_CAP], rec.msg);
+                append_bytes(st.&, buf[0..LOG_BUF_CAP], "\n");
                 reply .Ok;
             }
             case .Hex(hrec): {
                 append_header(st.&, buf[0..LOG_BUF_CAP], hrec.lvl, hrec.tag);
                 append_hex_data(st.&, buf[0..LOG_BUF_CAP], hrec.data);
-                append_bytes(st.&, buf[0..LOG_BUF_CAP], "\n".@cast([] const u8));
+                append_bytes(st.&, buf[0..LOG_BUF_CAP], "\n");
                 reply .Ok;
             }
             case .Raw(bytes): {
@@ -376,14 +376,14 @@ pub sync fn stderr_sync(lvl: Level, tag: str, msg: str) {
     if (lvl.@cast(u8) < @atomic_load(g_min_level.&)) {
         return;
     }
-    stdio.stderr_write_sync(level_prefix(lvl).@cast([] const u8));
+    stdio.stderr_write_sync(level_prefix(lvl));
     if (tag.len > 0) {
-        stdio.stderr_write_sync("[".@cast([] const u8));
-        stdio.stderr_write_sync(tag.@cast([] const u8));
-        stdio.stderr_write_sync("] ".@cast([] const u8));
+        stdio.stderr_write_sync("[");
+        stdio.stderr_write_sync(tag);
+        stdio.stderr_write_sync("] ");
     } else {
-        stdio.stderr_write_sync(" ".@cast([] const u8));
+        stdio.stderr_write_sync(" ");
     }
-    stdio.stderr_write_sync(msg.@cast([] const u8));
-    stdio.stderr_write_sync("\n".@cast([] const u8));
+    stdio.stderr_write_sync(msg);
+    stdio.stderr_write_sync("\n");
 }
