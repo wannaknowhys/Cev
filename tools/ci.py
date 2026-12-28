@@ -1006,6 +1006,42 @@ def append_github_step_summary(
         print(f"warning: failed to append GITHUB_STEP_SUMMARY ({summary_path}): {exc}", file=sys.stderr)
 
 
+FAILURE_LINE_MARKERS = ("[FAIL]", "[TIMEOUT]", "[CRASH]", "FAIL:")
+
+
+def format_suite_failure(output: str, max_lines: int = 80) -> str:
+    """Extract failure blocks ([FAIL]/[TIMEOUT]/[CRASH] + indented detail lines), silencing [PASS]."""
+    raw_lines = output.splitlines()
+    picked: list[str] = []
+    in_detail = False
+
+    for line in raw_lines:
+        stripped = line.lstrip()
+        is_fail = any(m in line for m in FAILURE_LINE_MARKERS)
+        if is_fail:
+            picked.append(line)
+            in_detail = True
+            continue
+        if in_detail:
+            if line and (line[0] == " " or line[0] == "\t") and not stripped.startswith(("[PASS]", "[SKIP]")):
+                picked.append(line)
+                continue
+            in_detail = False
+
+    if not picked:
+        # Fallback (e.g. Python traceback or unhandled runner error): drop [PASS]/[SKIP] noise and show tail.
+        non_pass = [ln for ln in raw_lines if not ln.lstrip().startswith(("[PASS]", "[SKIP]"))]
+        if len(non_pass) > max_lines:
+            omitted = len(non_pass) - max_lines
+            return f"      ... ({omitted} earlier lines omitted)\n" + "\n".join(non_pass[-max_lines:])
+        return "\n".join(non_pass)
+
+    if len(picked) > max_lines:
+        omitted = len(picked) - max_lines
+        return "\n".join(picked[:max_lines]) + f"\n      ... ({omitted} more failure lines omitted)"
+    return "\n".join(picked)
+
+
 def run_local(
     cfg: dict[str, Any],
     cfg_src: str,
@@ -1059,7 +1095,7 @@ def run_local(
     lines.append(f"  [RT ABI  {abi_st}] {abi_res.summary_line} ({abi_res.elapsed_s:.1f}s)")
     if not abi_res.ok:
         all_ok = False
-        lines.append(abi_res.output[-1200:])
+        lines.append(format_suite_failure(abi_res.output))
 
     lint_res = run_ir_lint(ref_br.bin_path, timeouts["suite_s"], clang_cc=ir_lint_cc)
     all_suite_rows.append((f"{ref_br.name}/ir_lint", lint_res))
@@ -1067,7 +1103,7 @@ def run_local(
     lines.append(f"  [IR LINT {lint_st}] {lint_res.summary_line} ({lint_res.elapsed_s:.1f}s)")
     if not lint_res.ok:
         all_ok = False
-        lines.append(lint_res.output[-1200:])
+        lines.append(format_suite_failure(lint_res.output))
 
     s1 = run_stage1_diff(ref_br, other_brs, cfg["opt_modes"], jobs, timeouts["stage1_s"])
     if other_brs:
@@ -1104,7 +1140,7 @@ def run_local(
                     lines.append(f"           {sr.skipped_line}")
                 if not sr.ok:
                     all_ok = False
-                    lines.append(sr.output[-1200:])
+                    lines.append(format_suite_failure(sr.output))
 
     append_github_step_summary(host_label, all_suite_rows, all_ok)
     if json_out is not None:
