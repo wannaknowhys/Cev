@@ -288,8 +288,7 @@ sync fn pop_last_segment(out: .* buf.Buf, seg_start: usize, sep: u8) bool {
     return true;
 }
 
-// Appends the lexically normalized form of `p` to `out`.
-pub sync fn normalize_for(flavor: Flavor, out: .* buf.Buf, p: str) void ! mem.AllocError {
+sync fn normalize_into(flavor: Flavor, out: .* buf.Buf, p: str) void ! mem.AllocError {
     if (p.len == 0) {
         return buf.push_byte(out, '.');
     }
@@ -338,42 +337,50 @@ pub sync fn normalize_for(flavor: Flavor, out: .* buf.Buf, p: str) void ! mem.Al
     return .Ok;
 }
 
-pub sync fn normalize_posix(out: .* buf.Buf, p: str) void ! mem.AllocError {
-    return normalize_for(.Posix, out, p);
+// Returns the lexically normalized form of `p` in a newly allocated Buf.
+pub sync fn normalize_for(flavor: Flavor, alloc: mem.Allocator, p: str) buf.Buf ! mem.AllocError {
+    var out: buf.Buf = buf.new(alloc);
+    errdefer { buf.deinit(out.&); }
+    normalize_into(flavor, out.&, p)!;
+    return .Ok(out);
 }
 
-pub sync fn normalize_windows(out: .* buf.Buf, p: str) void ! mem.AllocError {
-    return normalize_for(.Windows, out, p);
+pub sync fn normalize_posix(alloc: mem.Allocator, p: str) buf.Buf ! mem.AllocError {
+    return normalize_for(.Posix, alloc, p);
 }
 
-// Appends the normalized join of `a` and `b` to `out`.
+pub sync fn normalize_windows(alloc: mem.Allocator, p: str) buf.Buf ! mem.AllocError {
+    return normalize_for(.Windows, alloc, p);
+}
+
+// Returns the normalized join of `a` and `b` in a newly allocated Buf.
 // If `b` is absolute under `flavor`, `a` is replaced by `b`.
-pub sync fn join_for(flavor: Flavor, out: .* buf.Buf, a: str, b: str) void ! mem.AllocError {
+pub sync fn join_for(flavor: Flavor, alloc: mem.Allocator, a: str, b: str) buf.Buf ! mem.AllocError {
     if (is_absolute_for(flavor, b)) {
-        return normalize_for(flavor, out, b);
+        return normalize_for(flavor, alloc, b);
     }
     if (a.len == 0) {
-        return normalize_for(flavor, out, b);
+        return normalize_for(flavor, alloc, b);
     }
     if (b.len == 0) {
-        return normalize_for(flavor, out, a);
+        return normalize_for(flavor, alloc, a);
     }
-    var tmp: buf.Buf = buf.new(out.*.alloc);
+    var tmp: buf.Buf = buf.new(alloc);
     defer { buf.deinit(tmp.&); }
     buf.push(tmp.&, a)!;
     if (@not(is_sep(flavor, a[a.len - 1]))) {
         buf.push_byte(tmp.&, flavor_sep(flavor))!;
     }
     buf.push(tmp.&, b)!;
-    return normalize_for(flavor, out, buf.as_str(tmp.&));
+    return normalize_for(flavor, alloc, buf.as_str(tmp.&));
 }
 
-pub sync fn join_posix(out: .* buf.Buf, a: str, b: str) void ! mem.AllocError {
-    return join_for(.Posix, out, a, b);
+pub sync fn join_posix(alloc: mem.Allocator, a: str, b: str) buf.Buf ! mem.AllocError {
+    return join_for(.Posix, alloc, a, b);
 }
 
-pub sync fn join_windows(out: .* buf.Buf, a: str, b: str) void ! mem.AllocError {
-    return join_for(.Windows, out, a, b);
+pub sync fn join_windows(alloc: mem.Allocator, a: str, b: str) buf.Buf ! mem.AllocError {
+    return join_for(.Windows, alloc, a, b);
 }
 
 sync fn roots_equal(flavor: Flavor, a: str, b: str) bool {
@@ -431,19 +438,19 @@ sync fn seg_equal(flavor: Flavor, a: str, b: str) bool {
     }
 }
 
-// Appends a relative path from `base` to `target` into `out`.
+// Returns a relative path from `base` to `target` in a newly allocated Buf.
 // Returns .DifferentRoots if `base` and `target` have incompatible roots/absoluteness.
-pub sync fn relative_for(flavor: Flavor, out: .* buf.Buf, base: str, target: str) void ! PathError {
+pub sync fn relative_for(flavor: Flavor, alloc: mem.Allocator, base: str, target: str) buf.Buf ! PathError {
     if ((base.len == 0) || (target.len == 0)) {
         return .InvalidPath;
     }
-    var nb: buf.Buf = buf.new(out.*.alloc);
+    var nb: buf.Buf = buf.new(alloc);
     defer { buf.deinit(nb.&); }
-    var nt: buf.Buf = buf.new(out.*.alloc);
+    var nt: buf.Buf = buf.new(alloc);
     defer { buf.deinit(nt.&); }
 
-    normalize_for(flavor, nb.&, base)!;
-    normalize_for(flavor, nt.&, target)!;
+    normalize_into(flavor, nb.&, base)!;
+    normalize_into(flavor, nt.&, target)!;
 
     const bs: str = buf.as_str(nb.&);
     const ts: str = buf.as_str(nt.&);
@@ -477,7 +484,9 @@ pub sync fn relative_for(flavor: Flavor, out: .* buf.Buf, base: str, target: str
         t_pos = t_next;
     }
 
-    const start_out: usize = out.*.len;
+    var out: buf.Buf = buf.new(alloc);
+    errdefer { buf.deinit(out.&); }
+
     // Emit ".." for each remaining segment in `base`.
     var bi: usize = b_pos;
     while (true) {
@@ -488,10 +497,10 @@ pub sync fn relative_for(flavor: Flavor, out: .* buf.Buf, base: str, target: str
         if (str_mod.eql(b_seg, "..")) {
             return .DifferentRoots;
         }
-        if (out.*.len > start_out) {
-            buf.push_byte(out, sep)!;
+        if (out.len > 0) {
+            buf.push_byte(out.&, sep)!;
         }
-        buf.push(out, "..")!;
+        buf.push(out.&, "..")!;
         bi = b_next;
     }
 
@@ -502,23 +511,23 @@ pub sync fn relative_for(flavor: Flavor, out: .* buf.Buf, base: str, target: str
         if (@not(t_ok)) {
             break;
         }
-        if (out.*.len > start_out) {
-            buf.push_byte(out, sep)!;
+        if (out.len > 0) {
+            buf.push_byte(out.&, sep)!;
         }
-        buf.push(out, t_seg)!;
+        buf.push(out.&, t_seg)!;
         ti = t_next;
     }
 
-    if (out.*.len == start_out) {
-        buf.push_byte(out, '.')!;
+    if (out.len == 0) {
+        buf.push_byte(out.&, '.')!;
     }
-    return .Ok;
+    return .Ok(out);
 }
 
-pub sync fn relative_posix(out: .* buf.Buf, base: str, target: str) void ! PathError {
-    return relative_for(.Posix, out, base, target);
+pub sync fn relative_posix(alloc: mem.Allocator, base: str, target: str) buf.Buf ! PathError {
+    return relative_for(.Posix, alloc, base, target);
 }
 
-pub sync fn relative_windows(out: .* buf.Buf, base: str, target: str) void ! PathError {
-    return relative_for(.Windows, out, base, target);
+pub sync fn relative_windows(alloc: mem.Allocator, base: str, target: str) buf.Buf ! PathError {
+    return relative_for(.Windows, alloc, base, target);
 }

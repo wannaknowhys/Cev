@@ -16,10 +16,9 @@ pub extern sync fn kmain() i32 {
     var ta: mem.TrapAllocator = mem.trap_init(mem.fixed_buffer_allocator(fba.&));
     const a: mem.Allocator = mem.trap_allocator(ta.&);
 
-    var b: buf.Buf = buf.new(a);
+    var b: buf.Buf = path.join_posix(a, "/sys/bus", "../dev")!;
     defer { buf.deinit(b.&); }
 
-    path.join_posix(b.&, "/sys/bus", "../dev")!;
     fmt.append_str(b.&, ":")!;
     fmt.append_i64(b.&, 42)!;
 

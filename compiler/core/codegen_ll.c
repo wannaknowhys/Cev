@@ -429,6 +429,7 @@ static void emit_runtime_preamble(LlCg *cg) {
             "declare ptr @cev_os_current_worker()\n"
             "declare void @cev_os_timer_arm(ptr, ptr, i64)\n"
             "declare void @cev_os_io_submit(ptr, ptr, i32, i64, ptr, i64, i64)\n"
+            "declare void @cev_os_set_process_args(i32, ptr)\n"
             "declare preserve_nonecc void @cev_fast_call_sqe(ptr, ptr)\n"
             "declare preserve_nonecc void @cev_fast_ret_cqe(ptr, ptr)\n"
             "declare preserve_nonecc void @cev_fast_yield(ptr, ptr)\n"
@@ -1043,12 +1044,13 @@ static void emit_c_main_trampoline(LlCg *cg, const CevFnDecl *main_fn,
     bool returns_i32 = (main_fn->resolved_ret_type != NULL &&
                         main_fn->resolved_ret_type->kind == STY_INT);
     cev_buf_puts(&cg->fns_buf,
-        "define i32 @main() {\n"
+        "define i32 @main(i32 %argc, ptr %argv) {\n"
         "entry:\n"
         "  %rt = alloca %CevRt, align 64\n"
         "  %cfg = alloca %CevRtConfig, align 8\n"
         "  %sqe = alloca %CevSqe, align 8\n"
         "  %cqe = alloca %CevCqe, align 8\n"
+        "  call void @cev_os_set_process_args(i32 %argc, ptr %argv)\n"
         "  call void @llvm.memset.p0.i64(ptr align 8 %cfg, i8 0, i64 44, i1 false)\n"
         "  %sig_p = getelementptr inbounds %CevRtConfig, ptr %cfg, i32 0, i32 " CEV_ABI_STR(CEV_RT_CFG_IDX_INSTALL_SIGNAL_HANDLERS) "\n"
         "  store i32 1, ptr %sig_p, align 4\n"

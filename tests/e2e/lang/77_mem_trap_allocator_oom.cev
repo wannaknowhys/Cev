@@ -1,15 +1,13 @@
 // E2E test: mem.TrapAllocator traps unconditionally on OOM inside std/path across Debug & ReleaseFast.
 
 const mem = import "std/mem";
-const buf = import "std/buf";
 const path = import "std/path";
 
 fn main() i32 {
     var tiny: [4] u8 = [0, 0, 0, 0];
     var fba: mem.FixedBufferAllocator = mem.fixed_buffer_init(tiny[..]);
     var ta: mem.TrapAllocator = mem.trap_init(mem.fixed_buffer_allocator(fba.&));
-    var out: buf.Buf = buf.new(mem.trap_allocator(ta.&));
     // Must trap at the allocation point inside std/path instead of returning PathError.OutOfMemory.
-    _ = path.relative_posix(out.&, "/a/b/c/d/e/f", "/a/x/y/z/w/v");
+    _ = path.relative_posix(mem.trap_allocator(ta.&), "/a/b/c/d/e/f", "/a/x/y/z/w/v");
     return 0;
 }

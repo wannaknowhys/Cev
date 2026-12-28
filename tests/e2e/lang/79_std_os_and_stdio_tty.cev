@@ -1,0 +1,143 @@
+// E2E test: std/os (pid, args, cwd/set_cwd, serialized reentrant env service
+// with set_env/env_get/env/unset_env + concurrent await.all) and std/stdio *_is_tty().
+
+const mem = import "std/mem";
+const buf = import "std/buf";
+const s = import "std/str";
+const os = import "std/os";
+const stdio = import "std/stdio";
+
+fn worker_env_roundtrip(a: mem.Allocator, key: str, val: str) i32 {
+    switch (os.set_env(key, val)) {
+        case .Ok: {}
+        else: { return 1; }
+    }
+    var got: buf.Buf = switch (os.env_get(a, key)) {
+        case .Ok(b): b,
+        else: { return 2; }
+    };
+    defer { buf.deinit(got.&); }
+    if (@not(s.eql(buf.as_str(got.&), val))) {
+        return 3;
+    }
+    return 0;
+}
+
+fn main() i32 {
+    const a: mem.Allocator = mem.mi_allocator();
+
+    // 1. pid() must be nonzero
+    if (os.pid() == 0) { return 10; }
+
+    // 2. args(alloc) must return argv[0] + exact CLI args (spaces, quotes, backslashes, UTF-8)
+    var argv: os.Args = switch (os.args(a)) {
+        case .Ok(v): v,
+        else: { return 11; }
+    };
+    defer { os.free_args(argv.&); }
+    if ((argv.items.len != 5) || (argv.items[0].len == 0)) {
+        return 12;
+    }
+    if (@not(s.eql(argv.items[1], "--flag")) ||
+        @not(s.eql(argv.items[2], "hello world")) ||
+        @not(s.eql(argv.items[3], "a\"b\\c")) ||
+        @not(s.eql(argv.items[4], "\xE4\xB8\xAD\xE6\x96\x87"))) {
+        return 120;
+    }
+
+    // 3. cwd(alloc) + set_cwd roundtrip (no-op to current directory keeps runner CWD clean)
+    var cur: buf.Buf = switch (os.cwd(a)) {
+        case .Ok(b): b,
+        else: { return 13; }
+    };
+    defer { buf.deinit(cur.&); }
+    if (buf.as_str(cur.&).len == 0) { return 14; }
+    switch (os.set_cwd(buf.as_str(cur.&))) {
+        case .Ok: {}
+        else: { return 15; }
+    }
+    const bad_cwd: bool = switch (os.set_cwd("nonexistent_cev_os_dir_79_xyz")) {
+        case .NotFound: true,
+        else: false,
+    };
+    if (@not(bad_cwd)) { return 16; }
+
+    // 4. env_get missing -> .NotFound; invalid name -> .Invalid
+    const miss: bool = switch (os.env_get(a, "CEV_TEST_79_NONEXISTENT_KEY")) {
+        case .NotFound: true,
+        else: false,
+    };
+    if (@not(miss)) { return 17; }
+    const bad_name: bool = switch (os.set_env("BAD=NAME", "x")) {
+        case .Invalid: true,
+        else: false,
+    };
+    if (@not(bad_name)) { return 18; }
+
+    // 5. set_env (including UTF-8 value) -> env_get -> env(alloc) -> unset_env
+    switch (os.set_env("CEV_TEST_79_KEY", "hello_cev_\xE4\xB8\xAD\xE6\x96\x87")) {
+        case .Ok: {}
+        else: { return 19; }
+    }
+    var v1: buf.Buf = switch (os.env_get(a, "CEV_TEST_79_KEY")) {
+        case .Ok(b): b,
+        else: { return 20; }
+    };
+    defer { buf.deinit(v1.&); }
+    if (@not(s.eql(buf.as_str(v1.&), "hello_cev_\xE4\xB8\xAD\xE6\x96\x87"))) {
+        return 21;
+    }
+
+    var elist: os.EnvList = switch (os.env(a)) {
+        case .Ok(l): l,
+        else: { return 22; }
+    };
+    defer { os.free_env(elist.&); }
+    var found_key: bool = false;
+    var i: usize = 0;
+    while (i < elist.items.len) {
+        if (s.eql(elist.items[i].key, "CEV_TEST_79_KEY") &&
+            s.eql(elist.items[i].value, "hello_cev_\xE4\xB8\xAD\xE6\x96\x87")) {
+            found_key = true;
+            break;
+        }
+        i += 1;
+    }
+    if (@not(found_key)) { return 23; }
+
+    // 6. Concurrent access through std/os reentrant env service
+    const (r1, r2, r3) = await.all(
+        worker_env_roundtrip(a, "CEV_TEST_79_A", "alpha"),
+        worker_env_roundtrip(a, "CEV_TEST_79_B", "beta"),
+        worker_env_roundtrip(a, "CEV_TEST_79_C", "gamma"),
+    );
+    if ((r1 != 0) || (r2 != 0) || (r3 != 0)) {
+        return 24;
+    }
+
+    switch (os.unset_env("CEV_TEST_79_KEY")) {
+        case .Ok: {}
+        else: { return 25; }
+    }
+    // Idempotent second unset
+    switch (os.unset_env("CEV_TEST_79_KEY")) {
+        case .Ok: {}
+        else: { return 26; }
+    }
+    const gone: bool = switch (os.env_get(a, "CEV_TEST_79_KEY")) {
+        case .NotFound: true,
+        else: false,
+    };
+    if (@not(gone)) { return 27; }
+
+    // 7. stdio *_is_tty() callable and deterministic under captured runner pipes
+    _ = stdio.stdin_is_tty();
+    if (stdio.stdout_is_tty() || stdio.stderr_is_tty()) {
+        // Under test runner capture, stdout/stderr are pipes, not interactive TTYs.
+        return 28;
+    }
+
+    // Exercise UTF-8 output through both @println and stdio.stdout_write
+    _ = stdio.stdout_write("std_os_ok_\xE4\xB8\xAD\n");
+    return 0;
+}

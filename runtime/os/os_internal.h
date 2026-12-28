@@ -84,6 +84,9 @@
 #endif
 #include <poll.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <crt_externs.h>
+#endif
 #if defined(__linux__)
 #include <sched.h>
 #include <sys/eventfd.h>

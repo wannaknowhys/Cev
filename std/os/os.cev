@@ -1,0 +1,456 @@
+// std/os: Hosted process arguments, serialized environment service, working
+// directory, PID, and immediate process termination (exit / abort).
+//
+// Design boundaries:
+//   - Deliberately avoids duplicating std/stdio, std/cpu, or std/time.
+//   - Environment access (env, env_get, set_env, unset_env) is serialized through
+//     a package-owned global reentrant service started in init() and shut down in
+//     fini(). This guarantees race-free access across all Cev workers; note that
+//     on POSIX, mutating process environment concurrently with external C libraries
+//     calling getenv() remains an inherent POSIX limitation.
+//   - os.exit(code) performs immediate OS termination (_exit / ExitProcess) without
+//     running defer or package fini(). For graceful shutdown, return from main().
+
+const mem = import "std/mem";
+const buf = import "std/buf";
+
+pub enum OsError {
+    NotFound,
+    Permission,
+    Invalid,
+    InvalidUtf8,
+    OutOfMemory,
+    Other: i32,
+}
+
+handler (mem.AllocError) OsError {
+    return .OutOfMemory;
+}
+
+pub struct Args {
+    items: [] str,
+    raw: [] u8,
+    alloc: mem.Allocator,
+}
+
+pub struct EnvVar {
+    key: str,
+    value: str,
+}
+
+pub struct EnvList {
+    items: [] EnvVar,
+    raw: [] u8,
+    alloc: mem.Allocator,
+}
+
+enum EnvCmd {
+    Get: (mem.Allocator, str),
+    All: mem.Allocator,
+    Set: (str, str),
+    Unset: str,
+    Quit,
+}
+
+enum EnvReply {
+    Ok,
+    One: buf.Buf,
+    List: EnvList,
+}
+
+typedef EnvHandle = reentrant(EnvCmd) EnvReply ! OsError;
+
+global var g_env_svc: ?EnvHandle = null;
+
+extern sync fn cev_os_io_err_kind(os_err: i32) i32;
+extern sync fn cev_os_args_pack(out_buf: ?.* u8, cap: u64, out_needed: .* u64, out_count: .* u64) i32;
+extern sync fn cev_os_env_get(name: .* const u8, name_len: u64, out_buf: ?.* u8, cap: u64, out_needed: .* u64) i32;
+extern sync fn cev_os_env_pack_all(out_buf: ?.* u8, cap: u64, out_needed: .* u64, out_count: .* u64) i32;
+extern sync fn cev_os_env_set(name: .* const u8, name_len: u64, val: .* const u8, val_len: u64) i32;
+extern sync fn cev_os_env_unset(name: .* const u8, name_len: u64) i32;
+extern sync fn cev_os_cwd_get(out_buf: ?.* u8, cap: u64, out_needed: .* u64) i32;
+extern sync fn cev_os_cwd_set(dir: .* const u8, dir_len: u64) i32;
+extern sync fn cev_os_pid() u32;
+extern sync fn cev_os_exit_now(code: i32);
+extern sync fn cev_os_abort_now();
+
+sync fn map_proc_err(rc: i32) OsError {
+    if (rc == -1) { return .NotFound; }
+    if (rc == -4) { return .Invalid; }
+    if (rc == -5) { return .InvalidUtf8; }
+    if (rc == -6) { return .OutOfMemory; }
+    if (rc < 0) { return .Invalid; }
+    const kind: i32 = cev_os_io_err_kind(rc);
+    if (kind == 1) { return .NotFound; }
+    if (kind == 2) { return .Permission; }
+    if (kind == 4) { return .Invalid; }
+    return .Other(rc);
+}
+
+sync fn env_get_impl(alloc: mem.Allocator, name: str) buf.Buf ! OsError {
+    if (name.len == 0) {
+        return .Invalid;
+    }
+    var needed: u64 = 0;
+    const rc0: i32 = cev_os_env_get(name.ptr, name.len.@cast(u64), null, 0, needed.&);
+    if (rc0 == 0) {
+        // Variable exists with empty value.
+        return .Ok(buf.new(alloc));
+    }
+    if (rc0 != -2) {
+        return map_proc_err(rc0);
+    }
+
+    var attempt: u32 = 0;
+    while (attempt < 4) {
+        const cap: usize = needed.@cast(usize);
+        var b: buf.Buf = buf.with_capacity(alloc, cap)!;
+        errdefer { buf.deinit(b.&); }
+        var got_need: u64 = 0;
+        const rc: i32 = cev_os_env_get(name.ptr, name.len.@cast(u64), b.data.ptr, cap.@cast(u64), got_need.&);
+        if (rc == 0) {
+            b.len = got_need.@cast(usize);
+            return .Ok(b);
+        }
+        if (rc == -2) {
+            buf.deinit(b.&);
+            needed = got_need;
+            attempt += 1;
+        } else {
+            return map_proc_err(rc);
+        }
+    }
+    return .Other(0);
+}
+
+sync fn env_all_impl(alloc: mem.Allocator) EnvList ! OsError {
+    var needed: u64 = 0;
+    var count: u64 = 0;
+    const rc0: i32 = cev_os_env_pack_all(null, 0, needed.&, count.&);
+    if ((rc0 == 0) && (count == 0)) {
+        return .Ok(EnvList {
+            items: [],
+            raw: [],
+            alloc: alloc,
+        });
+    }
+    if ((rc0 != 0) && (rc0 != -2)) {
+        return map_proc_err(rc0);
+    }
+
+    var raw: [] u8 = [];
+    if (needed > 0) {
+        raw = mem.alloc(alloc, needed.@cast(usize), 1)!;
+    }
+    errdefer {
+        if (raw.len > 0) {
+            mem.free(alloc, raw, 1);
+        }
+    }
+
+    var final_need: u64 = 0;
+    var final_count: u64 = 0;
+    const rc1: i32 = cev_os_env_pack_all(raw.ptr, raw.len.@cast(u64), final_need.&, final_count.&);
+    if (rc1 != 0) {
+        return map_proc_err(rc1);
+    }
+    if (final_count == 0) {
+        if (raw.len > 0) {
+            mem.free(alloc, raw, 1);
+        }
+        return .Ok(EnvList {
+            items: [],
+            raw: [],
+            alloc: alloc,
+        });
+    }
+
+    const n: usize = final_count.@cast(usize);
+    const items_bytes: [] u8 = mem.alloc(alloc, n * @size(EnvVar), @align(EnvVar))!;
+    const items: [] EnvVar = items_bytes.ptr.@cast(.* EnvVar)[0..n];
+
+    var pos: usize = 0;
+    var idx: usize = 0;
+    const limit: usize = final_need.@cast(usize);
+    while ((idx < n) && (pos < limit)) {
+        const kstart: usize = pos;
+        while ((pos < limit) && (raw[pos] != 0)) {
+            pos += 1;
+        }
+        const key_s: str = raw[kstart..pos].@cast(str);
+        if (pos < limit) {
+            pos += 1;
+        }
+        const vstart: usize = pos;
+        while ((pos < limit) && (raw[pos] != 0)) {
+            pos += 1;
+        }
+        const val_s: str = raw[vstart..pos].@cast(str);
+        if (pos < limit) {
+            pos += 1;
+        }
+        items[idx] = EnvVar {
+            key: key_s,
+            value: val_s,
+        };
+        idx += 1;
+    }
+
+    return .Ok(EnvList {
+        items: items[0..idx],
+        raw: raw,
+        alloc: alloc,
+    });
+}
+
+reentrant fn env_service() (EnvCmd) EnvReply ! OsError {
+    while (true) {
+        const cmd: EnvCmd = receive;
+        switch (cmd) {
+            case .Get(pair): {
+                const (alloc, name) = pair;
+                const res: buf.Buf ! OsError = env_get_impl(alloc, name);
+                switch (res) {
+                    case .Ok(b): { reply .Ok(.One(b)); }
+                    case .NotFound: { reply .NotFound; }
+                    case .Permission: { reply .Permission; }
+                    case .Invalid: { reply .Invalid; }
+                    case .InvalidUtf8: { reply .InvalidUtf8; }
+                    case .OutOfMemory: { reply .OutOfMemory; }
+                    case .Other(c): { reply .Other(c); }
+                }
+            }
+            case .All(alloc): {
+                const res: EnvList ! OsError = env_all_impl(alloc);
+                switch (res) {
+                    case .Ok(list): { reply .Ok(.List(list)); }
+                    case .NotFound: { reply .NotFound; }
+                    case .Permission: { reply .Permission; }
+                    case .Invalid: { reply .Invalid; }
+                    case .InvalidUtf8: { reply .InvalidUtf8; }
+                    case .OutOfMemory: { reply .OutOfMemory; }
+                    case .Other(c): { reply .Other(c); }
+                }
+            }
+            case .Set(pair): {
+                const (name, val) = pair;
+                const rc: i32 = cev_os_env_set(name.ptr, name.len.@cast(u64), val.ptr, val.len.@cast(u64));
+                if (rc == 0) {
+                    reply .Ok(.Ok);
+                } else {
+                    reply map_proc_err(rc);
+                }
+            }
+            case .Unset(name): {
+                const rc: i32 = cev_os_env_unset(name.ptr, name.len.@cast(u64));
+                if (rc == 0) {
+                    reply .Ok(.Ok);
+                } else {
+                    reply map_proc_err(rc);
+                }
+            }
+            case .Quit: {
+                g_env_svc = null;
+                reply .Ok(.Ok);
+                break;
+            }
+        }
+    }
+}
+
+fn init() {
+    g_env_svc = env_service();
+}
+
+fn fini() {
+    if (g_env_svc != null) {
+        _ = g_env_svc.?(.Quit);
+    }
+}
+
+pub fn env_get(alloc: mem.Allocator, name: str) buf.Buf ! OsError {
+    if (g_env_svc == null) {
+        return .Invalid;
+    }
+    const r: EnvReply = g_env_svc.?(.Get((alloc, name)))!;
+    switch (r) {
+        case .One(b): { return .Ok(b); }
+        else: { return .Invalid; }
+    }
+}
+
+pub fn env(alloc: mem.Allocator) EnvList ! OsError {
+    if (g_env_svc == null) {
+        return .Invalid;
+    }
+    const r: EnvReply = g_env_svc.?(.All(alloc))!;
+    switch (r) {
+        case .List(list): { return .Ok(list); }
+        else: { return .Invalid; }
+    }
+}
+
+pub sync fn free_env(e: .* EnvList) {
+    if (e.*.items.len > 0) {
+        const bytes: [] u8 = e.*.items.ptr.@cast(.* u8)[0..(e.*.items.len * @size(EnvVar))];
+        mem.free(e.*.alloc, bytes, @align(EnvVar));
+    }
+    if (e.*.raw.len > 0) {
+        mem.free(e.*.alloc, e.*.raw, 1);
+    }
+    e.*.items = [];
+    e.*.raw = [];
+}
+
+pub fn set_env(name: str, val: str) void ! OsError {
+    if (g_env_svc == null) {
+        return .Invalid;
+    }
+    _ = g_env_svc.?(.Set((name, val)))!;
+    return .Ok;
+}
+
+pub fn unset_env(name: str) void ! OsError {
+    if (g_env_svc == null) {
+        return .Invalid;
+    }
+    _ = g_env_svc.?(.Unset(name))!;
+    return .Ok;
+}
+
+pub sync fn args(alloc: mem.Allocator) Args ! OsError {
+    var needed: u64 = 0;
+    var count: u64 = 0;
+    const rc0: i32 = cev_os_args_pack(null, 0, needed.&, count.&);
+    if ((rc0 == 0) && (count == 0)) {
+        return .Ok(Args {
+            items: [],
+            raw: [],
+            alloc: alloc,
+        });
+    }
+    if ((rc0 != 0) && (rc0 != -2)) {
+        return map_proc_err(rc0);
+    }
+
+    var raw: [] u8 = [];
+    if (needed > 0) {
+        raw = mem.alloc(alloc, needed.@cast(usize), 1)!;
+    }
+    errdefer {
+        if (raw.len > 0) {
+            mem.free(alloc, raw, 1);
+        }
+    }
+
+    var final_need: u64 = 0;
+    var final_count: u64 = 0;
+    const rc1: i32 = cev_os_args_pack(raw.ptr, raw.len.@cast(u64), final_need.&, final_count.&);
+    if (rc1 != 0) {
+        return map_proc_err(rc1);
+    }
+    if (final_count == 0) {
+        if (raw.len > 0) {
+            mem.free(alloc, raw, 1);
+        }
+        return .Ok(Args {
+            items: [],
+            raw: [],
+            alloc: alloc,
+        });
+    }
+
+    const n: usize = final_count.@cast(usize);
+    const items_bytes: [] u8 = mem.alloc(alloc, n * @size(str), @align(str))!;
+    const items: [] str = items_bytes.ptr.@cast(.* str)[0..n];
+
+    var pos: usize = 0;
+    var idx: usize = 0;
+    const limit: usize = final_need.@cast(usize);
+    while ((idx < n) && (pos < limit)) {
+        const start: usize = pos;
+        while ((pos < limit) && (raw[pos] != 0)) {
+            pos += 1;
+        }
+        items[idx] = raw[start..pos].@cast(str);
+        if (pos < limit) {
+            pos += 1;
+        }
+        idx += 1;
+    }
+
+    return .Ok(Args {
+        items: items[0..idx],
+        raw: raw,
+        alloc: alloc,
+    });
+}
+
+pub sync fn free_args(a: .* Args) {
+    if (a.*.items.len > 0) {
+        const bytes: [] u8 = a.*.items.ptr.@cast(.* u8)[0..(a.*.items.len * @size(str))];
+        mem.free(a.*.alloc, bytes, @align(str));
+    }
+    if (a.*.raw.len > 0) {
+        mem.free(a.*.alloc, a.*.raw, 1);
+    }
+    a.*.items = [];
+    a.*.raw = [];
+}
+
+pub sync fn cwd(alloc: mem.Allocator) buf.Buf ! OsError {
+    var needed: u64 = 0;
+    const rc0: i32 = cev_os_cwd_get(null, 0, needed.&);
+    if (rc0 == 0) {
+        return .Ok(buf.new(alloc));
+    }
+    if (rc0 != -2) {
+        return map_proc_err(rc0);
+    }
+
+    var attempt: u32 = 0;
+    while (attempt < 4) {
+        const cap: usize = needed.@cast(usize);
+        var b: buf.Buf = buf.with_capacity(alloc, cap)!;
+        errdefer { buf.deinit(b.&); }
+        var got_need: u64 = 0;
+        const rc: i32 = cev_os_cwd_get(b.data.ptr, cap.@cast(u64), got_need.&);
+        if (rc == 0) {
+            b.len = got_need.@cast(usize);
+            return .Ok(b);
+        }
+        if (rc == -2) {
+            buf.deinit(b.&);
+            needed = got_need;
+            attempt += 1;
+        } else {
+            return map_proc_err(rc);
+        }
+    }
+    return .Other(0);
+}
+
+pub sync fn set_cwd(dir: str) void ! OsError {
+    if (dir.len == 0) {
+        return .Invalid;
+    }
+    const rc: i32 = cev_os_cwd_set(dir.ptr, dir.len.@cast(u64));
+    if (rc != 0) {
+        return map_proc_err(rc);
+    }
+    return .Ok;
+}
+
+pub sync fn pid() u32 {
+    return cev_os_pid();
+}
+
+// Immediate OS termination (_exit / ExitProcess); skips defer and package fini().
+pub sync fn exit(code: i32) {
+    cev_os_exit_now(code);
+}
+
+// Immediate abnormal process termination.
+pub sync fn abort() {
+    cev_os_abort_now();
+}

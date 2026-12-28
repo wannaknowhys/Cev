@@ -344,6 +344,208 @@ int32_t cev_os_fs_size(int64_t handle, uint64_t *out_size) {
 #endif
 }
 
+#if defined(_WIN32)
+/* Transparent UTF-8 console write/read helpers for Windows interactive TTYs.
+ * Never mutates global console codepage (SetConsoleOutputCP / SetConsoleCP),
+ * so parent cmd/pwsh codepages remain untouched even on trap or os.exit(). */
+static volatile LONG g_cev_win_con_lock = 0;
+static uint8_t g_cev_win_con_carry[2][4];
+static uint8_t g_cev_win_con_carry_len[2] = {0u, 0u};
+
+static uint8_t g_cev_win_in_pending[1024];
+static size_t g_cev_win_in_pos = 0u;
+static size_t g_cev_win_in_len = 0u;
+
+static void cev_win_con_lock_acquire(void) {
+    while (InterlockedCompareExchange(&g_cev_win_con_lock, 1, 0) != 0) {
+        SwitchToThread();
+    }
+}
+
+static void cev_win_con_lock_release(void) {
+    InterlockedExchange(&g_cev_win_con_lock, 0);
+}
+
+/* Return number of trailing bytes (0..3) that start an incomplete UTF-8 sequence. */
+static size_t cev_utf8_incomplete_tail(const uint8_t *p, size_t len) {
+    if (len == 0u) {
+        return 0u;
+    }
+    size_t check = (len < 3u) ? len : 3u;
+    for (size_t back = 1u; back <= check; ++back) {
+        uint8_t b = p[len - back];
+        if (b < 0x80u) {
+            return 0u; /* ASCII ends cleanly */
+        }
+        if ((b & 0xC0u) != 0x80u) {
+            /* Found leading byte of a multi-byte sequence */
+            size_t expected = 0u;
+            if ((b & 0xE0u) == 0xC0u) expected = 2u;
+            else if ((b & 0xF0u) == 0xE0u) expected = 3u;
+            else if ((b & 0xF8u) == 0xF0u) expected = 4u;
+            else return 0u; /* Invalid lead byte: let converter emit U+FFFD */
+            return (back < expected) ? back : 0u;
+        }
+    }
+    return 0u;
+}
+
+static int32_t cev_win_write_utf8_chunk_wide(HANDLE h, const uint8_t *p, size_t len) {
+    size_t off = 0u;
+    wchar_t wbuf[1024];
+    while (off < len) {
+        size_t take = len - off;
+        if (take > 512u) {
+            take = 512u;
+            /* Avoid splitting a multi-byte UTF-8 sequence across internal 512B chunks. */
+            size_t tail = cev_utf8_incomplete_tail(p + off, take);
+            if (tail > 0u && tail < take) {
+                take -= tail;
+            }
+        }
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, (LPCCH)(p + off), (int)take,
+                                       wbuf, (int)(sizeof(wbuf) / sizeof(wbuf[0])));
+        if (wlen > 0) {
+            DWORD woff = 0u;
+            while (woff < (DWORD)wlen) {
+                DWORD wrote = 0u;
+                if (!WriteConsoleW(h, wbuf + woff, (DWORD)wlen - woff, &wrote, NULL)) {
+                    DWORD e = GetLastError();
+                    return (e != 0u) ? (int32_t)e : (int32_t)ERROR_GEN_FAILURE;
+                }
+                if (wrote == 0u) {
+                    break;
+                }
+                woff += wrote;
+            }
+        }
+        off += take;
+    }
+    return 0;
+}
+
+static int32_t cev_win_console_write_utf8(HANDLE h, uint32_t stream_idx,
+                                          const uint8_t *buf, size_t len) {
+    if (len == 0u) {
+        return 0;
+    }
+    cev_win_con_lock_acquire();
+    int32_t rc = 0;
+    uint8_t clen = g_cev_win_con_carry_len[stream_idx];
+    size_t pos = 0u;
+    if (clen > 0u) {
+        uint8_t lead = g_cev_win_con_carry[stream_idx][0];
+        size_t expected = 1u;
+        if ((lead & 0xE0u) == 0xC0u) expected = 2u;
+        else if ((lead & 0xF0u) == 0xE0u) expected = 3u;
+        else if ((lead & 0xF8u) == 0xF0u) expected = 4u;
+        while ((size_t)clen < expected && pos < len && (buf[pos] & 0xC0u) == 0x80u) {
+            g_cev_win_con_carry[stream_idx][clen++] = buf[pos++];
+        }
+        if ((size_t)clen == expected || (pos < len && (buf[pos] & 0xC0u) != 0x80u)) {
+            rc = cev_win_write_utf8_chunk_wide(h, g_cev_win_con_carry[stream_idx], (size_t)clen);
+            g_cev_win_con_carry_len[stream_idx] = 0u;
+            if (rc != 0) {
+                cev_win_con_lock_release();
+                return rc;
+            }
+        } else {
+            g_cev_win_con_carry_len[stream_idx] = clen;
+            cev_win_con_lock_release();
+            return 0;
+        }
+    }
+    size_t rem = len - pos;
+    if (rem > 0u) {
+        size_t tail = cev_utf8_incomplete_tail(buf + pos, rem);
+        size_t main_len = rem - tail;
+        if (main_len > 0u) {
+            rc = cev_win_write_utf8_chunk_wide(h, buf + pos, main_len);
+            if (rc != 0) {
+                cev_win_con_lock_release();
+                return rc;
+            }
+        }
+        if (tail > 0u) {
+            memcpy(g_cev_win_con_carry[stream_idx], buf + pos + main_len, tail);
+            g_cev_win_con_carry_len[stream_idx] = (uint8_t)tail;
+        }
+    }
+    cev_win_con_lock_release();
+    return 0;
+}
+
+static int32_t cev_win_console_read_utf8(HANDLE h, uint8_t *buf, size_t len, uint64_t *out_read) {
+    if (g_cev_win_in_pos < g_cev_win_in_len) {
+        size_t avail = g_cev_win_in_len - g_cev_win_in_pos;
+        size_t take = (len < avail) ? len : avail;
+        memcpy(buf, g_cev_win_in_pending + g_cev_win_in_pos, take);
+        g_cev_win_in_pos += take;
+        if (g_cev_win_in_pos >= g_cev_win_in_len) {
+            g_cev_win_in_pos = 0u;
+            g_cev_win_in_len = 0u;
+        }
+        *out_read = (uint64_t)take;
+        return 0;
+    }
+    wchar_t wbuf[257];
+    DWORD got = 0u;
+    if (!ReadConsoleW(h, wbuf, 256u, &got, NULL)) {
+        DWORD e = GetLastError();
+        return (e != 0u) ? (int32_t)e : (int32_t)ERROR_GEN_FAILURE;
+    }
+    if (got == 0u) {
+        *out_read = 0u;
+        return 0;
+    }
+    if (got > 0u && wbuf[got - 1u] >= 0xD800u && wbuf[got - 1u] <= 0xDBFFu) {
+        DWORD extra = 0u;
+        if (ReadConsoleW(h, wbuf + got, 1u, &extra, NULL) && extra == 1u) {
+            got += 1u;
+        }
+    }
+    int u8len = WideCharToMultiByte(CP_UTF8, 0, wbuf, (int)got,
+                                    (LPSTR)g_cev_win_in_pending,
+                                    (int)sizeof(g_cev_win_in_pending), NULL, NULL);
+    if (u8len <= 0) {
+        *out_read = 0u;
+        return 0;
+    }
+    g_cev_win_in_pos = 0u;
+    g_cev_win_in_len = (size_t)u8len;
+    size_t take = (len < g_cev_win_in_len) ? len : g_cev_win_in_len;
+    memcpy(buf, g_cev_win_in_pending, take);
+    g_cev_win_in_pos = take;
+    if (g_cev_win_in_pos >= g_cev_win_in_len) {
+        g_cev_win_in_pos = 0u;
+        g_cev_win_in_len = 0u;
+    }
+    *out_read = (uint64_t)take;
+    return 0;
+}
+#endif
+
+int32_t cev_os_stdio_is_tty(uint32_t stream_id) {
+#if defined(_WIN32)
+    DWORD std_id = 0u;
+    if (stream_id == 0u) std_id = STD_INPUT_HANDLE;
+    else if (stream_id == 1u) std_id = STD_OUTPUT_HANDLE;
+    else if (stream_id == 2u) std_id = STD_ERROR_HANDLE;
+    else return 0;
+    HANDLE h = GetStdHandle(std_id);
+    if (h == NULL || h == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    DWORD mode = 0u;
+    return GetConsoleMode(h, &mode) ? 1 : 0;
+#else
+    if (stream_id > 2u) {
+        return 0;
+    }
+    return isatty((int)stream_id) ? 1 : 0;
+#endif
+}
+
 int32_t cev_os_stdio_write(uint32_t stream_id, const uint8_t *buf, uint64_t len, uint64_t *out_written) {
     if (out_written == NULL) {
         return -1;
@@ -364,6 +566,15 @@ int32_t cev_os_stdio_write(uint32_t stream_id, const uint8_t *buf, uint64_t len,
     HANDLE h = GetStdHandle(std_id);
     if (h == NULL || h == INVALID_HANDLE_VALUE) {
         return (int32_t)ERROR_INVALID_HANDLE;
+    }
+    DWORD mode = 0u;
+    if (GetConsoleMode(h, &mode)) {
+        int32_t rc = cev_win_console_write_utf8(h, (stream_id == 1u) ? 0u : 1u, buf, (size_t)chunk);
+        if (rc != 0) {
+            return rc;
+        }
+        *out_written = chunk;
+        return 0;
     }
     DWORD done = 0u;
     if (!WriteFile(h, buf, (DWORD)chunk, &done, NULL)) {
@@ -403,6 +614,10 @@ int32_t cev_os_stdio_read(uint8_t *buf, uint64_t len, uint64_t *out_read) {
     HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
     if (h == NULL || h == INVALID_HANDLE_VALUE) {
         return (int32_t)ERROR_INVALID_HANDLE;
+    }
+    DWORD mode = 0u;
+    if (GetConsoleMode(h, &mode)) {
+        return cev_win_console_read_utf8(h, buf, (size_t)chunk, out_read);
     }
     DWORD got = 0u;
     if (!ReadFile(h, buf, (DWORD)chunk, &got, NULL)) {

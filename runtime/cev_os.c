@@ -17,3 +17,4 @@
 #include "os/os_signal.c"
 #include "os/os_lifecycle.c"
 #include "os/os_print.c"
+#include "os/os_process.c"

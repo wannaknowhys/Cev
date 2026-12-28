@@ -11,6 +11,12 @@ static void cev_win_write_std(DWORD std_handle_id, const char *ptr, size_t len) 
     if (h == NULL || h == INVALID_HANDLE_VALUE) {
         return;
     }
+    DWORD mode = 0u;
+    if (GetConsoleMode(h, &mode)) {
+        uint32_t sidx = (std_handle_id == STD_ERROR_HANDLE) ? 1u : 0u;
+        (void)cev_win_console_write_utf8(h, sidx, (const uint8_t *)ptr, len);
+        return;
+    }
     size_t off = 0u;
     while (off < len) {
         size_t rem = len - off;

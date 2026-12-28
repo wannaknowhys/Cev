@@ -245,7 +245,8 @@ def run_compile_and_exec_cases(
                 pass
 
         try:
-            run = run_cmd([str(exe_file)], timeout_sec=timeout_s, env=run_env, cwd=repo_root)
+            run_args = [str(x) for x in c.get("run_args", [])]
+            run = run_cmd([str(exe_file), *run_args], timeout_sec=timeout_s, env=run_env, cwd=repo_root)
             if run.timed_out:
                 print(f"[FAIL] runtime {label} [TIMEOUT after {timeout_s:.1f}s]")
                 failures += 1

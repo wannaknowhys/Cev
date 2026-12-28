@@ -1,0 +1,18 @@
+// E2E test: os.exit(code) terminates immediately (Option A) without running defer or fini().
+
+const os = import "std/os";
+
+fn init() {}
+
+fn fini() {
+    @println("SHOULD_NOT_RUN_FINI");
+}
+
+fn main() i32 {
+    defer {
+        @println("SHOULD_NOT_RUN_DEFER");
+    }
+    @println("before_exit");
+    os.exit(7);
+    return 0;
+}

@@ -20,10 +20,10 @@
 
 int _fltused = 1;
 
-extern int main(void);
+extern int main(int argc, char **argv);
 
 void cev_win_entry(void) {
-    int rc = main();
+    int rc = main(0, NULL);
     ExitProcess((UINT)rc);
 }
 
@@ -102,6 +102,14 @@ int memcmp(const void *a, const void *b, size_t n) {
 size_t strlen(const char *s) {
     size_t n = 0u;
     while (s[n] != '\0') {
+        n++;
+    }
+    return n;
+}
+
+size_t wcslen(const wchar_t *s) {
+    size_t n = 0u;
+    while (s[n] != L'\0') {
         n++;
     }
     return n;

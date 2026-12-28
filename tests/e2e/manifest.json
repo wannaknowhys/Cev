@@ -939,6 +939,34 @@
       ],
       "expect_nonzero": true,
       "expect_stderr_sub": "unwrap error result"
+    },
+    {
+      "name": "79_std_os_and_stdio_tty",
+      "file": "tests/e2e/lang/79_std_os_and_stdio_tty.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "run_args": [
+        "--flag",
+        "hello world",
+        "a\"b\\c",
+        "中文"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "std_os_ok_中\n"
+    },
+    {
+      "name": "80_std_os_exit_immediate",
+      "file": "tests/e2e/lang/80_std_os_exit_immediate.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "expect_rc": 7,
+      "expect_stdout": "before_exit\n"
     }
   ],
   "ir_checks": [

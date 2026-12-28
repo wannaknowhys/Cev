@@ -175,50 +175,48 @@ fn test_path(a: mem.Allocator) i32 {
         return 47;
     }
 
-    var out: buf.Buf = buf.new(a);
-    defer { buf.deinit(out.&); }
-
     // Normalize & join (POSIX)
-    path.normalize_posix(out.&, "/../a/./b/../c//")!;
-    if (@not(s.eql(buf.as_str(out.&), "/a/c"))) { return 48; }
+    var p1: buf.Buf = path.normalize_posix(a, "/../a/./b/../c//")!;
+    defer { buf.deinit(p1.&); }
+    if (@not(s.eql(buf.as_str(p1.&), "/a/c"))) { return 48; }
 
-    buf.clear(out.&);
-    path.normalize_posix(out.&, "../a/b/../../..")!;
-    if (@not(s.eql(buf.as_str(out.&), "../.."))) { return 49; }
+    var p2: buf.Buf = path.normalize_posix(a, "../a/b/../../..")!;
+    defer { buf.deinit(p2.&); }
+    if (@not(s.eql(buf.as_str(p2.&), "../.."))) { return 49; }
 
-    buf.clear(out.&);
-    path.join_posix(out.&, "/a/b", "/c/d")!;
-    if (@not(s.eql(buf.as_str(out.&), "/c/d"))) { return 50; }
+    var p3: buf.Buf = path.join_posix(a, "/a/b", "/c/d")!;
+    defer { buf.deinit(p3.&); }
+    if (@not(s.eql(buf.as_str(p3.&), "/c/d"))) { return 50; }
 
-    buf.clear(out.&);
-    path.join_posix(out.&, "a/b", "../c")!;
-    if (@not(s.eql(buf.as_str(out.&), "a/c"))) { return 51; }
+    var p4: buf.Buf = path.join_posix(a, "a/b", "../c")!;
+    defer { buf.deinit(p4.&); }
+    if (@not(s.eql(buf.as_str(p4.&), "a/c"))) { return 51; }
 
     // Normalize & join (Windows)
-    buf.clear(out.&);
-    path.join_windows(out.&, "C:/dir/sub", "../file.txt")!;
-    if (@not(s.eql(buf.as_str(out.&), "C:\\dir\\file.txt"))) { return 52; }
+    var p5: buf.Buf = path.join_windows(a, "C:/dir/sub", "../file.txt")!;
+    defer { buf.deinit(p5.&); }
+    if (@not(s.eql(buf.as_str(p5.&), "C:\\dir\\file.txt"))) { return 52; }
 
-    buf.clear(out.&);
-    path.join_windows(out.&, "C:\\dir", "D:/abs/x")!;
-    if (@not(s.eql(buf.as_str(out.&), "D:\\abs\\x"))) { return 53; }
+    var p6: buf.Buf = path.join_windows(a, "C:\\dir", "D:/abs/x")!;
+    defer { buf.deinit(p6.&); }
+    if (@not(s.eql(buf.as_str(p6.&), "D:\\abs\\x"))) { return 53; }
 
     // Relative (POSIX & Windows & error cases)
-    buf.clear(out.&);
-    switch (path.relative_posix(out.&, "/a/b/c", "/a/d/e")) {
-        case .Ok: {}
+    var r_posix: buf.Buf = switch (path.relative_posix(a, "/a/b/c", "/a/d/e")) {
+        case .Ok(b): b,
         else: { return 54; }
-    }
-    if (@not(s.eql(buf.as_str(out.&), "../../d/e"))) { return 55; }
+    };
+    defer { buf.deinit(r_posix.&); }
+    if (@not(s.eql(buf.as_str(r_posix.&), "../../d/e"))) { return 55; }
 
-    buf.clear(out.&);
-    switch (path.relative_windows(out.&, "C:\\Work\\Proj", "c:/work/other/f.cev")) {
-        case .Ok: {}
+    var r_win: buf.Buf = switch (path.relative_windows(a, "C:\\Work\\Proj", "c:/work/other/f.cev")) {
+        case .Ok(b): b,
         else: { return 56; }
-    }
-    if (@not(s.eql(buf.as_str(out.&), "..\\other\\f.cev"))) { return 57; }
+    };
+    defer { buf.deinit(r_win.&); }
+    if (@not(s.eql(buf.as_str(r_win.&), "..\\other\\f.cev"))) { return 57; }
 
-    const diff_roots: bool = switch (path.relative_windows(out.&, "C:\\a", "D:\\a")) {
+    const diff_roots: bool = switch (path.relative_windows(a, "C:\\a", "D:\\a")) {
         case .DifferentRoots: true,
         else: false,
     };
@@ -227,8 +225,7 @@ fn test_path(a: mem.Allocator) i32 {
     // Verify package-local handler maps mem.AllocError -> PathError.OutOfMemory inside std/path
     var tiny_mem: [4] u8 = [0, 0, 0, 0];
     var fba: mem.FixedBufferAllocator = mem.fixed_buffer_init(tiny_mem[..]);
-    var tiny_out: buf.Buf = buf.new(mem.fixed_buffer_allocator(fba.&));
-    const oom_mapped: bool = switch (path.relative_posix(tiny_out.&, "/a/b/c/d/e/f", "/a/x/y/z/w/v")) {
+    const oom_mapped: bool = switch (path.relative_posix(mem.fixed_buffer_allocator(fba.&), "/a/b/c/d/e/f", "/a/x/y/z/w/v")) {
         case .OutOfMemory: true,
         else: false,
     };

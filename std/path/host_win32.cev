@@ -27,14 +27,14 @@ pub sync fn stem(p: str) str {
     return stem_for(.Windows, p);
 }
 
-pub sync fn normalize(out: .* buf.Buf, p: str) void ! mem.AllocError {
-    return normalize_for(.Windows, out, p);
+pub sync fn normalize(alloc: mem.Allocator, p: str) buf.Buf ! mem.AllocError {
+    return normalize_for(.Windows, alloc, p);
 }
 
-pub sync fn join(out: .* buf.Buf, a: str, b: str) void ! mem.AllocError {
-    return join_for(.Windows, out, a, b);
+pub sync fn join(alloc: mem.Allocator, a: str, b: str) buf.Buf ! mem.AllocError {
+    return join_for(.Windows, alloc, a, b);
 }
 
-pub sync fn relative(out: .* buf.Buf, base: str, target: str) void ! PathError {
-    return relative_for(.Windows, out, base, target);
+pub sync fn relative(alloc: mem.Allocator, base: str, target: str) buf.Buf ! PathError {
+    return relative_for(.Windows, alloc, base, target);
 }
