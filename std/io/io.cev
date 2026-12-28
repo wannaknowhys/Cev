@@ -16,6 +16,7 @@ pub enum IoError {
     BrokenPipe: i32,
     UnexpectedEof,
     WriteZero,
+    OutOfMemory,
     Other: i32,
 }
 
@@ -49,6 +50,7 @@ pub sync fn map_os_err(code: i32) IoError {
     if (kind == 4) { return .Invalid(code); }
     if (kind == 6) { return .AlreadyExists(code); }
     if (kind == 7) { return .BrokenPipe(code); }
+    if (kind == 8) { return .OutOfMemory; }
     return .Other(code);
 }
 
@@ -72,5 +74,6 @@ pub sync fn classify_rw_error(kind: i32,
     if (kind == 4) { return .Invalid(code); }
     if (kind == 6) { return .AlreadyExists(code); }
     if (kind == 7) { return .BrokenPipe(code); }
+    if (kind == 8) { return .OutOfMemory; }
     return .Other(code);
 }

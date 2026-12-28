@@ -17,7 +17,7 @@ const buf = import "std/buf";
 const io = import "std/io";
 
 handler (mem.AllocError) io.IoError {
-    return .Other(12);
+    return .OutOfMemory;
 }
 
 pub enum QuitDir {
@@ -231,6 +231,7 @@ pub reentrant fn slice_source(data: [] const u8, chunk_size: usize) (Cmd) Reply 
                             case .BrokenPipe(c): { has_err = true; push_err = .BrokenPipe(c); break; }
                             case .UnexpectedEof: { has_err = true; push_err = .UnexpectedEof; break; }
                             case .WriteZero: { has_err = true; push_err = .WriteZero; break; }
+                            case .OutOfMemory: { has_err = true; push_err = .OutOfMemory; break; }
                             case .Other(c): { has_err = true; push_err = .Other(c); break; }
                         }
                     }
@@ -285,6 +286,7 @@ pub reentrant fn slice_source(data: [] const u8, chunk_size: usize) (Cmd) Reply 
                             case .BrokenPipe(c): { has_err = true; push_err = .BrokenPipe(c); break; }
                             case .UnexpectedEof: { has_err = true; push_err = .UnexpectedEof; break; }
                             case .WriteZero: { has_err = true; push_err = .WriteZero; break; }
+                            case .OutOfMemory: { has_err = true; push_err = .OutOfMemory; break; }
                             case .Other(c): { has_err = true; push_err = .Other(c); break; }
                         }
                     }
@@ -350,7 +352,7 @@ pub reentrant fn buf_drain(out: .* buf.Buf) (Cmd) Reply ! io.IoError {
             case .OnChunk(bytes): {
                 switch (buf.push(out, bytes)) {
                     case .Ok: { reply .Ok(.Continue); }
-                    case .OutOfMemory: { reply .Other(12); }
+                    case .OutOfMemory: { reply .OutOfMemory; }
                     case .InvalidAlign: { reply .Invalid(0); }
                 }
             }
@@ -373,7 +375,7 @@ pub reentrant fn buf_drain(out: .* buf.Buf) (Cmd) Reply ! io.IoError {
                                         } else {
                                             switch (buf.push(out, scratch[0..n])) {
                                                 case .Ok: {}
-                                                case .OutOfMemory: { has_err = true; err_out = .Other(12); done = true; }
+                                                case .OutOfMemory: { has_err = true; err_out = .OutOfMemory; done = true; }
                                                 case .InvalidAlign: { has_err = true; err_out = .Invalid(0); done = true; }
                                             }
                                         }
@@ -390,6 +392,7 @@ pub reentrant fn buf_drain(out: .* buf.Buf) (Cmd) Reply ! io.IoError {
                             case .BrokenPipe(c): { has_err = true; err_out = .BrokenPipe(c); done = true; }
                             case .UnexpectedEof: { has_err = true; err_out = .UnexpectedEof; done = true; }
                             case .WriteZero: { has_err = true; err_out = .WriteZero; done = true; }
+                            case .OutOfMemory: { has_err = true; err_out = .OutOfMemory; done = true; }
                             case .Other(c): { has_err = true; err_out = .Other(c); done = true; }
                         }
                     }
@@ -508,7 +511,7 @@ pub reentrant fn buffered_filter(alloc: mem.Allocator, cap: usize) (Cmd) Reply !
                                 reply .Ok(.Continue);
                             }
                         }
-                        case .OutOfMemory: { reply .Other(12); }
+                        case .OutOfMemory: { reply .OutOfMemory; }
                         case .InvalidAlign: { reply .Invalid(0); }
                     }
                 }
@@ -588,7 +591,7 @@ pub reentrant fn buffered_filter(alloc: mem.Allocator, cap: usize) (Cmd) Reply !
                                     else: { reply r; }
                                 }
                             }
-                            case .OutOfMemory: { reply .Other(12); }
+                            case .OutOfMemory: { reply .OutOfMemory; }
                             case .InvalidAlign: { reply .Invalid(0); }
                         }
                     } else {

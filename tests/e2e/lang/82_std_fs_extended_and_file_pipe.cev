@@ -1,0 +1,338 @@
+// E2E test: Step 2C std/fs extensions + DIO copy_file (unaligned tail truncation)
+// + fs.file_node wired into std/pipe (Push & Pull file-to-file streaming).
+
+const mem = import "std/mem";
+const buf = import "std/buf";
+const s = import "std/str";
+const path = import "std/path";
+const io = import "std/io";
+const pipe = import "std/pipe";
+const fs = import "std/fs";
+
+reentrant fn xor_codec(key: u8) (pipe.Cmd) pipe.Reply ! io.IoError {
+    var up: ?pipe.Node = null;
+    var down: ?pipe.Node = null;
+
+    while (true) {
+        const cmd: pipe.Cmd = receive;
+        switch (cmd) {
+            case .Wire(pair): {
+                const (u, d) = pair;
+                up = u;
+                down = d;
+                reply .Ok(.Continue);
+            }
+            case .OnChunk(bytes): {
+                if (down == null) {
+                    reply .Invalid(0);
+                } else {
+                    var tmp: [4096] u8;
+                    var off: usize = 0;
+                    var out_rep: pipe.Reply = .Continue;
+                    var has_err: bool = false;
+                    var err_out: io.IoError = .Invalid(0);
+                    while (off < bytes.len) {
+                        var n: usize = bytes.len - off;
+                        if (n > 4096) { n = 4096; }
+                        var i: usize = 0;
+                        while (i < n) {
+                            tmp[i] = bytes[off + i] ^ key;
+                            i += 1;
+                        }
+                        off += n;
+                        const r: pipe.Reply ! io.IoError = down.?(.OnChunk(tmp[0..n]));
+                        switch (r) {
+                            case .Ok(ack): {
+                                out_rep = ack;
+                                switch (ack) {
+                                    case .Continue: {}
+                                    else: { break; }
+                                }
+                            }
+                            case .NotFound(c): { has_err = true; err_out = .NotFound(c); break; }
+                            case .Permission(c): { has_err = true; err_out = .Permission(c); break; }
+                            case .Busy(c): { has_err = true; err_out = .Busy(c); break; }
+                            case .Invalid(c): { has_err = true; err_out = .Invalid(c); break; }
+                            case .AlreadyExists(c): { has_err = true; err_out = .AlreadyExists(c); break; }
+                            case .Misaligned(c): { has_err = true; err_out = .Misaligned(c); break; }
+                            case .BrokenPipe(c): { has_err = true; err_out = .BrokenPipe(c); break; }
+                            case .UnexpectedEof: { has_err = true; err_out = .UnexpectedEof; break; }
+                            case .WriteZero: { has_err = true; err_out = .WriteZero; break; }
+                            case .OutOfMemory: { has_err = true; err_out = .OutOfMemory; break; }
+                            case .Other(c): { has_err = true; err_out = .Other(c); break; }
+                        }
+                    }
+                    if (has_err) { reply err_out; } else { reply .Ok(out_rep); }
+                }
+            }
+            case .Pull(dst): {
+                if (up == null) {
+                    reply .Invalid(0);
+                } else {
+                    const r: pipe.Reply ! io.IoError = up.?(.Pull(dst));
+                    switch (r) {
+                        case .Ok(rep): {
+                            switch (rep) {
+                                case .Bytes(n): {
+                                    var i: usize = 0;
+                                    while (i < n) {
+                                        dst[i] = dst[i] ^ key;
+                                        i += 1;
+                                    }
+                                    reply .Ok(.Bytes(n));
+                                }
+                                else: { reply .Ok(rep); }
+                            }
+                        }
+                        else: { reply r; }
+                    }
+                }
+            }
+            case .Eof: {
+                if (down != null) { const er = down.?(.Eof); reply er; }
+                else { reply .Ok(.Continue); }
+            }
+            case .Flush: {
+                if (down != null) { const fr = down.?(.Flush); reply fr; }
+                else { reply .Ok(.Continue); }
+            }
+            case .Pause: {
+                if (up != null) { const pr = up.?(.Pause); reply pr; }
+                else { reply .Ok(.Continue); }
+            }
+            case .Resume: {
+                if (up != null) { const rr = up.?(.Resume); reply rr; }
+                else { reply .Ok(.Continue); }
+            }
+            case .Error(e): {
+                if (down != null) { const er = down.?(.Error(e)); reply er; }
+                else { reply .Ok(.Stop); }
+            }
+            case .Start: { reply .Ok(.Continue); }
+            case .Quit(dir): {
+                pipe.propagate_quit(dir, up, down);
+                reply .Ok(.Continue);
+                break;
+            }
+        }
+    }
+}
+
+fn main() i32 {
+    const a: mem.Allocator = mem.mi_allocator();
+    const root: str = "temp/e2e_82_fs_test_tree";
+
+    // Pre-clean any leftover from an interrupted run
+    _ = await fs.remove_dir_all(a, root);
+    defer { _ = await fs.remove_dir_all(a, root); }
+
+    // 1. exists (false), mkdir_all, exists (true), stat
+    const ex0: bool = switch (await fs.exists(root)) {
+        case .Ok(v): v,
+        else: { return 10; }
+    };
+    if (ex0) { return 11; }
+
+    var nested: buf.Buf = path.join(a, root, "sub/deep").@unwrap();
+    defer { buf.deinit(nested.&); }
+    switch (await fs.mkdir_all(buf.as_str(nested.&))) {
+        case .Ok: {}
+        else: { return 12; }
+    }
+    // Idempotent mkdir_all on existing dir
+    switch (await fs.mkdir_all(buf.as_str(nested.&))) {
+        case .Ok: {}
+        else: { return 13; }
+    }
+
+    const ex1: bool = switch (await fs.exists(buf.as_str(nested.&))) {
+        case .Ok(v): v,
+        else: { return 14; }
+    };
+    if (@not(ex1)) { return 15; }
+
+    const dst_st: fs.Stat = switch (await fs.stat(buf.as_str(nested.&))) {
+        case .Ok(st): st,
+        else: { return 16; }
+    };
+    const is_dir: bool = switch (dst_st.kind) {
+        case .Dir: true,
+        else: false,
+    };
+    if (@not(is_dir)) { return 17; }
+
+    // 2. write_file + read_file + stat + lstat + truncate
+    var f1p: buf.Buf = path.join(a, buf.as_str(nested.&), "hello.txt").@unwrap();
+    defer { buf.deinit(f1p.&); }
+    switch (await fs.write_file(buf.as_str(f1p.&), "hello cev fs!")) {
+        case .Ok: {}
+        else: { return 20; }
+    }
+    var got1: buf.Buf = switch (await fs.read_file(a, buf.as_str(f1p.&))) {
+        case .Ok(b): b,
+        else: { return 21; }
+    };
+    defer { buf.deinit(got1.&); }
+    if (@not(s.eql(buf.as_str(got1.&), "hello cev fs!"))) { return 22; }
+
+    const fst: fs.Stat = switch (await fs.lstat(buf.as_str(f1p.&))) {
+        case .Ok(st): st,
+        else: { return 23; }
+    };
+    const is_file: bool = switch (fst.kind) {
+        case .File: true,
+        else: false,
+    };
+    if (@not(is_file) || (fst.size != 13) || (fst.mtime_ns <= 0)) { return 24; }
+
+    // mkdir_all on an existing regular file must fail closed (.AlreadyExists)
+    const dir_on_file: bool = switch (await fs.mkdir_all(buf.as_str(f1p.&))) {
+        case .AlreadyExists(_): true,
+        else: false,
+    };
+    if (@not(dir_on_file)) { return 25; }
+
+    // 3. rename (including overwrite) + read_dir
+    var f2p: buf.Buf = path.join(a, buf.as_str(nested.&), "renamed.txt").@unwrap();
+    defer { buf.deinit(f2p.&); }
+    switch (await fs.rename(buf.as_str(f1p.&), buf.as_str(f2p.&))) {
+        case .Ok: {}
+        else: { return 30; }
+    }
+    if (fs.exists(buf.as_str(f1p.&)).@unwrap()) { return 31; }
+    if (@not(fs.exists(buf.as_str(f2p.&)).@unwrap())) { return 32; }
+
+    var dlist: fs.DirList = switch (await fs.read_dir(a, buf.as_str(nested.&))) {
+        case .Ok(l): l,
+        else: { return 33; }
+    };
+    defer { fs.free_dir(dlist.&); }
+    if ((dlist.items.len != 1) || @not(s.eql(dlist.items[0].name, "renamed.txt"))) {
+        return 34;
+    }
+
+    // 4. DIO copy_file with > 64 KiB unaligned tail size (70001 bytes = 65536 + 4465)
+    //    Verifies full 64 KiB aligned DIO transfer + padded tail write + exact truncate!
+    var big_src: buf.Buf = path.join(a, root, "big_src.bin").@unwrap();
+    defer { buf.deinit(big_src.&); }
+    var big_dst: buf.Buf = path.join(a, root, "big_dst.bin").@unwrap();
+    defer { buf.deinit(big_dst.&); }
+
+    var payload: buf.Buf = buf.with_capacity(a, 70001).@unwrap();
+    defer { buf.deinit(payload.&); }
+    var bi: usize = 0;
+    while (bi < 70001) {
+        payload.data[bi] = ((bi * 31 + 7) & 255).@cast(u8);
+        bi += 1;
+    }
+    payload.len = 70001;
+    switch (await fs.write_file(buf.as_str(big_src.&), buf.as_slice(payload.&))) {
+        case .Ok: {}
+        else: { return 40; }
+    }
+    const copied: u64 = switch (await fs.copy_file(buf.as_str(big_src.&), buf.as_str(big_dst.&))) {
+        case .Ok(n): n,
+        else: { return 41; }
+    };
+    if (copied != 70001) { return 42; }
+
+    const dst_big_st: fs.Stat = fs.stat(buf.as_str(big_dst.&)).@unwrap();
+    if (dst_big_st.size != 70001) { return 43; }
+
+    var verify_big: buf.Buf = fs.read_file(a, buf.as_str(big_dst.&)).@unwrap();
+    defer { buf.deinit(verify_big.&); }
+    if (verify_big.len != 70001) { return 44; }
+    bi = 0;
+    while (bi < 70001) {
+        if (verify_big.data[bi] != payload.data[bi]) { return 45; }
+        bi += 1;
+    }
+
+    // Also test 0-byte empty file copy_file
+    var empty_src: buf.Buf = path.join(a, root, "empty_src.bin").@unwrap();
+    defer { buf.deinit(empty_src.&); }
+    var empty_dst: buf.Buf = path.join(a, root, "empty_dst.bin").@unwrap();
+    defer { buf.deinit(empty_dst.&); }
+    fs.write_file(buf.as_str(empty_src.&), "").@unwrap();
+    if (fs.copy_file(buf.as_str(empty_src.&), buf.as_str(empty_dst.&)).@unwrap() != 0) {
+        return 46;
+    }
+    if (fs.stat(buf.as_str(empty_dst.&)).@unwrap().size != 0) {
+        return 47;
+    }
+
+    // Direct fs.truncate verification on a newly written file
+    var trunc_p: buf.Buf = path.join(a, root, "trunc.bin").@unwrap();
+    defer { buf.deinit(trunc_p.&); }
+    {
+        var tf: fs.File = fs.open_mode(buf.as_str(trunc_p.&), .WriteCreateTrunc).@unwrap();
+        defer { _ = fs.close(tf.&); }
+        fs.write_all_at(tf.&, "0123456789abcdef", 0).@unwrap();
+        fs.truncate(tf.&, 6).@unwrap();
+    }
+    var trunc_got: buf.Buf = fs.read_file(a, buf.as_str(trunc_p.&)).@unwrap();
+    defer { buf.deinit(trunc_got.&); }
+    if (@not(s.eql(buf.as_str(trunc_got.&), "012345"))) {
+        return 48;
+    }
+
+    // 5. fs.file_node wired into std/pipe:
+    //    5a. Push mode: file_node(f2p, 5) -> xor_codec(0x5A) -> file_node(enc_path, 0)
+    //    5b. Pull mode: file_node(enc_path, 0) -> xor_codec(0x5A) -> file_node(dec_path, 0)
+    var enc_path: buf.Buf = path.join(a, root, "enc.bin").@unwrap();
+    defer { buf.deinit(enc_path.&); }
+    var dec_path: buf.Buf = path.join(a, root, "dec.txt").@unwrap();
+    defer { buf.deinit(dec_path.&); }
+
+    {
+        var sf: fs.File = fs.open_mode(buf.as_str(f2p.&), .ReadOnly).@unwrap();
+        defer { _ = fs.close(sf.&); }
+        var df: fs.File = fs.open_mode(buf.as_str(enc_path.&), .WriteCreateTrunc).@unwrap();
+        defer { _ = fs.close(df.&); }
+
+        const nodes: [3] pipe.Node = [
+            fs.file_node(sf.&, 5),
+            xor_codec(0x5A),
+            fs.file_node(df.&, 0),
+        ];
+        var p: pipe.Pipe = pipe.build(nodes[..]).@unwrap();
+        defer { pipe.close(p.&); }
+        pipe.run(p.&).@unwrap();
+    }
+
+    {
+        var sf: fs.File = fs.open_mode(buf.as_str(enc_path.&), .ReadOnly).@unwrap();
+        defer { _ = fs.close(sf.&); }
+        var df: fs.File = fs.open_mode(buf.as_str(dec_path.&), .WriteCreateTrunc).@unwrap();
+        defer { _ = fs.close(df.&); }
+
+        const nodes: [3] pipe.Node = [
+            fs.file_node(sf.&, 0),
+            xor_codec(0x5A),
+            fs.file_node(df.&, 0),
+        ];
+        var p: pipe.Pipe = pipe.build(nodes[..]).@unwrap();
+        defer { pipe.close(p.&); }
+        pipe.run(p.&).@unwrap();
+    }
+
+    var dec: buf.Buf = fs.read_file(a, buf.as_str(dec_path.&)).@unwrap();
+    defer { buf.deinit(dec.&); }
+    if (@not(s.eql(buf.as_str(dec.&), "hello cev fs!"))) {
+        return 50;
+    }
+
+    // 6. remove_file + remove_dir_all cleanup verification
+    switch (fs.remove_file(buf.as_str(empty_dst.&))) {
+        case .Ok: {}
+        else: { return 60; }
+    }
+    switch (fs.remove_dir_all(a, root)) {
+        case .Ok: {}
+        else: { return 61; }
+    }
+    if (fs.exists(root).@unwrap()) { return 62; }
+
+    @println("std_fs_2c_ok");
+    return 0;
+}

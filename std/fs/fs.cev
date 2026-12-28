@@ -28,8 +28,43 @@
 //   process umask). Ignored on Windows.
 
 const io = import "std/io";
+const mem = import "std/mem";
+const buf = import "std/buf";
+const path = import "std/path";
+const str_mod = import "std/str";
+const pipe = import "std/pipe";
 
 pub typedef IoError = io.IoError;
+
+handler (mem.AllocError) IoError {
+    return .OutOfMemory;
+}
+
+pub enum FileKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+pub struct Stat {
+    kind: FileKind,
+    size: u64,
+    mtime_ns: i64,
+    mode: u32,
+    readonly: bool,
+}
+
+pub struct DirEntry {
+    name: str,
+    kind: FileKind,
+}
+
+pub struct DirList {
+    items: [] DirEntry,
+    raw: [] u8,
+    alloc: mem.Allocator,
+}
 
 pub enum OpenAccess {
     ReadOnly,
@@ -74,6 +109,28 @@ extern await fn cev_os_fs_open(path_ptr: .* const u8,
                                out_handle: .* i64) i32;
 extern await fn cev_os_fs_close(handle: i64) i32;
 extern await fn cev_os_fs_size(handle: i64, out_size: .* u64) i32;
+extern await fn cev_os_fs_truncate(handle: i64, new_size: u64) i32;
+extern await fn cev_os_fs_stat(path_ptr: .* const u8,
+                               path_len: u64,
+                               follow_links: u32,
+                               out_kind: .* u32,
+                               out_size: .* u64,
+                               out_mtime_ns: .* i64,
+                               out_mode: .* u32,
+                               out_readonly: .* u32) i32;
+extern await fn cev_os_fs_mkdir(path_ptr: .* const u8, path_len: u64) i32;
+extern await fn cev_os_fs_remove_file(path_ptr: .* const u8, path_len: u64) i32;
+extern await fn cev_os_fs_remove_dir(path_ptr: .* const u8, path_len: u64) i32;
+extern await fn cev_os_fs_rename(from_ptr: .* const u8,
+                                 from_len: u64,
+                                 to_ptr: .* const u8,
+                                 to_len: u64) i32;
+extern await fn cev_os_fs_read_dir_pack(path_ptr: .* const u8,
+                                        path_len: u64,
+                                        out_buf: ?.* u8,
+                                        cap: u64,
+                                        out_needed: .* u64,
+                                        out_count: .* u64) i32;
 extern sync fn cev_os_io_err_kind(os_err: i32) i32;
 
 global const IO_OP_READ_AT: u32 = 1;
@@ -293,4 +350,685 @@ pub fn close(f: .* File) void ! IoError {
         return map_os_err(rc);
     }
     return .Ok;
+}
+
+pub fn truncate(f: .* File, new_size: u64) void ! IoError {
+    if (@not(acquire_inflight(f))) {
+        return .Invalid(0);
+    }
+    defer { release_inflight(f); }
+
+    const rc: i32 = await cev_os_fs_truncate(f.*.handle, new_size);
+    if (rc != 0) {
+        return map_os_err(rc);
+    }
+    return .Ok;
+}
+
+sync fn decode_file_kind(raw: u32) FileKind {
+    if (raw == 0) { return .File; }
+    if (raw == 1) { return .Dir; }
+    if (raw == 2) { return .Symlink; }
+    return .Other;
+}
+
+fn stat_impl(p: str, follow_links: u32) Stat ! IoError {
+    if (p.len == 0) {
+        return .Invalid(0);
+    }
+    var kind_u32: u32 = 3;
+    var sz: u64 = 0;
+    var mtime_ns: i64 = 0;
+    var mode_bits: u32 = 0;
+    var ro_u32: u32 = 0;
+    const rc: i32 = await cev_os_fs_stat(
+        p.ptr, p.len.@cast(u64), follow_links,
+        kind_u32.&, sz.&, mtime_ns.&, mode_bits.&, ro_u32.&);
+    if (rc != 0) {
+        return map_os_err(rc);
+    }
+    return .Ok(Stat {
+        kind: decode_file_kind(kind_u32),
+        size: sz,
+        mtime_ns: mtime_ns,
+        mode: mode_bits,
+        readonly: (ro_u32 != 0),
+    });
+}
+
+pub fn stat(p: str) Stat ! IoError {
+    return await stat_impl(p, 1);
+}
+
+pub fn lstat(p: str) Stat ! IoError {
+    return await stat_impl(p, 0);
+}
+
+// Fail-closed existence check: returns .Ok(false) only on .NotFound,
+// and propagates permission/invalid/other OS errors.
+pub fn exists(p: str) bool ! IoError {
+    const res: Stat ! IoError = await stat(p);
+    switch (res) {
+        case .Ok(_): { return .Ok(true); }
+        case .NotFound(_): { return .Ok(false); }
+        case .Permission(c): { return .Permission(c); }
+        case .Busy(c): { return .Busy(c); }
+        case .Invalid(c): { return .Invalid(c); }
+        case .AlreadyExists(c): { return .AlreadyExists(c); }
+        case .Misaligned(c): { return .Misaligned(c); }
+        case .BrokenPipe(c): { return .BrokenPipe(c); }
+        case .UnexpectedEof: { return .UnexpectedEof; }
+        case .WriteZero: { return .WriteZero; }
+        case .OutOfMemory: { return .OutOfMemory; }
+        case .Other(c): { return .Other(c); }
+    }
+}
+
+// Reads the entire file at `p` into a newly allocated std/buf.Buf.
+pub fn read_file(alloc: mem.Allocator, p: str) buf.Buf ! IoError {
+    var f: File = await open_mode(p, .ReadOnly)!;
+    defer { _ = await close(f.&); }
+
+    var out: buf.Buf = buf.new(alloc);
+    errdefer { buf.deinit(out.&); }
+
+    switch (await file_size(f.&)) {
+        case .Ok(sz): {
+            if ((sz > 0) && (sz <= 67108864)) {
+                buf.reserve(out.&, sz.@cast(usize))!;
+            }
+        }
+        else: {}
+    }
+
+    var scratch: [16384] u8;
+    var off: u64 = 0;
+    while (true) {
+        const n: usize = await read_at(f.&, scratch[..], off)!;
+        if (n == 0) {
+            break;
+        }
+        buf.push(out.&, scratch[0..n])!;
+        off += n.@cast(u64);
+    }
+    return .Ok(out);
+}
+
+// Creates or truncates `p` and writes all bytes of `data`.
+pub fn write_file(p: str, data: [] const u8) void ! IoError {
+    var f: File = await open_mode(p, .WriteCreateTrunc)!;
+    const wres: void ! IoError = await write_all_at(f.&, data, 0);
+    const cres: void ! IoError = await close(f.&);
+    switch (wres) {
+        case .Ok: { return cres; }
+        else: { return wres; }
+    }
+}
+
+pub fn mkdir(p: str) void ! IoError {
+    if (p.len == 0) {
+        return .Invalid(0);
+    }
+    const rc: i32 = await cev_os_fs_mkdir(p.ptr, p.len.@cast(u64));
+    if (rc != 0) {
+        return map_os_err(rc);
+    }
+    return .Ok;
+}
+
+pub fn mkdir_all(p: str) void ! IoError {
+    if (p.len == 0) {
+        return .Invalid(0);
+    }
+    const r0: void ! IoError = await mkdir(p);
+    switch (r0) {
+        case .Ok: { return .Ok; }
+        case .AlreadyExists(c): {
+            const st: Stat = await stat(p)!;
+            switch (st.kind) {
+                case .Dir: { return .Ok; }
+                else: { return .AlreadyExists(c); }
+            }
+        }
+        case .NotFound(c): {
+            const parent: str = path.dirname(p);
+            if ((parent.len == 0) || str_mod.eql(parent, p)) {
+                return .NotFound(c);
+            }
+            await mkdir_all(parent)!;
+            const r1: void ! IoError = await mkdir(p);
+            switch (r1) {
+                case .Ok: { return .Ok; }
+                case .AlreadyExists(c2): {
+                    const st: Stat = await stat(p)!;
+                    switch (st.kind) {
+                        case .Dir: { return .Ok; }
+                        else: { return .AlreadyExists(c2); }
+                    }
+                }
+                else: { return r1; }
+            }
+        }
+        else: { return r0; }
+    }
+}
+
+pub fn remove_file(p: str) void ! IoError {
+    if (p.len == 0) {
+        return .Invalid(0);
+    }
+    const rc: i32 = await cev_os_fs_remove_file(p.ptr, p.len.@cast(u64));
+    if (rc != 0) {
+        return map_os_err(rc);
+    }
+    return .Ok;
+}
+
+pub fn remove_dir(p: str) void ! IoError {
+    if (p.len == 0) {
+        return .Invalid(0);
+    }
+    const rc: i32 = await cev_os_fs_remove_dir(p.ptr, p.len.@cast(u64));
+    if (rc != 0) {
+        return map_os_err(rc);
+    }
+    return .Ok;
+}
+
+pub fn rename(from: str, to: str) void ! IoError {
+    if ((from.len == 0) || (to.len == 0)) {
+        return .Invalid(0);
+    }
+    const rc: i32 = await cev_os_fs_rename(
+        from.ptr, from.len.@cast(u64), to.ptr, to.len.@cast(u64));
+    if (rc != 0) {
+        return map_os_err(rc);
+    }
+    return .Ok;
+}
+
+pub fn read_dir(alloc: mem.Allocator, p: str) DirList ! IoError {
+    if (p.len == 0) {
+        return .Invalid(0);
+    }
+    var needed: u64 = 0;
+    var count: u64 = 0;
+    const rc0: i32 = await cev_os_fs_read_dir_pack(p.ptr, p.len.@cast(u64), null, 0, needed.&, count.&);
+    if ((rc0 == 0) && (count == 0)) {
+        return .Ok(DirList {
+            items: [],
+            raw: [],
+            alloc: alloc,
+        });
+    }
+    if ((rc0 != 0) && (rc0 != -2)) {
+        if (rc0 == -6) { return .OutOfMemory; }
+        if (rc0 < 0) { return .Invalid(0); }
+        return map_os_err(rc0);
+    }
+
+    var attempt: u32 = 0;
+    while (attempt < 4) {
+        var raw: [] u8 = [];
+        if (needed > 0) {
+            raw = mem.alloc(alloc, needed.@cast(usize), 1)!;
+        }
+        errdefer {
+            if (raw.len > 0) {
+                mem.free(alloc, raw, 1);
+            }
+        }
+        var final_need: u64 = 0;
+        var final_count: u64 = 0;
+        const rc1: i32 = await cev_os_fs_read_dir_pack(
+            p.ptr, p.len.@cast(u64), raw.ptr, raw.len.@cast(u64), final_need.&, final_count.&);
+        if (rc1 == -2) {
+            if (raw.len > 0) {
+                mem.free(alloc, raw, 1);
+            }
+            needed = final_need;
+            attempt += 1;
+        } else if (rc1 != 0) {
+            if (rc1 == -6) { return .OutOfMemory; }
+            if (rc1 < 0) { return .Invalid(0); }
+            return map_os_err(rc1);
+        } else {
+            if (final_count == 0) {
+                if (raw.len > 0) {
+                    mem.free(alloc, raw, 1);
+                }
+                return .Ok(DirList {
+                    items: [],
+                    raw: [],
+                    alloc: alloc,
+                });
+            }
+            const n: usize = final_count.@cast(usize);
+            const items_bytes: [] u8 = mem.alloc(alloc, n * @size(DirEntry), @align(DirEntry))!;
+            const items: [] DirEntry = items_bytes.ptr.@cast(.* DirEntry)[0..n];
+
+            var pos: usize = 0;
+            var idx: usize = 0;
+            const limit: usize = final_need.@cast(usize);
+            while ((idx < n) && (pos < limit)) {
+                const kind_b: u32 = raw[pos].@cast(u32);
+                pos += 1;
+                const start: usize = pos;
+                while ((pos < limit) && (raw[pos] != 0)) {
+                    pos += 1;
+                }
+                items[idx] = DirEntry {
+                    name: raw[start..pos].@cast(str),
+                    kind: decode_file_kind(kind_b),
+                };
+                if (pos < limit) {
+                    pos += 1;
+                }
+                idx += 1;
+            }
+            return .Ok(DirList {
+                items: items[0..idx],
+                raw: raw,
+                alloc: alloc,
+            });
+        }
+    }
+    return .Other(0);
+}
+
+pub sync fn free_dir(d: .* DirList) {
+    if (d.*.items.len > 0) {
+        const bytes: [] u8 = d.*.items.ptr.@cast(.* u8)[0..(d.*.items.len * @size(DirEntry))];
+        mem.free(d.*.alloc, bytes, @align(DirEntry));
+    }
+    if (d.*.raw.len > 0) {
+        mem.free(d.*.alloc, d.*.raw, 1);
+    }
+    d.*.items = [];
+    d.*.raw = [];
+}
+
+// Recursively removes a directory tree using lstat (never follows symlinks).
+pub fn remove_dir_all(alloc: mem.Allocator, p: str) void ! IoError {
+    const st: Stat = await lstat(p)!;
+    switch (st.kind) {
+        case .Dir: {}
+        else: { return await remove_file(p); }
+    }
+    var list: DirList = await read_dir(alloc, p)!;
+    defer { free_dir(list.&); }
+
+    var i: usize = 0;
+    while (i < list.items.len) {
+        const entry: DirEntry = list.items[i];
+        var child: buf.Buf = path.join(alloc, p, entry.name)!;
+        defer { buf.deinit(child.&); }
+        switch (entry.kind) {
+            case .Dir: {
+                await remove_dir_all(alloc, buf.as_str(child.&))!;
+            }
+            else: {
+                await remove_file(buf.as_str(child.&))!;
+            }
+        }
+        i += 1;
+    }
+    return await remove_dir(p);
+}
+
+fn copy_file_buffered(src: str, dst: str, io_buf: [] u8) u64 ! IoError {
+    var src_f: File = await open_mode(src, .ReadOnly)!;
+    defer { _ = await close(src_f.&); }
+    var dst_f: File = await open_mode(dst, .WriteCreateTrunc)!;
+    errdefer { _ = await close(dst_f.&); }
+
+    var total: u64 = 0;
+    while (true) {
+        const n: usize = await read_at(src_f.&, io_buf, total)!;
+        if (n == 0) {
+            break;
+        }
+        await write_all_at(dst_f.&, io_buf[0..n], total)!;
+        total += n.@cast(u64);
+    }
+    await close(dst_f.&)!;
+    return .Ok(total);
+}
+
+fn copy_file_dio(src: str, dst: str, io_buf: [] u8) u64 ! IoError {
+    const src_opts: OpenOptions = OpenOptions {
+        access: .ReadOnly,
+        disposition: .OpenExisting,
+        perm: 0,
+        direct: true,
+        write_through: false,
+    };
+    const dst_opts: OpenOptions = OpenOptions {
+        access: .WriteOnly,
+        disposition: .CreateAlways,
+        perm: 0,
+        direct: true,
+        write_through: false,
+    };
+    var src_f: File = await open(src, src_opts)!;
+    defer { _ = await close(src_f.&); }
+    var dst_f: File = await open(dst, dst_opts)!;
+    errdefer { _ = await close(dst_f.&); }
+
+    var total: u64 = 0;
+    var need_truncate: bool = false;
+    while (true) {
+        const n: usize = await read_at(src_f.&, io_buf, total)!;
+        if (n == 0) {
+            break;
+        }
+        const rem: usize = n & 4095;
+        if (rem == 0) {
+            await write_all_at(dst_f.&, io_buf[0..n], total)!;
+            total += n.@cast(u64);
+        } else {
+            const aligned_n: usize = (n + 4095) & @bnot(4095.@cast(usize));
+            mem.zero(io_buf[n..aligned_n]);
+            await write_all_at(dst_f.&, io_buf[0..aligned_n], total)!;
+            total += n.@cast(u64);
+            need_truncate = true;
+            break;
+        }
+    }
+    if (need_truncate) {
+        await truncate(dst_f.&, total)!;
+    }
+    await close(dst_f.&)!;
+    return .Ok(total);
+}
+
+// Copies `src` to `dst` and returns the total number of bytes copied.
+// Uses Direct I/O (O_DIRECT / FILE_FLAG_NO_BUFFERING) with a 4096B-aligned
+// 64 KiB page buffer and exact tail truncation first; falls back cleanly to
+// buffered I/O only when the underlying filesystem rejects Direct I/O (.Invalid / .Misaligned).
+pub fn copy_file(src: str, dst: str) u64 ! IoError {
+    const pa: mem.Allocator = mem.page_allocator();
+    const io_buf: [] u8 = mem.alloc(pa, 65536, 4096)!;
+    defer { mem.free(pa, io_buf, 4096); }
+
+    const dio_res: u64 ! IoError = await copy_file_dio(src, dst, io_buf);
+    switch (dio_res) {
+        case .Ok(total): { return .Ok(total); }
+        case .Invalid(_): { return await copy_file_buffered(src, dst, io_buf); }
+        case .Misaligned(_): { return await copy_file_buffered(src, dst, io_buf); }
+        else: { return dio_res; }
+    }
+}
+
+// Unified four-quadrant std/pipe.Node adapter borrowing an open `File`.
+// Supports Push source (chunk_size > 0), Pull source (.Pull, sharing `offset`),
+// Push drain (.OnChunk), and Pull drain (.Start when wired downstream of a source).
+// Closing this node does NOT close the borrowed File handle.
+pub reentrant fn file_node(f: .* File, chunk_size: usize) (pipe.Cmd) pipe.Reply ! IoError {
+    var up: ?pipe.Node = null;
+    var down: ?pipe.Node = null;
+    var offset: u64 = 0;
+    var paused: bool = false;
+    var eff_chunk: usize = chunk_size;
+    if (eff_chunk > 4096) {
+        eff_chunk = 4096;
+    }
+
+    while (true) {
+        const cmd: pipe.Cmd = receive;
+        switch (cmd) {
+            case .Wire(pair): {
+                const (u, d) = pair;
+                up = u;
+                down = d;
+                reply .Ok(.Continue);
+            }
+            case .Pause: {
+                paused = true;
+                reply .Ok(.Continue);
+            }
+            case .OnChunk(bytes): {
+                const wr: void ! IoError = await write_all_at(f, bytes, offset);
+                switch (wr) {
+                    case .Ok: {
+                        offset += bytes.len.@cast(u64);
+                        reply .Ok(.Continue);
+                    }
+                    case .NotFound(c): { reply .NotFound(c); }
+                    case .Permission(c): { reply .Permission(c); }
+                    case .Busy(c): { reply .Busy(c); }
+                    case .Invalid(c): { reply .Invalid(c); }
+                    case .AlreadyExists(c): { reply .AlreadyExists(c); }
+                    case .Misaligned(c): { reply .Misaligned(c); }
+                    case .BrokenPipe(c): { reply .BrokenPipe(c); }
+                    case .UnexpectedEof: { reply .UnexpectedEof; }
+                    case .WriteZero: { reply .WriteZero; }
+                    case .OutOfMemory: { reply .OutOfMemory; }
+                    case .Other(c): { reply .Other(c); }
+                }
+            }
+            case .Pull(dst): {
+                const rr: usize ! IoError = await read_at(f, dst, offset);
+                switch (rr) {
+                    case .Ok(n): {
+                        offset += n.@cast(u64);
+                        reply .Ok(.Bytes(n));
+                    }
+                    case .NotFound(c): { reply .NotFound(c); }
+                    case .Permission(c): { reply .Permission(c); }
+                    case .Busy(c): { reply .Busy(c); }
+                    case .Invalid(c): { reply .Invalid(c); }
+                    case .AlreadyExists(c): { reply .AlreadyExists(c); }
+                    case .Misaligned(c): { reply .Misaligned(c); }
+                    case .BrokenPipe(c): { reply .BrokenPipe(c); }
+                    case .UnexpectedEof: { reply .UnexpectedEof; }
+                    case .WriteZero: { reply .WriteZero; }
+                    case .OutOfMemory: { reply .OutOfMemory; }
+                    case .Other(c): { reply .Other(c); }
+                }
+            }
+            case .Start: {
+                if (down != null) {
+                    // Acting as a source: push chunks if eff_chunk > 0, else yield to Pull.
+                    if (eff_chunk == 0) {
+                        reply .Ok(.Pause);
+                    } else {
+                        paused = false;
+                        var scratch: [4096] u8;
+                        var out_reply: pipe.Reply = .Continue;
+                        var has_err: bool = false;
+                        var err_out: IoError = .Invalid(0);
+                        while (@not(paused)) {
+                            const rr: usize ! IoError = await read_at(f, scratch[0..eff_chunk], offset);
+                            switch (rr) {
+                                case .Ok(n): {
+                                    if (n == 0) {
+                                        const er: pipe.Reply ! IoError = down.?(.Eof);
+                                        switch (er) {
+                                            case .Ok(_): { out_reply = .Continue; }
+                                            case .NotFound(c): { has_err = true; err_out = .NotFound(c); }
+                                            case .Permission(c): { has_err = true; err_out = .Permission(c); }
+                                            case .Busy(c): { has_err = true; err_out = .Busy(c); }
+                                            case .Invalid(c): { has_err = true; err_out = .Invalid(c); }
+                                            case .AlreadyExists(c): { has_err = true; err_out = .AlreadyExists(c); }
+                                            case .Misaligned(c): { has_err = true; err_out = .Misaligned(c); }
+                                            case .BrokenPipe(c): { has_err = true; err_out = .BrokenPipe(c); }
+                                            case .UnexpectedEof: { has_err = true; err_out = .UnexpectedEof; }
+                                            case .WriteZero: { has_err = true; err_out = .WriteZero; }
+                                            case .OutOfMemory: { has_err = true; err_out = .OutOfMemory; }
+                                            case .Other(c): { has_err = true; err_out = .Other(c); }
+                                        }
+                                        break;
+                                    }
+                                    offset += n.@cast(u64);
+                                    const ar: pipe.Reply ! IoError = down.?(.OnChunk(scratch[0..n]));
+                                    switch (ar) {
+                                        case .Ok(ack): {
+                                            switch (ack) {
+                                                case .Pause: { paused = true; out_reply = .Pause; }
+                                                case .Stop: { paused = true; out_reply = .Stop; }
+                                                else: {}
+                                            }
+                                        }
+                                        case .NotFound(c): { has_err = true; err_out = .NotFound(c); break; }
+                                        case .Permission(c): { has_err = true; err_out = .Permission(c); break; }
+                                        case .Busy(c): { has_err = true; err_out = .Busy(c); break; }
+                                        case .Invalid(c): { has_err = true; err_out = .Invalid(c); break; }
+                                        case .AlreadyExists(c): { has_err = true; err_out = .AlreadyExists(c); break; }
+                                        case .Misaligned(c): { has_err = true; err_out = .Misaligned(c); break; }
+                                        case .BrokenPipe(c): { has_err = true; err_out = .BrokenPipe(c); break; }
+                                        case .UnexpectedEof: { has_err = true; err_out = .UnexpectedEof; break; }
+                                        case .WriteZero: { has_err = true; err_out = .WriteZero; break; }
+                                        case .OutOfMemory: { has_err = true; err_out = .OutOfMemory; break; }
+                                        case .Other(c): { has_err = true; err_out = .Other(c); break; }
+                                    }
+                                }
+                                case .NotFound(c): { has_err = true; err_out = .NotFound(c); break; }
+                                case .Permission(c): { has_err = true; err_out = .Permission(c); break; }
+                                case .Busy(c): { has_err = true; err_out = .Busy(c); break; }
+                                case .Invalid(c): { has_err = true; err_out = .Invalid(c); break; }
+                                case .AlreadyExists(c): { has_err = true; err_out = .AlreadyExists(c); break; }
+                                case .Misaligned(c): { has_err = true; err_out = .Misaligned(c); break; }
+                                case .BrokenPipe(c): { has_err = true; err_out = .BrokenPipe(c); break; }
+                                case .UnexpectedEof: { has_err = true; err_out = .UnexpectedEof; break; }
+                                case .WriteZero: { has_err = true; err_out = .WriteZero; break; }
+                                case .OutOfMemory: { has_err = true; err_out = .OutOfMemory; break; }
+                                case .Other(c): { has_err = true; err_out = .Other(c); break; }
+                            }
+                        }
+                        if (has_err) { reply err_out; } else { reply .Ok(out_reply); }
+                    }
+                } else if (up != null) {
+                    // Acting as a Pull drain: pull chunks from upstream and write to file.
+                    var scratch: [4096] u8;
+                    var done: bool = false;
+                    var has_err: bool = false;
+                    var err_out: IoError = .Invalid(0);
+                    while (@not(done)) {
+                        const r: pipe.Reply ! IoError = up.?(.Pull(scratch[..]));
+                        switch (r) {
+                            case .Ok(rep): {
+                                switch (rep) {
+                                    case .Bytes(n): {
+                                        if (n == 0) {
+                                            done = true;
+                                        } else {
+                                            const wr: void ! IoError = await write_all_at(f, scratch[0..n], offset);
+                                            switch (wr) {
+                                                case .Ok: { offset += n.@cast(u64); }
+                                                case .NotFound(c): { has_err = true; err_out = .NotFound(c); done = true; }
+                                                case .Permission(c): { has_err = true; err_out = .Permission(c); done = true; }
+                                                case .Busy(c): { has_err = true; err_out = .Busy(c); done = true; }
+                                                case .Invalid(c): { has_err = true; err_out = .Invalid(c); done = true; }
+                                                case .AlreadyExists(c): { has_err = true; err_out = .AlreadyExists(c); done = true; }
+                                                case .Misaligned(c): { has_err = true; err_out = .Misaligned(c); done = true; }
+                                                case .BrokenPipe(c): { has_err = true; err_out = .BrokenPipe(c); done = true; }
+                                                case .UnexpectedEof: { has_err = true; err_out = .UnexpectedEof; done = true; }
+                                                case .WriteZero: { has_err = true; err_out = .WriteZero; done = true; }
+                                                case .OutOfMemory: { has_err = true; err_out = .OutOfMemory; done = true; }
+                                                case .Other(c): { has_err = true; err_out = .Other(c); done = true; }
+                                            }
+                                        }
+                                    }
+                                    else: { done = true; }
+                                }
+                            }
+                            case .NotFound(c): { has_err = true; err_out = .NotFound(c); done = true; }
+                            case .Permission(c): { has_err = true; err_out = .Permission(c); done = true; }
+                            case .Busy(c): { has_err = true; err_out = .Busy(c); done = true; }
+                            case .Invalid(c): { has_err = true; err_out = .Invalid(c); done = true; }
+                            case .AlreadyExists(c): { has_err = true; err_out = .AlreadyExists(c); done = true; }
+                            case .Misaligned(c): { has_err = true; err_out = .Misaligned(c); done = true; }
+                            case .BrokenPipe(c): { has_err = true; err_out = .BrokenPipe(c); done = true; }
+                            case .UnexpectedEof: { has_err = true; err_out = .UnexpectedEof; done = true; }
+                            case .WriteZero: { has_err = true; err_out = .WriteZero; done = true; }
+                            case .OutOfMemory: { has_err = true; err_out = .OutOfMemory; done = true; }
+                            case .Other(c): { has_err = true; err_out = .Other(c); done = true; }
+                        }
+                    }
+                    if (has_err) { reply err_out; } else { reply .Ok(.Continue); }
+                } else {
+                    reply .Ok(.Continue);
+                }
+            }
+            case .Resume: {
+                if ((down == null) || (eff_chunk == 0)) {
+                    reply .Ok(.Pause);
+                } else {
+                    paused = false;
+                    var scratch: [4096] u8;
+                    var out_reply: pipe.Reply = .Continue;
+                    var has_err: bool = false;
+                    var err_out: IoError = .Invalid(0);
+                    while (@not(paused)) {
+                        const rr: usize ! IoError = await read_at(f, scratch[0..eff_chunk], offset);
+                        switch (rr) {
+                            case .Ok(n): {
+                                if (n == 0) {
+                                    const er: pipe.Reply ! IoError = down.?(.Eof);
+                                    switch (er) {
+                                        case .Ok(_): { out_reply = .Continue; }
+                                        case .NotFound(c): { has_err = true; err_out = .NotFound(c); }
+                                        case .Permission(c): { has_err = true; err_out = .Permission(c); }
+                                        case .Busy(c): { has_err = true; err_out = .Busy(c); }
+                                        case .Invalid(c): { has_err = true; err_out = .Invalid(c); }
+                                        case .AlreadyExists(c): { has_err = true; err_out = .AlreadyExists(c); }
+                                        case .Misaligned(c): { has_err = true; err_out = .Misaligned(c); }
+                                        case .BrokenPipe(c): { has_err = true; err_out = .BrokenPipe(c); }
+                                        case .UnexpectedEof: { has_err = true; err_out = .UnexpectedEof; }
+                                        case .WriteZero: { has_err = true; err_out = .WriteZero; }
+                                        case .OutOfMemory: { has_err = true; err_out = .OutOfMemory; }
+                                        case .Other(c): { has_err = true; err_out = .Other(c); }
+                                    }
+                                    break;
+                                }
+                                offset += n.@cast(u64);
+                                const ar: pipe.Reply ! IoError = down.?(.OnChunk(scratch[0..n]));
+                                switch (ar) {
+                                    case .Ok(ack): {
+                                        switch (ack) {
+                                            case .Pause: { paused = true; out_reply = .Pause; }
+                                            case .Stop: { paused = true; out_reply = .Stop; }
+                                            else: {}
+                                        }
+                                    }
+                                    case .NotFound(c): { has_err = true; err_out = .NotFound(c); break; }
+                                    case .Permission(c): { has_err = true; err_out = .Permission(c); break; }
+                                    case .Busy(c): { has_err = true; err_out = .Busy(c); break; }
+                                    case .Invalid(c): { has_err = true; err_out = .Invalid(c); break; }
+                                    case .AlreadyExists(c): { has_err = true; err_out = .AlreadyExists(c); break; }
+                                    case .Misaligned(c): { has_err = true; err_out = .Misaligned(c); break; }
+                                    case .BrokenPipe(c): { has_err = true; err_out = .BrokenPipe(c); break; }
+                                    case .UnexpectedEof: { has_err = true; err_out = .UnexpectedEof; break; }
+                                    case .WriteZero: { has_err = true; err_out = .WriteZero; break; }
+                                    case .OutOfMemory: { has_err = true; err_out = .OutOfMemory; break; }
+                                    case .Other(c): { has_err = true; err_out = .Other(c); break; }
+                                }
+                            }
+                            case .NotFound(c): { has_err = true; err_out = .NotFound(c); break; }
+                            case .Permission(c): { has_err = true; err_out = .Permission(c); break; }
+                            case .Busy(c): { has_err = true; err_out = .Busy(c); break; }
+                            case .Invalid(c): { has_err = true; err_out = .Invalid(c); break; }
+                            case .AlreadyExists(c): { has_err = true; err_out = .AlreadyExists(c); break; }
+                            case .Misaligned(c): { has_err = true; err_out = .Misaligned(c); break; }
+                            case .BrokenPipe(c): { has_err = true; err_out = .BrokenPipe(c); break; }
+                            case .UnexpectedEof: { has_err = true; err_out = .UnexpectedEof; break; }
+                            case .WriteZero: { has_err = true; err_out = .WriteZero; break; }
+                            case .OutOfMemory: { has_err = true; err_out = .OutOfMemory; break; }
+                            case .Other(c): { has_err = true; err_out = .Other(c); break; }
+                        }
+                    }
+                    if (has_err) { reply err_out; } else { reply .Ok(out_reply); }
+                }
+            }
+            case .Eof: { reply .Ok(.Continue); }
+            case .Flush: { reply .Ok(.Continue); }
+            case .Error(_): { reply .Ok(.Stop); }
+            case .Quit(dir): {
+                pipe.propagate_quit(dir, up, down);
+                reply .Ok(.Continue);
+                break;
+            }
+        }
+    }
 }

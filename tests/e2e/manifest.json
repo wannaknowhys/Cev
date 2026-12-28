@@ -979,6 +979,18 @@
       ],
       "expect_rc": 0,
       "expect_stdout": "PIPE_STDIO_OK\n"
+    },
+    {
+      "name": "82_std_fs_extended_and_file_pipe",
+      "file": "tests/e2e/lang/82_std_fs_extended_and_file_pipe.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "std_fs_2c_ok\n"
     }
   ],
   "ir_checks": [

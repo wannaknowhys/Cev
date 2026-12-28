@@ -344,6 +344,496 @@ int32_t cev_os_fs_size(int64_t handle, uint64_t *out_size) {
 #endif
 }
 
+int32_t cev_os_fs_truncate(int64_t handle, uint64_t new_size) {
+    if (handle < 0) {
+        return -1;
+    }
+#if defined(_WIN32)
+    if (new_size > (uint64_t)INT64_MAX) {
+        return (int32_t)ERROR_INVALID_PARAMETER;
+    }
+    FILE_END_OF_FILE_INFO eof_info;
+    eof_info.EndOfFile.QuadPart = (LONGLONG)new_size;
+    if (!SetFileInformationByHandle((HANDLE)(uintptr_t)handle, FileEndOfFileInfo,
+                                    &eof_info, (DWORD)sizeof(eof_info))) {
+        DWORD e = GetLastError();
+        return (e != 0u) ? (int32_t)e : (int32_t)ERROR_GEN_FAILURE;
+    }
+    return 0;
+#else
+    if (new_size > (uint64_t)INT64_MAX) {
+        return (int32_t)EINVAL;
+    }
+    int rc = -1;
+    do {
+        rc = ftruncate((int)handle, (off_t)new_size);
+    } while (rc < 0 && errno == EINTR);
+    if (rc != 0) {
+        int e = errno;
+        return (e > 0) ? (int32_t)e : (int32_t)EIO;
+    }
+    return 0;
+#endif
+}
+
+#if defined(_WIN32)
+static int cev_fs_utf8_to_wide(const uint8_t *path_ptr,
+                               uint64_t path_len,
+                               wchar_t *stack_buf,
+                               size_t stack_cap,
+                               wchar_t **out_w,
+                               int *out_wlen) {
+    *out_w = NULL;
+    if (out_wlen != NULL) *out_wlen = 0;
+    if (!cev_validate_utf8_no_nul(path_ptr, path_len) || path_len > (uint64_t)INT_MAX) {
+        return 0;
+    }
+    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                   (LPCCH)path_ptr, (int)path_len, NULL, 0);
+    if (wlen <= 0) {
+        return 0;
+    }
+    wchar_t *wbuf = stack_buf;
+    if ((size_t)wlen + 1u > stack_cap) {
+        wbuf = (wchar_t *)cev_heap_alloc(((size_t)wlen + 1u) * sizeof(wchar_t));
+        if (wbuf == NULL) {
+            return -1;
+        }
+    }
+    int conv = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                   (LPCCH)path_ptr, (int)path_len, wbuf, wlen);
+    if (conv <= 0) {
+        if (wbuf != stack_buf) cev_heap_free(wbuf);
+        return 0;
+    }
+    wbuf[wlen] = L'\0';
+    *out_w = wbuf;
+    if (out_wlen != NULL) *out_wlen = wlen;
+    return 1;
+}
+
+static int64_t cev_win_filetime_to_unix_ns(FILETIME ft) {
+    uint64_t ticks = ((uint64_t)ft.dwHighDateTime << 32u) | (uint64_t)ft.dwLowDateTime;
+    int64_t diff = (int64_t)(ticks - 116444736000000000ULL);
+    return diff * 100LL;
+}
+#else
+static int cev_fs_utf8_to_cstr(const uint8_t *path_ptr,
+                               uint64_t path_len,
+                               char *stack_buf,
+                               size_t stack_cap,
+                               char **out_c) {
+    *out_c = NULL;
+    if (!cev_validate_utf8_no_nul(path_ptr, path_len)) {
+        return 0;
+    }
+    char *cbuf = stack_buf;
+    if (path_len + 1u > stack_cap) {
+        cbuf = (char *)cev_heap_alloc((size_t)path_len + 1u);
+        if (cbuf == NULL) {
+            return -1;
+        }
+    }
+    memcpy(cbuf, path_ptr, (size_t)path_len);
+    cbuf[path_len] = '\0';
+    *out_c = cbuf;
+    return 1;
+}
+#endif
+
+int32_t cev_os_fs_stat(const uint8_t *path_ptr,
+                       uint64_t path_len,
+                       uint32_t follow_links,
+                       uint32_t *out_kind,
+                       uint64_t *out_size,
+                       int64_t *out_mtime_ns,
+                       uint32_t *out_mode,
+                       uint32_t *out_readonly) {
+    if (out_kind == NULL || out_size == NULL || out_mtime_ns == NULL ||
+        out_mode == NULL || out_readonly == NULL) {
+        return -1;
+    }
+    *out_kind = 3u;
+    *out_size = 0u;
+    *out_mtime_ns = 0;
+    *out_mode = 0u;
+    *out_readonly = 0u;
+#if defined(_WIN32)
+    wchar_t wstack[512];
+    wchar_t *wpath = NULL;
+    int okc = cev_fs_utf8_to_wide(path_ptr, path_len, wstack,
+                                  sizeof(wstack) / sizeof(wstack[0]), &wpath, NULL);
+    if (okc <= 0) {
+        return (okc < 0) ? (int32_t)ERROR_OUTOFMEMORY : -1;
+    }
+    DWORD flags = FILE_FLAG_BACKUP_SEMANTICS;
+    if (follow_links == 0u) {
+        flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+    }
+    DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    HANDLE h = CreateFileW(wpath, 0u, share, NULL, OPEN_EXISTING, flags, NULL);
+    DWORD attr = 0u;
+    uint64_t fsz = 0u;
+    FILETIME mtime;
+    mtime.dwLowDateTime = 0u;
+    mtime.dwHighDateTime = 0u;
+    if (h != INVALID_HANDLE_VALUE) {
+        BY_HANDLE_FILE_INFORMATION info;
+        BOOL got = GetFileInformationByHandle(h, &info);
+        DWORD err = got ? 0u : GetLastError();
+        CloseHandle(h);
+        if (wpath != wstack) cev_heap_free(wpath);
+        if (!got) {
+            return (err != 0u) ? (int32_t)err : (int32_t)ERROR_GEN_FAILURE;
+        }
+        attr = info.dwFileAttributes;
+        fsz = ((uint64_t)info.nFileSizeHigh << 32u) | (uint64_t)info.nFileSizeLow;
+        mtime = info.ftLastWriteTime;
+    } else {
+        DWORD err = GetLastError();
+        WIN32_FILE_ATTRIBUTE_DATA fad;
+        if ((err == ERROR_ACCESS_DENIED || err == ERROR_SHARING_VIOLATION) &&
+            GetFileAttributesExW(wpath, GetFileExInfoStandard, &fad)) {
+            if (wpath != wstack) cev_heap_free(wpath);
+            attr = fad.dwFileAttributes;
+            fsz = ((uint64_t)fad.nFileSizeHigh << 32u) | (uint64_t)fad.nFileSizeLow;
+            mtime = fad.ftLastWriteTime;
+        } else {
+            if (wpath != wstack) cev_heap_free(wpath);
+            return (err != 0u) ? (int32_t)err : (int32_t)ERROR_GEN_FAILURE;
+        }
+    }
+    if (follow_links == 0u && (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+        *out_kind = 2u; /* Symlink / reparse point */
+        *out_size = fsz;
+    } else if ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0u) {
+        *out_kind = 1u; /* Dir */
+        *out_size = 0u;
+    } else {
+        *out_kind = 0u; /* File */
+        *out_size = fsz;
+    }
+    *out_mtime_ns = cev_win_filetime_to_unix_ns(mtime);
+    *out_mode = 0u;
+    *out_readonly = ((attr & FILE_ATTRIBUTE_READONLY) != 0u) ? 1u : 0u;
+    return 0;
+#else
+    char cstack[1024];
+    char *cpath = NULL;
+    int okc = cev_fs_utf8_to_cstr(path_ptr, path_len, cstack, sizeof(cstack), &cpath);
+    if (okc <= 0) {
+        return (okc < 0) ? (int32_t)ENOMEM : -1;
+    }
+    struct stat st;
+    int rc = (follow_links != 0u) ? stat(cpath, &st) : lstat(cpath, &st);
+    int saved_err = (rc != 0) ? errno : 0;
+    if (cpath != cstack) cev_heap_free(cpath);
+    if (rc != 0) {
+        return (saved_err > 0) ? (int32_t)saved_err : (int32_t)EIO;
+    }
+    if (S_ISREG(st.st_mode)) *out_kind = 0u;
+    else if (S_ISDIR(st.st_mode)) *out_kind = 1u;
+    else if (S_ISLNK(st.st_mode)) *out_kind = 2u;
+    else *out_kind = 3u;
+    *out_size = (st.st_size > 0) ? (uint64_t)st.st_size : 0u;
+#if defined(__APPLE__)
+    *out_mtime_ns = (int64_t)st.st_mtimespec.tv_sec * 1000000000LL + (int64_t)st.st_mtimespec.tv_nsec;
+#else
+    *out_mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + (int64_t)st.st_mtim.tv_nsec;
+#endif
+    *out_mode = (uint32_t)(st.st_mode & 07777u);
+    *out_readonly = ((st.st_mode & 0222u) == 0u) ? 1u : 0u;
+    return 0;
+#endif
+}
+
+int32_t cev_os_fs_mkdir(const uint8_t *path_ptr, uint64_t path_len) {
+#if defined(_WIN32)
+    wchar_t wstack[512];
+    wchar_t *wpath = NULL;
+    int okc = cev_fs_utf8_to_wide(path_ptr, path_len, wstack,
+                                  sizeof(wstack) / sizeof(wstack[0]), &wpath, NULL);
+    if (okc <= 0) {
+        return (okc < 0) ? (int32_t)ERROR_OUTOFMEMORY : -1;
+    }
+    BOOL ok = CreateDirectoryW(wpath, NULL);
+    DWORD err = ok ? 0u : GetLastError();
+    if (wpath != wstack) cev_heap_free(wpath);
+    return ok ? 0 : (err != 0u ? (int32_t)err : (int32_t)ERROR_GEN_FAILURE);
+#else
+    char cstack[1024];
+    char *cpath = NULL;
+    int okc = cev_fs_utf8_to_cstr(path_ptr, path_len, cstack, sizeof(cstack), &cpath);
+    if (okc <= 0) {
+        return (okc < 0) ? (int32_t)ENOMEM : -1;
+    }
+    int rc = mkdir(cpath, (mode_t)0777);
+    int saved_err = (rc != 0) ? errno : 0;
+    if (cpath != cstack) cev_heap_free(cpath);
+    return (rc == 0) ? 0 : (saved_err > 0 ? (int32_t)saved_err : (int32_t)EIO);
+#endif
+}
+
+int32_t cev_os_fs_remove_file(const uint8_t *path_ptr, uint64_t path_len) {
+#if defined(_WIN32)
+    wchar_t wstack[512];
+    wchar_t *wpath = NULL;
+    int okc = cev_fs_utf8_to_wide(path_ptr, path_len, wstack,
+                                  sizeof(wstack) / sizeof(wstack[0]), &wpath, NULL);
+    if (okc <= 0) {
+        return (okc < 0) ? (int32_t)ERROR_OUTOFMEMORY : -1;
+    }
+    BOOL ok = DeleteFileW(wpath);
+    DWORD err = ok ? 0u : GetLastError();
+    if (wpath != wstack) cev_heap_free(wpath);
+    return ok ? 0 : (err != 0u ? (int32_t)err : (int32_t)ERROR_GEN_FAILURE);
+#else
+    char cstack[1024];
+    char *cpath = NULL;
+    int okc = cev_fs_utf8_to_cstr(path_ptr, path_len, cstack, sizeof(cstack), &cpath);
+    if (okc <= 0) {
+        return (okc < 0) ? (int32_t)ENOMEM : -1;
+    }
+    int rc = unlink(cpath);
+    int saved_err = (rc != 0) ? errno : 0;
+    if (cpath != cstack) cev_heap_free(cpath);
+    return (rc == 0) ? 0 : (saved_err > 0 ? (int32_t)saved_err : (int32_t)EIO);
+#endif
+}
+
+int32_t cev_os_fs_remove_dir(const uint8_t *path_ptr, uint64_t path_len) {
+#if defined(_WIN32)
+    wchar_t wstack[512];
+    wchar_t *wpath = NULL;
+    int okc = cev_fs_utf8_to_wide(path_ptr, path_len, wstack,
+                                  sizeof(wstack) / sizeof(wstack[0]), &wpath, NULL);
+    if (okc <= 0) {
+        return (okc < 0) ? (int32_t)ERROR_OUTOFMEMORY : -1;
+    }
+    BOOL ok = RemoveDirectoryW(wpath);
+    DWORD err = ok ? 0u : GetLastError();
+    if (wpath != wstack) cev_heap_free(wpath);
+    return ok ? 0 : (err != 0u ? (int32_t)err : (int32_t)ERROR_GEN_FAILURE);
+#else
+    char cstack[1024];
+    char *cpath = NULL;
+    int okc = cev_fs_utf8_to_cstr(path_ptr, path_len, cstack, sizeof(cstack), &cpath);
+    if (okc <= 0) {
+        return (okc < 0) ? (int32_t)ENOMEM : -1;
+    }
+    int rc = rmdir(cpath);
+    int saved_err = (rc != 0) ? errno : 0;
+    if (cpath != cstack) cev_heap_free(cpath);
+    return (rc == 0) ? 0 : (saved_err > 0 ? (int32_t)saved_err : (int32_t)EIO);
+#endif
+}
+
+int32_t cev_os_fs_rename(const uint8_t *from_ptr, uint64_t from_len,
+                         const uint8_t *to_ptr, uint64_t to_len) {
+#if defined(_WIN32)
+    wchar_t ws1[512];
+    wchar_t ws2[512];
+    wchar_t *wfrom = NULL;
+    wchar_t *wto = NULL;
+    int ok1 = cev_fs_utf8_to_wide(from_ptr, from_len, ws1,
+                                  sizeof(ws1) / sizeof(ws1[0]), &wfrom, NULL);
+    if (ok1 <= 0) {
+        return (ok1 < 0) ? (int32_t)ERROR_OUTOFMEMORY : -1;
+    }
+    int ok2 = cev_fs_utf8_to_wide(to_ptr, to_len, ws2,
+                                  sizeof(ws2) / sizeof(ws2[0]), &wto, NULL);
+    if (ok2 <= 0) {
+        if (wfrom != ws1) cev_heap_free(wfrom);
+        return (ok2 < 0) ? (int32_t)ERROR_OUTOFMEMORY : -1;
+    }
+    BOOL ok = MoveFileExW(wfrom, wto, MOVEFILE_REPLACE_EXISTING);
+    DWORD err = ok ? 0u : GetLastError();
+    if (wto != ws2) cev_heap_free(wto);
+    if (wfrom != ws1) cev_heap_free(wfrom);
+    return ok ? 0 : (err != 0u ? (int32_t)err : (int32_t)ERROR_GEN_FAILURE);
+#else
+    char cs1[1024];
+    char cs2[1024];
+    char *cfrom = NULL;
+    char *cto = NULL;
+    int ok1 = cev_fs_utf8_to_cstr(from_ptr, from_len, cs1, sizeof(cs1), &cfrom);
+    if (ok1 <= 0) {
+        return (ok1 < 0) ? (int32_t)ENOMEM : -1;
+    }
+    int ok2 = cev_fs_utf8_to_cstr(to_ptr, to_len, cs2, sizeof(cs2), &cto);
+    if (ok2 <= 0) {
+        if (cfrom != cs1) cev_heap_free(cfrom);
+        return (ok2 < 0) ? (int32_t)ENOMEM : -1;
+    }
+    int rc = rename(cfrom, cto);
+    int saved_err = (rc != 0) ? errno : 0;
+    if (cto != cs2) cev_heap_free(cto);
+    if (cfrom != cs1) cev_heap_free(cfrom);
+    return (rc == 0) ? 0 : (saved_err > 0 ? (int32_t)saved_err : (int32_t)EIO);
+#endif
+}
+
+/* Pack directory entries as [kind_u8][name_utf8...][\0].
+ * Return codes: 0=ok, -2=buffer too small (*out_needed updated), -4=invalid, -6=OOM, >0=OS err. */
+int32_t cev_os_fs_read_dir_pack(const uint8_t *path_ptr,
+                                uint64_t path_len,
+                                uint8_t *out_buf,
+                                uint64_t cap,
+                                uint64_t *out_needed,
+                                uint64_t *out_count) {
+    if (out_needed == NULL || out_count == NULL) {
+        return -4;
+    }
+    *out_needed = 0u;
+    *out_count = 0u;
+#if defined(_WIN32)
+    wchar_t wstack[512];
+    wchar_t *wdir = NULL;
+    int wlen = 0;
+    int okc = cev_fs_utf8_to_wide(path_ptr, path_len, wstack,
+                                  sizeof(wstack) / sizeof(wstack[0]), &wdir, &wlen);
+    if (okc <= 0) {
+        return (okc < 0) ? -6 : -4;
+    }
+    DWORD dattr = GetFileAttributesW(wdir);
+    if (dattr == INVALID_FILE_ATTRIBUTES) {
+        DWORD err = GetLastError();
+        if (wdir != wstack) cev_heap_free(wdir);
+        return (err != 0u) ? (int32_t)err : (int32_t)ERROR_PATH_NOT_FOUND;
+    }
+    if ((dattr & FILE_ATTRIBUTE_DIRECTORY) == 0u) {
+        if (wdir != wstack) cev_heap_free(wdir);
+        return (int32_t)ERROR_DIRECTORY;
+    }
+    size_t pat_need = (size_t)wlen + 3u;
+    wchar_t pat_stack[520];
+    wchar_t *wpat = pat_stack;
+    if (pat_need > sizeof(pat_stack) / sizeof(pat_stack[0])) {
+        wpat = (wchar_t *)cev_heap_alloc(pat_need * sizeof(wchar_t));
+        if (wpat == NULL) {
+            if (wdir != wstack) cev_heap_free(wdir);
+            return -6;
+        }
+    }
+    memcpy(wpat, wdir, (size_t)wlen * sizeof(wchar_t));
+    size_t plen = (size_t)wlen;
+    if (plen > 0u && wpat[plen - 1u] != L'\\' && wpat[plen - 1u] != L'/') {
+        wpat[plen++] = L'\\';
+    }
+    wpat[plen++] = L'*';
+    wpat[plen] = L'\0';
+    if (wdir != wstack) cev_heap_free(wdir);
+
+    WIN32_FIND_DATAW fd;
+    HANDLE hf = FindFirstFileExW(wpat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, 0u);
+    if (wpat != pat_stack) cev_heap_free(wpat);
+    if (hf == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND) {
+            return 0; /* Empty directory */
+        }
+        return (err != 0u) ? (int32_t)err : (int32_t)ERROR_GEN_FAILURE;
+    }
+
+    uint64_t pos = 0u;
+    uint64_t count = 0u;
+    for (;;) {
+        const wchar_t *nm = fd.cFileName;
+        int is_dot = (nm[0] == L'.' && (nm[1] == L'\0' || (nm[1] == L'.' && nm[2] == L'\0')));
+        if (!is_dot) {
+            size_t nlen = 0u;
+            while (nm[nlen] != L'\0') nlen++;
+            int u8len = WideCharToMultiByte(CP_UTF8, 0, nm, (int)nlen, NULL, 0, NULL, NULL);
+            if (u8len > 0) {
+                uint8_t kind = 0u;
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) kind = 2u;
+                else if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u) kind = 1u;
+                uint64_t rec = 1u + (uint64_t)u8len + 1u;
+                if (out_buf != NULL && (pos + rec) <= cap) {
+                    out_buf[pos] = kind;
+                    (void)WideCharToMultiByte(CP_UTF8, 0, nm, (int)nlen,
+                                              (LPSTR)(out_buf + pos + 1u), u8len, NULL, NULL);
+                    out_buf[pos + 1u + (uint64_t)u8len] = 0u;
+                }
+                pos += rec;
+                count++;
+            }
+        }
+        if (!FindNextFileW(hf, &fd)) {
+            DWORD err = GetLastError();
+            FindClose(hf);
+            if (err != ERROR_NO_MORE_FILES) {
+                return (err != 0u) ? (int32_t)err : (int32_t)ERROR_GEN_FAILURE;
+            }
+            break;
+        }
+    }
+    *out_needed = pos;
+    *out_count = count;
+    return (pos > cap) ? -2 : 0;
+#else
+    char cstack[1024];
+    char *cdir = NULL;
+    int okc = cev_fs_utf8_to_cstr(path_ptr, path_len, cstack, sizeof(cstack), &cdir);
+    if (okc <= 0) {
+        return (okc < 0) ? -6 : -4;
+    }
+    DIR *dp = opendir(cdir);
+    int saved_err = (dp == NULL) ? errno : 0;
+    if (cdir != cstack) cev_heap_free(cdir);
+    if (dp == NULL) {
+        return (saved_err > 0) ? (int32_t)saved_err : (int32_t)EIO;
+    }
+    int dfd = dirfd(dp);
+    uint64_t pos = 0u;
+    uint64_t count = 0u;
+    for (;;) {
+        errno = 0;
+        struct dirent *ent = readdir(dp);
+        if (ent == NULL) {
+            int e = errno;
+            closedir(dp);
+            if (e != 0) {
+                return (int32_t)e;
+            }
+            break;
+        }
+        const char *nm = ent->d_name;
+        if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) {
+            continue;
+        }
+        uint8_t kind = 3u;
+#if defined(DT_REG) && defined(DT_DIR) && defined(DT_LNK)
+        if (ent->d_type == DT_REG) kind = 0u;
+        else if (ent->d_type == DT_DIR) kind = 1u;
+        else if (ent->d_type == DT_LNK) kind = 2u;
+        else
+#endif
+        {
+            struct stat st;
+            if (dfd >= 0 && fstatat(dfd, nm, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+                if (S_ISREG(st.st_mode)) kind = 0u;
+                else if (S_ISDIR(st.st_mode)) kind = 1u;
+                else if (S_ISLNK(st.st_mode)) kind = 2u;
+                else kind = 3u;
+            }
+        }
+        size_t nlen = strlen(nm);
+        uint64_t rec = 1u + (uint64_t)nlen + 1u;
+        if (out_buf != NULL && (pos + rec) <= cap) {
+            out_buf[pos] = kind;
+            memcpy(out_buf + pos + 1u, nm, nlen);
+            out_buf[pos + 1u + (uint64_t)nlen] = 0u;
+        }
+        pos += rec;
+        count++;
+    }
+    *out_needed = pos;
+    *out_count = count;
+    return (pos > cap) ? -2 : 0;
+#endif
+}
+
 #if defined(_WIN32)
 /* Transparent UTF-8 console write/read helpers for Windows interactive TTYs.
  * Never mutates global console codepage (SetConsoleOutputCP / SetConsoleCP),
@@ -685,6 +1175,9 @@ int32_t cev_os_io_err_kind(int32_t os_err) {
     case ERROR_BROKEN_PIPE:
     case ERROR_NO_DATA:
         return 7;
+    case ERROR_OUTOFMEMORY:
+    case ERROR_NOT_ENOUGH_MEMORY:
+        return 8;
     default:
         return 5;
     }
@@ -712,6 +1205,8 @@ int32_t cev_os_io_err_kind(int32_t os_err) {
         return 6;
     case EPIPE:
         return 7;
+    case ENOMEM:
+        return 8;
     default:
         return 5;
     }

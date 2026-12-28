@@ -231,6 +231,7 @@ pub reentrant fn stdin_node() (pipe.Cmd) pipe.Reply ! io.IoError {
                                         case .BrokenPipe(c): { has_err = true; err_out = .BrokenPipe(c); }
                                         case .UnexpectedEof: { has_err = true; err_out = .UnexpectedEof; }
                                         case .WriteZero: { has_err = true; err_out = .WriteZero; }
+                                        case .OutOfMemory: { has_err = true; err_out = .OutOfMemory; }
                                         case .Other(c): { has_err = true; err_out = .Other(c); }
                                     }
                                     break;
@@ -253,6 +254,7 @@ pub reentrant fn stdin_node() (pipe.Cmd) pipe.Reply ! io.IoError {
                                     case .BrokenPipe(c): { has_err = true; err_out = .BrokenPipe(c); break; }
                                     case .UnexpectedEof: { has_err = true; err_out = .UnexpectedEof; break; }
                                     case .WriteZero: { has_err = true; err_out = .WriteZero; break; }
+                                    case .OutOfMemory: { has_err = true; err_out = .OutOfMemory; break; }
                                     case .Other(c): { has_err = true; err_out = .Other(c); break; }
                                 }
                             }
@@ -265,6 +267,7 @@ pub reentrant fn stdin_node() (pipe.Cmd) pipe.Reply ! io.IoError {
                             case .BrokenPipe(c): { has_err = true; err_out = .BrokenPipe(c); break; }
                             case .UnexpectedEof: { has_err = true; err_out = .UnexpectedEof; break; }
                             case .WriteZero: { has_err = true; err_out = .WriteZero; break; }
+                            case .OutOfMemory: { has_err = true; err_out = .OutOfMemory; break; }
                             case .Other(c): { has_err = true; err_out = .Other(c); break; }
                         }
                     }
@@ -287,6 +290,7 @@ pub reentrant fn stdin_node() (pipe.Cmd) pipe.Reply ! io.IoError {
                     case .BrokenPipe(c): { reply .BrokenPipe(c); }
                     case .UnexpectedEof: { reply .UnexpectedEof; }
                     case .WriteZero: { reply .WriteZero; }
+                    case .OutOfMemory: { reply .OutOfMemory; }
                     case .Other(c): { reply .Other(c); }
                 }
             }
@@ -334,6 +338,7 @@ reentrant fn std_out_node_impl(is_err: bool) (pipe.Cmd) pipe.Reply ! io.IoError 
                     case .BrokenPipe(c): { reply .BrokenPipe(c); }
                     case .UnexpectedEof: { reply .UnexpectedEof; }
                     case .WriteZero: { reply .WriteZero; }
+                    case .OutOfMemory: { reply .OutOfMemory; }
                     case .Other(c): { reply .Other(c); }
                 }
             }
@@ -371,6 +376,7 @@ reentrant fn std_out_node_impl(is_err: bool) (pipe.Cmd) pipe.Reply ! io.IoError 
                                                 case .BrokenPipe(c): { has_err = true; err_out = .BrokenPipe(c); done = true; }
                                                 case .UnexpectedEof: { has_err = true; err_out = .UnexpectedEof; done = true; }
                                                 case .WriteZero: { has_err = true; err_out = .WriteZero; done = true; }
+                                                case .OutOfMemory: { has_err = true; err_out = .OutOfMemory; done = true; }
                                                 case .Other(c): { has_err = true; err_out = .Other(c); done = true; }
                                             }
                                         }
@@ -387,6 +393,7 @@ reentrant fn std_out_node_impl(is_err: bool) (pipe.Cmd) pipe.Reply ! io.IoError 
                             case .BrokenPipe(c): { has_err = true; err_out = .BrokenPipe(c); done = true; }
                             case .UnexpectedEof: { has_err = true; err_out = .UnexpectedEof; done = true; }
                             case .WriteZero: { has_err = true; err_out = .WriteZero; done = true; }
+                            case .OutOfMemory: { has_err = true; err_out = .OutOfMemory; done = true; }
                             case .Other(c): { has_err = true; err_out = .Other(c); done = true; }
                         }
                     }
