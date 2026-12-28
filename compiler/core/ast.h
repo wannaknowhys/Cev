@@ -335,6 +335,7 @@ typedef enum {
     STMT_DEFER,
     STMT_SPAWN,
     STMT_WHILE,
+    STMT_FOR,
     STMT_BREAK,
     STMT_CONTINUE,
     STMT_EXPR
@@ -382,6 +383,35 @@ struct CevStmt {
             bool used_continue;
             size_t codegen_id;
         } while_stmt;
+        struct {
+            bool has_index;
+            CevStr idx_name;
+            CevSpan idx_span;
+            size_t idx_local_id;
+            bool idx_is_discard;
+
+            CevStr val_name;
+            CevSpan val_span;
+            size_t val_local_id;
+            bool val_is_discard;
+            bool val_by_ptr;
+            SemaType *val_resolved_type;
+
+            bool is_range;
+            bool range_inclusive;
+            CevExpr *iter_expr; /* non-NULL when !is_range */
+            CevExpr *range_lo;  /* non-NULL when is_range */
+            CevExpr *range_hi;  /* non-NULL when is_range */
+            SemaType *range_type;
+
+            CevExpr *body; /* EXPR_BLOCK */
+            bool has_label;
+            CevStr label;
+            CevSpan label_span;
+            bool used_break;
+            bool used_continue;
+            size_t codegen_id;
+        } for_stmt;
         struct {
             bool has_label;
             CevStr label;

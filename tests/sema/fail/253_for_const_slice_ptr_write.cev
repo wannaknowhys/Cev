@@ -1,0 +1,12 @@
+// EXPECT-ERROR: cannot assign to immutable
+sync fn bad_write(s: [] const i32) {
+    for (x.& in s) {
+        x.* = 1;
+    }
+}
+
+fn main() i32 {
+    const arr: [2] i32 = [1, 2];
+    bad_write(arr[..]);
+    return 0;
+}

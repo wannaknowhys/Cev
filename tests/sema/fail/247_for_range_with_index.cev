@@ -1,0 +1,8 @@
+// EXPECT-ERROR: cannot use index binding with integer range 'for' loop
+fn main() i32 {
+    for (i, x in 0..5) {
+        _ = i;
+        _ = x;
+    }
+    return 0;
+}

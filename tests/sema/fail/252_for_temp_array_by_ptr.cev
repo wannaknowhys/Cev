@@ -1,0 +1,7 @@
+// EXPECT-ERROR: cannot take element pointer '.&' over temporary array rvalue
+fn main() i32 {
+    for (x.& in [1, 2, 3]) {
+        _ = x;
+    }
+    return 0;
+}

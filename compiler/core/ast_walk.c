@@ -388,6 +388,28 @@ bool cev_ast_walk_stmt(CevAstWalkCtx *ctx,
             ctx->loop_depth--;
             break;
 
+        case STMT_FOR:
+            if (st->as.for_stmt.is_range) {
+                if (!cev_ast_walk_expr(ctx, st->as.for_stmt.range_lo, cb, user) ||
+                    !cev_ast_walk_expr(ctx, st->as.for_stmt.range_hi, cb, user)) {
+                    walk_pop_frame(ctx);
+                    return false;
+                }
+            } else {
+                if (!cev_ast_walk_expr(ctx, st->as.for_stmt.iter_expr, cb, user)) {
+                    walk_pop_frame(ctx);
+                    return false;
+                }
+            }
+            ctx->loop_depth++;
+            if (!cev_ast_walk_expr(ctx, st->as.for_stmt.body, cb, user)) {
+                ctx->loop_depth--;
+                walk_pop_frame(ctx);
+                return false;
+            }
+            ctx->loop_depth--;
+            break;
+
         case STMT_BREAK:
             if (!cev_ast_walk_expr(ctx, st->as.brk.value, cb, user)) {
                 walk_pop_frame(ctx);

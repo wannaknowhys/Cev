@@ -1,0 +1,7 @@
+// EXPECT-ERROR: 'for' loop requires an array, slice, 'str', or integer range
+fn main() i32 {
+    for (x in 42) {
+        _ = x;
+    }
+    return 0;
+}

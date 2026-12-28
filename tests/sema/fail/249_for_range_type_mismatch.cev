@@ -1,0 +1,9 @@
+// EXPECT-ERROR: 'for' range bounds must have the same integer type
+fn main() i32 {
+    const a: i32 = 0;
+    const b: u64 = 5;
+    for (x in a..b) {
+        _ = x;
+    }
+    return 0;
+}

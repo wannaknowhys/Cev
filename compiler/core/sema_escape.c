@@ -761,6 +761,21 @@ static CevAstWalkAction sum_stmt_post(const CevAstWalkCtx *wctx, CevStmt *st, vo
             sum_propagate_destruct(sc, &st->as.destruct_var.pattern, st->as.destruct_var.init, zero);
         }
         break;
+    case STMT_FOR:
+        if (!st->as.for_stmt.is_range && !st->as.for_stmt.val_is_discard &&
+            st->as.for_stmt.iter_expr != NULL && st->as.for_stmt.iter_expr->sema_type != NULL) {
+            const CevExpr *iter = st->as.for_stmt.iter_expr;
+            FnEscapeSummary fl = { 0u, 0u };
+            if (st->as.for_stmt.val_by_ptr && iter->sema_type->kind == STY_ARRAY) {
+                fl = sum_place_flow(sc, iter);
+            } else {
+                fl = sum_val_flow(sc, iter);
+            }
+            if (mark_local_flow_changed(sc, st->as.for_stmt.val_local_id, fl)) {
+                sc->changed = true;
+            }
+        }
+        break;
     case STMT_ASSIGN:
         if (st->as.assign.op == TOK_ASSIGN) {
             const CevExpr *lhs = st->as.assign.lhs;
@@ -1227,6 +1242,21 @@ static CevAstWalkAction propagate_stmt_post(const CevAstWalkCtx *wctx, CevStmt *
     case STMT_DESTRUCT_VAR:
         if (st->as.destruct_var.init != NULL) {
             propagate_destruct_pat(ec, &st->as.destruct_var.pattern, st->as.destruct_var.init, 0u);
+        }
+        break;
+    case STMT_FOR:
+        if (!st->as.for_stmt.is_range && !st->as.for_stmt.val_is_discard &&
+            st->as.for_stmt.iter_expr != NULL && st->as.for_stmt.iter_expr->sema_type != NULL) {
+            const CevExpr *iter = st->as.for_stmt.iter_expr;
+            uint8_t taint = 0u;
+            if (st->as.for_stmt.val_by_ptr && iter->sema_type->kind == STY_ARRAY) {
+                taint = expr_place_taint(ec, iter);
+            } else {
+                taint = expr_ptr_taint(ec, iter);
+            }
+            if (mark_local_ptr_taint_changed(ec, st->as.for_stmt.val_local_id, taint)) {
+                ec->changed = true;
+            }
         }
         break;
     case STMT_ASSIGN:

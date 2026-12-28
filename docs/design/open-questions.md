@@ -26,6 +26,7 @@
       具体是哪些？（2026-12-20 基线补充见 §11.1：首版单 `CevRt` 实例一对原子 MPMC SQ/CQ 环；未来两级队列位置偏好按 `Caller SQE flags > 目标资源/实例亲和 > Runtime 默认局域优先` 叠落，且 `Local SQ -> Global SQ` 单向批量上溢、`Global SQ -> Local SQ` 空时回填。）
 - [ ] **Q7 类型系统**：泛型要到什么程度？有 comptime / 宏吗？
       `struct` 布局是否完全 C 兼容（packed / align 可控）？
+      （2026-12-28 阶段进展：前两问已定调——不做宏、不做 C++ `<T>` 模板语法，走 `§13.6` 纯前端展开 `inline fn` + `§13.7` 只读 `TypeNode` / MIR `@comptime` / 局部显式绑定与 `comptime fn` 类型合成，拒绝隐式顶层声明注入；剩余未定项为 `struct` 显式布局控制 `packed`/`align`。）
 - [x] **Q8 错误语法（2026-12-22 扁平 `T ! E` + `CevCqe` 落地；2026-12-28 拍板包局部静态 `handler` 终局 A 并正式废止 Phase 1 动态搜索）**：`T ! E` 单层扁平 tagged union（`tag == 0` = `.Ok`，`tag == 1+k` = `E` 变体，零 `.Err` 包装）、`switch` + `else (e):`、后缀 `expr!`、`errdefer`、must-use（含 `spawn`/`await.all`）以及**包局部静态 `handler`（`E_in -> E_out` 静态转换 + `trap` 硬出口，严格本包私有、单跳、纯 `sync`、零动态链）**已全部定案收口；`main()` 保持仅允许 OS 返回 `void` / `i32`；补救/重试与 caller 策略注入改归显式策略对象（如 `Allocator` 包装器 / `reentrant` 服务），不再引入隐式动态 handler 搜索链（详见 §10 与 §13.3）。以下保留早期 Phase 1 历史讨论记录备查：`x = await foo()` 失败时具体怎么写？
       `if err` 分支？Result 式返回值？取消和错误在语法层面是否可见区分？
       （2026-10-08 已定 handler 搜索语义：错误即 CQE 中的 tagged union 值；

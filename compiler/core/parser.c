@@ -2154,6 +2154,113 @@ static CevStmt *parse_stmt(Parser *p) {
         return st;
     }
 
+    if ((t->kind == TOK_KW_FOR) ||
+        (t->kind == TOK_IDENT && peek(p, 1u)->kind == TOK_COLON &&
+         peek(p, 2u)->kind == TOK_KW_FOR)) {
+        bool has_label = false;
+        CevStr label = { NULL, 0u };
+        CevSpan label_span = t->span;
+        if (t->kind == TOK_IDENT) {
+            has_label = true;
+            label = t->text;
+            label_span = t->span;
+            advance(p); /* label */
+            advance(p); /* ':' */
+        }
+        advance(p); /* 'for' */
+        if (!expect(p, TOK_LPAREN, "'(' after 'for'")) return NULL;
+
+        const CevToken *first = cur(p);
+        if (first->kind != TOK_IDENT) {
+            cev_diag_errorf(p->diags, first->span, "expected loop binding identifier in 'for'");
+            return NULL;
+        }
+        advance(p);
+
+        bool has_index = false;
+        CevStr idx_name = { NULL, 0u };
+        CevSpan idx_span = first->span;
+        CevStr val_name = first->text;
+        CevSpan val_span = first->span;
+        bool val_by_ptr = false;
+
+        if (match(p, TOK_COMMA)) {
+            has_index = true;
+            idx_name = first->text;
+            idx_span = first->span;
+            const CevToken *second = cur(p);
+            if (second->kind != TOK_IDENT) {
+                cev_diag_errorf(p->diags, second->span,
+                                "expected value binding identifier after ',' in 'for'");
+                return NULL;
+            }
+            advance(p);
+            val_name = second->text;
+            val_span = second->span;
+        }
+
+        if (cur(p)->kind == TOK_DOT_AMP) {
+            if (!is_adjacent(prev_tok(p), cur(p))) {
+                cev_diag_errorf(p->diags, cur(p)->span,
+                                "postfix '.&' in 'for' binding must be adjacent to identifier");
+                return NULL;
+            }
+            if (val_name.len == 1u && val_name.ptr[0] == '_') {
+                cev_diag_errorf(p->diags, val_span,
+                                "cannot apply '.&' to discard binding '_' in 'for'");
+                return NULL;
+            }
+            advance(p);
+            val_by_ptr = true;
+        }
+
+        if (!expect(p, TOK_KW_IN, "'in' after 'for' binding")) return NULL;
+
+        CevExpr *lhs = parse_expr(p);
+        if (lhs == NULL) return NULL;
+
+        bool is_range = false;
+        bool range_inclusive = false;
+        CevExpr *rhs = NULL;
+        if (cur(p)->kind == TOK_DOT_DOT || cur(p)->kind == TOK_DOT_DOT_EQ) {
+            is_range = true;
+            range_inclusive = (cur(p)->kind == TOK_DOT_DOT_EQ);
+            advance(p);
+            rhs = parse_expr(p);
+            if (rhs == NULL) return NULL;
+        }
+
+        if (!expect(p, TOK_RPAREN, "')' after 'for' iterable")) return NULL;
+        CevExpr *body = parse_block(p);
+        if (body == NULL) return NULL;
+
+        CevStmt *st = alloc_node(p, sizeof(CevStmt));
+        if (st == NULL) return NULL;
+        st->kind = STMT_FOR;
+        st->span = span_cover(t->span, body->span);
+        st->as.for_stmt.has_index = has_index;
+        st->as.for_stmt.idx_name = idx_name;
+        st->as.for_stmt.idx_span = idx_span;
+        st->as.for_stmt.idx_is_discard = has_index && idx_name.len == 1u && idx_name.ptr[0] == '_';
+        st->as.for_stmt.val_name = val_name;
+        st->as.for_stmt.val_span = val_span;
+        st->as.for_stmt.val_is_discard = (val_name.len == 1u && val_name.ptr[0] == '_');
+        st->as.for_stmt.val_by_ptr = val_by_ptr;
+        st->as.for_stmt.is_range = is_range;
+        st->as.for_stmt.range_inclusive = range_inclusive;
+        if (is_range) {
+            st->as.for_stmt.range_lo = lhs;
+            st->as.for_stmt.range_hi = rhs;
+        } else {
+            st->as.for_stmt.iter_expr = lhs;
+        }
+        st->as.for_stmt.body = body;
+        st->as.for_stmt.has_label = has_label;
+        st->as.for_stmt.label = label;
+        st->as.for_stmt.label_span = label_span;
+        return st;
+    }
+
     if (t->kind == TOK_KW_BREAK) {
         advance(p);
         bool has_label = false;

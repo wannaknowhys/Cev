@@ -1015,6 +1015,18 @@
       ],
       "expect_rc": 0,
       "expect_stdout": "reflect_comptime_ok\n"
+    },
+    {
+      "name": "86_for_range_slice_and_comptime",
+      "file": "tests/e2e/lang/86_for_range_slice_and_comptime.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "for_loop_ok\n"
     }
   ],
   "ir_checks": [

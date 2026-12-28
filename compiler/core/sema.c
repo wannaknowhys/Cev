@@ -1414,6 +1414,9 @@ static bool coerce_block_breaks_in_stmt(Sema *s, CevStmt *st, size_t block_id, S
     if (st->kind == STMT_WHILE) {
         return coerce_block_breaks_in_expr(s, st->as.while_stmt.body, block_id, target);
     }
+    if (st->kind == STMT_FOR) {
+        return coerce_block_breaks_in_expr(s, st->as.for_stmt.body, block_id, target);
+    }
     if (st->kind == STMT_EXPR) {
         return coerce_block_breaks_in_expr(s, st->as.expr_stmt.expr, block_id, target);
     }
@@ -5521,6 +5524,169 @@ static bool check_stmt(Sema *s, CevStmt *st) {
 
         st->as.while_stmt.used_break = tf.used_break;
         st->as.while_stmt.used_continue = tf.used_continue;
+
+        if (tf.has_label && !tf.used_break && !tf.used_continue) {
+            cev_diag_errorf(s->diags, tf.label_span, "unused label '%.*s'",
+                            (int)tf.label.len, tf.label.ptr);
+            ok = false;
+        }
+        return ok;
+    }
+    case STMT_FOR: {
+        SemaType *val_ty = NULL;
+        if (st->as.for_stmt.is_range) {
+            if (st->as.for_stmt.has_index) {
+                cev_diag_errorf(s->diags, st->as.for_stmt.idx_span,
+                                "cannot use index binding with integer range 'for' loop; write 'for (i in lo..hi)'");
+                return false;
+            }
+            if (st->as.for_stmt.val_by_ptr) {
+                cev_diag_errorf(s->diags, st->as.for_stmt.val_span,
+                                "cannot take element pointer '.&' over integer range");
+                return false;
+            }
+            CevExpr *lo = st->as.for_stmt.range_lo;
+            CevExpr *hi = st->as.for_stmt.range_hi;
+            SemaType *lt = check_expr(s, lo);
+            SemaType *ht = check_expr(s, hi);
+            if (lt == NULL || ht == NULL) return false;
+            if (is_untyped_kind(lt->kind) && is_untyped_kind(ht->kind)) {
+                if ((lt->kind != STY_UNTYPED_INT && lt->kind != STY_UNTYPED_CHAR) ||
+                    (ht->kind != STY_UNTYPED_INT && ht->kind != STY_UNTYPED_CHAR)) {
+                    cev_diag_errorf(s->diags, st->span,
+                                    "'for' range bounds must be integer expressions");
+                    return false;
+                }
+                SemaType *def_ty = (lt->kind == STY_UNTYPED_CHAR && ht->kind == STY_UNTYPED_CHAR)
+                                       ? s->ty_u8
+                                       : s->ty_i32;
+                if (!coerce_expr(s, lo, def_ty) || !coerce_expr(s, hi, def_ty)) return false;
+                lt = lo->sema_type;
+                ht = hi->sema_type;
+            } else if (is_untyped_kind(lt->kind) && ht->kind == STY_INT) {
+                if (!coerce_expr(s, lo, ht)) return false;
+                lt = lo->sema_type;
+            } else if (is_untyped_kind(ht->kind) && lt->kind == STY_INT) {
+                if (!coerce_expr(s, hi, lt)) return false;
+                ht = hi->sema_type;
+            }
+            if (lt->kind != STY_INT || ht->kind != STY_INT) {
+                cev_diag_errorf(s->diags, st->span,
+                                "'for' range bounds must be integer types, got '%s' and '%s'",
+                                type_str(s, lt), type_str(s, ht));
+                return false;
+            }
+            if (!same_base_type(lt, ht, false)) {
+                cev_diag_errorf(s->diags, st->span,
+                                "'for' range bounds must have the same integer type, got '%s' and '%s' (no implicit conversion)",
+                                type_str(s, lt), type_str(s, ht));
+                return false;
+            }
+            st->as.for_stmt.range_type = lt;
+            val_ty = lt;
+        } else {
+            CevExpr *iter = st->as.for_stmt.iter_expr;
+            SemaType *it = check_expr(s, iter);
+            if (it == NULL) return false;
+            if (!finalize_default_type(s, iter)) return false;
+            it = iter->sema_type;
+            if (it->kind == STY_ARRAY) {
+                SemaType *et = it->as.array.elem;
+                if (st->as.for_stmt.val_by_ptr) {
+                    if (!iter->is_lvalue) {
+                        cev_diag_errorf(s->diags, iter->span,
+                                        "cannot take element pointer '.&' over temporary array rvalue");
+                        return false;
+                    }
+                    mark_lvalue_root_addr_taken(s, iter);
+                    SemaType *pt = make_type(s, STY_PTR);
+                    if (pt == NULL) return false;
+                    bool elem_mut = iter->is_mutable && !et->is_const;
+                    pt->as.ptr.inner = elem_mut ? et : with_const(s, et);
+                    if (pt->as.ptr.inner == NULL) return false;
+                    val_ty = pt;
+                } else {
+                    val_ty = et;
+                }
+            } else if (it->kind == STY_SLICE) {
+                SemaType *et = it->as.slice.elem;
+                if (st->as.for_stmt.val_by_ptr) {
+                    SemaType *pt = make_type(s, STY_PTR);
+                    if (pt == NULL) return false;
+                    pt->as.ptr.inner = et;
+                    val_ty = pt;
+                } else {
+                    val_ty = et;
+                }
+            } else if (it->kind == STY_STR) {
+                if (st->as.for_stmt.val_by_ptr) {
+                    SemaType *pt = make_type(s, STY_PTR);
+                    if (pt == NULL) return false;
+                    pt->as.ptr.inner = with_const(s, s->ty_u8);
+                    if (pt->as.ptr.inner == NULL) return false;
+                    val_ty = pt;
+                } else {
+                    val_ty = s->ty_u8;
+                }
+            } else {
+                cev_diag_errorf(s->diags, iter->span,
+                                "'for' loop requires an array, slice, 'str', or integer range, got '%s'",
+                                type_str(s, it));
+                return false;
+            }
+        }
+        st->as.for_stmt.val_resolved_type = val_ty;
+
+        TargetFrame tf;
+        memset(&tf, 0, sizeof(tf));
+        tf.is_loop = true;
+        tf.has_label = st->as.for_stmt.has_label;
+        tf.label = st->as.for_stmt.label;
+        tf.label_span = st->as.for_stmt.label_span;
+        tf.id = s->next_target_id++;
+        st->as.for_stmt.codegen_id = tf.id;
+
+        if (tf.has_label) {
+            for (TargetFrame *p = s->targets; p != NULL; p = p->parent) {
+                if (p->has_label && cev_str_eq(p->label, tf.label)) {
+                    cev_diag_errorf_note(s->diags, tf.label_span, p->label_span,
+                                         "previous label here",
+                                         "duplicate label '%.*s'",
+                                         (int)tf.label.len, tf.label.ptr);
+                    break;
+                }
+            }
+        }
+
+        if (!push_scope(s)) return false;
+        bool ok = true;
+        if (st->as.for_stmt.has_index && !st->as.for_stmt.idx_is_discard) {
+            if (!declare_var(s, st->as.for_stmt.idx_name, s->ty_usize, true,
+                             st->as.for_stmt.idx_span, &st->as.for_stmt.idx_local_id)) {
+                ok = false;
+            } else {
+                s->scope->vars[s->scope->count - 1u].check_unused = true;
+            }
+        }
+        if (!st->as.for_stmt.val_is_discard) {
+            if (!declare_var(s, st->as.for_stmt.val_name, val_ty, true,
+                             st->as.for_stmt.val_span, &st->as.for_stmt.val_local_id)) {
+                ok = false;
+            } else {
+                s->scope->vars[s->scope->count - 1u].check_unused = true;
+            }
+        }
+
+        tf.parent = s->targets;
+        s->targets = &tf;
+        if (!check_block_expr(s, st->as.for_stmt.body, false)) {
+            ok = false;
+        }
+        s->targets = tf.parent;
+        pop_scope(s);
+
+        st->as.for_stmt.used_break = tf.used_break;
+        st->as.for_stmt.used_continue = tf.used_continue;
 
         if (tf.has_label && !tf.used_break && !tf.used_continue) {
             cev_diag_errorf(s->diags, tf.label_span, "unused label '%.*s'",

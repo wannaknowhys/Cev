@@ -1,0 +1,8 @@
+// EXPECT-ERROR: expected 'in' after 'for' binding
+fn main() i32 {
+    var arr: [2] i32 = [1, 2];
+    for (x arr) {
+        _ = x;
+    }
+    return 0;
+}

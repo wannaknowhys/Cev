@@ -214,6 +214,36 @@ static void dump_stmt(const CevStmt *s, CevBuf *out, int depth) {
         indent(out, depth);
         cev_buf_puts(out, ")\n");
         break;
+    case STMT_FOR:
+        cev_buf_puts(out, "(for");
+        if (s->as.for_stmt.has_label) {
+            cev_buf_puts(out, " :");
+            cev_buf_put_str(out, s->as.for_stmt.label);
+        }
+        cev_buf_putc(out, ' ');
+        if (s->as.for_stmt.has_index) {
+            cev_buf_put_str(out, s->as.for_stmt.idx_name);
+            cev_buf_puts(out, ", ");
+        }
+        cev_buf_put_str(out, s->as.for_stmt.val_name);
+        if (s->as.for_stmt.val_by_ptr) cev_buf_puts(out, ".&");
+        cev_buf_puts(out, " in\n");
+        if (s->as.for_stmt.is_range) {
+            dump_expr(s->as.for_stmt.range_lo, out, depth + 1);
+            cev_buf_putc(out, '\n');
+            indent(out, depth + 1);
+            cev_buf_puts(out, s->as.for_stmt.range_inclusive ? "..=\n" : "..\n");
+            dump_expr(s->as.for_stmt.range_hi, out, depth + 1);
+            cev_buf_putc(out, '\n');
+        } else {
+            dump_expr(s->as.for_stmt.iter_expr, out, depth + 1);
+            cev_buf_putc(out, '\n');
+        }
+        dump_expr(s->as.for_stmt.body, out, depth + 1);
+        cev_buf_putc(out, '\n');
+        indent(out, depth);
+        cev_buf_puts(out, ")\n");
+        break;
     case STMT_BREAK:
         cev_buf_puts(out, "(break");
         if (s->as.brk.has_label) {

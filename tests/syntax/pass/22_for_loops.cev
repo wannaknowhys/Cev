@@ -1,0 +1,30 @@
+fn main() i32 {
+    var arr: [3] i32 = [1, 2, 3];
+    for (x in 0..3) {
+        _ = x;
+    }
+    for (x in 0..=3) {
+        _ = x;
+    }
+    for (x in arr) {
+        _ = x;
+    }
+    for (i, x in arr) {
+        _ = i;
+        _ = x;
+    }
+    for (x.& in arr) {
+        x.* += 1;
+    }
+    for (_, x.& in arr) {
+        x.* += 1;
+    }
+    outer: for (i in 0..2) {
+        for (j in 0..2) {
+            if (i + j == 1) {
+                break :outer;
+            }
+        }
+    }
+    return 0;
+}

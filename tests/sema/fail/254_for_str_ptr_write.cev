@@ -1,0 +1,7 @@
+// EXPECT-ERROR: cannot assign to immutable
+fn main() i32 {
+    for (b.& in "abc") {
+        b.* = 'z';
+    }
+    return 0;
+}

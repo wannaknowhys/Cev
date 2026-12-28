@@ -37,6 +37,8 @@ typedef enum {
     TOK_KW_SWITCH,
     TOK_KW_CASE,
     TOK_KW_WHILE,
+    TOK_KW_FOR,
+    TOK_KW_IN,
     TOK_KW_BREAK,
     TOK_KW_CONTINUE,
     TOK_KW_RETURN,
@@ -64,6 +66,7 @@ typedef enum {
     TOK_DOT_STAR,     /* .* */
     TOK_DOT_AMP,      /* .& */
     TOK_DOT_AT,       /* .@ */
+    TOK_DOT_DOT_EQ,   /* ..= */
     TOK_DOT_DOT,      /* .. */
     TOK_DOT_QUESTION, /* .? */
     TOK_DOT,          /* . */

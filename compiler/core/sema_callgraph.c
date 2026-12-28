@@ -260,7 +260,7 @@ static CevAstWalkAction color_stmt_pre(const CevAstWalkCtx *wctx, CevStmt *st, v
     }
     if (st->kind == STMT_SPAWN) {
         cu->info->has_async_op = true;
-    } else if (st->kind == STMT_WHILE) {
+    } else if (st->kind == STMT_WHILE || st->kind == STMT_FOR) {
         cu->info->has_loop = true;
     }
     return CEV_WALK_CONTINUE;

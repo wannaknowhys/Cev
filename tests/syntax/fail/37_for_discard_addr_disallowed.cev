@@ -1,0 +1,7 @@
+// EXPECT-ERROR: cannot apply '.&' to discard binding '_' in 'for'
+fn main() i32 {
+    var arr: [2] i32 = [1, 2];
+    for (_.& in arr) {
+    }
+    return 0;
+}

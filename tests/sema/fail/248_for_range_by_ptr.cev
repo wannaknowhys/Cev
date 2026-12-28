@@ -1,0 +1,7 @@
+// EXPECT-ERROR: cannot take element pointer '.&' over integer range
+fn main() i32 {
+    for (x.& in 0..5) {
+        _ = x;
+    }
+    return 0;
+}

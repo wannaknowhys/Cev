@@ -1,0 +1,13 @@
+// EXPECT-ERROR: cannot return pointer or slice referencing a local variable
+sync fn bad_escape() .* i32 {
+    var arr: [3] i32 = [1, 2, 3];
+    for (x.& in arr) {
+        return x;
+    }
+    return arr[0].&;
+}
+
+fn main() i32 {
+    _ = bad_escape();
+    return 0;
+}

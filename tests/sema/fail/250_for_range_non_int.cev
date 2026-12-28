@@ -1,0 +1,7 @@
+// EXPECT-ERROR: 'for' range bounds must be integer
+fn main() i32 {
+    for (x in 0.0..1.0) {
+        _ = x;
+    }
+    return 0;
+}

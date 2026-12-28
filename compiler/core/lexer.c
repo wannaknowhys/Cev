@@ -151,6 +151,8 @@ static CevTokenKind keyword_or_ident(CevStr text) {
     if (cev_str_eq_cstr(text, "switch")) return TOK_KW_SWITCH;
     if (cev_str_eq_cstr(text, "case")) return TOK_KW_CASE;
     if (cev_str_eq_cstr(text, "while")) return TOK_KW_WHILE;
+    if (cev_str_eq_cstr(text, "for")) return TOK_KW_FOR;
+    if (cev_str_eq_cstr(text, "in")) return TOK_KW_IN;
     if (cev_str_eq_cstr(text, "break")) return TOK_KW_BREAK;
     if (cev_str_eq_cstr(text, "continue")) return TOK_KW_CONTINUE;
     if (cev_str_eq_cstr(text, "return")) return TOK_KW_RETURN;
@@ -377,7 +379,14 @@ static bool lex_one(Lexer *lx) {
         if (next == '*') { advance_char(lx); return push_token(lx, TOK_DOT_STAR, start_pos, line, col); }
         if (next == '&') { advance_char(lx); return push_token(lx, TOK_DOT_AMP, start_pos, line, col); }
         if (next == '@') { advance_char(lx); return push_token(lx, TOK_DOT_AT, start_pos, line, col); }
-        if (next == '.') { advance_char(lx); return push_token(lx, TOK_DOT_DOT, start_pos, line, col); }
+        if (next == '.') {
+            advance_char(lx);
+            if (peek_at(lx, 0u) == '=') {
+                advance_char(lx);
+                return push_token(lx, TOK_DOT_DOT_EQ, start_pos, line, col);
+            }
+            return push_token(lx, TOK_DOT_DOT, start_pos, line, col);
+        }
         if (next == '?') { advance_char(lx); return push_token(lx, TOK_DOT_QUESTION, start_pos, line, col); }
         return push_token(lx, TOK_DOT, start_pos, line, col);
 
@@ -563,6 +572,8 @@ const char *cev_token_kind_name(CevTokenKind kind) {
     case TOK_KW_SWITCH: return "switch";
     case TOK_KW_CASE: return "case";
     case TOK_KW_WHILE: return "while";
+    case TOK_KW_FOR: return "for";
+    case TOK_KW_IN: return "in";
     case TOK_KW_BREAK: return "break";
     case TOK_KW_CONTINUE: return "continue";
     case TOK_KW_RETURN: return "return";
@@ -586,6 +597,7 @@ const char *cev_token_kind_name(CevTokenKind kind) {
     case TOK_DOT_STAR: return ".*";
     case TOK_DOT_AMP: return ".&";
     case TOK_DOT_AT: return ".@";
+    case TOK_DOT_DOT_EQ: return "..=";
     case TOK_DOT_DOT: return "..";
     case TOK_DOT_QUESTION: return ".?";
     case TOK_DOT: return ".";
