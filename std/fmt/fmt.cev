@@ -63,12 +63,9 @@ pub sync fn append_hex(b: .* buf.Buf, bytes: [] const u8) void ! mem.AllocError 
         return .OutOfMemory;
     }
     buf.reserve(b, doubled)!;
-    var i: usize = 0;
-    while (i < bytes.len) {
-        const byte: u8 = bytes[i];
+    for (byte in bytes) {
         buf.push_byte(b, hex_nibble((byte >> 4) & 15))!;
         buf.push_byte(b, hex_nibble(byte & 15))!;
-        i += 1;
     }
     return .Ok;
 }

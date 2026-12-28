@@ -143,10 +143,8 @@ pub sync fn free(a: Allocator, buf: [] u8, align: usize) {
 }
 
 pub sync fn zero(buf: [] u8) {
-    var i: usize = 0;
-    while (i < buf.len) {
-        buf[i] = 0;
-        i += 1;
+    for (slot.& in buf) {
+        slot.* = 0;
     }
 }
 
