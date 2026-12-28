@@ -1,16 +1,18 @@
-// Demo: ArenaAllocator over a fixed buffer -- allocate, use, deinit once.
+// Demo: ArenaAllocator over a fixed buffer -- allocate, use, deinit via defer.
 // Deterministic: sum 1..=100 = 5050, prints 5050, returns 0.
 const mem = import "std/mem";
 
 global var g_buf: [8192] u8;
+
+handler (mem.AllocError) trap;
 
 sync fn fill_and_sum(bytes: [] u8) i64 {
     var total: i64 = 0;
     var i: usize = 0;
     while (i < 100) {
         bytes[i] = (i + 1).@cast(u8);
-        total = total + bytes[i].@cast(i64);
-        i = i + 1;
+        total += bytes[i].@cast(i64);
+        i += 1;
     }
     return total;
 }
@@ -19,15 +21,11 @@ fn main() i32 {
     var fba: mem.FixedBufferAllocator = mem.fixed_buffer_init(g_buf[0..8192]);
     const child: mem.Allocator = mem.fixed_buffer_allocator(fba.&);
     var arena: mem.ArenaAllocator = mem.arena_init(child);
+    defer { mem.arena_deinit(arena.&); }
+
     const a: mem.Allocator = mem.arena_allocator(arena.&);
-    const res: [] u8 ! mem.AllocError = mem.alloc(a, 100, 1);
-    var bytes: [] u8 = [];
-    switch (res) {
-        case .Ok(v): { bytes = v; }
-        else: { return 1; }
-    }
+    const bytes: [] u8 = mem.alloc(a, 100, 1)!;
     const total: i64 = fill_and_sum(bytes);
-    mem.arena_deinit(arena.&);
     @println(total);
     if (total == 5050) { return 0; }
     return 1;

@@ -117,22 +117,13 @@ fn init() {
 
 fn fini() {
     if (stdin != null) {
-        switch (stdin.?(.Quit)) {
-            case .Ok(_): {}
-            else: {}
-        }
+        _ = stdin.?(.Quit);
     }
     if (stdout != null) {
-        switch (stdout.?(.Quit)) {
-            case .Ok: {}
-            else: {}
-        }
+        _ = stdout.?(.Quit);
     }
     if (stderr != null) {
-        switch (stderr.?(.Quit)) {
-            case .Ok: {}
-            else: {}
-        }
+        _ = stderr.?(.Quit);
     }
 }
 

@@ -11,7 +11,6 @@ pub global const NS_PER_S: u64 = 1000000000;
 pub global const US_PER_MS: u64 = 1000;
 pub global const MS_PER_S: u64 = 1000;
 
-global const MAX_U64: u64 = 18446744073709551615;
 global const I64_NS_PER_US: i64 = 1000;
 global const I64_NS_PER_MS: i64 = 1000000;
 global const I64_NS_PER_S: i64 = 1000000000;
@@ -72,17 +71,11 @@ pub sync fn as_secs(d: Duration) u64 {
 }
 
 pub sync fn saturating_add(a: Duration, b: Duration) Duration {
-    if (a.ns > (MAX_U64 - b.ns)) {
-        return Duration { ns: MAX_U64 };
-    }
-    return Duration { ns: a.ns + b.ns };
+    return Duration { ns: a.ns +| b.ns };
 }
 
 pub sync fn saturating_sub(a: Duration, b: Duration) Duration {
-    if (a.ns <= b.ns) {
-        return Duration { ns: 0 };
-    }
-    return Duration { ns: a.ns - b.ns };
+    return Duration { ns: a.ns -| b.ns };
 }
 
 pub sync fn monotonic_ns() u64 {
