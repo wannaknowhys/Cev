@@ -1,0 +1,21 @@
+// EXPECT-ERROR: cannot use 'spawn' inside an error handler
+enum E1 {
+    A,
+}
+enum E2 {
+    B,
+}
+
+fn bg() {
+    @yield();
+}
+
+handler (e: E1) E2 {
+    _ = e;
+    spawn bg();
+    return .B;
+}
+
+fn main() i32 {
+    return 0;
+}

@@ -1,0 +1,44 @@
+// Syntax pass: package-local static error handlers (conversion + trap shorthand + trap diag block)
+// and contextual keyword verification (local variable named 'handler').
+
+enum LowErr {
+    Code: i32,
+    Empty,
+}
+
+enum PureErr {
+    Bad,
+}
+
+enum HighErr {
+    Low: LowErr,
+    Pure,
+}
+
+enum FatalErr {
+    Oom,
+}
+
+enum DiagErr {
+    Crash: i32,
+}
+
+handler (e: LowErr) HighErr {
+    return .Low(e);
+}
+
+handler (PureErr) HighErr {
+    return .Pure;
+}
+
+handler (FatalErr) trap;
+
+handler (e: DiagErr) trap {
+    _ = e;
+}
+
+fn main() i32 {
+    var handler: i32 = 42;
+    handler += 1;
+    return handler - 43;
+}

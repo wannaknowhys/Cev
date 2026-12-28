@@ -1,0 +1,13 @@
+// EXPECT-ERROR: 'return' is not allowed inside a 'trap' error handler
+enum E1 {
+    A,
+}
+
+handler (e: E1) trap {
+    _ = e;
+    return;
+}
+
+fn main() i32 {
+    return 0;
+}

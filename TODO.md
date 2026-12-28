@@ -57,8 +57,5 @@
   - 具名 `switch` 的 `continue :label val`（Milestone 4 延后项）。
   - 跨挂起点具名块清理链完善。
 
-- [ ] **两阶段错误处理 Phase 1：动态 handler 搜索 / fixer（延后至 `std` 真实 IO 稳定后）**（`DESIGN.md` §10 / §18 Q8）
-  - 扁平 `T ! E` + `CevCqe` 直通、`expr!`、`errdefer` 与 must-use 已全部落地归档；待 `std` 真实 IO 跑通后，再评估增量挂入动态 handler 搜索（并配合静态空 handler 链零开销消除）。
-
 - [ ] **Runtime 两级队列与原生 OS 异步 I/O 环**（`DESIGN.md` §11.1 / §18 Q2）
   - 每核 Local SQ/CQ + Global 溢出两级队列及偏好 Hint。

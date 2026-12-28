@@ -1,0 +1,6 @@
+// EXPECT-ERROR: handler input type must be an error enum
+handler (i32) trap;
+
+fn main() i32 {
+    return 0;
+}

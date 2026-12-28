@@ -1,0 +1,13 @@
+// EXPECT-ERROR: expected '{' for handler body
+enum E1 {
+    A,
+}
+enum E2 {
+    B,
+}
+
+handler (e: E1) E2;
+
+fn main() i32 {
+    return 0;
+}

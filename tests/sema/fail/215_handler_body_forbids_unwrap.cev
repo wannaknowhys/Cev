@@ -1,0 +1,21 @@
+// EXPECT-ERROR: '!' error propagation is not allowed inside an error handler
+enum E1 {
+    A,
+}
+enum E2 {
+    B,
+}
+
+sync fn helper() i32 ! E1 {
+    return .A;
+}
+
+handler (e: E1) E2 {
+    _ = e;
+    _ = helper()!;
+    return .B;
+}
+
+fn main() i32 {
+    return 0;
+}

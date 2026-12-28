@@ -1,0 +1,10 @@
+pub enum LibErr {
+    Fail,
+}
+
+// Package-private trap handler inside lib MUST NOT leak to importers.
+handler (LibErr) trap;
+
+pub fn fail_lib() i32 ! LibErr {
+    return .Fail;
+}

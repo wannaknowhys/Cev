@@ -1,0 +1,7 @@
+// EXPECT-ERROR: '!' can only be used inside a function returning 'T ! E' or with a package 'handler (LibErr) trap'
+const lib = import "./pkg_fixtures/handler_priv_pkg";
+
+fn main() i32 {
+    // lib defines handler (LibErr) trap, but handlers are strictly package-private.
+    return lib.fail_lib()!;
+}

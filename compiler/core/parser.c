@@ -2744,6 +2744,87 @@ static CevGlobalDecl *parse_global_decl(Parser *p) {
     return gd;
 }
 
+static bool is_toplevel_handler_tok(const CevToken *t) {
+    return t->kind == TOK_IDENT && cev_str_eq_cstr(t->text, "handler");
+}
+
+static CevFnDecl *parse_handler_decl(Parser *p) {
+    const CevToken *hkw = advance(p); /* contextual 'handler' */
+    if (!expect(p, TOK_LPAREN, "'(' after 'handler'")) return NULL;
+
+    CevStr pname = cev_str_from("_", 1u);
+    CevSpan pspan = cur(p)->span;
+    if (cur(p)->kind == TOK_IDENT && peek(p, 1u)->kind == TOK_COLON) {
+        const CevToken *ntok = advance(p);
+        pname = ntok->text;
+        pspan = ntok->span;
+        advance(p); /* ':' */
+    }
+    CevType *in_ty = parse_type(p);
+    if (in_ty == NULL) return NULL;
+    pspan = span_cover(pspan, in_ty->span);
+    if (!expect(p, TOK_RPAREN, "')' after handler error type")) return NULL;
+
+    bool is_trap = false;
+    CevType *out_ty = NULL;
+    CevExpr *body = NULL;
+    CevSpan end_span = prev_tok(p)->span;
+
+    if (cur(p)->kind == TOK_IDENT && cev_str_eq_cstr(cur(p)->text, "trap")) {
+        const CevToken *ttok = advance(p);
+        is_trap = true;
+        end_span = ttok->span;
+        if (match(p, TOK_SEMI)) {
+            end_span = prev_tok(p)->span;
+        } else if (cur(p)->kind == TOK_LBRACE) {
+            body = parse_block(p);
+            if (body == NULL) return NULL;
+            end_span = body->span;
+        } else {
+            cev_diag_errorf(p->diags, cur(p)->span,
+                            "expected ';' or '{' after 'trap' in handler declaration, got '%s'",
+                            cev_token_kind_name(cur(p)->kind));
+            return NULL;
+        }
+    } else {
+        out_ty = parse_type(p);
+        if (out_ty == NULL) return NULL;
+        if (cur(p)->kind != TOK_LBRACE) {
+            cev_diag_errorf(p->diags, cur(p)->span,
+                            "expected '{' for handler body, got '%s'",
+                            cev_token_kind_name(cur(p)->kind));
+            return NULL;
+        }
+        body = parse_block(p);
+        if (body == NULL) return NULL;
+        end_span = body->span;
+    }
+
+    CevParam *params = alloc_node(p, sizeof(CevParam));
+    if (params == NULL) return NULL;
+    params[0].name = pname;
+    params[0].type = in_ty;
+    params[0].resolved_type = NULL;
+    params[0].local_id = 0u;
+    params[0].span = pspan;
+
+    CevFnDecl *fn = alloc_node(p, sizeof(CevFnDecl));
+    if (fn == NULL) return NULL;
+    fn->name = cev_str_from("__cev_handler", 13u);
+    fn->is_pub = false;
+    fn->is_sync = true;
+    fn->is_extern = false;
+    fn->is_reentrant = false;
+    fn->is_handler = true;
+    fn->is_handler_trap = is_trap;
+    fn->params = params;
+    fn->param_count = 1u;
+    fn->return_type = out_ty;
+    fn->body = body;
+    fn->span = span_cover(hkw->span, end_span);
+    return fn;
+}
+
 static bool is_toplevel_sync_tok(CevTokenKind k) {
     return k == TOK_EOF || k == TOK_KW_PUB || k == TOK_KW_CONST ||
            k == TOK_KW_FN || k == TOK_KW_SYNC || k == TOK_KW_REENTRANT || k == TOK_KW_EXTERN ||
@@ -2752,7 +2833,7 @@ static bool is_toplevel_sync_tok(CevTokenKind k) {
 }
 
 static void skip_to_toplevel_sync(Parser *p) {
-    while (!is_toplevel_sync_tok(cur(p)->kind)) {
+    while (!is_toplevel_sync_tok(cur(p)->kind) && !is_toplevel_handler_tok(cur(p))) {
         advance(p);
     }
 }
@@ -2826,7 +2907,7 @@ bool cev_parse(const CevTokenList *tokens,
     CevTypedefDecl **typedefs = alloc_node(&p, td_cap * sizeof(CevTypedefDecl *));
     size_t gl_cap = 4u, gl_count = 0u;
     CevGlobalDecl **globals = alloc_node(&p, gl_cap * sizeof(CevGlobalDecl *));
-    size_t fn_cap = 8u, fn_count = 0u;
+    size_t fn_cap = 8u, fn_count = 0u, non_handler_fn_count = 0u;
     CevFnDecl **fns = alloc_node(&p, fn_cap * sizeof(CevFnDecl *));
     if (imports == NULL || structs == NULL || enums == NULL ||
         typedefs == NULL || globals == NULL || fns == NULL) return false;
@@ -2918,7 +2999,7 @@ bool cev_parse(const CevTokenList *tokens,
                 continue;
             }
             gd->is_pub = is_pub;
-            if (!gd->is_const && fn_count > 0u) {
+            if (!gd->is_const && non_handler_fn_count > 0u) {
                 cev_diag_errorf(p.diags, gd->span,
                                 "'global var' must appear before all function declarations");
                 continue;
@@ -2932,6 +3013,26 @@ bool cev_parse(const CevTokenList *tokens,
                 gl_cap = new_cap;
             }
             globals[gl_count++] = gd;
+        } else if (is_toplevel_handler_tok(cur(&p))) {
+            if (is_pub) {
+                cev_diag_errorf(p.diags, pub_tok->span,
+                                "package error handler cannot be marked 'pub' (handlers are strictly package-private)");
+            }
+            CevFnDecl *fn = parse_handler_decl(&p);
+            if (fn == NULL) {
+                if (p.fatal) return false;
+                skip_to_toplevel_sync(&p);
+                continue;
+            }
+            if (fn_count == fn_cap) {
+                size_t new_cap = fn_cap * 2u;
+                CevFnDecl **new_fns = alloc_node(&p, new_cap * sizeof(CevFnDecl *));
+                if (new_fns == NULL) return false;
+                memcpy(new_fns, fns, fn_count * sizeof(CevFnDecl *));
+                fns = new_fns;
+                fn_cap = new_cap;
+            }
+            fns[fn_count++] = fn;
         } else {
             CevFnDecl *fn = parse_fn_decl(&p);
             if (fn == NULL) {
@@ -2949,6 +3050,7 @@ bool cev_parse(const CevTokenList *tokens,
                 fn_cap = new_cap;
             }
             fns[fn_count++] = fn;
+            non_handler_fn_count++;
         }
     }
 

@@ -668,7 +668,9 @@ void cev_ast_dump_buf(const CevProgram *prog, CevBuf *out) {
     for (size_t i = 0u; i < prog->fn_count; i++) {
         const CevFnDecl *fn = prog->fns[i];
         indent(out, 1);
-        if (fn->is_extern) {
+        if (fn->is_handler) {
+            cev_buf_puts(out, fn->is_handler_trap ? "(handler-trap " : "(handler ");
+        } else if (fn->is_extern) {
             cev_buf_puts(out, fn->is_sync ? "(extern-sync-fn " : "(extern-fn ");
         } else if (fn->is_reentrant) {
             cev_buf_puts(out, "(reentrant-fn ");
@@ -688,7 +690,9 @@ void cev_ast_dump_buf(const CevProgram *prog, CevBuf *out) {
             dump_type(fn->params[j].type, out);
         }
         cev_buf_puts(out, ") ");
-        if (fn->is_reentrant) {
+        if (fn->is_handler && fn->is_handler_trap) {
+            cev_buf_puts(out, "trap");
+        } else if (fn->is_reentrant) {
             if (fn->init_err_type != NULL) {
                 cev_buf_puts(out, "! ");
                 dump_type(fn->init_err_type, out);

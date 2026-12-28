@@ -1,0 +1,32 @@
+// Freestanding compiler test: package-local static error handlers emit pure LLVM IR
+// with zero @cev_rt_/@cev_os_ references and lower trap handlers directly to @llvm.trap().
+
+enum InnerErr {
+    Bad: i32,
+}
+
+enum OuterErr {
+    Wrapped: InnerErr,
+}
+
+handler (e: InnerErr) OuterErr {
+    return .Wrapped(e);
+}
+
+handler (OuterErr) trap;
+
+sync fn inner_fn(x: i32) i32 ! InnerErr {
+    if (x < 0) {
+        return .Bad(x);
+    }
+    return .Ok(x + 1);
+}
+
+sync fn outer_fn(x: i32) i32 ! OuterErr {
+    const v: i32 = inner_fn(x)!;
+    return .Ok(v * 2);
+}
+
+pub extern sync fn kmain(x: i32) i32 {
+    return outer_fn(x)!;
+}

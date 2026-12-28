@@ -1805,12 +1805,12 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
     }
     case EXPR_POSTFIX_UNWRAP: {
         CevExpr *target = e->as.unary.target;
+        const CevFnDecl *handler_fn = e->as.unary.resolved_handler;
         MirOperand res_op = lower_expr(b, target);
         if (b->oom || is_terminated(b)) return empty;
 
         MirLocalId res_loc = operand_to_local(b, res_op, e->span, false);
         const CevEnumDecl *res_decl = target->sema_type->as.enm.decl;
-        const CevEnumDecl *ret_decl = b->fn->decl->resolved_ret_type->as.enm.decl;
 
         MirLocalId tag_loc = new_temp(b, res_decl->resolved_tag_type);
         MirInst ti;
@@ -1841,35 +1841,165 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
         swt.as.switch_int.default_bb = err_bb;
         set_term(b, swt);
 
-        /* Error propagation path: propagate flat tag + error payload to fn's return result, run defers, return. */
+        /* Error path: direct propagation, static package conversion handler, or hard trap handler. */
         b->cur_bb = err_bb;
-        (void)ret_decl;
-        MirLocalId ret_loc = new_temp(b, b->fn->decl->resolved_ret_type);
-        MirInst rci;
-        memset(&rci, 0, sizeof(rci));
-        rci.kind = MIR_INST_RESULT_CONV;
-        rci.span = e->span;
-        rci.as.result_conv.dst = ret_loc;
-        rci.as.result_conv.src = make_local_op(b, res_loc);
-        rci.as.result_conv.src_type = target->sema_type;
-        rci.as.result_conv.dst_type = b->fn->decl->resolved_ret_type;
-        emit_inst(b, rci);
+        if (handler_fn != NULL && handler_fn->is_handler_trap) {
+            if (handler_fn->body != NULL) {
+                const SemaType *err_in_ty = res_decl->result_err_type;
+                MirLocalId err_in_loc = new_temp(b, err_in_ty);
+                MirInst unlift;
+                memset(&unlift, 0, sizeof(unlift));
+                unlift.kind = MIR_INST_RESULT_CONV;
+                unlift.span = e->span;
+                unlift.as.result_conv.dst = err_in_loc;
+                unlift.as.result_conv.src = make_local_op(b, res_loc);
+                unlift.as.result_conv.src_type = target->sema_type;
+                unlift.as.result_conv.dst_type = err_in_ty;
+                emit_inst(b, unlift);
 
-        emit_defers_up_to(b, NULL, true, true);
-        if (!b->oom && !is_terminated(b)) {
-            MirTerm rt;
-            memset(&rt, 0, sizeof(rt));
-            rt.kind = MIR_TERM_RETURN;
-            rt.span = e->span;
-            rt.as.ret.has_val = true;
-            rt.as.ret.val = make_local_op(b, ret_loc);
-            set_term(b, rt);
+                SemaType *h_ft = mir_alloc(b, sizeof(SemaType), sizeof(void *));
+                SemaType **h_pt = mir_alloc(b, sizeof(SemaType *), sizeof(void *));
+                MirOperand *h_args = mir_alloc(b, sizeof(MirOperand), sizeof(void *));
+                if (b->oom || h_ft == NULL || h_pt == NULL || h_args == NULL) return empty;
+                memset(h_ft, 0, sizeof(*h_ft));
+                h_ft->kind = STY_FN;
+                h_ft->as.fn.is_sync = true;
+                h_ft->as.fn.is_extern = false;
+                h_ft->as.fn.param_count = 1u;
+                h_pt[0] = handler_fn->params[0].resolved_type;
+                h_ft->as.fn.param_types = h_pt;
+                h_ft->as.fn.ret_type = handler_fn->resolved_ret_type;
+                h_ft->as.fn.decl = (CevFnDecl *)handler_fn;
+
+                MirOperand h_cal;
+                memset(&h_cal, 0, sizeof(h_cal));
+                h_cal.kind = MIR_OP_CONST_FN;
+                h_cal.type = h_ft;
+                h_cal.as.fn_decl = handler_fn;
+                h_args[0] = make_local_op(b, err_in_loc);
+
+                MirInst call_h;
+                memset(&call_h, 0, sizeof(call_h));
+                call_h.kind = MIR_INST_CALL_SYNC;
+                call_h.span = e->span;
+                call_h.as.call_sync.dst = MIR_LOCAL_NONE;
+                call_h.as.call_sync.fn_type = h_ft;
+                call_h.as.call_sync.callee = h_cal;
+                call_h.as.call_sync.args = h_args;
+                call_h.as.call_sync.arg_count = 1u;
+                call_h.as.call_sync.is_extern = false;
+                call_h.as.call_sync.is_direct = true;
+                emit_inst(b, call_h);
+            }
+            MirTerm trap_t;
+            memset(&trap_t, 0, sizeof(trap_t));
+            trap_t.kind = MIR_TERM_TRAP;
+            trap_t.span = e->span;
+            trap_t.as.trap.trap_sym = "@.trap.handler";
+            set_term(b, trap_t);
+        } else if (handler_fn != NULL) {
+            const SemaType *err_in_ty = res_decl->result_err_type;
+            const SemaType *err_out_ty = handler_fn->resolved_ret_type;
+
+            MirLocalId err_in_loc = new_temp(b, err_in_ty);
+            MirInst unlift;
+            memset(&unlift, 0, sizeof(unlift));
+            unlift.kind = MIR_INST_RESULT_CONV;
+            unlift.span = e->span;
+            unlift.as.result_conv.dst = err_in_loc;
+            unlift.as.result_conv.src = make_local_op(b, res_loc);
+            unlift.as.result_conv.src_type = target->sema_type;
+            unlift.as.result_conv.dst_type = err_in_ty;
+            emit_inst(b, unlift);
+
+            SemaType *h_ft = mir_alloc(b, sizeof(SemaType), sizeof(void *));
+            SemaType **h_pt = mir_alloc(b, sizeof(SemaType *), sizeof(void *));
+            MirOperand *h_args = mir_alloc(b, sizeof(MirOperand), sizeof(void *));
+            if (b->oom || h_ft == NULL || h_pt == NULL || h_args == NULL) return empty;
+            memset(h_ft, 0, sizeof(*h_ft));
+            h_ft->kind = STY_FN;
+            h_ft->as.fn.is_sync = true;
+            h_ft->as.fn.is_extern = false;
+            h_ft->as.fn.param_count = 1u;
+            h_pt[0] = handler_fn->params[0].resolved_type;
+            h_ft->as.fn.param_types = h_pt;
+            h_ft->as.fn.ret_type = handler_fn->resolved_ret_type;
+            h_ft->as.fn.decl = (CevFnDecl *)handler_fn;
+
+            MirOperand h_cal;
+            memset(&h_cal, 0, sizeof(h_cal));
+            h_cal.kind = MIR_OP_CONST_FN;
+            h_cal.type = h_ft;
+            h_cal.as.fn_decl = handler_fn;
+            h_args[0] = make_local_op(b, err_in_loc);
+
+            MirLocalId err_out_loc = new_temp(b, err_out_ty);
+            MirInst call_h;
+            memset(&call_h, 0, sizeof(call_h));
+            call_h.kind = MIR_INST_CALL_SYNC;
+            call_h.span = e->span;
+            call_h.as.call_sync.dst = err_out_loc;
+            call_h.as.call_sync.fn_type = h_ft;
+            call_h.as.call_sync.callee = h_cal;
+            call_h.as.call_sync.args = h_args;
+            call_h.as.call_sync.arg_count = 1u;
+            call_h.as.call_sync.is_extern = false;
+            call_h.as.call_sync.is_direct = true;
+            emit_inst(b, call_h);
+
+            MirLocalId ret_loc = new_temp(b, b->fn->decl->resolved_ret_type);
+            MirInst lift;
+            memset(&lift, 0, sizeof(lift));
+            lift.kind = MIR_INST_RESULT_CONV;
+            lift.span = e->span;
+            lift.as.result_conv.dst = ret_loc;
+            lift.as.result_conv.src = make_local_op(b, err_out_loc);
+            lift.as.result_conv.src_type = err_out_ty;
+            lift.as.result_conv.dst_type = b->fn->decl->resolved_ret_type;
+            emit_inst(b, lift);
+
+            emit_defers_up_to(b, NULL, true, true);
+            if (!b->oom && !is_terminated(b)) {
+                MirTerm rt;
+                memset(&rt, 0, sizeof(rt));
+                rt.kind = MIR_TERM_RETURN;
+                rt.span = e->span;
+                rt.as.ret.has_val = true;
+                rt.as.ret.val = make_local_op(b, ret_loc);
+                set_term(b, rt);
+            }
+        } else {
+            MirLocalId ret_loc = new_temp(b, b->fn->decl->resolved_ret_type);
+            MirInst rci;
+            memset(&rci, 0, sizeof(rci));
+            rci.kind = MIR_INST_RESULT_CONV;
+            rci.span = e->span;
+            rci.as.result_conv.dst = ret_loc;
+            rci.as.result_conv.src = make_local_op(b, res_loc);
+            rci.as.result_conv.src_type = target->sema_type;
+            rci.as.result_conv.dst_type = b->fn->decl->resolved_ret_type;
+            emit_inst(b, rci);
+
+            emit_defers_up_to(b, NULL, true, true);
+            if (!b->oom && !is_terminated(b)) {
+                MirTerm rt;
+                memset(&rt, 0, sizeof(rt));
+                rt.kind = MIR_TERM_RETURN;
+                rt.span = e->span;
+                rt.as.ret.has_val = true;
+                rt.as.ret.val = make_local_op(b, ret_loc);
+                set_term(b, rt);
+            }
         }
 
-        /* Ok path: extract Ok payload (or return empty for void ! E). */
+        /* Ok path: extract Ok payload (or return unit for void ! E). */
         b->cur_bb = ok_bb;
         if (e->sema_type == NULL || e->sema_type->kind == STY_VOID) {
-            return empty;
+            MirOperand u;
+            memset(&u, 0, sizeof(u));
+            u.kind = MIR_OP_CONST_UNIT;
+            u.type = e->sema_type;
+            return u;
         }
         MirProj ok_proj;
         memset(&ok_proj, 0, sizeof(ok_proj));

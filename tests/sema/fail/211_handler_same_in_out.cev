@@ -1,0 +1,12 @@
+// EXPECT-ERROR: handler input and output error types cannot be identical
+enum E1 {
+    A,
+}
+
+handler (e: E1) E1 {
+    return e;
+}
+
+fn main() i32 {
+    return 0;
+}

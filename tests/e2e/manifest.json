@@ -884,9 +884,57 @@
       ],
       "expect_rc": 0,
       "expect_stdout": "tuples_unit_layout_ok\n"
+    },
+    {
+      "name": "72_pkg_error_handler_conv",
+      "file": "tests/e2e/lang/72_pkg_error_handler_conv.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "pkg_handler_ok\n"
+    },
+    {
+      "name": "73_pkg_error_handler_trap_shorthand",
+      "file": "tests/e2e/lang/73_pkg_error_handler_trap_shorthand.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "expect_nonzero": true,
+      "expect_stderr_sub": "error handler trapped"
+    },
+    {
+      "name": "74_pkg_error_handler_trap_diag",
+      "file": "tests/e2e/lang/74_pkg_error_handler_trap_diag.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "expect_nonzero": true,
+      "expect_stdout": "diag_trap_code= 28\n",
+      "expect_stderr_sub": "error handler trapped"
     }
   ],
   "ir_checks": [
+    {
+      "name": "Freestanding pkg handler: zero @cev_rt_/@cev_os_ symbols; trap handler lowers to @llvm.trap()",
+      "file": "tests/e2e/compiler/75_freestanding_pkg_handler.cev",
+      "extra_args": [
+        "--freestanding"
+      ],
+      "contains": [
+        "@cev_fn___cev_handler_",
+        "call void @llvm.trap()"
+      ],
+      "not_contains": [
+        "@cev_rt_",
+        "@cev_os_"
+      ]
+    },
     {
       "name": "IR layering: std/fs reuses std/io.IoError without pulling in std/stdio or pkg init/fini",
       "file": "tests/e2e/lang/42_std_fs_basic_and_async_io.cev",

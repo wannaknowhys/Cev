@@ -634,8 +634,75 @@ static bool resolve_import_alias(const Sema *s, CevStr alias, uint32_t *out_pkg_
 
 static CevFnDecl *lookup_fn_in_pkg(const Sema *s, uint32_t pkg_id, CevStr name) {
     for (size_t i = 0u; i < s->prog->fn_count; i++) {
-        if (s->prog->fns[i]->pkg_id == pkg_id && cev_str_eq(s->prog->fns[i]->name, name)) {
+        if (!s->prog->fns[i]->is_handler &&
+            s->prog->fns[i]->pkg_id == pkg_id &&
+            cev_str_eq(s->prog->fns[i]->name, name)) {
             return s->prog->fns[i];
+        }
+    }
+    return NULL;
+}
+
+static bool validate_handler_err_enum(Sema *s, SemaType *ty, CevSpan span, const char *role) {
+    if (ty == NULL) return false;
+    if (ty->kind == STY_ENUM && ty->as.enm.decl != NULL && ty->as.enm.decl->is_result) {
+        cev_diag_errorf(s->diags, span,
+                        "handler %s type cannot be an error union '%s'",
+                        role, type_str(s, ty));
+        return false;
+    }
+    if (ty->kind != STY_ENUM || ty->as.enm.decl == NULL) {
+        cev_diag_errorf(s->diags, span,
+                        "handler %s type must be an error enum, got '%s'",
+                        role, type_str(s, ty));
+        return false;
+    }
+    const CevEnumDecl *ed = ty->as.enm.decl;
+    if (ed->variant_count == 0u) {
+        cev_diag_errorf(s->diags, span,
+                        "handler %s enum '%.*s' must declare at least one variant",
+                        role, (int)ed->name.len, ed->name.ptr);
+        return false;
+    }
+    for (size_t k = 0u; k < ed->variant_count; k++) {
+        if (cev_str_eq_cstr(ed->variants[k].name, "Ok")) {
+            cev_diag_errorf(s->diags, span,
+                            "handler %s enum '%.*s' cannot declare a variant named 'Ok'",
+                            role, (int)ed->name.len, ed->name.ptr);
+            return false;
+        }
+    }
+    return true;
+}
+
+static CevFnDecl *lookup_pkg_handler_conv(const Sema *s,
+                                          uint32_t pkg_id,
+                                          const SemaType *in_err,
+                                          const SemaType *out_err) {
+    for (size_t i = 0u; i < s->prog->fn_count; i++) {
+        CevFnDecl *fn = s->prog->fns[i];
+        if (!fn->is_handler || fn->is_handler_trap || fn->pkg_id != pkg_id) continue;
+        if (fn->param_count == 1u &&
+            fn->params[0].resolved_type != NULL &&
+            fn->resolved_ret_type != NULL &&
+            same_base_type(fn->params[0].resolved_type, in_err, false) &&
+            same_base_type(fn->resolved_ret_type, out_err, false)) {
+            return fn;
+        }
+    }
+    return NULL;
+}
+
+static CevFnDecl *lookup_pkg_handler_trap(const Sema *s,
+                                          uint32_t pkg_id,
+                                          const SemaType *in_err) {
+    for (size_t i = 0u; i < s->prog->fn_count; i++) {
+        CevFnDecl *fn = s->prog->fns[i];
+        if (!fn->is_handler || !fn->is_handler_trap || fn->pkg_id != pkg_id) continue;
+        if (fn->param_count == 1u &&
+            fn->params[0].resolved_type != NULL &&
+            same_base_type(fn->params[0].resolved_type, in_err, false)) {
+            return fn;
         }
     }
     return NULL;
@@ -3229,9 +3296,15 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
     }
     case EXPR_POSTFIX_UNWRAP: {
         CevExpr *target = e->as.unary.target;
+        e->as.unary.resolved_handler = NULL;
         if (target->kind == EXPR_POSTFIX_UNWRAP) {
             cev_diag_errorf(s->diags, e->span,
                             "chained '!!' unwrap is not allowed; error unions cannot be nested");
+            return NULL;
+        }
+        if (s->cur_fn != NULL && s->cur_fn->is_handler) {
+            cev_diag_errorf(s->diags, e->span,
+                            "'!' error propagation is not allowed inside an error handler");
             return NULL;
         }
         for (TargetFrame *tf = s->targets; tf != NULL; tf = tf->parent) {
@@ -3243,9 +3316,12 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         }
         SemaType *tt = check_expr(s, target);
         if (tt == NULL) return NULL;
+        bool fn_returns_result = (s->cur_ret_type != NULL &&
+                                  s->cur_ret_type->kind == STY_ENUM &&
+                                  s->cur_ret_type->as.enm.decl != NULL &&
+                                  s->cur_ret_type->as.enm.decl->is_result);
         if (target->kind == EXPR_POSTFIX_OK_OR && tt->kind == STY_UNTYPED_DOT_VARIANT &&
-            s->cur_ret_type != NULL && s->cur_ret_type->kind == STY_ENUM &&
-            s->cur_ret_type->as.enm.decl != NULL && s->cur_ret_type->as.enm.decl->is_result) {
+            fn_returns_result) {
             SemaType *fn_err = s->cur_ret_type->as.enm.decl->result_err_type;
             SemaType *opt_in = target->as.ok_or.target->sema_type->as.opt.inner;
             SemaType *res_ty = make_result_type(s, opt_in, fn_err, target->span,
@@ -3260,19 +3336,33 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                             type_str(s, tt));
             return NULL;
         }
-        if (s->cur_ret_type == NULL || s->cur_ret_type->kind != STY_ENUM ||
-            s->cur_ret_type->as.enm.decl == NULL || !s->cur_ret_type->as.enm.decl->is_result) {
-            cev_diag_errorf(s->diags, e->span,
-                            "'!' can only be used inside a function returning 'T ! E'");
-            return NULL;
-        }
         SemaType *expr_err = tt->as.enm.decl->result_err_type;
-        SemaType *fn_err = s->cur_ret_type->as.enm.decl->result_err_type;
-        if (!same_base_type(expr_err, fn_err, false)) {
-            cev_diag_errorf(s->diags, e->span,
-                            "error type mismatch in '!': expression has error '%s', enclosing function returns error '%s'",
-                            type_str(s, expr_err), type_str(s, fn_err));
-            return NULL;
+        if (fn_returns_result) {
+            SemaType *fn_err = s->cur_ret_type->as.enm.decl->result_err_type;
+            if (!same_base_type(expr_err, fn_err, false)) {
+                CevFnDecl *h = lookup_pkg_handler_conv(s, s->cur_pkg_id, expr_err, fn_err);
+                if (h == NULL) {
+                    h = lookup_pkg_handler_trap(s, s->cur_pkg_id, expr_err);
+                }
+                if (h == NULL) {
+                    cev_diag_errorf(
+                        s->diags, e->span,
+                        "error type mismatch in '!': expression has error '%s', enclosing function returns error '%s' (handle with 'switch' or declare a package 'handler')",
+                        type_str(s, expr_err), type_str(s, fn_err));
+                    return NULL;
+                }
+                e->as.unary.resolved_handler = h;
+            }
+        } else {
+            CevFnDecl *h = lookup_pkg_handler_trap(s, s->cur_pkg_id, expr_err);
+            if (h == NULL) {
+                cev_diag_errorf(
+                    s->diags, e->span,
+                    "'!' can only be used inside a function returning 'T ! E' or with a package 'handler (%s) trap'",
+                    type_str(s, expr_err));
+                return NULL;
+            }
+            e->as.unary.resolved_handler = h;
         }
         e->sema_type = tt->as.enm.decl->result_ok_type;
         return e->sema_type;
@@ -4970,6 +5060,11 @@ static bool check_stmt(Sema *s, CevStmt *st) {
             }
         }
         CevExpr *val = st->as.ret.value;
+        if (s->cur_fn != NULL && s->cur_fn->is_handler && s->cur_fn->is_handler_trap) {
+            cev_diag_errorf(s->diags, st->span,
+                            "'return' is not allowed inside a 'trap' error handler");
+            return false;
+        }
         if (s->cur_fn != NULL && s->cur_fn->is_reentrant) {
             if (s->cur_fn->resolved_init_err == NULL) {
                 cev_diag_errorf(
@@ -5094,6 +5189,11 @@ static bool check_stmt(Sema *s, CevStmt *st) {
         if (s->runtime_mode == CEV_RT_NONE) {
             cev_diag_errorf(s->diags, st->span,
                             "cannot use 'spawn' with '--runtime=none' / '--freestanding'");
+            return false;
+        }
+        if (s->cur_fn != NULL && s->cur_fn->is_handler) {
+            cev_diag_errorf(s->diags, st->span,
+                            "cannot use 'spawn' inside an error handler");
             return false;
         }
         if (s->cur_fn != NULL && s->cur_fn->pkg_id == 0u &&
@@ -5746,12 +5846,83 @@ bool cev_sema_check(CevProgram *prog,
     }
     const CevFnDecl *main_fn = NULL;
     const CevFnDecl *on_exit_fn = NULL;
+    size_t handler_ordinal = 0u;
     for (size_t i = 0u; i < prog->fn_count; i++) {
         CevFnDecl *fn = prog->fns[i];
         s.cur_pkg_id = fn->pkg_id;
         s.cur_file_id = fn->file_id;
+        if (fn->is_handler) {
+            /* Assign a deterministic, globally unique LLVM link name across files/packages. */
+            CevStr pfx = (fn->pkg_id < prog->pkg_count) ? prog->pkgs[fn->pkg_id].mangle_prefix
+                                                        : cev_str_from("", 0u);
+            char hbuf[96];
+            int hlen = snprintf(hbuf, sizeof(hbuf), "%.*s__cev_handler_%zu",
+                                (int)pfx.len, pfx.ptr, handler_ordinal++);
+            if (hlen > 0) {
+                char *copy = cev_arena_alloc(arena, (size_t)hlen + 1u, 1u);
+                if (copy == NULL) {
+                    diags->oom = true;
+                    return false;
+                }
+                memcpy(copy, hbuf, (size_t)hlen + 1u);
+                fn->link_name = cev_str_from(copy, (size_t)hlen);
+            }
+            if (fn->param_count == 1u) {
+                fn->params[0].resolved_type = resolve_type(&s, fn->params[0].type);
+            }
+            SemaType *in_ty = (fn->param_count == 1u) ? fn->params[0].resolved_type : NULL;
+            bool in_ok = validate_handler_err_enum(&s, in_ty, fn->params[0].span, "input");
+            bool out_ok = true;
+            if (fn->is_handler_trap) {
+                fn->resolved_ret_type = s.ty_void;
+            } else {
+                fn->resolved_ret_type = resolve_type(&s, fn->return_type);
+                out_ok = validate_handler_err_enum(
+                    &s, fn->resolved_ret_type,
+                    fn->return_type != NULL ? fn->return_type->span : fn->span, "output");
+                if (in_ok && out_ok && same_base_type(in_ty, fn->resolved_ret_type, false)) {
+                    cev_diag_errorf(diags, fn->span,
+                                    "handler input and output error types cannot be identical ('%s')",
+                                    type_str(&s, in_ty));
+                    out_ok = false;
+                }
+            }
+            if (in_ok && out_ok) {
+                for (size_t j = 0u; j < i; j++) {
+                    const CevFnDecl *prev = prog->fns[j];
+                    if (!prev->is_handler || prev->pkg_id != fn->pkg_id ||
+                        prev->param_count != 1u || prev->params[0].resolved_type == NULL) {
+                        continue;
+                    }
+                    if (!same_base_type(prev->params[0].resolved_type, in_ty, false)) {
+                        continue;
+                    }
+                    if (prev->is_handler_trap && fn->is_handler_trap) {
+                        cev_diag_errorf_note(diags, fn->span, prev->span,
+                                             "previous 'trap' handler here",
+                                             "duplicate package 'trap' error handler for '%s'",
+                                             type_str(&s, in_ty));
+                    } else if (prev->is_handler_trap != fn->is_handler_trap) {
+                        cev_diag_errorf_note(
+                            diags, fn->span, prev->span,
+                            "conflicting handler declared here",
+                            "package cannot define both a conversion handler and a 'trap' handler for error type '%s'",
+                            type_str(&s, in_ty));
+                    } else if (prev->resolved_ret_type != NULL &&
+                               same_base_type(prev->resolved_ret_type, fn->resolved_ret_type, false)) {
+                        cev_diag_errorf_note(diags, fn->span, prev->span,
+                                             "previous conversion handler here",
+                                             "duplicate package error handler from '%s' to '%s'",
+                                             type_str(&s, in_ty),
+                                             type_str(&s, fn->resolved_ret_type));
+                    }
+                }
+            }
+            continue;
+        }
         for (size_t j = 0u; j < i; j++) {
-            if (prog->fns[j]->pkg_id == fn->pkg_id &&
+            if (!prog->fns[j]->is_handler &&
+                prog->fns[j]->pkg_id == fn->pkg_id &&
                 cev_str_eq(prog->fns[j]->name, fn->name)) {
                 cev_diag_errorf_note(diags, fn->span, prog->fns[j]->span,
                                      "previous function declaration here",
@@ -6054,7 +6225,7 @@ bool cev_sema_check(CevProgram *prog,
     /* Pass 2: check function bodies */
     for (size_t i = 0u; i < prog->fn_count; i++) {
         CevFnDecl *fn = prog->fns[i];
-        if (fn->resolved_ret_type == NULL || (fn->is_extern && fn->body == NULL)) continue;
+        if (fn->resolved_ret_type == NULL || ((fn->is_extern || fn->is_handler) && fn->body == NULL)) continue;
         s.cur_pkg_id = fn->pkg_id;
         s.cur_file_id = fn->file_id;
         s.cur_fn = fn;
@@ -6065,7 +6236,7 @@ bool cev_sema_check(CevProgram *prog,
         for (size_t k = 0u; k < fn->param_count; k++) {
             if (fn->params[k].resolved_type != NULL) {
                 declare_var(&s, fn->params[k].name, fn->params[k].resolved_type,
-                            false, fn->params[k].span, &fn->params[k].local_id);
+                            fn->is_handler, fn->params[k].span, &fn->params[k].local_id);
             }
         }
         if (fn->body != NULL) {

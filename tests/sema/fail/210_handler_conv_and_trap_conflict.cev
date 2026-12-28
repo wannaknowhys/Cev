@@ -1,0 +1,18 @@
+// EXPECT-ERROR: package cannot define both a conversion handler and a 'trap' handler for error type 'E1'
+enum E1 {
+    A,
+}
+enum E2 {
+    B,
+}
+
+handler (e: E1) E2 {
+    _ = e;
+    return .B;
+}
+
+handler (E1) trap;
+
+fn main() i32 {
+    return 0;
+}

@@ -199,6 +199,15 @@ static CevAstWalkAction color_expr_post(const CevAstWalkCtx *wctx, CevExpr *e, v
                 cu->info->has_async_op = true;
             }
         }
+    } else if (e->kind == EXPR_POSTFIX_UNWRAP && e->as.unary.resolved_handler != NULL) {
+        const CevFnDecl *h = e->as.unary.resolved_handler;
+        if (h->body != NULL) {
+            size_t cidx = find_fn_index(cu->prog, h);
+            if (cidx < cu->prog->fn_count) {
+                color_add_callee(cu->info, cidx, cu->arena, cu->diags);
+                color_add_non_offload_edge(cu->info, cidx, e->span, cu->arena, cu->diags);
+            }
+        }
     } else if (e->kind == EXPR_AWAIT_ALL || e->kind == EXPR_AWAIT_ANY) {
         for (size_t i = 0u; i < e->as.await_group.call_count; i++) {
             const CevExpr *c = e->as.await_group.calls[i];
@@ -580,6 +589,15 @@ static CevAstWalkAction sync_spawn_expr_post(const CevAstWalkCtx *wctx, CevExpr 
             }
         }
     }
+    if (e->kind == EXPR_POSTFIX_UNWRAP && e->as.unary.resolved_handler != NULL) {
+        const CevFnDecl *h = e->as.unary.resolved_handler;
+        if (h->body != NULL) {
+            size_t cidx = find_fn_index(su->prog, h);
+            if (cidx < su->prog->fn_count) {
+                sync_spawn_add_callee(su->info, cidx, e->span, su->arena, su->diags);
+            }
+        }
+    }
     return su->diags->oom ? CEV_WALK_STOP : CEV_WALK_CONTINUE;
 }
 
@@ -742,6 +760,10 @@ static CevAstWalkAction fn_ref_expr_pre(const CevAstWalkCtx *wctx, CevExpr *e, v
         e->as.field.is_pkg_fn &&
         e->as.field.fn_decl != NULL) {
         ref_collector_add(rc, e->as.field.fn_decl);
+    }
+    if (e->kind == EXPR_POSTFIX_UNWRAP &&
+        e->as.unary.resolved_handler != NULL) {
+        ref_collector_add(rc, e->as.unary.resolved_handler);
     }
     return CEV_WALK_CONTINUE;
 }

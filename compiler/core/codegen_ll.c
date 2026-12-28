@@ -400,6 +400,7 @@ static void emit_runtime_preamble(LlCg *cg) {
             "@.trap.memcpy_alias = private unnamed_addr constant [13 x i8] c\"memcpy alias\\00\", align 1\n"
             "@.trap.null_unwrap = private unnamed_addr constant [21 x i8] c\"unwrap null optional\\00\", align 1\n"
             "@.trap.result_unwrap = private unnamed_addr constant [20 x i8] c\"unwrap error result\\00\", align 1\n"
+            "@.trap.handler = private unnamed_addr constant [22 x i8] c\"error handler trapped\\00\", align 1\n"
             "@.trap.null_cast = private unnamed_addr constant [18 x i8] c\"null pointer cast\\00\", align 1\n"
             "@.trap.enum_cast = private unnamed_addr constant [18 x i8] c\"invalid enum cast\\00\", align 1\n"
             "@.trap.opt_tag = private unnamed_addr constant [26 x i8] c\"invalid optional enum tag\\00\", align 1\n\n"
@@ -546,7 +547,7 @@ static void emit_extern_decls(LlCg *cg, const CevProgram *prog) {
 }
 
 static void emit_function(LlCg *cg, const CevFnDecl *fn) {
-    if (fn->is_extern && fn->body == NULL) {
+    if ((fn->is_extern || fn->is_handler) && fn->body == NULL) {
         return;
     }
     if (!fn->is_reachable) {

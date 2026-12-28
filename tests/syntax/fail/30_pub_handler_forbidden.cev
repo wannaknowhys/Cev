@@ -1,0 +1,10 @@
+// EXPECT-ERROR: package error handler cannot be marked 'pub'
+enum E {
+    Fail,
+}
+
+pub handler (E) trap;
+
+fn main() i32 {
+    return 0;
+}

@@ -1,0 +1,175 @@
+// E2E test: package-local static error handlers (DESIGN.md section 10 Endgame A).
+// Covers:
+// - payload & pure enum conversion handlers (named & unnamed param)
+// - sync fn, Track 1 fn, Track 2 async fn (@yield), and errdefer/defer LIFO order
+// - opt.@ok_or(E)! triggering package conversion handler
+// - local switch precedence over package trap handler
+// - different E_in coexistence (LowErr/AllocErr -> AppErr alongside AppErr -> trap in main)
+// - contextual keyword (local variable named 'handler')
+
+enum LowErr {
+    Code: i32,
+    Empty,
+}
+
+enum PureErr {
+    Bad,
+}
+
+enum AppErr {
+    Low: LowErr,
+    FromPure: i32,
+    Custom: i32,
+}
+
+enum QuietErr {
+    Ignored,
+}
+
+global var g_trace: i32 = 0;
+
+handler (e: LowErr) AppErr {
+    g_trace = (g_trace * 10) + 1;
+    return .Low(e);
+}
+
+handler (PureErr) AppErr {
+    g_trace = (g_trace * 10) + 2;
+    return .FromPure(99);
+}
+
+// Coexists with LowErr/PureErr -> AppErr because E_in is distinct (AppErr vs LowErr/PureErr).
+handler (AppErr) trap;
+
+// Local switch must bypass this trap handler without trapping.
+handler (QuietErr) trap;
+
+sync fn fail_low(code: i32) i32 ! LowErr {
+    if (code == 0) {
+        return .Empty;
+    }
+    if (code > 0) {
+        return .Ok(code);
+    }
+    return .Code(code);
+}
+
+fn async_fail_pure(ok: bool) i32 ! PureErr {
+    @yield();
+    if (ok) {
+        return .Ok(7);
+    }
+    return .Bad;
+}
+
+fn fail_quiet() i32 ! QuietErr {
+    return .Ignored;
+}
+
+sync fn sync_bridge(code: i32) i32 ! AppErr {
+    const v: i32 = fail_low(code)!;
+    return .Ok(v + 1);
+}
+
+fn async_bridge_with_defers(ok_pure: bool, low_code: i32) i32 ! AppErr {
+    defer { g_trace = (g_trace * 10) + 4; }
+    errdefer { g_trace = (g_trace * 10) + 3; }
+    const a: i32 = async_fail_pure(ok_pure)!;
+    const b: i32 = fail_low(low_code)!;
+    return .Ok(a + b);
+}
+
+fn ok_or_bridge(p: ?.* i32) i32 ! AppErr {
+    const ptr: .* i32 = p.@ok_or(LowErr.Code(-55))!;
+    return .Ok(ptr.*);
+}
+
+fn run_ok_app() i32 ! AppErr {
+    const v: i32 = sync_bridge(41)!;
+    return .Ok(v);
+}
+
+fn main() i32 {
+    // 1. Contextual keyword check: local var named 'handler'
+    var handler: i32 = 10;
+    handler += 5;
+    if (handler != 15) {
+        return 1;
+    }
+
+    // 2. Local switch takes precedence over package 'handler (QuietErr) trap;'
+    const q: i32 = switch (fail_quiet()) {
+        case .Ok(v): v,
+        case .Ignored: 123,
+    };
+    if (q != 123) {
+        return 2;
+    }
+
+    // 3. Sync conversion handler (Ok + payload Err + unit Err)
+    const ok_v: i32 = run_ok_app()!;
+    if (ok_v != 42) {
+        return 3;
+    }
+
+    g_trace = 0;
+    const low_code_res: i32 = switch (sync_bridge(-7)) {
+        case .Ok(_): 0,
+        case .Low(le): switch (le) {
+            case .Code(c): c,
+            case .Empty: 0,
+        },
+        else: 0,
+    };
+    if (low_code_res != -7 || g_trace != 1) {
+        return 4;
+    }
+
+    g_trace = 0;
+    const low_empty_ok: bool = switch (sync_bridge(0)) {
+        case .Low(le): switch (le) {
+            case .Empty: true,
+            case .Code(_): false,
+        },
+        else: false,
+    };
+    if (@not(low_empty_ok) || g_trace != 1) {
+        return 5;
+    }
+
+    // 4. Async conversion handler + errdefer/defer LIFO order:
+    // handler runs first (digit 2), then errdefer (digit 3), then defer (digit 4) -> 234.
+    g_trace = 0;
+    const pure_res: i32 = switch (async_bridge_with_defers(false, 10)) {
+        case .FromPure(n): n,
+        else: 0,
+    };
+    if (pure_res != 99 || g_trace != 234) {
+        @println("FAIL pure_res=", pure_res, " trace=", g_trace);
+        return 6;
+    }
+
+    // 5. Async success path runs only defer (digit 4), not handler or errdefer.
+    g_trace = 0;
+    const ok_both: i32 = async_bridge_with_defers(true, 10)!;
+    if (ok_both != 17 || g_trace != 4) {
+        return 7;
+    }
+
+    // 6. opt.@ok_or(LowErr)! triggers conversion handler LowErr -> AppErr.
+    g_trace = 0;
+    const null_ptr: ?.* i32 = null;
+    const ok_or_err: i32 = switch (ok_or_bridge(null_ptr)) {
+        case .Low(le): switch (le) {
+            case .Code(c): c,
+            case .Empty: 0,
+        },
+        else: 0,
+    };
+    if (ok_or_err != -55 || g_trace != 1) {
+        return 8;
+    }
+
+    @println("pkg_handler_ok");
+    return 0;
+}

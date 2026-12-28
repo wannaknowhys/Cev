@@ -1,0 +1,16 @@
+// E2E test: bodyless 'handler (E) trap;' traps unconditionally across Debug & ReleaseFast.
+
+enum OomErr {
+    OutOfMemory,
+}
+
+handler (OomErr) trap;
+
+fn alloc_fail() i32 ! OomErr {
+    return .OutOfMemory;
+}
+
+fn main() i32 {
+    const x: i32 = alloc_fail()!;
+    return x;
+}

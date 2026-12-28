@@ -1,0 +1,34 @@
+// EXPECT-ERROR: error type mismatch in '!'
+enum E1 {
+    A,
+}
+enum E2 {
+    B,
+}
+enum E3 {
+    C,
+}
+
+handler (e: E1) E2 {
+    _ = e;
+    return .B;
+}
+
+handler (e: E2) E3 {
+    _ = e;
+    return .C;
+}
+
+fn f1() i32 ! E1 {
+    return .A;
+}
+
+fn f3() i32 ! E3 {
+    // Strictly single-hop: E1 -> E2 -> E3 must NOT be chained implicitly.
+    return .Ok(f1()!);
+}
+
+fn main() i32 {
+    _ = f3();
+    return 0;
+}

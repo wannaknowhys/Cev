@@ -101,7 +101,19 @@ freestanding 下根本没有"退出"的概念（无进程可退、无 OS 可接�
 > - **去 `.Err` 概念、单层扁平 tagged union**：错误联合类型采用 **`T ! E`**（不可嵌套：`(T ! E1) ! E2` 与 `expr!!` 为编译错误），其中 **`E` 必须为具名 `enum` 且不能声明 `Ok` 变体**。编译器将 `T ! E` 展平为单层 `u32` tag 的 tagged union：**`tag == 0` 恒为 `.Ok(T)`**（`T == void` 时 `.Ok` 无载荷），**`tag == 1 + k` 直接对应 `E` 的第 `k` 个变体及其载荷**——无外层 `.Err(...)` 包装、无双重 tag、无套娃 `switch`。
 > - **构造与匹配**：成功写 `.Ok(v)` / `.Ok`；失败直接写错误变体（如 `.NotFound(-2)`、`.Busy`）或由类型为 `E` 的值隐式提升为 `T ! E`（如 `return err;`）；观察时在 `switch (r)` 中直接扁平匹配 `case .Ok(v):` / `case .NotFound(raw):`，亦支持 **`else (e):`**（仅当 `switch` 目标为 `T ! E` 且 `.Ok` 已被显式 `case` 覆盖时合法，将剩余错误变体重新打包为 `const E` 绑定给 `e`）；后缀 **`expr!`** 检查 `tag != 0` 并直接透传 `(tag, payload)`，与错误构造点共同构成 §10 唯一显式事件点。
 > - **与 32B `CevCqe` 1:1 直通 ABI**：`CevCqe`（`user_data: u64`, `tag: u32`, `flags: u16`, `slot: u16`, `payload[2]: 2×u64`）的 `tag` 槽位直接承载 `T ! E` 的 `u32` tag（`0 = Ok`，非零 = 错误变体），完整的 16 字节 `payload[2]` 归 `Ok(T)` 与各错误变体载荷共享：只要 `max(sizeof(T), max_err_variant_payload) <= 16B`（含 `([] u8) ! E`、`str ! E`、`File ! IoError`、`usize ! IoError`），async 返回与 `await` / `await.all` / `await.any` / `@offload` **全程走内联 CQE，零 `sret`**；仅当载荷本身 `> 16B` 时自动回退 `sret`（同时仍写入 `CevCqe.tag`）。
-> - **跨包错误边界**：不做 Zig 式全编译单元聚合总 `Err`（`anyerror` 会破坏 §18 Q24 动态加载包 ABI、独立编译，且装不下带载荷错误）；同域或薄封装包直接透传上游 `E`（`expr!` 零包装），跨域包对外声明自己的带载荷 `enum` 并在出错冷路径按值重打包（零堆分配、跨 DLL 布局确定）。v1 先落地 Phase 2 值形态、不可嵌套检查与静态空 handler 链零开销值化消除（§10 优化联动），Phase 1 动态 handler 搜索在 `std` 真实 IO 跑通后增量挂入已钉死的触发点。
+> - **跨包错误边界**：不做 Zig 式全编译单元聚合总 `Err`（`anyerror` 会破坏 §18 Q24 动态加载包 ABI、独立编译，且装不下带载荷错误）；同域或薄封装包直接透传上游 `E`（`expr!` 零包装），跨域包对外声明自己的带载荷 `enum` 并在出错冷路径按值重打包（零堆分配、跨 DLL 布局确定）。
+>
+> **包局部静态 `handler` 与动态搜索终结拍板（2026-12-28 终局 A 定稿，取代早期 Phase 1 动态调用链搜索 / 隐式远程 Retry）**：
+> - **为何放弃动态调用链搜索与隐式远程 Retry**：跨调用栈隐式自动重调任意函数存在本质不可能三角（callee 触发会误拦上层探测性 `switch`；caller 触发跨 `await.all`/`await.any`/`spawn` 面临断链、并发竞态与 SQE 备份难题；且非幂等函数重调会重复副作用）。Cev 坚持零隐藏控制流原则：**重试/补救与 caller 策略注入归显式策略对象/包装器/`reentrant` 服务**（如用 `EvictingAllocator` 包装 `mem.Allocator` 传给依赖树，跨 `spawn`/`await.all`/`await.any` 永不断链、零竞态且严格幂等）。
+> - **顶层声明语法（`handler` 为顶层声明上下文关键字，严格本包私有，禁止 `pub handler`）**：
+>   1. **静态错误转换 `E_in -> E_out`**：`handler (e: E_in) E_out { ... }` — `E_in`、`E_out` 均为合法错误枚举（无 `Ok` 变体）且 `E_in != E_out`；参数 `e` 为 `const E_in`；函数体强制 `sync`（禁 `await`/`spawn`/`@yield`）且不可使用 `!`，须穷尽返回 `E_out`。
+>   2. **静态硬出口 `trap`**：`handler (E_in) trap;`（无体简写）或 `handler (e: E_in) trap { ... }`（可选 `sync` 诊断体，禁正常 `return`、禁 `!`，末尾自动发射无条件 `@llvm.trap()`，全部四档构建模式均生效）。
+> - **`expr!` 静态分派规则**（设 `expr: T ! E_in`，外层函数返回 `R`）：
+>   1. 若 `R == U ! E_out` 且 `E_in == E_out`：直接透传（零变化）；
+>   2. 若 `R == U ! E_out` 且本包声明了 `handler (e: E_in) E_out`：出错时调用该 `handler` 得到 `E_out` → 按序展开本函数活跃 `errdefer`/`defer` → 返回 `E_out`；
+>   3. 若本包声明了 `handler (E_in) trap`（无论外层函数是否返回 `! E`，如 `fn main() i32`）：出错时执行可选诊断体并全四档无条件 trap；
+>   4. 其余情况编译报错（局部 `switch` 与 `.@unwrap()` 永远优先于 `!`）。
+> - **四条静态护栏**：① **禁止同包对同一 `E_in` 既声明转换又声明 `trap`**（防漏写某 `E_in -> OtherErr` 时静默滑入 `trap`；不同 `E_in` 互不干扰，如 `IoError -> AppErr` 与 `AppErr -> trap` 可共存）；② **禁止重复 `(E_in, E_out)` 或重复 `(E_in, trap)`**；③ **严格单跳**（只匹配直接 `E_in -> E_out`，禁止隐式多跳传递 `A -> B -> C`）；④ **严格本包私有**（`import` 绝不跨包传播 handler；标准库自身不对 OOM 声明 `trap`，将策略决定权留给消费包）；⑤ **完全支持 `--freestanding` 与 `sync fn`**（零运行期开销、零 `CevFrameHdr` 字段、零栈展开）。
 
 - **Result 不可嵌套**（2026-08-20 初定，2026-10-15 用户重申继续有效）：
   `Result<Result<T, E1>, E2>` 是编译错误，`foo()!!` 非法。

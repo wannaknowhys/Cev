@@ -1,0 +1,13 @@
+// EXPECT-ERROR: duplicate package 'trap' error handler for 'E1'
+enum E1 {
+    A,
+}
+
+handler (E1) trap;
+handler (e: E1) trap {
+    _ = e;
+}
+
+fn main() i32 {
+    return 0;
+}

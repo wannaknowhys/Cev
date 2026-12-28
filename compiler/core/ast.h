@@ -216,6 +216,7 @@ struct CevExpr {
         } type_query;
         struct {
             CevExpr *target;
+            CevFnDecl *resolved_handler; /* populated by sema for EXPR_POSTFIX_UNWRAP */
         } unary;
         struct {
             CevExpr *target;
@@ -417,6 +418,8 @@ struct CevFnDecl {
     bool is_sync;
     bool is_extern;
     bool is_reentrant;
+    bool is_handler;      /* true for package-local 'handler (e: E_in) E_out / trap' */
+    bool is_handler_trap; /* true when target is 'trap' */
     bool requires_offload;
     bool lower_as_frame; /* false = Track 1 register preserve_nonecc, true = Track 2 Heap Frame */
     bool is_reachable;   /* populated by sema Pass 3c reachability DCE */

@@ -1,0 +1,21 @@
+// EXPECT-ERROR: duplicate package error handler from 'E1' to 'E2'
+enum E1 {
+    A,
+}
+enum E2 {
+    B,
+}
+
+handler (e: E1) E2 {
+    _ = e;
+    return .B;
+}
+
+handler (e: E1) E2 {
+    _ = e;
+    return .B;
+}
+
+fn main() i32 {
+    return 0;
+}

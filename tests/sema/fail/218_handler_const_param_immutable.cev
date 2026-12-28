@@ -1,0 +1,17 @@
+// EXPECT-ERROR: cannot assign to immutable const target
+enum E1 {
+    A,
+    B,
+}
+enum E2 {
+    X,
+}
+
+handler (e: E1) E2 {
+    e = .B;
+    return .X;
+}
+
+fn main() i32 {
+    return 0;
+}

@@ -1,0 +1,22 @@
+// E2E test: 'handler (e: E) trap { ... }' runs diagnostic body then traps across Debug & ReleaseFast.
+
+enum FatalErr {
+    DiskFull: i32,
+}
+
+handler (e: FatalErr) trap {
+    switch (e) {
+        case .DiskFull(code): {
+            @println("diag_trap_code=", code);
+        }
+    }
+}
+
+fn write_fail() void ! FatalErr {
+    return .DiskFull(28);
+}
+
+fn main() i32 {
+    write_fail()!;
+    return 0;
+}

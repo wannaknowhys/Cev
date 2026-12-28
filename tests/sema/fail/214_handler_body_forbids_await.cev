@@ -1,0 +1,21 @@
+// EXPECT-ERROR: cannot call non-sync function 'async_work' from 'sync fn'
+enum E1 {
+    A,
+}
+enum E2 {
+    B,
+}
+
+fn async_work() {
+    @yield();
+}
+
+handler (e: E1) E2 {
+    _ = e;
+    async_work();
+    return .B;
+}
+
+fn main() i32 {
+    return 0;
+}
