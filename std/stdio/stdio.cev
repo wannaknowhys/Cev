@@ -12,6 +12,7 @@
 //     directly to the corresponding handle and return `.Invalid(0)` if closed.
 
 const io = import "std/io";
+const pipe = import "std/pipe";
 
 pub global var stdin: ?io.SourceHandle = null;
 pub global var stdout: ?io.DrainHandle = null;
@@ -181,4 +182,244 @@ pub sync fn stdout_is_tty() bool {
 
 pub sync fn stderr_is_tty() bool {
     return cev_os_stdio_is_tty(2) != 0;
+}
+
+// Pipe adapters bridging process stdio into unified `std/pipe.Node` pipelines.
+// Closing these adapter nodes flushes and exits the adapter frame without
+// closing the process-global stdin/stdout/stderr singletons.
+pub reentrant fn stdin_node() (pipe.Cmd) pipe.Reply ! io.IoError {
+    var up: ?pipe.Node = null;
+    var down: ?pipe.Node = null;
+    var paused: bool = false;
+
+    while (true) {
+        const cmd: pipe.Cmd = receive;
+        switch (cmd) {
+            case .Wire(pair): {
+                const (u, d) = pair;
+                up = u;
+                down = d;
+                reply .Ok(.Continue);
+            }
+            case .Pause: {
+                paused = true;
+                reply .Ok(.Continue);
+            }
+            case .Start: {
+                if (down == null) {
+                    reply .Ok(.Pause);
+                } else {
+                    paused = false;
+                    var scratch: [4096] u8;
+                    var out_reply: pipe.Reply = .Continue;
+                    var has_err: bool = false;
+                    var err_out: io.IoError = .Invalid(0);
+                    while (@not(paused)) {
+                        const rr: usize ! io.IoError = stdin_read(scratch[..]);
+                        switch (rr) {
+                            case .Ok(n): {
+                                if (n == 0) {
+                                    const er: pipe.Reply ! io.IoError = down.?(.Eof);
+                                    switch (er) {
+                                        case .Ok(_): { out_reply = .Continue; }
+                                        case .NotFound(c): { has_err = true; err_out = .NotFound(c); }
+                                        case .Permission(c): { has_err = true; err_out = .Permission(c); }
+                                        case .Busy(c): { has_err = true; err_out = .Busy(c); }
+                                        case .Invalid(c): { has_err = true; err_out = .Invalid(c); }
+                                        case .AlreadyExists(c): { has_err = true; err_out = .AlreadyExists(c); }
+                                        case .Misaligned(c): { has_err = true; err_out = .Misaligned(c); }
+                                        case .BrokenPipe(c): { has_err = true; err_out = .BrokenPipe(c); }
+                                        case .UnexpectedEof: { has_err = true; err_out = .UnexpectedEof; }
+                                        case .WriteZero: { has_err = true; err_out = .WriteZero; }
+                                        case .Other(c): { has_err = true; err_out = .Other(c); }
+                                    }
+                                    break;
+                                }
+                                const ar: pipe.Reply ! io.IoError = down.?(.OnChunk(scratch[0..n]));
+                                switch (ar) {
+                                    case .Ok(ack): {
+                                        switch (ack) {
+                                            case .Pause: { paused = true; out_reply = .Pause; }
+                                            case .Stop: { paused = true; out_reply = .Stop; }
+                                            else: {}
+                                        }
+                                    }
+                                    case .NotFound(c): { has_err = true; err_out = .NotFound(c); break; }
+                                    case .Permission(c): { has_err = true; err_out = .Permission(c); break; }
+                                    case .Busy(c): { has_err = true; err_out = .Busy(c); break; }
+                                    case .Invalid(c): { has_err = true; err_out = .Invalid(c); break; }
+                                    case .AlreadyExists(c): { has_err = true; err_out = .AlreadyExists(c); break; }
+                                    case .Misaligned(c): { has_err = true; err_out = .Misaligned(c); break; }
+                                    case .BrokenPipe(c): { has_err = true; err_out = .BrokenPipe(c); break; }
+                                    case .UnexpectedEof: { has_err = true; err_out = .UnexpectedEof; break; }
+                                    case .WriteZero: { has_err = true; err_out = .WriteZero; break; }
+                                    case .Other(c): { has_err = true; err_out = .Other(c); break; }
+                                }
+                            }
+                            case .NotFound(c): { has_err = true; err_out = .NotFound(c); break; }
+                            case .Permission(c): { has_err = true; err_out = .Permission(c); break; }
+                            case .Busy(c): { has_err = true; err_out = .Busy(c); break; }
+                            case .Invalid(c): { has_err = true; err_out = .Invalid(c); break; }
+                            case .AlreadyExists(c): { has_err = true; err_out = .AlreadyExists(c); break; }
+                            case .Misaligned(c): { has_err = true; err_out = .Misaligned(c); break; }
+                            case .BrokenPipe(c): { has_err = true; err_out = .BrokenPipe(c); break; }
+                            case .UnexpectedEof: { has_err = true; err_out = .UnexpectedEof; break; }
+                            case .WriteZero: { has_err = true; err_out = .WriteZero; break; }
+                            case .Other(c): { has_err = true; err_out = .Other(c); break; }
+                        }
+                    }
+                    if (has_err) { reply err_out; } else { reply .Ok(out_reply); }
+                }
+            }
+            case .Resume: {
+                reply .Ok(.Pause);
+            }
+            case .Pull(dst): {
+                const rr: usize ! io.IoError = stdin_read(dst);
+                switch (rr) {
+                    case .Ok(n): { reply .Ok(.Bytes(n)); }
+                    case .NotFound(c): { reply .NotFound(c); }
+                    case .Permission(c): { reply .Permission(c); }
+                    case .Busy(c): { reply .Busy(c); }
+                    case .Invalid(c): { reply .Invalid(c); }
+                    case .AlreadyExists(c): { reply .AlreadyExists(c); }
+                    case .Misaligned(c): { reply .Misaligned(c); }
+                    case .BrokenPipe(c): { reply .BrokenPipe(c); }
+                    case .UnexpectedEof: { reply .UnexpectedEof; }
+                    case .WriteZero: { reply .WriteZero; }
+                    case .Other(c): { reply .Other(c); }
+                }
+            }
+            case .Flush: { reply .Ok(.Continue); }
+            case .Eof: { reply .Ok(.Continue); }
+            case .Error(_): { reply .Ok(.Stop); }
+            case .OnChunk(_): { reply .Invalid(0); }
+            case .Quit(dir): {
+                pipe.propagate_quit(dir, up, down);
+                reply .Ok(.Continue);
+                break;
+            }
+        }
+    }
+}
+
+reentrant fn std_out_node_impl(is_err: bool) (pipe.Cmd) pipe.Reply ! io.IoError {
+    var up: ?pipe.Node = null;
+    var down: ?pipe.Node = null;
+
+    while (true) {
+        const cmd: pipe.Cmd = receive;
+        switch (cmd) {
+            case .Wire(pair): {
+                const (u, d) = pair;
+                up = u;
+                down = d;
+                reply .Ok(.Continue);
+            }
+            case .OnChunk(bytes): {
+                var wr: void ! io.IoError = .Ok;
+                if (is_err) {
+                    wr = stderr_write(bytes);
+                } else {
+                    wr = stdout_write(bytes);
+                }
+                switch (wr) {
+                    case .Ok: { reply .Ok(.Continue); }
+                    case .NotFound(c): { reply .NotFound(c); }
+                    case .Permission(c): { reply .Permission(c); }
+                    case .Busy(c): { reply .Busy(c); }
+                    case .Invalid(c): { reply .Invalid(c); }
+                    case .AlreadyExists(c): { reply .AlreadyExists(c); }
+                    case .Misaligned(c): { reply .Misaligned(c); }
+                    case .BrokenPipe(c): { reply .BrokenPipe(c); }
+                    case .UnexpectedEof: { reply .UnexpectedEof; }
+                    case .WriteZero: { reply .WriteZero; }
+                    case .Other(c): { reply .Other(c); }
+                }
+            }
+            case .Start: {
+                if (up == null) {
+                    reply .Ok(.Continue);
+                } else {
+                    var scratch: [4096] u8;
+                    var done: bool = false;
+                    var has_err: bool = false;
+                    var err_out: io.IoError = .Invalid(0);
+                    while (@not(done)) {
+                        const r: pipe.Reply ! io.IoError = up.?(.Pull(scratch[..]));
+                        switch (r) {
+                            case .Ok(rep): {
+                                switch (rep) {
+                                    case .Bytes(n): {
+                                        if (n == 0) {
+                                            done = true;
+                                        } else {
+                                            var wr: void ! io.IoError = .Ok;
+                                            if (is_err) {
+                                                wr = stderr_write(scratch[0..n]);
+                                            } else {
+                                                wr = stdout_write(scratch[0..n]);
+                                            }
+                                            switch (wr) {
+                                                case .Ok: {}
+                                                case .NotFound(c): { has_err = true; err_out = .NotFound(c); done = true; }
+                                                case .Permission(c): { has_err = true; err_out = .Permission(c); done = true; }
+                                                case .Busy(c): { has_err = true; err_out = .Busy(c); done = true; }
+                                                case .Invalid(c): { has_err = true; err_out = .Invalid(c); done = true; }
+                                                case .AlreadyExists(c): { has_err = true; err_out = .AlreadyExists(c); done = true; }
+                                                case .Misaligned(c): { has_err = true; err_out = .Misaligned(c); done = true; }
+                                                case .BrokenPipe(c): { has_err = true; err_out = .BrokenPipe(c); done = true; }
+                                                case .UnexpectedEof: { has_err = true; err_out = .UnexpectedEof; done = true; }
+                                                case .WriteZero: { has_err = true; err_out = .WriteZero; done = true; }
+                                                case .Other(c): { has_err = true; err_out = .Other(c); done = true; }
+                                            }
+                                        }
+                                    }
+                                    else: { done = true; }
+                                }
+                            }
+                            case .NotFound(c): { has_err = true; err_out = .NotFound(c); done = true; }
+                            case .Permission(c): { has_err = true; err_out = .Permission(c); done = true; }
+                            case .Busy(c): { has_err = true; err_out = .Busy(c); done = true; }
+                            case .Invalid(c): { has_err = true; err_out = .Invalid(c); done = true; }
+                            case .AlreadyExists(c): { has_err = true; err_out = .AlreadyExists(c); done = true; }
+                            case .Misaligned(c): { has_err = true; err_out = .Misaligned(c); done = true; }
+                            case .BrokenPipe(c): { has_err = true; err_out = .BrokenPipe(c); done = true; }
+                            case .UnexpectedEof: { has_err = true; err_out = .UnexpectedEof; done = true; }
+                            case .WriteZero: { has_err = true; err_out = .WriteZero; done = true; }
+                            case .Other(c): { has_err = true; err_out = .Other(c); done = true; }
+                        }
+                    }
+                    if (is_err) { _ = stderr_flush(); } else { _ = stdout_flush(); }
+                    if (has_err) { reply err_out; } else { reply .Ok(.Continue); }
+                }
+            }
+            case .Eof: {
+                if (is_err) { _ = stderr_flush(); } else { _ = stdout_flush(); }
+                reply .Ok(.Continue);
+            }
+            case .Flush: {
+                if (is_err) { _ = stderr_flush(); } else { _ = stdout_flush(); }
+                reply .Ok(.Continue);
+            }
+            case .Pause: { reply .Ok(.Continue); }
+            case .Resume: { reply .Ok(.Continue); }
+            case .Error(_): { reply .Ok(.Stop); }
+            case .Pull(_): { reply .Invalid(0); }
+            case .Quit(dir): {
+                if (is_err) { _ = stderr_flush(); } else { _ = stdout_flush(); }
+                pipe.propagate_quit(dir, up, down);
+                reply .Ok(.Continue);
+                break;
+            }
+        }
+    }
+}
+
+pub fn stdout_node() pipe.Node {
+    return std_out_node_impl(false);
+}
+
+pub fn stderr_node() pipe.Node {
+    return std_out_node_impl(true);
 }

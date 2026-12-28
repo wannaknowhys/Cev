@@ -1,0 +1,330 @@
+// E2E test: std/pipe unified single-handle `pipe.Node` pipelines:
+//   1. Pure Push pipeline: slice_source -> buffered_filter -> upper_codec -> buf_drain
+//   2. Pure Pull pipeline: slice_source(chunk_size=0) -> upper_codec -> limit_filter -> buf_drain
+//   3. Hybrid Push -> Pause -> Pull -> Resume -> Push handover on the SAME wired pipe!
+//   4. Tee fan-out + limit_filter in-band .Stop early termination
+//   5. Out-of-band bidirectional .Quit(.Both) initiated from middle filter node
+//   6. std/stdio stdout_node() wired into pipe without killing global stdio.stdout
+
+const mem = import "std/mem";
+const buf = import "std/buf";
+const s = import "std/str";
+const io = import "std/io";
+const pipe = import "std/pipe";
+const stdio = import "std/stdio";
+
+// Bidirectional ASCII uppercase codec filter (works in BOTH Push and Pull modes!).
+reentrant fn upper_codec(alloc: mem.Allocator) (pipe.Cmd) pipe.Reply ! io.IoError {
+    var up: ?pipe.Node = null;
+    var down: ?pipe.Node = null;
+    var tmp: buf.Buf = buf.new(alloc);
+
+    while (true) {
+        const cmd: pipe.Cmd = receive;
+        switch (cmd) {
+            case .Wire(pair): {
+                const (u, d) = pair;
+                up = u;
+                down = d;
+                reply .Ok(.Continue);
+            }
+            case .OnChunk(bytes): {
+                if (down == null) {
+                    reply .Invalid(0);
+                } else {
+                    buf.clear(tmp.&);
+                    switch (buf.reserve(tmp.&, bytes.len)) {
+                        case .Ok: {
+                            var i: usize = 0;
+                            while (i < bytes.len) {
+                                var c: u8 = bytes[i];
+                                if ((c >= 'a') && (c <= 'z')) {
+                                    c = c - 32;
+                                }
+                                tmp.data[i] = c;
+                                i += 1;
+                            }
+                            tmp.len = bytes.len;
+                            const res: pipe.Reply ! io.IoError = down.?(.OnChunk(buf.as_slice(tmp.&)));
+                            reply res;
+                        }
+                        else: { reply .Other(12); }
+                    }
+                }
+            }
+            case .Pull(dst): {
+                if (up == null) {
+                    reply .Invalid(0);
+                } else {
+                    const r: pipe.Reply ! io.IoError = up.?(.Pull(dst));
+                    switch (r) {
+                        case .Ok(rep): {
+                            switch (rep) {
+                                case .Bytes(n): {
+                                    var i: usize = 0;
+                                    while (i < n) {
+                                        if ((dst[i] >= 'a') && (dst[i] <= 'z')) {
+                                            dst[i] = dst[i] - 32;
+                                        }
+                                        i += 1;
+                                    }
+                                    reply .Ok(.Bytes(n));
+                                }
+                                else: { reply .Ok(rep); }
+                            }
+                        }
+                        else: { reply r; }
+                    }
+                }
+            }
+            case .Eof: {
+                if (down != null) {
+                    const er: pipe.Reply ! io.IoError = down.?(.Eof);
+                    reply er;
+                } else {
+                    reply .Ok(.Continue);
+                }
+            }
+            case .Flush: {
+                if (down != null) {
+                    const fr: pipe.Reply ! io.IoError = down.?(.Flush);
+                    reply fr;
+                } else {
+                    reply .Ok(.Continue);
+                }
+            }
+            case .Pause: {
+                if (up != null) {
+                    const pr: pipe.Reply ! io.IoError = up.?(.Pause);
+                    reply pr;
+                } else {
+                    reply .Ok(.Continue);
+                }
+            }
+            case .Resume: {
+                if (up != null) {
+                    const rr: pipe.Reply ! io.IoError = up.?(.Resume);
+                    reply rr;
+                } else {
+                    reply .Ok(.Continue);
+                }
+            }
+            case .Error(e): {
+                if (down != null) {
+                    const er: pipe.Reply ! io.IoError = down.?(.Error(e));
+                    reply er;
+                } else {
+                    reply .Ok(.Stop);
+                }
+            }
+            case .Start: { reply .Ok(.Continue); }
+            case .Quit(dir): {
+                buf.deinit(tmp.&);
+                pipe.propagate_quit(dir, up, down);
+                reply .Ok(.Continue);
+                break;
+            }
+        }
+    }
+}
+
+// Hybrid drain: receives 1 pushed chunk (marks "[P:...]") then replies .Pause,
+// gets Start baton, pulls 4 bytes in-place (marks "[L:...]"), then replies .Resume
+// so upstream finishes pushing the rest (marks "[P:...]").
+reentrant fn hybrid_drain(out: .* buf.Buf) (pipe.Cmd) pipe.Reply ! io.IoError {
+    var up: ?pipe.Node = null;
+    var down: ?pipe.Node = null;
+    var stage: u32 = 0;
+
+    while (true) {
+        const cmd: pipe.Cmd = receive;
+        switch (cmd) {
+            case .Wire(pair): {
+                const (u, d) = pair;
+                up = u;
+                down = d;
+                reply .Ok(.Continue);
+            }
+            case .OnChunk(bytes): {
+                _ = buf.push(out, "[P:");
+                _ = buf.push(out, bytes);
+                _ = buf.push(out, "]");
+                if (stage == 0) {
+                    stage = 1;
+                    // Pause upstream push so pipe.run hands baton to us for in-place Pull!
+                    reply .Ok(.Pause);
+                } else {
+                    reply .Ok(.Continue);
+                }
+            }
+            case .Start: {
+                if ((up != null) && (stage == 1)) {
+                    stage = 2;
+                    var tmp: [4] u8;
+                    const r: pipe.Reply ! io.IoError = up.?(.Pull(tmp[..]));
+                    switch (r) {
+                        case .Ok(rep): {
+                            switch (rep) {
+                                case .Bytes(n): {
+                                    _ = buf.push(out, "[L:");
+                                    _ = buf.push(out, tmp[0..n]);
+                                    _ = buf.push(out, "]");
+                                    // Hand baton back to upstream Push!
+                                    reply .Ok(.Resume);
+                                }
+                                else: { reply .Ok(.Continue); }
+                            }
+                        }
+                        else: { reply r; }
+                    }
+                } else {
+                    reply .Ok(.Continue);
+                }
+            }
+            case .Eof: { reply .Ok(.Continue); }
+            case .Flush: { reply .Ok(.Continue); }
+            case .Pause: { reply .Ok(.Continue); }
+            case .Resume: { reply .Ok(.Continue); }
+            case .Error(_): { reply .Ok(.Stop); }
+            case .Pull(_): { reply .Invalid(0); }
+            case .Quit(dir): {
+                pipe.propagate_quit(dir, up, down);
+                reply .Ok(.Continue);
+                break;
+            }
+        }
+    }
+}
+
+fn main() i32 {
+    const a: mem.Allocator = mem.mi_allocator();
+
+    // 1. Pure Push: slice_source(3) -> buffered_filter(5) -> upper_codec -> buf_drain
+    var out1: buf.Buf = buf.new(a);
+    defer { buf.deinit(out1.&); }
+    const n1: [4] pipe.Node = [
+        pipe.slice_source("hello world!", 3),
+        pipe.buffered_filter(a, 5),
+        upper_codec(a),
+        pipe.buf_drain(out1.&),
+    ];
+    var p1: pipe.Pipe = switch (pipe.build(n1[..])) {
+        case .Ok(p): p,
+        else: { return 10; }
+    };
+    defer { pipe.close(p1.&); }
+    switch (pipe.run(p1.&)) {
+        case .Ok: {}
+        else: { return 11; }
+    }
+    if (@not(s.eql(buf.as_str(out1.&), "HELLO WORLD!"))) {
+        return 12;
+    }
+
+    // 2. Pure Pull: slice_source(0 = pull-only) -> buffered_filter(5) -> upper_codec -> limit_filter(7) -> buf_drain
+    var out2: buf.Buf = buf.new(a);
+    defer { buf.deinit(out2.&); }
+    const n2: [5] pipe.Node = [
+        pipe.slice_source("abcdefghijkl", 0),
+        pipe.buffered_filter(a, 5),
+        upper_codec(a),
+        pipe.limit_filter(7),
+        pipe.buf_drain(out2.&),
+    ];
+    var p2: pipe.Pipe = switch (pipe.build(n2[..])) {
+        case .Ok(p): p,
+        else: { return 20; }
+    };
+    defer { pipe.close(p2.&); }
+    switch (pipe.run(p2.&)) {
+        case .Ok: {}
+        else: { return 21; }
+    }
+    if (@not(s.eql(buf.as_str(out2.&), "ABCDEFG"))) {
+        return 22;
+    }
+
+    // 3. Hybrid Push -> Pause -> Pull -> Resume -> Push on the SAME wired pipe!
+    var out3: buf.Buf = buf.new(a);
+    defer { buf.deinit(out3.&); }
+    const n3: [3] pipe.Node = [
+        pipe.slice_source("abcdefghijkl", 4),
+        upper_codec(a),
+        hybrid_drain(out3.&),
+    ];
+    var p3: pipe.Pipe = switch (pipe.build(n3[..])) {
+        case .Ok(p): p,
+        else: { return 30; }
+    };
+    defer { pipe.close(p3.&); }
+    switch (pipe.run(p3.&)) {
+        case .Ok: {}
+        else: { return 31; }
+    }
+    if (@not(s.eql(buf.as_str(out3.&), "[P:ABCD][L:EFGH][P:IJKL]"))) {
+        @println("FAIL hybrid=", buf.as_str(out3.&));
+        return 32;
+    }
+
+    // 4. Push limit_filter in-band .Stop + tee_drain fan-out
+    var out4a: buf.Buf = buf.new(a);
+    defer { buf.deinit(out4a.&); }
+    var out4b: buf.Buf = buf.new(a);
+    defer { buf.deinit(out4b.&); }
+    const n4: [3] pipe.Node = [
+        pipe.slice_source("0123456789abcdef", 3),
+        pipe.limit_filter(5),
+        pipe.tee_drain(pipe.buf_drain(out4a.&), pipe.buf_drain(out4b.&)),
+    ];
+    var p4: pipe.Pipe = switch (pipe.build(n4[..])) {
+        case .Ok(p): p,
+        else: { return 40; }
+    };
+    defer { pipe.close(p4.&); }
+    switch (pipe.run(p4.&)) {
+        case .Ok: {}
+        else: { return 41; }
+    }
+    if (@not(s.eql(buf.as_str(out4a.&), "01234")) || @not(s.eql(buf.as_str(out4b.&), "01234"))) {
+        return 42;
+    }
+
+    // 5. Out-of-band bidirectional .Quit(.Both) initiated from middle filter node
+    // (must close upstream + middle + downstream cleanly without leaking any reentrant frame!)
+    const mid: pipe.Node = upper_codec(a);
+    const n5: [3] pipe.Node = [
+        pipe.slice_source("unused", 2),
+        mid,
+        pipe.null_drain(),
+    ];
+    var p5: pipe.Pipe = switch (pipe.build(n5[..])) {
+        case .Ok(p): p,
+        else: { return 50; }
+    };
+    pipe.quit_node(mid);
+    p5.closed = true;
+
+    // 6. std/stdio stdout_node() wired into pipe; global stdio.stdout stays alive afterward!
+    const n6: [3] pipe.Node = [
+        pipe.slice_source("pipe_stdio_", 4),
+        upper_codec(a),
+        stdio.stdout_node(),
+    ];
+    var p6: pipe.Pipe = switch (pipe.build(n6[..])) {
+        case .Ok(p): p,
+        else: { return 60; }
+    };
+    defer { pipe.close(p6.&); }
+    switch (pipe.run(p6.&)) {
+        case .Ok: {}
+        else: { return 61; }
+    }
+
+    // Global stdio.stdout must STILL work after p6 closed stdout_node()!
+    switch (stdio.stdout_write("OK\n")) {
+        case .Ok: {}
+        else: { return 62; }
+    }
+
+    return 0;
+}

@@ -1,0 +1,828 @@
+// std/pipe: Unified single-handle byte-chunk pipeline built on user-level
+// reentrant frames (DESIGN.md sections 5.2 and 5.3).
+//
+// Core model:
+//   - Single unified handle type `pipe.Node = reentrant(Cmd) Reply ! io.IoError`
+//     for sources, bidirectional filters/codecs, and drains.
+//   - Two-phase lifecycle: `pipe.build(nodes)` wires adjacent (upstream, downstream)
+//     frame pointers via `.Wire`; `pipe.run(p.&)` drives execution via a single-baton
+//     coordinator supporting pure Push, pure Pull, and in-place Push <-> Pull
+//     transitions (via `.Pause` / `.Resume`), then cascades directed `.Quit` and
+//     collects every child node's completion CQE before returning to the caller.
+//   - Out-of-band shutdown from any node via `pipe.quit_node(n)` sends `.Quit(.Both)`
+//     which propagates `.Upstream` and `.Downstream` without bouncing back.
+
+const mem = import "std/mem";
+const buf = import "std/buf";
+const io = import "std/io";
+
+handler (mem.AllocError) io.IoError {
+    return .Other(12);
+}
+
+pub enum QuitDir {
+    Both,
+    Upstream,
+    Downstream,
+}
+
+pub enum Cmd {
+    Wire: (?Node, ?Node),
+    Start,
+    OnChunk: [] const u8,
+    Pull: [] u8,
+    Eof,
+    Error: io.IoError,
+    Pause,
+    Resume,
+    Flush,
+    Quit: QuitDir,
+}
+
+pub enum Reply {
+    Continue,
+    Pause,
+    Resume,
+    Stop,
+    Bytes: usize,
+}
+
+pub typedef Node = reentrant(Cmd) Reply ! io.IoError;
+
+pub struct Pipe {
+    nodes: [] const Node,
+    closed: bool,
+}
+
+// Propagate `.Quit` strictly away from the sender to prevent bidirectional bounce deadlocks.
+pub fn propagate_quit(dir: QuitDir, up: ?Node, down: ?Node) {
+    switch (dir) {
+        case .Both: {
+            if (up != null) {
+                _ = up.?(.Quit(.Upstream));
+            }
+            if (down != null) {
+                _ = down.?(.Quit(.Downstream));
+            }
+        }
+        case .Upstream: {
+            if (up != null) {
+                _ = up.?(.Quit(.Upstream));
+            }
+        }
+        case .Downstream: {
+            if (down != null) {
+                _ = down.?(.Quit(.Downstream));
+            }
+        }
+    }
+}
+
+// Initiate bidirectional shutdown from any node in a wired pipeline.
+pub fn quit_node(n: Node) {
+    _ = n(.Quit(.Both));
+}
+
+// Phase 1: Wire adjacent nodes via `.Wire(prev, next)`. Does not start data flow.
+pub fn build(nodes: [] const Node) Pipe ! io.IoError {
+    if (nodes.len == 0) {
+        return .Invalid(0);
+    }
+    var i: usize = 0;
+    while (i < nodes.len) {
+        var prev: ?Node = null;
+        var next: ?Node = null;
+        if (i > 0) {
+            prev = nodes[i - 1];
+        }
+        if ((i + 1) < nodes.len) {
+            next = nodes[i + 1];
+        }
+        _ = nodes[i](.Wire((prev, next)))!;
+        i += 1;
+    }
+    return .Ok(Pipe {
+        nodes: nodes,
+        closed: false,
+    });
+}
+
+// Idempotently close every node in the pipeline by cascading `.Quit(.Downstream)`
+// from the head node and waiting for all completion CQEs.
+pub fn close(p: .* Pipe) {
+    if (p.*.closed || (p.*.nodes.len == 0)) {
+        return;
+    }
+    p.*.closed = true;
+    _ = p.*.nodes[0](.Quit(.Downstream));
+}
+
+// Phase 2: Drive a built pipeline to completion, alternating active control
+// between head (Push) and tail (Pull) whenever either side yields via `.Pause`
+// or `.Resume`. Always closes all nodes before returning to the caller.
+pub fn run(p: .* Pipe) void ! io.IoError {
+    if (p.*.closed || (p.*.nodes.len == 0)) {
+        return .Invalid(0);
+    }
+    defer {
+        close(p);
+    }
+
+    if (p.*.nodes.len == 1) {
+        _ = p.*.nodes[0](.Start)!;
+        return .Ok;
+    }
+
+    const head: Node = p.*.nodes[0];
+    const tail: Node = p.*.nodes[p.*.nodes.len - 1];
+    var head_turn: bool = true;
+    var head_started: bool = false;
+
+    while (true) {
+        if (head_turn) {
+            var r: Reply = .Continue;
+            if (@not(head_started)) {
+                head_started = true;
+                r = head(.Start)!;
+            } else {
+                r = head(.Resume)!;
+            }
+            switch (r) {
+                case .Continue: { return .Ok; }
+                case .Stop: { return .Ok; }
+                case .Bytes(_): { return .Ok; }
+                case .Pause: { head_turn = false; }
+                case .Resume: { head_turn = true; }
+            }
+        } else {
+            const r: Reply = tail(.Start)!;
+            switch (r) {
+                case .Continue: { return .Ok; }
+                case .Stop: { return .Ok; }
+                case .Bytes(_): { return .Ok; }
+                case .Pause: { head_turn = true; }
+                case .Resume: { head_turn = true; }
+            }
+        }
+    }
+    return .Ok;
+}
+
+// In-memory byte source supporting both Push and Pull (and seamless Push <-> Pull
+// handover at the exact current cursor `pos`).
+// Pass `chunk_size > 0` for Push-first mode, or `chunk_size == 0` for Pull-only mode.
+pub reentrant fn slice_source(data: [] const u8, chunk_size: usize) (Cmd) Reply ! io.IoError {
+    var up: ?Node = null;
+    var down: ?Node = null;
+    var pos: usize = 0;
+    var paused: bool = false;
+
+    while (true) {
+        const cmd: Cmd = receive;
+        switch (cmd) {
+            case .Wire(pair): {
+                const (u, d) = pair;
+                up = u;
+                down = d;
+                reply .Ok(.Continue);
+            }
+            case .Pause: {
+                paused = true;
+                reply .Ok(.Continue);
+            }
+            case .Start: {
+                if ((chunk_size == 0) || (down == null)) {
+                    reply .Ok(.Pause);
+                } else {
+                    paused = false;
+                    var out_reply: Reply = .Continue;
+                    var push_err: io.IoError = .Invalid(0);
+                    var has_err: bool = false;
+                    while ((pos < data.len) && @not(paused)) {
+                        var end: usize = pos + chunk_size;
+                        if (end > data.len) {
+                            end = data.len;
+                        }
+                        const chunk: [] const u8 = data[pos..end];
+                        pos = end;
+                        const ack_res: Reply ! io.IoError = down.?(.OnChunk(chunk));
+                        switch (ack_res) {
+                            case .Ok(ack): {
+                                switch (ack) {
+                                    case .Continue: {}
+                                    case .Pause: {
+                                        paused = true;
+                                        out_reply = .Pause;
+                                    }
+                                    case .Stop: {
+                                        paused = true;
+                                        out_reply = .Stop;
+                                    }
+                                    case .Resume: {}
+                                    case .Bytes(_): {}
+                                }
+                            }
+                            case .NotFound(c): { has_err = true; push_err = .NotFound(c); break; }
+                            case .Permission(c): { has_err = true; push_err = .Permission(c); break; }
+                            case .Busy(c): { has_err = true; push_err = .Busy(c); break; }
+                            case .Invalid(c): { has_err = true; push_err = .Invalid(c); break; }
+                            case .AlreadyExists(c): { has_err = true; push_err = .AlreadyExists(c); break; }
+                            case .Misaligned(c): { has_err = true; push_err = .Misaligned(c); break; }
+                            case .BrokenPipe(c): { has_err = true; push_err = .BrokenPipe(c); break; }
+                            case .UnexpectedEof: { has_err = true; push_err = .UnexpectedEof; break; }
+                            case .WriteZero: { has_err = true; push_err = .WriteZero; break; }
+                            case .Other(c): { has_err = true; push_err = .Other(c); break; }
+                        }
+                    }
+                    if (has_err) {
+                        reply push_err;
+                    } else if ((pos >= data.len) && @not(paused)) {
+                        const eof_res: Reply ! io.IoError = down.?(.Eof);
+                        reply eof_res;
+                    } else {
+                        reply .Ok(out_reply);
+                    }
+                }
+            }
+            case .Resume: {
+                if ((chunk_size == 0) || (down == null)) {
+                    reply .Ok(.Pause);
+                } else {
+                    paused = false;
+                    var out_reply: Reply = .Continue;
+                    var push_err: io.IoError = .Invalid(0);
+                    var has_err: bool = false;
+                    while ((pos < data.len) && @not(paused)) {
+                        var end: usize = pos + chunk_size;
+                        if (end > data.len) {
+                            end = data.len;
+                        }
+                        const chunk: [] const u8 = data[pos..end];
+                        pos = end;
+                        const ack_res: Reply ! io.IoError = down.?(.OnChunk(chunk));
+                        switch (ack_res) {
+                            case .Ok(ack): {
+                                switch (ack) {
+                                    case .Continue: {}
+                                    case .Pause: {
+                                        paused = true;
+                                        out_reply = .Pause;
+                                    }
+                                    case .Stop: {
+                                        paused = true;
+                                        out_reply = .Stop;
+                                    }
+                                    case .Resume: {}
+                                    case .Bytes(_): {}
+                                }
+                            }
+                            case .NotFound(c): { has_err = true; push_err = .NotFound(c); break; }
+                            case .Permission(c): { has_err = true; push_err = .Permission(c); break; }
+                            case .Busy(c): { has_err = true; push_err = .Busy(c); break; }
+                            case .Invalid(c): { has_err = true; push_err = .Invalid(c); break; }
+                            case .AlreadyExists(c): { has_err = true; push_err = .AlreadyExists(c); break; }
+                            case .Misaligned(c): { has_err = true; push_err = .Misaligned(c); break; }
+                            case .BrokenPipe(c): { has_err = true; push_err = .BrokenPipe(c); break; }
+                            case .UnexpectedEof: { has_err = true; push_err = .UnexpectedEof; break; }
+                            case .WriteZero: { has_err = true; push_err = .WriteZero; break; }
+                            case .Other(c): { has_err = true; push_err = .Other(c); break; }
+                        }
+                    }
+                    if (has_err) {
+                        reply push_err;
+                    } else if ((pos >= data.len) && @not(paused)) {
+                        const eof_res: Reply ! io.IoError = down.?(.Eof);
+                        reply eof_res;
+                    } else {
+                        reply .Ok(out_reply);
+                    }
+                }
+            }
+            case .Pull(dst): {
+                if ((pos >= data.len) || (dst.len == 0)) {
+                    reply .Ok(.Bytes(0));
+                } else {
+                    var n: usize = data.len - pos;
+                    if (n > dst.len) {
+                        n = dst.len;
+                    }
+                    _ = mem.copy(dst[0..n], data[pos..(pos + n)]);
+                    pos += n;
+                    reply .Ok(.Bytes(n));
+                }
+            }
+            case .Flush: {
+                reply .Ok(.Continue);
+            }
+            case .Eof: {
+                reply .Ok(.Continue);
+            }
+            case .Error(_): {
+                reply .Ok(.Stop);
+            }
+            case .OnChunk(_): {
+                reply .Invalid(0);
+            }
+            case .Quit(dir): {
+                propagate_quit(dir, up, down);
+                reply .Ok(.Continue);
+                break;
+            }
+        }
+    }
+}
+
+// Drain appending incoming bytes into caller-owned `out: .* buf.Buf`.
+// Works in both Push pipes (`.OnChunk`) and Pull pipes (`.Start` pulls from upstream).
+pub reentrant fn buf_drain(out: .* buf.Buf) (Cmd) Reply ! io.IoError {
+    var up: ?Node = null;
+    var down: ?Node = null;
+
+    while (true) {
+        const cmd: Cmd = receive;
+        switch (cmd) {
+            case .Wire(pair): {
+                const (u, d) = pair;
+                up = u;
+                down = d;
+                reply .Ok(.Continue);
+            }
+            case .OnChunk(bytes): {
+                switch (buf.push(out, bytes)) {
+                    case .Ok: { reply .Ok(.Continue); }
+                    case .OutOfMemory: { reply .Other(12); }
+                    case .InvalidAlign: { reply .Invalid(0); }
+                }
+            }
+            case .Start: {
+                if (up == null) {
+                    reply .Ok(.Continue);
+                } else {
+                    var scratch: [1024] u8;
+                    var done: bool = false;
+                    var err_out: io.IoError = .Invalid(0);
+                    var has_err: bool = false;
+                    while (@not(done)) {
+                        const r: Reply ! io.IoError = up.?(.Pull(scratch[..]));
+                        switch (r) {
+                            case .Ok(rep): {
+                                switch (rep) {
+                                    case .Bytes(n): {
+                                        if (n == 0) {
+                                            done = true;
+                                        } else {
+                                            switch (buf.push(out, scratch[0..n])) {
+                                                case .Ok: {}
+                                                case .OutOfMemory: { has_err = true; err_out = .Other(12); done = true; }
+                                                case .InvalidAlign: { has_err = true; err_out = .Invalid(0); done = true; }
+                                            }
+                                        }
+                                    }
+                                    else: { done = true; }
+                                }
+                            }
+                            case .NotFound(c): { has_err = true; err_out = .NotFound(c); done = true; }
+                            case .Permission(c): { has_err = true; err_out = .Permission(c); done = true; }
+                            case .Busy(c): { has_err = true; err_out = .Busy(c); done = true; }
+                            case .Invalid(c): { has_err = true; err_out = .Invalid(c); done = true; }
+                            case .AlreadyExists(c): { has_err = true; err_out = .AlreadyExists(c); done = true; }
+                            case .Misaligned(c): { has_err = true; err_out = .Misaligned(c); done = true; }
+                            case .BrokenPipe(c): { has_err = true; err_out = .BrokenPipe(c); done = true; }
+                            case .UnexpectedEof: { has_err = true; err_out = .UnexpectedEof; done = true; }
+                            case .WriteZero: { has_err = true; err_out = .WriteZero; done = true; }
+                            case .Other(c): { has_err = true; err_out = .Other(c); done = true; }
+                        }
+                    }
+                    if (has_err) {
+                        reply err_out;
+                    } else {
+                        reply .Ok(.Continue);
+                    }
+                }
+            }
+            case .Eof: { reply .Ok(.Continue); }
+            case .Flush: { reply .Ok(.Continue); }
+            case .Pause: { reply .Ok(.Continue); }
+            case .Resume: { reply .Ok(.Continue); }
+            case .Error(_): { reply .Ok(.Stop); }
+            case .Pull(_): { reply .Invalid(0); }
+            case .Quit(dir): {
+                propagate_quit(dir, up, down);
+                reply .Ok(.Continue);
+                break;
+            }
+        }
+    }
+}
+
+// Drain that discards all bytes (supports both Push `.OnChunk` and Pull `.Start`).
+pub reentrant fn null_drain() (Cmd) Reply ! io.IoError {
+    var up: ?Node = null;
+    var down: ?Node = null;
+
+    while (true) {
+        const cmd: Cmd = receive;
+        switch (cmd) {
+            case .Wire(pair): {
+                const (u, d) = pair;
+                up = u;
+                down = d;
+                reply .Ok(.Continue);
+            }
+            case .OnChunk(_): { reply .Ok(.Continue); }
+            case .Start: {
+                if (up != null) {
+                    var scratch: [1024] u8;
+                    while (true) {
+                        const r: Reply ! io.IoError = up.?(.Pull(scratch[..]));
+                        var stop_loop: bool = false;
+                        switch (r) {
+                            case .Ok(rep): {
+                                switch (rep) {
+                                    case .Bytes(n): {
+                                        if (n == 0) { stop_loop = true; }
+                                    }
+                                    else: { stop_loop = true; }
+                                }
+                            }
+                            else: { stop_loop = true; }
+                        }
+                        if (stop_loop) {
+                            break;
+                        }
+                    }
+                }
+                reply .Ok(.Continue);
+            }
+            case .Eof: { reply .Ok(.Continue); }
+            case .Flush: { reply .Ok(.Continue); }
+            case .Pause: { reply .Ok(.Continue); }
+            case .Resume: { reply .Ok(.Continue); }
+            case .Error(_): { reply .Ok(.Stop); }
+            case .Pull(_): { reply .Invalid(0); }
+            case .Quit(dir): {
+                propagate_quit(dir, up, down);
+                reply .Ok(.Continue);
+                break;
+            }
+        }
+    }
+}
+
+// Bidirectional buffering filter:
+//   - Push path: batches incoming `.OnChunk` bytes up to `cap` before forwarding
+//     downstream, flushing any remainder on `.Flush` or `.Eof`.
+//   - Pull path: refills an internal `cap`-byte buffer from upstream and serves
+//     `.Pull` slices without excessive upstream calls.
+pub reentrant fn buffered_filter(alloc: mem.Allocator, cap: usize) (Cmd) Reply ! io.IoError {
+    var up: ?Node = null;
+    var down: ?Node = null;
+    var eff_cap: usize = cap;
+    if (eff_cap == 0) {
+        eff_cap = 4096;
+    }
+    var push_buf: buf.Buf = buf.new(alloc);
+    var pull_buf: buf.Buf = buf.new(alloc);
+    var pull_pos: usize = 0;
+
+    while (true) {
+        const cmd: Cmd = receive;
+        switch (cmd) {
+            case .Wire(pair): {
+                const (u, d) = pair;
+                up = u;
+                down = d;
+                reply .Ok(.Continue);
+            }
+            case .OnChunk(bytes): {
+                if (down == null) {
+                    reply .Invalid(0);
+                } else {
+                    switch (buf.push(push_buf.&, bytes)) {
+                        case .Ok: {
+                            if (push_buf.len >= eff_cap) {
+                                const res: Reply ! io.IoError = down.?(.OnChunk(buf.as_slice(push_buf.&)));
+                                buf.clear(push_buf.&);
+                                reply res;
+                            } else {
+                                reply .Ok(.Continue);
+                            }
+                        }
+                        case .OutOfMemory: { reply .Other(12); }
+                        case .InvalidAlign: { reply .Invalid(0); }
+                    }
+                }
+            }
+            case .Flush: {
+                if (down != null) {
+                    if (push_buf.len > 0) {
+                        const res: Reply ! io.IoError = down.?(.OnChunk(buf.as_slice(push_buf.&)));
+                        buf.clear(push_buf.&);
+                        switch (res) {
+                            case .Ok(_): {
+                                const fr: Reply ! io.IoError = down.?(.Flush);
+                                reply fr;
+                            }
+                            else: { reply res; }
+                        }
+                    } else {
+                        const fr: Reply ! io.IoError = down.?(.Flush);
+                        reply fr;
+                    }
+                } else {
+                    buf.clear(push_buf.&);
+                    reply .Ok(.Continue);
+                }
+            }
+            case .Eof: {
+                if (down != null) {
+                    if (push_buf.len > 0) {
+                        const res: Reply ! io.IoError = down.?(.OnChunk(buf.as_slice(push_buf.&)));
+                        buf.clear(push_buf.&);
+                        switch (res) {
+                            case .Ok(_): {
+                                const er: Reply ! io.IoError = down.?(.Eof);
+                                reply er;
+                            }
+                            else: { reply res; }
+                        }
+                    } else {
+                        const er: Reply ! io.IoError = down.?(.Eof);
+                        reply er;
+                    }
+                } else {
+                    buf.clear(push_buf.&);
+                    reply .Ok(.Continue);
+                }
+            }
+            case .Pull(dst): {
+                if (up == null) {
+                    reply .Invalid(0);
+                } else if (dst.len == 0) {
+                    reply .Ok(.Bytes(0));
+                } else {
+                    if (pull_pos >= pull_buf.len) {
+                        pull_pos = 0;
+                        buf.clear(pull_buf.&);
+                        switch (buf.reserve(pull_buf.&, eff_cap)) {
+                            case .Ok: {
+                                const r: Reply ! io.IoError = up.?(.Pull(pull_buf.data[0..eff_cap]));
+                                switch (r) {
+                                    case .Ok(rep): {
+                                        switch (rep) {
+                                            case .Bytes(n): {
+                                                pull_buf.len = n;
+                                                if (n == 0) {
+                                                    reply .Ok(.Bytes(0));
+                                                } else {
+                                                    var take: usize = n;
+                                                    if (take > dst.len) { take = dst.len; }
+                                                    _ = mem.copy(dst[0..take], pull_buf.data[0..take]);
+                                                    pull_pos = take;
+                                                    reply .Ok(.Bytes(take));
+                                                }
+                                            }
+                                            else: { reply .Ok(.Bytes(0)); }
+                                        }
+                                    }
+                                    else: { reply r; }
+                                }
+                            }
+                            case .OutOfMemory: { reply .Other(12); }
+                            case .InvalidAlign: { reply .Invalid(0); }
+                        }
+                    } else {
+                        const avail: usize = pull_buf.len - pull_pos;
+                        var take: usize = avail;
+                        if (take > dst.len) { take = dst.len; }
+                        _ = mem.copy(dst[0..take], pull_buf.data[pull_pos..(pull_pos + take)]);
+                        pull_pos += take;
+                        reply .Ok(.Bytes(take));
+                    }
+                }
+            }
+            case .Pause: {
+                if (up != null) {
+                    const pr: Reply ! io.IoError = up.?(.Pause);
+                    reply pr;
+                } else {
+                    reply .Ok(.Continue);
+                }
+            }
+            case .Resume: {
+                if (up != null) {
+                    const rr: Reply ! io.IoError = up.?(.Resume);
+                    reply rr;
+                } else {
+                    reply .Ok(.Continue);
+                }
+            }
+            case .Error(e): {
+                if (down != null) {
+                    const er: Reply ! io.IoError = down.?(.Error(e));
+                    reply er;
+                } else {
+                    reply .Ok(.Stop);
+                }
+            }
+            case .Start: { reply .Ok(.Continue); }
+            case .Quit(dir): {
+                if ((down != null) && (push_buf.len > 0)) {
+                    _ = down.?(.OnChunk(buf.as_slice(push_buf.&)));
+                }
+                buf.deinit(push_buf.&);
+                buf.deinit(pull_buf.&);
+                propagate_quit(dir, up, down);
+                reply .Ok(.Continue);
+                break;
+            }
+        }
+    }
+}
+
+// Bidirectional byte-limit filter:
+//   - Push path: forwards at most `max_bytes` downstream, then signals `.Stop` in-band.
+//   - Pull path: caps reads to remaining bytes and returns `.Bytes(0)` (EOF) at limit.
+pub reentrant fn limit_filter(max_bytes: u64) (Cmd) Reply ! io.IoError {
+    var up: ?Node = null;
+    var down: ?Node = null;
+    var rem: u64 = max_bytes;
+
+    while (true) {
+        const cmd: Cmd = receive;
+        switch (cmd) {
+            case .Wire(pair): {
+                const (u, d) = pair;
+                up = u;
+                down = d;
+                reply .Ok(.Continue);
+            }
+            case .OnChunk(bytes): {
+                if (down == null) {
+                    reply .Invalid(0);
+                } else if (rem == 0) {
+                    reply .Ok(.Stop);
+                } else {
+                    var take: usize = bytes.len;
+                    if (take.@cast(u64) > rem) {
+                        take = rem.@cast(usize);
+                    }
+                    rem -= take.@cast(u64);
+                    const res: Reply ! io.IoError = down.?(.OnChunk(bytes[0..take]));
+                    switch (res) {
+                        case .Ok(ack): {
+                            if (rem == 0) {
+                                _ = down.?(.Eof);
+                                reply .Ok(.Stop);
+                            } else {
+                                reply .Ok(ack);
+                            }
+                        }
+                        else: { reply res; }
+                    }
+                }
+            }
+            case .Pull(dst): {
+                if (up == null) {
+                    reply .Invalid(0);
+                } else if ((rem == 0) || (dst.len == 0)) {
+                    reply .Ok(.Bytes(0));
+                } else {
+                    var cap_len: usize = dst.len;
+                    if (cap_len.@cast(u64) > rem) {
+                        cap_len = rem.@cast(usize);
+                    }
+                    const r: Reply ! io.IoError = up.?(.Pull(dst[0..cap_len]));
+                    switch (r) {
+                        case .Ok(rep): {
+                            switch (rep) {
+                                case .Bytes(n): {
+                                    rem -= n.@cast(u64);
+                                    reply .Ok(.Bytes(n));
+                                }
+                                else: { reply .Ok(rep); }
+                            }
+                        }
+                        else: { reply r; }
+                    }
+                }
+            }
+            case .Eof: {
+                if (down != null) {
+                    const er: Reply ! io.IoError = down.?(.Eof);
+                    reply er;
+                } else {
+                    reply .Ok(.Continue);
+                }
+            }
+            case .Flush: {
+                if (down != null) {
+                    const fr: Reply ! io.IoError = down.?(.Flush);
+                    reply fr;
+                } else {
+                    reply .Ok(.Continue);
+                }
+            }
+            case .Pause: {
+                if (up != null) {
+                    const pr: Reply ! io.IoError = up.?(.Pause);
+                    reply pr;
+                } else {
+                    reply .Ok(.Continue);
+                }
+            }
+            case .Resume: {
+                if (up != null) {
+                    const rr: Reply ! io.IoError = up.?(.Resume);
+                    reply rr;
+                } else {
+                    reply .Ok(.Continue);
+                }
+            }
+            case .Error(e): {
+                if (down != null) {
+                    const er: Reply ! io.IoError = down.?(.Error(e));
+                    reply er;
+                } else {
+                    reply .Ok(.Stop);
+                }
+            }
+            case .Start: { reply .Ok(.Continue); }
+            case .Quit(dir): {
+                propagate_quit(dir, up, down);
+                reply .Ok(.Continue);
+                break;
+            }
+        }
+    }
+}
+
+// Push fan-out drain writing every chunk/Eof/Flush to both `a` and `b`,
+// and closing both on `.Quit`.
+pub reentrant fn tee_drain(a: Node, b: Node) (Cmd) Reply ! io.IoError {
+    var up: ?Node = null;
+    var down: ?Node = null;
+
+    while (true) {
+        const cmd: Cmd = receive;
+        switch (cmd) {
+            case .Wire(pair): {
+                const (u, d) = pair;
+                up = u;
+                down = d;
+                reply .Ok(.Continue);
+            }
+            case .OnChunk(bytes): {
+                const ra: Reply ! io.IoError = a(.OnChunk(bytes));
+                switch (ra) {
+                    case .Ok(ack_a): {
+                        const rb: Reply ! io.IoError = b(.OnChunk(bytes));
+                        switch (rb) {
+                            case .Ok(ack_b): {
+                                switch (ack_a) {
+                                    case .Stop: { reply .Ok(.Stop); }
+                                    case .Pause: { reply .Ok(.Pause); }
+                                    else: { reply .Ok(ack_b); }
+                                }
+                            }
+                            else: { reply rb; }
+                        }
+                    }
+                    else: { reply ra; }
+                }
+            }
+            case .Eof: {
+                const ra: Reply ! io.IoError = a(.Eof);
+                switch (ra) {
+                    case .Ok(_): {
+                        const rb: Reply ! io.IoError = b(.Eof);
+                        reply rb;
+                    }
+                    else: { reply ra; }
+                }
+            }
+            case .Flush: {
+                const ra: Reply ! io.IoError = a(.Flush);
+                switch (ra) {
+                    case .Ok(_): {
+                        const rb: Reply ! io.IoError = b(.Flush);
+                        reply rb;
+                    }
+                    else: { reply ra; }
+                }
+            }
+            case .Start: { reply .Ok(.Continue); }
+            case .Pause: { reply .Ok(.Continue); }
+            case .Resume: { reply .Ok(.Continue); }
+            case .Error(_): { reply .Ok(.Stop); }
+            case .Pull(_): { reply .Invalid(0); }
+            case .Quit(dir): {
+                _ = a(.Quit(.Downstream));
+                _ = b(.Quit(.Downstream));
+                propagate_quit(dir, up, down);
+                reply .Ok(.Continue);
+                break;
+            }
+        }
+    }
+}
