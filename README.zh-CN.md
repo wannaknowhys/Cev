@@ -127,8 +127,8 @@ python3 tests/run_e2e_tests.py <path-to-cevc>
 
 ## 当前状态
 
-- **已实现**：异步 I/O 与 `std/fs`（含 `file_size`）已在 Linux（`io_uring` + offload 回退）、Windows（`IOCP` + offload 回退）与 macOS（POSIX offload）打通端到端链路；具备 `std/mem` 显式分配器基础、零开销 `?T` niche 可选类型、包级 `global` 与拓扑序 `init()`/`fini()`、用户级可重入帧（`reentrant fn` / `receive` / `reply` / `@mbox_empty()`）、零状态 I/O 词汇表与错误分类 `std/io`、基于可重入帧的进程标准流 `std/stdio`（`stdin`/`stdout`/`stderr`）、常驻异步日志服务 `std/log`，以及独立 freestanding C11 运行时核心（`runtime/cev_rt.c`）。
-- **已知限制**：逃逸检查当前采用 Route A 明显局部/形参逃逸拦截（并非完整借用检查器）；`reentrant` 句柄当前为可拷贝 8 字节指针，两阶段关闭在 `move` 所有权落地前靠程序员契约配合运行期 `CLOSED` / 关机泄漏 trap 兜底；POSIX 宿主运行时仍链接系统 `libc`（`pthread`/系统调用），Windows 纯 Cev 可执行文件默认 `-nostdlib`（仅依赖 `kernel32.dll`）；`std/` 目前覆盖 `mem`、`io`、`stdio`、`fs`、`log`、`time`、`cpu` 模块。
+- **已实现**：异步 I/O 与 `std/fs`（含 `file_size`）已在 Linux（`io_uring` + offload 回退）、Windows（`IOCP` + offload 回退）与 macOS（POSIX offload）打通端到端链路；具备 `std/mem` 显式分配器基础（含 `TrapAllocator`）、零开销 `?T` niche 可选类型、一等匿名元组（`()` 等价 `void`）、包局部静态错误 `handler`（`handler (e: E_in) E_out` / `trap`）、包级 `global` 与拓扑序 `init()`/`fini()`、用户级可重入帧（`reentrant fn` / `receive` / `reply` / `@mbox_empty()`）、独立 freestanding 词法与缓冲地基（`std/str`、`std/buf`、`std/fmt`、`std/path`）、零状态 I/O 词汇表与错误分类 `std/io`、基于可重入帧的进程标准流 `std/stdio`（`stdin`/`stdout`/`stderr`）、常驻异步日志服务 `std/log`，以及独立 freestanding C11 运行时核心（`runtime/cev_rt.c`）。
+- **已知限制**：逃逸检查当前采用 Route A 明显局部/形参逃逸拦截（并非完整借用检查器）；`reentrant` 句柄当前为可拷贝 8 字节指针，两阶段关闭在 `move` 所有权落地前靠程序员契约配合运行期 `CLOSED` / 关机泄漏 trap 兜底；POSIX 宿主运行时仍链接系统 `libc`（`pthread`/系统调用），Windows 纯 Cev 可执行文件默认 `-nostdlib`（仅依赖 `kernel32.dll`）；`std/` 目前覆盖 `mem`、`str`、`buf`、`fmt`、`path`、`io`、`stdio`、`fs`、`log`、`time`、`cpu` 模块。
 
 ## 文档
 

@@ -1,0 +1,447 @@
+// std/str: Zero-allocation lexical string utilities, line iteration,
+// strict numeric parsing, and RFC 3629 UTF-8 validation.
+// Pure sync and 100% freestanding-compatible (zero OS / libc dependencies).
+
+pub enum ParseError {
+    Empty,
+    InvalidChar,
+    Overflow,
+}
+
+pub struct LineIter {
+    src: str,
+    pos: usize,
+}
+
+global const MAX_U64: u64 = 18446744073709551615;
+global const MAX_I64_MAG: u64 = 9223372036854775807;
+global const MIN_I64_MAG: u64 = 9223372036854775808;
+
+pub sync fn as_bytes(s: str) [] const u8 {
+    return s;
+}
+
+pub sync fn eql(a: str, b: str) bool {
+    if (a.len != b.len) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+pub sync fn compare(a: str, b: str) i32 {
+    var n: usize = a.len;
+    if (b.len < n) {
+        n = b.len;
+    }
+    var i: usize = 0;
+    while (i < n) {
+        if (a[i] < b[i]) {
+            return -1;
+        }
+        if (a[i] > b[i]) {
+            return 1;
+        }
+        i += 1;
+    }
+    if (a.len < b.len) {
+        return -1;
+    }
+    if (a.len > b.len) {
+        return 1;
+    }
+    return 0;
+}
+
+pub sync fn is_ascii_space(b: u8) bool {
+    return (b == ' ') || (b == '\t') || (b == '\n') || (b == '\r') || (b == 11) || (b == 12);
+}
+
+pub sync fn trim_start_ascii(s: str) str {
+    var lo: usize = 0;
+    while ((lo < s.len) && is_ascii_space(s[lo])) {
+        lo += 1;
+    }
+    return s[lo..s.len];
+}
+
+pub sync fn trim_end_ascii(s: str) str {
+    var hi: usize = s.len;
+    while ((hi > 0) && is_ascii_space(s[hi - 1])) {
+        hi -= 1;
+    }
+    return s[0..hi];
+}
+
+pub sync fn trim_ascii(s: str) str {
+    return trim_end_ascii(trim_start_ascii(s));
+}
+
+pub sync fn starts_with(s: str, prefix: str) bool {
+    if (prefix.len > s.len) {
+        return false;
+    }
+    return eql(s[0..prefix.len], prefix);
+}
+
+pub sync fn ends_with(s: str, suffix: str) bool {
+    if (suffix.len > s.len) {
+        return false;
+    }
+    return eql(s[(s.len - suffix.len)..s.len], suffix);
+}
+
+// Returns (index, found). When found == false, index is 0.
+pub sync fn index_of(s: str, needle: str, from: usize) (usize, bool) {
+    if (from > s.len) {
+        return (0, false);
+    }
+    if (needle.len == 0) {
+        return (from, true);
+    }
+    if (needle.len > (s.len - from)) {
+        return (0, false);
+    }
+    const limit: usize = s.len - needle.len;
+    var i: usize = from;
+    while (i <= limit) {
+        if (s[i] == needle[0]) {
+            if (eql(s[i..(i + needle.len)], needle)) {
+                return (i, true);
+            }
+        }
+        i += 1;
+    }
+    return (0, false);
+}
+
+// Returns (index, found) for the last occurrence of needle in s.
+pub sync fn last_index_of(s: str, needle: str) (usize, bool) {
+    if (needle.len == 0) {
+        return (s.len, true);
+    }
+    if (needle.len > s.len) {
+        return (0, false);
+    }
+    var i: usize = s.len - needle.len;
+    while (true) {
+        if (s[i] == needle[0]) {
+            if (eql(s[i..(i + needle.len)], needle)) {
+                return (i, true);
+            }
+        }
+        if (i == 0) {
+            break;
+        }
+        i -= 1;
+    }
+    return (0, false);
+}
+
+pub sync fn lines(s: str) LineIter {
+    return LineIter {
+        src: s,
+        pos: 0,
+    };
+}
+
+// Yields (line, ok), stripping trailing '\n' or '\r\n'.
+pub sync fn next_line(it: .* LineIter) (str, bool) {
+    const s: str = it.*.src;
+    if (it.*.pos >= s.len) {
+        return ("", false);
+    }
+    const start: usize = it.*.pos;
+    var i: usize = start;
+    while ((i < s.len) && (s[i] != '\n')) {
+        i += 1;
+    }
+    var end: usize = i;
+    if ((end > start) && (s[end - 1] == '\r')) {
+        end -= 1;
+    }
+    if (i < s.len) {
+        it.*.pos = i + 1;
+    } else {
+        it.*.pos = s.len;
+    }
+    return (s[start..end], true);
+}
+
+pub sync fn parse_u64(s: str) u64 ! ParseError {
+    if (s.len == 0) {
+        return .Empty;
+    }
+    var acc: u64 = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        const c: u8 = s[i];
+        if ((c < '0') || (c > '9')) {
+            return .InvalidChar;
+        }
+        const d: u64 = (c - '0').@cast(u64);
+        if (acc > ((MAX_U64 - d) / 10)) {
+            return .Overflow;
+        }
+        acc = (acc * 10) + d;
+        i += 1;
+    }
+    return .Ok(acc);
+}
+
+pub sync fn parse_i64(s: str) i64 ! ParseError {
+    if (s.len == 0) {
+        return .Empty;
+    }
+    var neg: bool = false;
+    var i: usize = 0;
+    if (s[0] == '-') {
+        neg = true;
+        i = 1;
+    } else if (s[0] == '+') {
+        i = 1;
+    }
+    if (i >= s.len) {
+        return .InvalidChar;
+    }
+    var limit: u64 = MAX_I64_MAG;
+    if (neg) {
+        limit = MIN_I64_MAG;
+    }
+    var acc: u64 = 0;
+    while (i < s.len) {
+        const c: u8 = s[i];
+        if ((c < '0') || (c > '9')) {
+            return .InvalidChar;
+        }
+        const d: u64 = (c - '0').@cast(u64);
+        if (acc > ((limit - d) / 10)) {
+            return .Overflow;
+        }
+        acc = (acc * 10) + d;
+        i += 1;
+    }
+    if (neg) {
+        if (acc == MIN_I64_MAG) {
+            return .Ok((-9223372036854775807) - 1);
+        }
+        return .Ok(0 - acc.@cast(i64));
+    }
+    return .Ok(acc.@cast(i64));
+}
+
+sync fn pow10_f64(exp_abs: u32) f64 {
+    var result: f64 = 1.0;
+    var base: f64 = 10.0;
+    var e: u32 = exp_abs;
+    while (e > 0) {
+        if ((e & 1) != 0) {
+            result = result * base;
+        }
+        e = e >> 1;
+        if (e > 0) {
+            base = base * base;
+        }
+    }
+    return result;
+}
+
+pub sync fn parse_f64(s: str) f64 ! ParseError {
+    if (s.len == 0) {
+        return .Empty;
+    }
+    var i: usize = 0;
+    var neg: bool = false;
+    if (s[i] == '-') {
+        neg = true;
+        i += 1;
+    } else if (s[i] == '+') {
+        i += 1;
+    }
+    if (i >= s.len) {
+        return .InvalidChar;
+    }
+
+    var mant: f64 = 0.0;
+    var int_digits: usize = 0;
+    var frac_digits: usize = 0;
+    var sig_digits: usize = 0;
+    var exp10: i32 = 0;
+
+    while ((i < s.len) && (s[i] >= '0') && (s[i] <= '9')) {
+        const d: u8 = s[i] - '0';
+        int_digits += 1;
+        if ((sig_digits > 0) || (d != 0)) {
+            if (sig_digits < 19) {
+                mant = (mant * 10.0) + d.@cast(f64);
+                sig_digits += 1;
+            } else {
+                if (exp10 < 100000) {
+                    exp10 += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if ((i < s.len) && (s[i] == '.')) {
+        i += 1;
+        while ((i < s.len) && (s[i] >= '0') && (s[i] <= '9')) {
+            const d: u8 = s[i] - '0';
+            frac_digits += 1;
+            if ((sig_digits > 0) || (d != 0)) {
+                if (sig_digits < 19) {
+                    mant = (mant * 10.0) + d.@cast(f64);
+                    sig_digits += 1;
+                    if (exp10 > -100000) {
+                        exp10 -= 1;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    if ((int_digits == 0) && (frac_digits == 0)) {
+        return .InvalidChar;
+    }
+
+    if ((i < s.len) && ((s[i] == 'e') || (s[i] == 'E'))) {
+        i += 1;
+        var exp_neg: bool = false;
+        if ((i < s.len) && (s[i] == '-')) {
+            exp_neg = true;
+            i += 1;
+        } else if ((i < s.len) && (s[i] == '+')) {
+            i += 1;
+        }
+        if ((i >= s.len) || (s[i] < '0') || (s[i] > '9')) {
+            return .InvalidChar;
+        }
+        var parsed_exp: i32 = 0;
+        while ((i < s.len) && (s[i] >= '0') && (s[i] <= '9')) {
+            const d: i32 = (s[i] - '0').@cast(i32);
+            if (parsed_exp < 100000) {
+                parsed_exp = (parsed_exp * 10) + d;
+            }
+            i += 1;
+        }
+        if (exp_neg) {
+            exp10 -= parsed_exp;
+        } else {
+            exp10 += parsed_exp;
+        }
+    }
+
+    if (i != s.len) {
+        return .InvalidChar;
+    }
+
+    if (mant == 0.0) {
+        if (neg) { return .Ok(-0.0); }
+        return .Ok(0.0);
+    }
+
+    if (exp10 > 309) {
+        return .Overflow;
+    }
+    if (exp10 < -350) {
+        if (neg) { return .Ok(-0.0); }
+        return .Ok(0.0);
+    }
+
+    var val: f64 = mant;
+    if (exp10 > 0) {
+        if (exp10 > 300) {
+            val = val * pow10_f64(300);
+            val = val * pow10_f64((exp10 - 300).@cast(u32));
+        } else {
+            val = val * pow10_f64(exp10.@cast(u32));
+        }
+        // Check for +inf overflow: inf - inf != 0.0 (NaN)
+        const diff: f64 = val - val;
+        if (diff != 0.0) {
+            return .Overflow;
+        }
+    } else if (exp10 < 0) {
+        const neg_e: i32 = 0 - exp10;
+        if (neg_e > 300) {
+            val = val / pow10_f64(300);
+            val = val / pow10_f64((neg_e - 300).@cast(u32));
+        } else {
+            val = val / pow10_f64(neg_e.@cast(u32));
+        }
+    }
+
+    if (neg) {
+        val = 0.0 - val;
+    }
+    return .Ok(val);
+}
+
+// Strict RFC 3629 UTF-8 validation (rejects overlongs, surrogates, > U+10FFFF, truncations).
+// Accepts [] const u8 (and str via unidirectional implicit conversion).
+pub sync fn is_valid_utf8(bytes: [] const u8) bool {
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const b0: u8 = bytes[i];
+        if (b0 < 0x80) {
+            i += 1;
+        } else if ((b0 >= 0xC2) && (b0 <= 0xDF)) {
+            if ((i + 1) >= bytes.len) {
+                return false;
+            }
+            const b1: u8 = bytes[i + 1];
+            if ((b1 & 0xC0) != 0x80) {
+                return false;
+            }
+            i += 2;
+        } else if ((b0 >= 0xE0) && (b0 <= 0xEF)) {
+            if ((i + 2) >= bytes.len) {
+                return false;
+            }
+            const b1: u8 = bytes[i + 1];
+            const b2: u8 = bytes[i + 2];
+            if (((b1 & 0xC0) != 0x80) || ((b2 & 0xC0) != 0x80)) {
+                return false;
+            }
+            // Overlong 3-byte (< U+0800)
+            if ((b0 == 0xE0) && (b1 < 0xA0)) {
+                return false;
+            }
+            // UTF-16 surrogates (U+D800..U+DFFF)
+            if ((b0 == 0xED) && (b1 >= 0xA0)) {
+                return false;
+            }
+            i += 3;
+        } else if ((b0 >= 0xF0) && (b0 <= 0xF4)) {
+            if ((i + 3) >= bytes.len) {
+                return false;
+            }
+            const b1: u8 = bytes[i + 1];
+            const b2: u8 = bytes[i + 2];
+            const b3: u8 = bytes[i + 3];
+            if (((b1 & 0xC0) != 0x80) || ((b2 & 0xC0) != 0x80) || ((b3 & 0xC0) != 0x80)) {
+                return false;
+            }
+            // Overlong 4-byte (< U+10000)
+            if ((b0 == 0xF0) && (b1 < 0x90)) {
+                return false;
+            }
+            // Beyond U+10FFFF
+            if ((b0 == 0xF4) && (b1 > 0x8F)) {
+                return false;
+            }
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}

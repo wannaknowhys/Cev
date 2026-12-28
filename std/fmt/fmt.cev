@@ -1,0 +1,178 @@
+// std/fmt: Explicit typed formatting primitives appending into std/buf.Buf.
+// Pure sync and 100% freestanding-compatible (zero printf template parser, zero libc).
+
+const mem = import "std/mem";
+const buf = import "std/buf";
+
+sync fn hex_nibble(v: u8) u8 {
+    if (v < 10) {
+        return ('0' + v);
+    }
+    return ('a' + (v - 10));
+}
+
+pub sync fn append_str(b: .* buf.Buf, s: str) void ! mem.AllocError {
+    return buf.push(b, s);
+}
+
+pub sync fn append_bool(b: .* buf.Buf, v: bool) void ! mem.AllocError {
+    if (v) {
+        return buf.push(b, "true");
+    }
+    return buf.push(b, "false");
+}
+
+pub sync fn append_u64(b: .* buf.Buf, v: u64) void ! mem.AllocError {
+    if (v == 0) {
+        return buf.push_byte(b, '0');
+    }
+    var tmp: [24] u8;
+    var n: usize = 0;
+    var cur: u64 = v;
+    while (cur > 0) {
+        const rem: u64 = cur % 10;
+        tmp[n] = ('0' + rem.@cast(u8));
+        n += 1;
+        cur = cur / 10;
+    }
+    buf.reserve(b, n)!;
+    var i: usize = n;
+    while (i > 0) {
+        i -= 1;
+        buf.push_byte(b, tmp[i])!;
+    }
+    return .Ok;
+}
+
+pub sync fn append_i64(b: .* buf.Buf, v: i64) void ! mem.AllocError {
+    if (v < 0) {
+        buf.push_byte(b, '-')!;
+        // Use wrapping two's-complement magnitude so INT64_MIN never overflows.
+        const mag: u64 = 0 -% v.@cast(u64);
+        return append_u64(b, mag);
+    }
+    return append_u64(b, v.@cast(u64));
+}
+
+pub sync fn append_hex(b: .* buf.Buf, bytes: [] const u8) void ! mem.AllocError {
+    if (bytes.len == 0) {
+        return .Ok;
+    }
+    const doubled: usize = bytes.len *% 2;
+    if (doubled < bytes.len) {
+        return .OutOfMemory;
+    }
+    buf.reserve(b, doubled)!;
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const byte: u8 = bytes[i];
+        buf.push_byte(b, hex_nibble((byte >> 4) & 15))!;
+        buf.push_byte(b, hex_nibble(byte & 15))!;
+        i += 1;
+    }
+    return .Ok;
+}
+
+pub sync fn append_hex_u64(b: .* buf.Buf, v: u64) void ! mem.AllocError {
+    if (v == 0) {
+        return buf.push_byte(b, '0');
+    }
+    var tmp: [16] u8;
+    var n: usize = 0;
+    var cur: u64 = v;
+    while (cur > 0) {
+        tmp[n] = hex_nibble((cur & 15).@cast(u8));
+        n += 1;
+        cur = cur >> 4;
+    }
+    buf.reserve(b, n)!;
+    var i: usize = n;
+    while (i > 0) {
+        i -= 1;
+        buf.push_byte(b, tmp[i])!;
+    }
+    return .Ok;
+}
+
+// Appends finite f64 in decimal (or scientific notation for very small/large magnitudes),
+// plus "nan", "inf", "-inf", "-0".
+pub sync fn append_f64(b: .* buf.Buf, v: f64) void ! mem.AllocError {
+    if (v != v) {
+        return buf.push(b, "nan");
+    }
+    var x: f64 = v;
+    if (x < 0.0) {
+        buf.push_byte(b, '-')!;
+        x = 0.0 - x;
+    } else if (x == 0.0) {
+        // Detect -0.0 via 1.0 / (-0.0) == -inf < 0.0
+        if ((1.0 / x) < 0.0) {
+            return buf.push(b, "-0");
+        }
+        return buf.push_byte(b, '0');
+    }
+    const diff: f64 = x - x;
+    if (diff != 0.0) {
+        return buf.push(b, "inf");
+    }
+
+    // Scientific notation for magnitudes outside [1e-4, 1e12).
+    if ((x >= 1000000000000.0) || (x < 0.0001)) {
+        var exp10: i32 = 0;
+        while (x >= 10.0) {
+            x = x / 10.0;
+            exp10 += 1;
+        }
+        while (x < 1.0) {
+            x = x * 10.0;
+            exp10 -= 1;
+        }
+        if (x >= 9.9999995) {
+            x = x / 10.0;
+            exp10 += 1;
+        }
+        append_fixed_positive(b, x, 6)!;
+        buf.push_byte(b, 'e')!;
+        if (exp10 >= 0) {
+            buf.push_byte(b, '+')!;
+            return append_u64(b, exp10.@cast(u64));
+        }
+        buf.push_byte(b, '-')!;
+        return append_u64(b, (0 - exp10).@cast(u64));
+    }
+
+    return append_fixed_positive(b, x, 6);
+}
+
+sync fn append_fixed_positive(b: .* buf.Buf, x: f64, max_frac: u32) void ! mem.AllocError {
+    var scale: u64 = 1;
+    var k: u32 = 0;
+    while (k < max_frac) {
+        scale = scale * 10;
+        k += 1;
+    }
+    const scaled: u64 = ((x * scale.@cast(f64)) + 0.5).@cast(u64);
+    const int_part: u64 = scaled / scale;
+    const frac_part: u64 = scaled % scale;
+    append_u64(b, int_part)!;
+    if (frac_part == 0) {
+        return .Ok;
+    }
+    var digits: [16] u8;
+    var rem: u64 = frac_part;
+    var idx: usize = max_frac.@cast(usize);
+    while (idx > 0) {
+        idx -= 1;
+        digits[idx] = ('0' + (rem % 10).@cast(u8));
+        rem = rem / 10;
+    }
+    var end: usize = max_frac.@cast(usize);
+    while ((end > 0) && (digits[end - 1] == '0')) {
+        end -= 1;
+    }
+    if (end > 0) {
+        buf.push_byte(b, '.')!;
+        buf.push(b, digits[0..end])!;
+    }
+    return .Ok;
+}

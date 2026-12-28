@@ -1,0 +1,126 @@
+// std/buf: Owned growable byte buffer backed by an explicit std/mem.Allocator.
+// Pure sync and 100% freestanding-compatible.
+//
+// Ownership:
+//   Callers own the Buf and must call deinit(b.&) to release its backing slice
+//   (unless backed by an ArenaAllocator freed in bulk).
+//   as_slice(b.&) and as_str(b.&) return borrowed views into b's backing buffer
+//   and remain valid until the next mutating reserve/push/deinit call.
+
+const mem = import "std/mem";
+
+pub struct Buf {
+    data: [] u8,
+    len: usize,
+    alloc: mem.Allocator,
+}
+
+pub sync fn new(alloc: mem.Allocator) Buf {
+    return Buf {
+        data: [],
+        len: 0,
+        alloc: alloc,
+    };
+}
+
+pub sync fn with_capacity(alloc: mem.Allocator, cap: usize) Buf ! mem.AllocError {
+    if (cap == 0) {
+        return .Ok(new(alloc));
+    }
+    const raw: [] u8 = mem.alloc(alloc, cap, 1)!;
+    return .Ok(Buf {
+        data: raw,
+        len: 0,
+        alloc: alloc,
+    });
+}
+
+pub sync fn deinit(b: .* Buf) {
+    if (b.*.data.len > 0) {
+        mem.free(b.*.alloc, b.*.data, 1);
+    }
+    b.*.data = [];
+    b.*.len = 0;
+}
+
+pub sync fn clear(b: .* Buf) {
+    b.*.len = 0;
+}
+
+pub sync fn reserve(b: .* Buf, additional: usize) void ! mem.AllocError {
+    const needed: usize = b.*.len +% additional;
+    if (needed < b.*.len) {
+        return .OutOfMemory;
+    }
+    if (needed <= b.*.data.len) {
+        return .Ok;
+    }
+
+    var new_cap: usize = 64;
+    if (b.*.data.len > 0) {
+        const doubled: usize = b.*.data.len *% 2;
+        if ((doubled > b.*.data.len) && (doubled > new_cap)) {
+            new_cap = doubled;
+        }
+    }
+    if (needed > new_cap) {
+        new_cap = needed;
+    }
+
+    if (b.*.data.len > 0) {
+        if (mem.resize(b.*.alloc, b.*.data, 1, new_cap)) {
+            b.*.data = b.*.data.ptr[0..new_cap];
+            return .Ok;
+        }
+    }
+
+    var next_res: [] u8 ! mem.AllocError = mem.alloc(b.*.alloc, new_cap, 1);
+    switch (next_res) {
+        case .Ok(_): {}
+        else: {
+            if (new_cap > needed) {
+                next_res = mem.alloc(b.*.alloc, needed, 1);
+            }
+        }
+    }
+    const next_buf: [] u8 = next_res!;
+    if (b.*.len > 0) {
+        _ = mem.copy(next_buf[0..b.*.len], b.*.data[0..b.*.len]);
+    }
+    if (b.*.data.len > 0) {
+        mem.free(b.*.alloc, b.*.data, 1);
+    }
+    b.*.data = next_buf;
+    return .Ok;
+}
+
+pub sync fn push(b: .* Buf, bytes: [] const u8) void ! mem.AllocError {
+    if (bytes.len == 0) {
+        return .Ok;
+    }
+    reserve(b, bytes.len)!;
+    const start: usize = b.*.len;
+    const end: usize = start + bytes.len;
+    _ = mem.copy(b.*.data[start..end], bytes);
+    b.*.len = end;
+    return .Ok;
+}
+
+pub sync fn push_str(b: .* Buf, s: str) void ! mem.AllocError {
+    return push(b, s);
+}
+
+pub sync fn push_byte(b: .* Buf, c: u8) void ! mem.AllocError {
+    reserve(b, 1)!;
+    b.*.data[b.*.len] = c;
+    b.*.len += 1;
+    return .Ok;
+}
+
+pub sync fn as_slice(b: .* const Buf) [] const u8 {
+    return b.*.data[0..b.*.len];
+}
+
+pub sync fn as_str(b: .* const Buf) str {
+    return b.*.data[0..b.*.len].@cast(str);
+}

@@ -1,0 +1,40 @@
+// std/path: POSIX (Linux / macOS) hosted platform defaults (SEP = '/', LIST_SEP = ':').
+
+const mem = import "std/mem";
+const buf = import "std/buf";
+
+pub global const SEP: u8 = '/';
+pub global const LIST_SEP: u8 = ':';
+pub global const HOST_FLAVOR: Flavor = Flavor.Posix;
+
+pub sync fn is_absolute(p: str) bool {
+    return is_absolute_for(.Posix, p);
+}
+
+pub sync fn basename(p: str) str {
+    return basename_for(.Posix, p);
+}
+
+pub sync fn dirname(p: str) str {
+    return dirname_for(.Posix, p);
+}
+
+pub sync fn extension(p: str) str {
+    return extension_for(.Posix, p);
+}
+
+pub sync fn stem(p: str) str {
+    return stem_for(.Posix, p);
+}
+
+pub sync fn normalize(out: .* buf.Buf, p: str) void ! mem.AllocError {
+    return normalize_for(.Posix, out, p);
+}
+
+pub sync fn join(out: .* buf.Buf, a: str, b: str) void ! mem.AllocError {
+    return join_for(.Posix, out, a, b);
+}
+
+pub sync fn relative(out: .* buf.Buf, base: str, target: str) void ! PathError {
+    return relative_for(.Posix, out, base, target);
+}

@@ -1,0 +1,53 @@
+// std/mem: TrapAllocator (explicit OOM-trapping Allocator wrapper, freestanding-safe).
+// Traps unconditionally on .OutOfMemory in all 4 build modes (via .@unwrap()),
+// while forwarding .InvalidAlign and resize/free directly to the child allocator.
+
+pub struct TrapAllocator {
+    child: Allocator,
+}
+
+pub sync fn trap_init(child: Allocator) TrapAllocator {
+    return TrapAllocator {
+        child: child,
+    };
+}
+
+sync fn trap_alloc(ctx: ?.* void, len: usize, align: usize) [] u8 ! AllocError {
+    const self: .* TrapAllocator = ctx.?.@cast(.* TrapAllocator);
+    const res: [] u8 ! AllocError = alloc(self.*.child, len, align);
+    switch (res) {
+        case .Ok(slice): {
+            return .Ok(slice);
+        }
+        case .InvalidAlign: {
+            return .InvalidAlign;
+        }
+        case .OutOfMemory: {
+            _ = res.@unwrap();
+            return .OutOfMemory;
+        }
+    }
+}
+
+sync fn trap_resize(ctx: ?.* void, buf: [] u8, align: usize, new_len: usize) bool {
+    const self: .* TrapAllocator = ctx.?.@cast(.* TrapAllocator);
+    return resize(self.*.child, buf, align, new_len);
+}
+
+sync fn trap_free(ctx: ?.* void, buf: [] u8, align: usize) {
+    const self: .* TrapAllocator = ctx.?.@cast(.* TrapAllocator);
+    free(self.*.child, buf, align);
+}
+
+global const TRAP_VTABLE: AllocatorVTable = AllocatorVTable {
+    alloc: trap_alloc,
+    resize: trap_resize,
+    free: trap_free,
+};
+
+pub sync fn trap_allocator(self: .* TrapAllocator) Allocator {
+    return Allocator {
+        ctx: self.@cast(.* void),
+        vtable: TRAP_VTABLE.&,
+    };
+}

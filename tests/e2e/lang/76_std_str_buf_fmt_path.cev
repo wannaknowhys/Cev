@@ -1,0 +1,256 @@
+// E2E test: Step 2A pure-sync standard libraries:
+//   std/mem (TrapAllocator), std/str, std/buf, std/fmt, std/path (POSIX + Windows).
+
+const mem = import "std/mem";
+const s = import "std/str";
+const buf = import "std/buf";
+const fmt = import "std/fmt";
+const path = import "std/path";
+
+handler (mem.AllocError) trap;
+
+// Verifies 2-bit shell/content escape summary: returning buf.as_str(b.&) from a helper.
+sync fn build_greeting(a: mem.Allocator, who: str) str ! mem.AllocError {
+    var b: buf.Buf = buf.new(a);
+    buf.push(b.&, "hi, ")!;
+    buf.push_str(b.&, who)!;
+    buf.push_byte(b.&, '!')!;
+    return .Ok(buf.as_str(b.&));
+}
+
+fn test_str() i32 {
+    if (@not(s.eql("abc", "abc")) || s.eql("abc", "abd") || s.eql("ab", "abc")) { return 10; }
+    if (s.compare("abc", "abc") != 0 || s.compare("abb", "abc") >= 0 || s.compare("abd", "abc") <= 0) { return 11; }
+    if (s.compare("ab", "abc") >= 0 || s.compare("abc", "ab") <= 0) { return 12; }
+    const bs: [] const u8 = s.as_bytes("xy");
+    if (bs.len != 2 || bs[0] != 'x' || bs[1] != 'y') { return 13; }
+
+    if (@not(s.eql(s.trim_ascii(" \t\r\nhello \r\n"), "hello"))) { return 14; }
+    if (@not(s.eql(s.trim_ascii("   "), ""))) { return 15; }
+    if (@not(s.starts_with("hello world", "hello")) || s.starts_with("hi", "hello")) { return 16; }
+    if (@not(s.ends_with("hello world", "world")) || s.ends_with("hi", "world")) { return 17; }
+
+    const (idx1, ok1) = s.index_of("ababa", "ba", 0);
+    const (idx2, ok2) = s.index_of("ababa", "ba", 2);
+    const (_, ok3) = s.index_of("ababa", "zz", 0);
+    const (lidx, lok) = s.last_index_of("ababa", "ba");
+    if (@not(ok1) || idx1 != 1 || @not(ok2) || idx2 != 3 || ok3 || @not(lok) || lidx != 3) { return 18; }
+
+    var it: s.LineIter = s.lines("one\ntwo\r\n\nfour");
+    const (l1, lo1) = s.next_line(it.&);
+    const (l2, lo2) = s.next_line(it.&);
+    const (l3, lo3) = s.next_line(it.&);
+    const (l4, lo4) = s.next_line(it.&);
+    const (_, lo5) = s.next_line(it.&);
+    if (@not(lo1) || @not(s.eql(l1, "one")) || @not(lo2) || @not(s.eql(l2, "two")) ||
+        @not(lo3) || @not(s.eql(l3, "")) || @not(lo4) || @not(s.eql(l4, "four")) || lo5) {
+        return 19;
+    }
+
+    // parse_u64 / parse_i64 / parse_f64
+    if (s.parse_u64("0").@unwrap() != 0) { return 20; }
+    if (s.parse_u64("18446744073709551615").@unwrap() != 18446744073709551615) { return 21; }
+    const u_ovf: bool = switch (s.parse_u64("18446744073709551616")) {
+        case .Overflow: true,
+        else: false,
+    };
+    const u_emp: bool = switch (s.parse_u64("")) {
+        case .Empty: true,
+        else: false,
+    };
+    if (@not(u_ovf) || @not(u_emp)) { return 22; }
+
+    if (s.parse_i64("-9223372036854775808").@unwrap() != ((-9223372036854775807) - 1)) { return 23; }
+    if (s.parse_i64("+9223372036854775807").@unwrap() != 9223372036854775807) { return 24; }
+    const i_ovf: bool = switch (s.parse_i64("-9223372036854775809")) {
+        case .Overflow: true,
+        else: false,
+    };
+    if (@not(i_ovf)) { return 25; }
+
+    const f1: f64 = s.parse_f64("-3.5").@unwrap();
+    const f2: f64 = s.parse_f64("1.25e2").@unwrap();
+    const f3: f64 = s.parse_f64("2.5e-1").@unwrap();
+    if (f1 != -3.5 || f2 != 125.0 || f3 != 0.25) { return 26; }
+    const f_bad: bool = switch (s.parse_f64("1.2e")) {
+        case .InvalidChar: true,
+        else: false,
+    };
+    if (@not(f_bad)) { return 27; }
+
+    // RFC 3629 UTF-8 validation (accepts both str and raw [] const u8)
+    if (@not(s.is_valid_utf8("hello\xC3\xA9\xE4\xB8\xAD\xF0\x9F\x98\x80"))) { return 28; }
+    const raw_utf8: [3] u8 = [0xE4, 0xB8, 0xAD];
+    const bad_utf8: [2] u8 = [0xC0, 0xAF];
+    if (@not(s.is_valid_utf8(raw_utf8[..])) || s.is_valid_utf8(bad_utf8[..])) { return 28; }
+    // Overlong 2-byte (C0 AF), surrogate (ED A0 80), > U+10FFFF (F4 90 80 80), truncated (E4 B8)
+    if (s.is_valid_utf8("\xC0\xAF") || s.is_valid_utf8("\xED\xA0\x80") ||
+        s.is_valid_utf8("\xF4\x90\x80\x80") || s.is_valid_utf8("\xE4\xB8")) {
+        return 29;
+    }
+    return 0;
+}
+
+fn test_buf_fmt(a: mem.Allocator) i32 {
+    var arena: mem.ArenaAllocator = mem.arena_init(a);
+    defer { mem.arena_deinit(arena.&); }
+    const aa: mem.Allocator = mem.arena_allocator(arena.&);
+    const greet: str = build_greeting(aa, "cev")!;
+    if (@not(s.eql(greet, "hi, cev!"))) { return 30; }
+
+    var b: buf.Buf = buf.with_capacity(a, 128)!;
+    defer { buf.deinit(b.&); }
+
+    fmt.append_str(b.&, "b=")!;
+    fmt.append_bool(b.&, true)!;
+    fmt.append_str(b.&, ",")!;
+    fmt.append_bool(b.&, false)!;
+    fmt.append_str(b.&, " u=")!;
+    fmt.append_u64(b.&, 18446744073709551615)!;
+    fmt.append_str(b.&, " i=")!;
+    fmt.append_i64(b.&, (-9223372036854775807) - 1)!;
+    fmt.append_str(b.&, " h=")!;
+    fmt.append_hex_u64(b.&, 0xdeadbeef)!;
+    fmt.append_str(b.&, " bhex=")!;
+    const raw2: [2] u8 = [0x0a, 0xff];
+    fmt.append_hex(b.&, raw2[..])!;
+    if (@not(s.eql(buf.as_str(b.&), "b=true,false u=18446744073709551615 i=-9223372036854775808 h=deadbeef bhex=0aff"))) {
+        @println("FAIL fmt=", buf.as_str(b.&));
+        return 31;
+    }
+
+    // Float formatting (fixed, scientific, special values)
+    buf.clear(b.&);
+    fmt.append_f64(b.&, 3.14)!;
+    fmt.append_str(b.&, "|")!;
+    fmt.append_f64(b.&, -0.0)!;
+    fmt.append_str(b.&, "|")!;
+    const z: f64 = 0.0;
+    fmt.append_f64(b.&, z / z)!;
+    fmt.append_str(b.&, "|")!;
+    fmt.append_f64(b.&, 1.0 / z)!;
+    fmt.append_str(b.&, "|")!;
+    fmt.append_f64(b.&, -1.0 / z)!;
+    fmt.append_str(b.&, "|")!;
+    fmt.append_f64(b.&, 2.5e13)!;
+    fmt.append_str(b.&, "|")!;
+    fmt.append_f64(b.&, 9.9999999e12)!;
+    if (@not(s.eql(buf.as_str(b.&), "3.14|-0|nan|inf|-inf|2.5e+13|1e+13"))) {
+        @println("FAIL f64=", buf.as_str(b.&));
+        return 32;
+    }
+
+    // TrapAllocator normal path + InvalidAlign propagation (only OOM traps)
+    var ta: mem.TrapAllocator = mem.trap_init(a);
+    const trap_a: mem.Allocator = mem.trap_allocator(ta.&);
+    const sl: [] u8 = mem.alloc(trap_a, 16, 8)!;
+    mem.free(trap_a, sl, 8);
+    const bad_align: bool = switch (mem.alloc(trap_a, 16, 3)) {
+        case .InvalidAlign: true,
+        else: false,
+    };
+    if (@not(bad_align)) { return 33; }
+    return 0;
+}
+
+fn test_path(a: mem.Allocator) i32 {
+    // POSIX lexical queries
+    if (@not(path.is_absolute_posix("/usr/bin")) || path.is_absolute_posix("rel/a")) { return 40; }
+    if (@not(s.eql(path.basename_posix("/a/b/c.tar.gz"), "c.tar.gz"))) { return 41; }
+    if (@not(s.eql(path.basename_posix("/a/b/"), "b")) || @not(s.eql(path.basename_posix("/"), ""))) { return 42; }
+    if (@not(s.eql(path.dirname_posix("/a/b/c.txt"), "/a/b")) || @not(s.eql(path.dirname_posix("/a"), "/"))) { return 43; }
+    if (@not(s.eql(path.extension_posix("/a/c.tar.gz"), ".gz")) || @not(s.eql(path.stem_posix("/a/c.tar.gz"), "c.tar"))) { return 44; }
+    if (@not(s.eql(path.extension_posix(".bashrc"), "")) || @not(s.eql(path.stem_posix(".bashrc"), ".bashrc"))) { return 45; }
+
+    // Windows lexical queries (drive, drive-relative, UNC, verbatim)
+    if (@not(path.is_absolute_windows("C:\\foo")) || @not(path.is_absolute_windows("C:/foo")) ||
+        path.is_absolute_windows("C:rel") || path.is_absolute_windows("\\rooted") ||
+        @not(path.is_absolute_windows("\\\\srv\\shr\\a")) ||
+        @not(path.is_absolute_windows("\\\\?\\C:\\a"))) {
+        return 46;
+    }
+    if (@not(s.eql(path.dirname_windows("C:\\"), "C:\\")) ||
+        @not(s.eql(path.dirname_windows("C:\\foo"), "C:\\")) ||
+        @not(s.eql(path.basename_windows("C:\\"), ""))) {
+        return 47;
+    }
+
+    var out: buf.Buf = buf.new(a);
+    defer { buf.deinit(out.&); }
+
+    // Normalize & join (POSIX)
+    path.normalize_posix(out.&, "/../a/./b/../c//")!;
+    if (@not(s.eql(buf.as_str(out.&), "/a/c"))) { return 48; }
+
+    buf.clear(out.&);
+    path.normalize_posix(out.&, "../a/b/../../..")!;
+    if (@not(s.eql(buf.as_str(out.&), "../.."))) { return 49; }
+
+    buf.clear(out.&);
+    path.join_posix(out.&, "/a/b", "/c/d")!;
+    if (@not(s.eql(buf.as_str(out.&), "/c/d"))) { return 50; }
+
+    buf.clear(out.&);
+    path.join_posix(out.&, "a/b", "../c")!;
+    if (@not(s.eql(buf.as_str(out.&), "a/c"))) { return 51; }
+
+    // Normalize & join (Windows)
+    buf.clear(out.&);
+    path.join_windows(out.&, "C:/dir/sub", "../file.txt")!;
+    if (@not(s.eql(buf.as_str(out.&), "C:\\dir\\file.txt"))) { return 52; }
+
+    buf.clear(out.&);
+    path.join_windows(out.&, "C:\\dir", "D:/abs/x")!;
+    if (@not(s.eql(buf.as_str(out.&), "D:\\abs\\x"))) { return 53; }
+
+    // Relative (POSIX & Windows & error cases)
+    buf.clear(out.&);
+    switch (path.relative_posix(out.&, "/a/b/c", "/a/d/e")) {
+        case .Ok: {}
+        else: { return 54; }
+    }
+    if (@not(s.eql(buf.as_str(out.&), "../../d/e"))) { return 55; }
+
+    buf.clear(out.&);
+    switch (path.relative_windows(out.&, "C:\\Work\\Proj", "c:/work/other/f.cev")) {
+        case .Ok: {}
+        else: { return 56; }
+    }
+    if (@not(s.eql(buf.as_str(out.&), "..\\other\\f.cev"))) { return 57; }
+
+    const diff_roots: bool = switch (path.relative_windows(out.&, "C:\\a", "D:\\a")) {
+        case .DifferentRoots: true,
+        else: false,
+    };
+    if (@not(diff_roots)) { return 58; }
+
+    // Verify package-local handler maps mem.AllocError -> PathError.OutOfMemory inside std/path
+    var tiny_mem: [4] u8 = [0, 0, 0, 0];
+    var fba: mem.FixedBufferAllocator = mem.fixed_buffer_init(tiny_mem[..]);
+    var tiny_out: buf.Buf = buf.new(mem.fixed_buffer_allocator(fba.&));
+    const oom_mapped: bool = switch (path.relative_posix(tiny_out.&, "/a/b/c/d/e/f", "/a/x/y/z/w/v")) {
+        case .OutOfMemory: true,
+        else: false,
+    };
+    if (@not(oom_mapped)) { return 59; }
+
+    // Host constants & default wrapper sanity check
+    if ((path.SEP != '/') && (path.SEP != '\\')) { return 60; }
+    if ((path.LIST_SEP != ':') && (path.LIST_SEP != ';')) { return 61; }
+    if (@not(s.eql(path.basename("foo/bar.cev"), "bar.cev"))) { return 62; }
+
+    return 0;
+}
+
+fn main() i32 {
+    const a: mem.Allocator = mem.mi_allocator();
+    const r1: i32 = test_str();
+    if (r1 != 0) { return r1; }
+    const r2: i32 = test_buf_fmt(a);
+    if (r2 != 0) { return r2; }
+    const r3: i32 = test_path(a);
+    if (r3 != 0) { return r3; }
+
+    @println("std_step2a_ok");
+    return 0;
+}

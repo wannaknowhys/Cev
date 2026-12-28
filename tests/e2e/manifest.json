@@ -917,9 +917,45 @@
       "expect_nonzero": true,
       "expect_stdout": "diag_trap_code= 28\n",
       "expect_stderr_sub": "error handler trapped"
+    },
+    {
+      "name": "76_std_str_buf_fmt_path",
+      "file": "tests/e2e/lang/76_std_str_buf_fmt_path.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "std_step2a_ok\n"
+    },
+    {
+      "name": "77_mem_trap_allocator_oom",
+      "file": "tests/e2e/lang/77_mem_trap_allocator_oom.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "expect_nonzero": true,
+      "expect_stderr_sub": "unwrap error result"
     }
   ],
   "ir_checks": [
+    {
+      "name": "Freestanding std Step 2A: mem(TrapAllocator)/str/buf/fmt/path emit zero @cev_rt_/@cev_os_ symbols",
+      "file": "tests/e2e/compiler/78_freestanding_std_step2a.cev",
+      "extra_args": [
+        "--freestanding"
+      ],
+      "contains": [
+        "define i32 @kmain()"
+      ],
+      "not_contains": [
+        "@cev_rt_",
+        "@cev_os_"
+      ]
+    },
     {
       "name": "Freestanding pkg handler: zero @cev_rt_/@cev_os_ symbols; trap handler lowers to @llvm.trap()",
       "file": "tests/e2e/compiler/75_freestanding_pkg_handler.cev",

@@ -1,0 +1,524 @@
+// std/path: Pure lexical path manipulation (POSIX and Windows semantics).
+// Pure sync and 100% freestanding-compatible (zero filesystem / OS syscalls).
+//
+// Conventions:
+//   - join / normalize / relative append their output to `out: .* buf.Buf`.
+//   - join(a, b) replaces `a` with `b` when `b` is absolute (Rust/Zig/Node semantics).
+//   - Windows flavor recognizes both '/' and '\' on input and emits '\' on output.
+//   - extension(p) includes the leading '.' (e.g. "a.txt" -> ".txt", ".bashrc" -> "").
+//   - Package-local handler maps mem.AllocError -> PathError.OutOfMemory so std/path
+//     never traps OOM internally; callers control OOM policy via Allocator or handler.
+
+const mem = import "std/mem";
+const str_mod = import "std/str";
+const buf = import "std/buf";
+
+pub enum Flavor : u8 {
+    Posix = 0,
+    Windows = 1,
+}
+
+pub enum PathError {
+    OutOfMemory,
+    DifferentRoots,
+    InvalidPath,
+}
+
+handler (mem.AllocError) PathError {
+    return .OutOfMemory;
+}
+
+sync fn is_ascii_alpha(c: u8) bool {
+    return ((c >= 'A') && (c <= 'Z')) || ((c >= 'a') && (c <= 'z'));
+}
+
+sync fn ascii_upper(c: u8) u8 {
+    if ((c >= 'a') && (c <= 'z')) {
+        return c - 32;
+    }
+    return c;
+}
+
+sync fn is_sep(flavor: Flavor, c: u8) bool {
+    switch (flavor) {
+        case .Posix: { return c == '/'; }
+        case .Windows: { return (c == '\\') || (c == '/'); }
+    }
+}
+
+sync fn flavor_sep(flavor: Flavor) u8 {
+    switch (flavor) {
+        case .Posix: { return '/'; }
+        case .Windows: { return '\\'; }
+    }
+}
+
+// Returns (prefix_len, is_fully_absolute) for a path under the given flavor.
+// On Windows:
+//   - "C:\..." / "C:/..."       -> (3, true)
+//   - "C:rel"                   -> (2, false)  (drive-relative)
+//   - "\\server\share[\...]"    -> (end_of_share_plus_opt_sep, true)
+//   - "\\?\UNC\srv\shr[\...]"   -> (end_of_share_plus_opt_sep, true)
+//   - "\\?\C:\..."              -> (7, true)
+//   - "\\.\device[\...]"        -> (end_of_dev_plus_opt_sep, true)
+//   - "\foo" / "/foo"           -> (1, false)  (rooted without drive)
+sync fn parse_prefix(flavor: Flavor, p: str) (usize, bool) {
+    if (p.len == 0) {
+        return (0, false);
+    }
+    switch (flavor) {
+        case .Posix: {
+            if (p[0] == '/') {
+                return (1, true);
+            }
+            return (0, false);
+        }
+        case .Windows: {
+            // Verbatim / device prefixes: \\?\... or \\.\...
+            if ((p.len >= 4) && is_sep(.Windows, p[0]) && is_sep(.Windows, p[1]) &&
+                ((p[2] == '?') || (p[2] == '.')) && is_sep(.Windows, p[3])) {
+                // \\?\UNC\server\share
+                if ((p[2] == '?') && (p.len >= 8) &&
+                    (ascii_upper(p[4]) == 'U') && (ascii_upper(p[5]) == 'N') &&
+                    (ascii_upper(p[6]) == 'C') && is_sep(.Windows, p[7])) {
+                    var i: usize = 8;
+                    while ((i < p.len) && @not(is_sep(.Windows, p[i]))) { i += 1; }
+                    if ((i < p.len) && is_sep(.Windows, p[i])) {
+                        i += 1;
+                        while ((i < p.len) && @not(is_sep(.Windows, p[i]))) { i += 1; }
+                    }
+                    if ((i < p.len) && is_sep(.Windows, p[i])) { i += 1; }
+                    return (i, true);
+                }
+                // \\?\C:\... or \\?\C:
+                if ((p.len >= 6) && is_ascii_alpha(p[4]) && (p[5] == ':')) {
+                    if ((p.len >= 7) && is_sep(.Windows, p[6])) {
+                        return (7, true);
+                    }
+                    return (6, true);
+                }
+                // \\.\device or \\?\Volume{...}
+                var i: usize = 4;
+                while ((i < p.len) && @not(is_sep(.Windows, p[i]))) { i += 1; }
+                if ((i < p.len) && is_sep(.Windows, p[i])) { i += 1; }
+                return (i, true);
+            }
+            // Standard UNC: \\server\share or //server/share
+            if ((p.len >= 2) && is_sep(.Windows, p[0]) && is_sep(.Windows, p[1])) {
+                var i: usize = 2;
+                while ((i < p.len) && @not(is_sep(.Windows, p[i]))) { i += 1; }
+                if ((i < p.len) && is_sep(.Windows, p[i])) {
+                    i += 1;
+                    while ((i < p.len) && @not(is_sep(.Windows, p[i]))) { i += 1; }
+                }
+                if ((i < p.len) && is_sep(.Windows, p[i])) { i += 1; }
+                return (i, true);
+            }
+            // Drive letter: C:\... or C:rel
+            if ((p.len >= 2) && is_ascii_alpha(p[0]) && (p[1] == ':')) {
+                if ((p.len >= 3) && is_sep(.Windows, p[2])) {
+                    return (3, true);
+                }
+                return (2, false);
+            }
+            // Rooted without drive: \foo or /foo
+            if (is_sep(.Windows, p[0])) {
+                return (1, false);
+            }
+            return (0, false);
+        }
+    }
+}
+
+pub sync fn is_absolute_for(flavor: Flavor, p: str) bool {
+    const (_, is_abs) = parse_prefix(flavor, p);
+    return is_abs;
+}
+
+pub sync fn is_absolute_posix(p: str) bool {
+    return is_absolute_for(.Posix, p);
+}
+
+pub sync fn is_absolute_windows(p: str) bool {
+    return is_absolute_for(.Windows, p);
+}
+
+pub sync fn basename_for(flavor: Flavor, p: str) str {
+    const (root_len, _) = parse_prefix(flavor, p);
+    var end: usize = p.len;
+    while ((end > root_len) && is_sep(flavor, p[end - 1])) {
+        end -= 1;
+    }
+    if (end <= root_len) {
+        return "";
+    }
+    var i: usize = end;
+    while ((i > root_len) && @not(is_sep(flavor, p[i - 1]))) {
+        i -= 1;
+    }
+    return p[i..end];
+}
+
+pub sync fn basename_posix(p: str) str {
+    return basename_for(.Posix, p);
+}
+
+pub sync fn basename_windows(p: str) str {
+    return basename_for(.Windows, p);
+}
+
+pub sync fn dirname_for(flavor: Flavor, p: str) str {
+    if (p.len == 0) {
+        return "";
+    }
+    const (root_len, _) = parse_prefix(flavor, p);
+    var end: usize = p.len;
+    while ((end > root_len) && is_sep(flavor, p[end - 1])) {
+        end -= 1;
+    }
+    if (end <= root_len) {
+        return p[0..root_len];
+    }
+    var i: usize = end;
+    while ((i > root_len) && @not(is_sep(flavor, p[i - 1]))) {
+        i -= 1;
+    }
+    while ((i > root_len) && is_sep(flavor, p[i - 1])) {
+        i -= 1;
+    }
+    return p[0..i];
+}
+
+pub sync fn dirname_posix(p: str) str {
+    return dirname_for(.Posix, p);
+}
+
+pub sync fn dirname_windows(p: str) str {
+    return dirname_for(.Windows, p);
+}
+
+sync fn find_ext_dot(base: str) (usize, bool) {
+    if (base.len <= 1) {
+        return (0, false);
+    }
+    if (str_mod.eql(base, "..")) {
+        return (0, false);
+    }
+    var i: usize = base.len;
+    while (i > 0) {
+        i -= 1;
+        if (base[i] == '.') {
+            // Leading dot (e.g. ".bashrc") is not an extension separator.
+            if (i == 0) {
+                return (0, false);
+            }
+            return (i, true);
+        }
+    }
+    return (0, false);
+}
+
+pub sync fn extension_for(flavor: Flavor, p: str) str {
+    const base: str = basename_for(flavor, p);
+    const (dot, found) = find_ext_dot(base);
+    if (@not(found)) {
+        return "";
+    }
+    return base[dot..base.len];
+}
+
+pub sync fn extension_posix(p: str) str {
+    return extension_for(.Posix, p);
+}
+
+pub sync fn extension_windows(p: str) str {
+    return extension_for(.Windows, p);
+}
+
+pub sync fn stem_for(flavor: Flavor, p: str) str {
+    const base: str = basename_for(flavor, p);
+    const (dot, found) = find_ext_dot(base);
+    if (@not(found)) {
+        return base;
+    }
+    return base[0..dot];
+}
+
+pub sync fn stem_posix(p: str) str {
+    return stem_for(.Posix, p);
+}
+
+pub sync fn stem_windows(p: str) str {
+    return stem_for(.Windows, p);
+}
+
+sync fn emit_normalized_prefix(flavor: Flavor, out: .* buf.Buf, prefix: str) void ! mem.AllocError {
+    const sep: u8 = flavor_sep(flavor);
+    var i: usize = 0;
+    while (i < prefix.len) {
+        const c: u8 = prefix[i];
+        if (is_sep(flavor, c)) {
+            buf.push_byte(out, sep)!;
+        } else {
+            buf.push_byte(out, c)!;
+        }
+        i += 1;
+    }
+    return .Ok;
+}
+
+sync fn pop_last_segment(out: .* buf.Buf, seg_start: usize, sep: u8) bool {
+    if (out.*.len <= seg_start) {
+        return false;
+    }
+    // Check if the trailing segment is already ".."
+    var i: usize = out.*.len;
+    while ((i > seg_start) && (out.*.data[i - 1] != sep)) {
+        i -= 1;
+    }
+    const seg_len: usize = out.*.len - i;
+    if ((seg_len == 2) && (out.*.data[i] == '.') && (out.*.data[i + 1] == '.')) {
+        return false;
+    }
+    if (i > seg_start) {
+        out.*.len = i - 1;
+    } else {
+        out.*.len = seg_start;
+    }
+    return true;
+}
+
+// Appends the lexically normalized form of `p` to `out`.
+pub sync fn normalize_for(flavor: Flavor, out: .* buf.Buf, p: str) void ! mem.AllocError {
+    if (p.len == 0) {
+        return buf.push_byte(out, '.');
+    }
+    const sep: u8 = flavor_sep(flavor);
+    const (root_len, _) = parse_prefix(flavor, p);
+    const has_root_sep: bool = (root_len > 0) && is_sep(flavor, p[root_len - 1]);
+
+    emit_normalized_prefix(flavor, out, p[0..root_len])!;
+    const seg_start: usize = out.*.len;
+
+    var i: usize = root_len;
+    while (i < p.len) {
+        while ((i < p.len) && is_sep(flavor, p[i])) {
+            i += 1;
+        }
+        if (i >= p.len) {
+            break;
+        }
+        const start: usize = i;
+        while ((i < p.len) && @not(is_sep(flavor, p[i]))) {
+            i += 1;
+        }
+        const seg: str = p[start..i];
+        if (str_mod.eql(seg, ".")) {
+            // Skip "."
+        } else if (str_mod.eql(seg, "..")) {
+            if (pop_last_segment(out, seg_start, sep)) {
+                // Popped a normal segment
+            } else if (@not(has_root_sep)) {
+                if (out.*.len > seg_start) {
+                    buf.push_byte(out, sep)!;
+                }
+                buf.push(out, "..")!;
+            }
+        } else {
+            if (out.*.len > seg_start) {
+                buf.push_byte(out, sep)!;
+            }
+            buf.push(out, seg)!;
+        }
+    }
+
+    if ((out.*.len == seg_start) && (root_len == 0)) {
+        buf.push_byte(out, '.')!;
+    }
+    return .Ok;
+}
+
+pub sync fn normalize_posix(out: .* buf.Buf, p: str) void ! mem.AllocError {
+    return normalize_for(.Posix, out, p);
+}
+
+pub sync fn normalize_windows(out: .* buf.Buf, p: str) void ! mem.AllocError {
+    return normalize_for(.Windows, out, p);
+}
+
+// Appends the normalized join of `a` and `b` to `out`.
+// If `b` is absolute under `flavor`, `a` is replaced by `b`.
+pub sync fn join_for(flavor: Flavor, out: .* buf.Buf, a: str, b: str) void ! mem.AllocError {
+    if (is_absolute_for(flavor, b)) {
+        return normalize_for(flavor, out, b);
+    }
+    if (a.len == 0) {
+        return normalize_for(flavor, out, b);
+    }
+    if (b.len == 0) {
+        return normalize_for(flavor, out, a);
+    }
+    var tmp: buf.Buf = buf.new(out.*.alloc);
+    defer { buf.deinit(tmp.&); }
+    buf.push(tmp.&, a)!;
+    if (@not(is_sep(flavor, a[a.len - 1]))) {
+        buf.push_byte(tmp.&, flavor_sep(flavor))!;
+    }
+    buf.push(tmp.&, b)!;
+    return normalize_for(flavor, out, buf.as_str(tmp.&));
+}
+
+pub sync fn join_posix(out: .* buf.Buf, a: str, b: str) void ! mem.AllocError {
+    return join_for(.Posix, out, a, b);
+}
+
+pub sync fn join_windows(out: .* buf.Buf, a: str, b: str) void ! mem.AllocError {
+    return join_for(.Windows, out, a, b);
+}
+
+sync fn roots_equal(flavor: Flavor, a: str, b: str) bool {
+    if (a.len != b.len) {
+        return false;
+    }
+    switch (flavor) {
+        case .Posix: {
+            return str_mod.eql(a, b);
+        }
+        case .Windows: {
+            var i: usize = 0;
+            while (i < a.len) {
+                if (ascii_upper(a[i]) != ascii_upper(b[i])) {
+                    return false;
+                }
+                i += 1;
+            }
+            return true;
+        }
+    }
+}
+
+sync fn next_segment(p: str, sep: u8, pos: usize) (str, usize, bool) {
+    var i: usize = pos;
+    while ((i < p.len) && (p[i] == sep)) {
+        i += 1;
+    }
+    if (i >= p.len) {
+        return ("", p.len, false);
+    }
+    const start: usize = i;
+    while ((i < p.len) && (p[i] != sep)) {
+        i += 1;
+    }
+    return (p[start..i], i, true);
+}
+
+sync fn seg_equal(flavor: Flavor, a: str, b: str) bool {
+    switch (flavor) {
+        case .Posix: { return str_mod.eql(a, b); }
+        case .Windows: {
+            if (a.len != b.len) {
+                return false;
+            }
+            var i: usize = 0;
+            while (i < a.len) {
+                if (ascii_upper(a[i]) != ascii_upper(b[i])) {
+                    return false;
+                }
+                i += 1;
+            }
+            return true;
+        }
+    }
+}
+
+// Appends a relative path from `base` to `target` into `out`.
+// Returns .DifferentRoots if `base` and `target` have incompatible roots/absoluteness.
+pub sync fn relative_for(flavor: Flavor, out: .* buf.Buf, base: str, target: str) void ! PathError {
+    if ((base.len == 0) || (target.len == 0)) {
+        return .InvalidPath;
+    }
+    var nb: buf.Buf = buf.new(out.*.alloc);
+    defer { buf.deinit(nb.&); }
+    var nt: buf.Buf = buf.new(out.*.alloc);
+    defer { buf.deinit(nt.&); }
+
+    normalize_for(flavor, nb.&, base)!;
+    normalize_for(flavor, nt.&, target)!;
+
+    const bs: str = buf.as_str(nb.&);
+    const ts: str = buf.as_str(nt.&);
+    const (br_len, b_abs) = parse_prefix(flavor, bs);
+    const (tr_len, t_abs) = parse_prefix(flavor, ts);
+    if ((b_abs != t_abs) || @not(roots_equal(flavor, bs[0..br_len], ts[0..tr_len]))) {
+        return .DifferentRoots;
+    }
+
+    const sep: u8 = flavor_sep(flavor);
+    var b_pos: usize = br_len;
+    var t_pos: usize = tr_len;
+    if ((br_len == 0) && str_mod.eql(bs, ".")) {
+        b_pos = bs.len;
+    }
+    if ((tr_len == 0) && str_mod.eql(ts, ".")) {
+        t_pos = ts.len;
+    }
+
+    // Skip shared leading segments.
+    while (true) {
+        const (b_seg, b_next, b_ok) = next_segment(bs, sep, b_pos);
+        const (t_seg, t_next, t_ok) = next_segment(ts, sep, t_pos);
+        if (@not(b_ok) || @not(t_ok)) {
+            break;
+        }
+        if (@not(seg_equal(flavor, b_seg, t_seg))) {
+            break;
+        }
+        b_pos = b_next;
+        t_pos = t_next;
+    }
+
+    const start_out: usize = out.*.len;
+    // Emit ".." for each remaining segment in `base`.
+    var bi: usize = b_pos;
+    while (true) {
+        const (b_seg, b_next, b_ok) = next_segment(bs, sep, bi);
+        if (@not(b_ok)) {
+            break;
+        }
+        if (str_mod.eql(b_seg, "..")) {
+            return .DifferentRoots;
+        }
+        if (out.*.len > start_out) {
+            buf.push_byte(out, sep)!;
+        }
+        buf.push(out, "..")!;
+        bi = b_next;
+    }
+
+    // Emit remaining segments from `target`.
+    var ti: usize = t_pos;
+    while (true) {
+        const (t_seg, t_next, t_ok) = next_segment(ts, sep, ti);
+        if (@not(t_ok)) {
+            break;
+        }
+        if (out.*.len > start_out) {
+            buf.push_byte(out, sep)!;
+        }
+        buf.push(out, t_seg)!;
+        ti = t_next;
+    }
+
+    if (out.*.len == start_out) {
+        buf.push_byte(out, '.')!;
+    }
+    return .Ok;
+}
+
+pub sync fn relative_posix(out: .* buf.Buf, base: str, target: str) void ! PathError {
+    return relative_for(.Posix, out, base, target);
+}
+
+pub sync fn relative_windows(out: .* buf.Buf, base: str, target: str) void ! PathError {
+    return relative_for(.Windows, out, base, target);
+}
