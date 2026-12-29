@@ -126,6 +126,11 @@ typedef struct {
 } CtFnCacheEntry;
 
 typedef struct {
+    CevSpan call_span;
+    const char *desc;
+} PolyInstFrame;
+
+typedef struct {
     const CevFnDecl *tmpl;
     SemaType **rt_arg_types;
     size_t rt_arg_count;
@@ -176,6 +181,9 @@ typedef struct {
     size_t poly_spec_cap;
     size_t poly_spec_depth;
     size_t next_poly_id;
+    PolyInstFrame poly_inst_stack[64];
+    size_t poly_inst_depth;
+    size_t poly_noted_diag_end;
     uint8_t *global_ct_state; /* 0 = unvisited, 1 = visiting, 2 = done, 3 = failed */
     CtVal *global_ct_vals;
     uint8_t *typedef_state; /* 0 = unvisited, 1 = visiting, 2 = done */
@@ -197,6 +205,7 @@ typedef struct {
     SemaType *ty_f64;
     SemaType *ty_str;
     SemaType *ty_type;
+    SemaType *ty_error;
     SemaType *ty_untyped_int;
     SemaType *ty_untyped_char;
     SemaType *ty_untyped_float;

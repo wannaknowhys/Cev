@@ -24,5 +24,9 @@ void cev_diag_errorf_note(CevDiagList *list,
                           const char *note_msg,
                           const char *fmt,
                           ...);
+void cev_diag_attach_note(CevDiagList *list,
+                          size_t diag_index,
+                          CevSpan note_span,
+                          const char *note_msg);
 
 #endif /* CEV_DIAG_H */

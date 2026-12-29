@@ -122,6 +122,7 @@ static bool try_eval_immediate(const SemaType *t,
     }
     switch (t->kind) {
     case STY_TYPE:
+    case STY_ERROR:
         *out_status = CEV_LAYOUT_ERR_INVALID;
         return true;
     case STY_VOID:

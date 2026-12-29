@@ -82,6 +82,8 @@ static void push_diag(CevDiagList *list,
     d->has_note = has_note;
     d->note_span = note_span;
     d->note_msg = note_msg;
+    d->extra_notes = NULL;
+    d->extra_note_count = 0u;
 }
 
 void cev_diag_errorf(CevDiagList *list, CevSpan span, const char *fmt, ...) {
@@ -140,4 +142,37 @@ void cev_diag_errorf_note(CevDiagList *list,
 
     const char *note_copy = copy_cstr(list, note_msg);
     push_diag(list, CEV_DIAG_ERROR, span, msg, note_copy != NULL, note_span, note_copy);
+}
+
+void cev_diag_attach_note(CevDiagList *list,
+                          size_t diag_index,
+                          CevSpan note_span,
+                          const char *note_msg) {
+    if (list == NULL || note_msg == NULL || diag_index >= list->count) {
+        return;
+    }
+    const char *copy = copy_cstr(list, note_msg);
+    if (copy == NULL) {
+        return;
+    }
+    CevDiag *d = &list->items[diag_index];
+    if (!d->has_note) {
+        d->has_note = true;
+        d->note_span = note_span;
+        d->note_msg = copy;
+        return;
+    }
+    size_t nc = d->extra_note_count + 1u;
+    CevDiagNote *arr = cev_arena_alloc(list->arena, nc * sizeof(CevDiagNote), sizeof(void *));
+    if (arr == NULL) {
+        list->oom = true;
+        return;
+    }
+    if (d->extra_note_count > 0u && d->extra_notes != NULL) {
+        memcpy(arr, d->extra_notes, d->extra_note_count * sizeof(CevDiagNote));
+    }
+    arr[d->extra_note_count].span = note_span;
+    arr[d->extra_note_count].msg = copy;
+    d->extra_notes = arr;
+    d->extra_note_count = nc;
 }

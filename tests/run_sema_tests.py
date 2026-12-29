@@ -16,12 +16,20 @@ from _test_common import (
 )
 
 
-def extract_expected_error(file_path: Path) -> str:
+def extract_expected_checks(file_path: Path) -> tuple[str, list[str], list[str]]:
+    expected = ""
+    extra: list[str] = []
+    forbid: list[str] = []
     for line in file_path.read_text(encoding="utf-8").splitlines():
-        prefix = "// EXPECT-ERROR:"
-        if line.startswith(prefix):
-            return line[len(prefix) :].strip()
-    raise ValueError(f"Missing '// EXPECT-ERROR:' header in {file_path}")
+        if line.startswith("// EXPECT-ERROR:") and not expected:
+            expected = line[len("// EXPECT-ERROR:") :].strip()
+        elif line.startswith("// EXPECT-STDERR:"):
+            extra.append(line[len("// EXPECT-STDERR:") :].strip())
+        elif line.startswith("// FORBID-STDERR:"):
+            forbid.append(line[len("// FORBID-STDERR:") :].strip())
+    if not expected:
+        raise ValueError(f"Missing '// EXPECT-ERROR:' header in {file_path}")
+    return expected, extra, forbid
 
 
 def main() -> int:
@@ -79,10 +87,12 @@ def main() -> int:
             records.append({"name": rel, "kind": "pass", "status": "pass", "rc": proc.returncode})
 
     for f in fail_files:
-        expected = extract_expected_error(f)
+        expected, extra_expect, forbid_stderr = extract_expected_checks(f)
         proc = run_cmd([str(cevc_path), "--emit-ll", str(f)], timeout_sec=args.timeout)
         rel = f.relative_to(repo_root).as_posix()
         ok_exit, kind = is_expected_diag_exit(proc, allowed_rcs=(1,))
+        missing_sub = next((s for s in [expected, *extra_expect] if s not in proc.stderr), None)
+        forbidden_hit = next((s for s in forbid_stderr if s in proc.stderr), None)
         if not ok_exit:
             if kind == "timeout":
                 print(f"[TIMEOUT] sema negative case {rel} exceeded {args.timeout:.1f}s")
@@ -100,11 +110,19 @@ def main() -> int:
                     print(proc.stderr.rstrip())
                 failed += 1
                 records.append({"name": rel, "kind": "fail", "status": "fail", "rc": proc.returncode})
-        elif expected not in proc.stderr:
+        elif missing_sub is not None:
             print(
                 f"[FAIL] sema negative case {rel} stderr mismatch\n"
-                f"  expected substring: {expected!r}\n"
+                f"  expected substring: {missing_sub!r}\n"
                 f"  actual stderr:      {proc.stderr.strip()!r}"
+            )
+            failed += 1
+            records.append({"name": rel, "kind": "fail", "status": "fail", "rc": proc.returncode})
+        elif forbidden_hit is not None:
+            print(
+                f"[FAIL] sema negative case {rel} unexpected forbidden stderr\n"
+                f"  forbidden substring: {forbidden_hit!r}\n"
+                f"  actual stderr:       {proc.stderr.strip()!r}"
             )
             failed += 1
             records.append({"name": rel, "kind": "fail", "status": "fail", "rc": proc.returncode})

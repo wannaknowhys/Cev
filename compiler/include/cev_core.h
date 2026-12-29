@@ -34,12 +34,19 @@ typedef enum {
 } CevDiagSeverity;
 
 typedef struct {
+    CevSpan span;
+    const char *msg;
+} CevDiagNote;
+
+typedef struct {
     CevDiagSeverity severity;
     CevSpan span;
     const char *msg;
     bool has_note;
     CevSpan note_span;
     const char *note_msg;
+    const CevDiagNote *extra_notes;
+    size_t extra_note_count;
 } CevDiag;
 
 typedef enum {

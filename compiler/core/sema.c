@@ -71,6 +71,7 @@ static void init_builtin_types(Sema *s) {
     s->ty_f64 = make_float_type(s, 64u);
     s->ty_str = make_type(s, STY_STR);
     s->ty_type = make_type(s, STY_TYPE);
+    s->ty_error = make_type(s, STY_ERROR);
     s->ty_untyped_int = make_type(s, STY_UNTYPED_INT);
     s->ty_untyped_char = make_type(s, STY_UNTYPED_CHAR);
     s->ty_untyped_float = make_type(s, STY_UNTYPED_FLOAT);
@@ -114,6 +115,7 @@ static void format_type_name(const SemaType *t, char *buf, size_t cap, size_t *p
     case STY_BOOL: n = snprintf(buf + *pos, cap - *pos, "bool"); break;
     case STY_STR: n = snprintf(buf + *pos, cap - *pos, "str"); break;
     case STY_TYPE: n = snprintf(buf + *pos, cap - *pos, "type"); break;
+    case STY_ERROR: n = snprintf(buf + *pos, cap - *pos, "<error>"); break;
     case STY_UNTYPED_INT: n = snprintf(buf + *pos, cap - *pos, "int-literal"); break;
     case STY_UNTYPED_CHAR: n = snprintf(buf + *pos, cap - *pos, "char-literal"); break;
     case STY_UNTYPED_FLOAT: n = snprintf(buf + *pos, cap - *pos, "float-literal"); break;
@@ -240,6 +242,7 @@ static bool same_base_type(const SemaType *a, const SemaType *b, bool check_cons
     case STY_BOOL:
     case STY_STR:
     case STY_TYPE:
+    case STY_ERROR:
     case STY_UNTYPED_INT:
     case STY_UNTYPED_CHAR:
     case STY_UNTYPED_FLOAT:
@@ -4398,6 +4401,112 @@ static bool ct_try_resolve_fn_arg(Sema *s, const CevExpr *arg, CevFnDecl **out_f
     return true;
 }
 
+static const char *format_poly_inst_desc(Sema *s,
+                                         const CevFnDecl *tmpl,
+                                         SemaType *const *rt_types,
+                                         size_t rt_count,
+                                         const CtVal *ct_vals,
+                                         size_t ct_count) {
+    char buf[256];
+    size_t pos = 0u;
+    int n = snprintf(buf, sizeof(buf), "%.*s(", (int)tmpl->name.len, tmpl->name.ptr);
+    if (n > 0) pos = ((size_t)n < sizeof(buf)) ? (size_t)n : (sizeof(buf) - 1u);
+    bool first = true;
+    for (size_t i = 0u; i < rt_count && pos + 2u < sizeof(buf); i++) {
+        if (!first) {
+            n = snprintf(buf + pos, sizeof(buf) - pos, ", ");
+            if (n > 0) pos += ((size_t)n < sizeof(buf) - pos) ? (size_t)n : (sizeof(buf) - pos - 1u);
+        }
+        first = false;
+        const char *ts = (rt_types[i] != NULL) ? type_str(s, rt_types[i]) : "?";
+        n = snprintf(buf + pos, sizeof(buf) - pos, "%s", ts);
+        if (n > 0) pos += ((size_t)n < sizeof(buf) - pos) ? (size_t)n : (sizeof(buf) - pos - 1u);
+    }
+    for (size_t i = 0u; i < ct_count && pos + 2u < sizeof(buf); i++) {
+        if (!first) {
+            n = snprintf(buf + pos, sizeof(buf) - pos, ", ");
+            if (n > 0) pos += ((size_t)n < sizeof(buf) - pos) ? (size_t)n : (sizeof(buf) - pos - 1u);
+        }
+        first = false;
+        const CtVal *cv = &ct_vals[i];
+        if (cv->kind == CTV_TYPE && cv->type_val != NULL) {
+            n = snprintf(buf + pos, sizeof(buf) - pos, "%s", type_str(s, cv->type_val));
+        } else if (cv->kind == CTV_INT) {
+            if (cv->is_signed) n = snprintf(buf + pos, sizeof(buf) - pos, "%lld", (long long)cv->i64);
+            else n = snprintf(buf + pos, sizeof(buf) - pos, "%llu", (unsigned long long)cv->u64);
+        } else if (cv->kind == CTV_BOOL) {
+            n = snprintf(buf + pos, sizeof(buf) - pos, "%s", cv->bval ? "true" : "false");
+        } else if (cv->kind == CTV_STR) {
+            size_t show = cv->slen > 16u ? 16u : cv->slen;
+            n = snprintf(buf + pos, sizeof(buf) - pos, "\"%.*s%s\"",
+                         (int)show, (const char *)cv->sbytes, cv->slen > 16u ? "..." : "");
+        } else if (cv->kind == CTV_FN && cv->fn_decl != NULL) {
+            n = snprintf(buf + pos, sizeof(buf) - pos, "%.*s",
+                         (int)cv->fn_decl->name.len, cv->fn_decl->name.ptr);
+        } else {
+            n = snprintf(buf + pos, sizeof(buf) - pos, "comptime");
+        }
+        if (n > 0) pos += ((size_t)n < sizeof(buf) - pos) ? (size_t)n : (sizeof(buf) - pos - 1u);
+    }
+    if (pos + 1u < sizeof(buf)) {
+        buf[pos++] = ')';
+        buf[pos] = '\0';
+    }
+    char *copy = cev_arena_alloc(s->arena, pos + 1u, 1u);
+    if (copy == NULL) {
+        s->diags->oom = true;
+        return "";
+    }
+    memcpy(copy, buf, pos + 1u);
+    return copy;
+}
+
+static void attach_poly_inst_notes(Sema *s, size_t diag_start) {
+    if (s->poly_inst_depth == 0u || s->diags->count <= diag_start) {
+        return;
+    }
+    size_t target = SIZE_MAX;
+    size_t scan_from = (diag_start > s->poly_noted_diag_end) ? diag_start : s->poly_noted_diag_end;
+    for (size_t i = scan_from; i < s->diags->count; i++) {
+        if (s->diags->items[i].severity == CEV_DIAG_ERROR) {
+            target = i;
+            break;
+        }
+    }
+    if (target == SIZE_MAX) {
+        return;
+    }
+    /* Emit innermost-to-outermost instantiation stack; fold middle frames when depth > 6. */
+    const size_t max_unfolded = 6u;
+    const size_t head_keep = 3u;
+    const size_t tail_keep = 2u;
+    size_t depth = s->poly_inst_depth;
+    char msg[320];
+    if (depth <= max_unfolded) {
+        for (size_t rev = 0u; rev < depth; rev++) {
+            const PolyInstFrame *fr = &s->poly_inst_stack[depth - 1u - rev];
+            snprintf(msg, sizeof(msg), "in instantiation of '%s' called here", fr->desc);
+            cev_diag_attach_note(s->diags, target, fr->call_span, msg);
+        }
+    } else {
+        for (size_t rev = 0u; rev < head_keep; rev++) {
+            const PolyInstFrame *fr = &s->poly_inst_stack[depth - 1u - rev];
+            snprintf(msg, sizeof(msg), "in instantiation of '%s' called here", fr->desc);
+            cev_diag_attach_note(s->diags, target, fr->call_span, msg);
+        }
+        size_t omitted = depth - head_keep - tail_keep;
+        snprintf(msg, sizeof(msg), "... %zu instantiation frame(s) omitted", omitted);
+        CevSpan zero_span = {0u, 0u, 0u, 0u, 0u};
+        cev_diag_attach_note(s->diags, target, zero_span, msg);
+        for (size_t rev = depth - tail_keep; rev < depth; rev++) {
+            const PolyInstFrame *fr = &s->poly_inst_stack[depth - 1u - rev];
+            snprintf(msg, sizeof(msg), "in instantiation of '%s' called here", fr->desc);
+            cev_diag_attach_note(s->diags, target, fr->call_span, msg);
+        }
+    }
+    s->poly_noted_diag_end = s->diags->count;
+}
+
 static SemaType *specialize_poly_inline_call(Sema *s, CevExpr *e, CevFnDecl *tmpl) {
     const char *kind_label = tmpl->is_reentrant ? "reentrant fn" : "inline fn";
     if (tmpl->is_reentrant) {
@@ -4631,7 +4740,13 @@ static SemaType *specialize_poly_inline_call(Sema *s, CevExpr *e, CevFnDecl *tmp
                                 (int)tmpl->name.len, tmpl->name.ptr);
                 return NULL;
             }
-            if (ent->state == 3u) return NULL;
+            if (ent->state == 3u) {
+                const char *fdesc = format_poly_inst_desc(s, tmpl, rt_types, rt_count, ct_vals, ct_count);
+                cev_diag_errorf_note(s->diags, e->span, tmpl->span,
+                                     "template defined here",
+                                     "instantiation of '%s' failed", fdesc);
+                return NULL;
+            }
             CevFnDecl *spec = ent->spec_fn;
             if (e->as.call.callee->kind == EXPR_POSTFIX_FIELD) {
                 e->as.call.callee->as.field.is_pkg_fn = true;
@@ -4705,6 +4820,16 @@ static SemaType *specialize_poly_inline_call(Sema *s, CevExpr *e, CevFnDecl *tmp
     CevExpr **saved_infer_exprs = s->inferred_ret_exprs;
     size_t saved_infer_cnt = s->inferred_ret_expr_count;
     size_t saved_infer_cap = s->inferred_ret_expr_cap;
+
+    const char *inst_desc = format_poly_inst_desc(s, tmpl, rt_types, rt_count, ct_vals, ct_count);
+    bool pushed_inst = false;
+    if (s->poly_inst_depth < 64u) {
+        s->poly_inst_stack[s->poly_inst_depth].call_span = e->span;
+        s->poly_inst_stack[s->poly_inst_depth].desc = inst_desc;
+        s->poly_inst_depth++;
+        pushed_inst = true;
+    }
+    size_t diag_start = s->diags->count;
 
     s->poly_spec_depth++;
     s->cur_pkg_id = tmpl->pkg_id;
@@ -4817,6 +4942,12 @@ static SemaType *specialize_poly_inline_call(Sema *s, CevExpr *e, CevFnDecl *tmp
     }
 
     if (s->diags->error_count > errs_before) ok = false;
+    if (!ok || spec->resolved_ret_type == NULL) {
+        attach_poly_inst_notes(s, diag_start);
+    }
+    if (pushed_inst) {
+        s->poly_inst_depth--;
+    }
     pop_scope(s);
 
     s->poly_spec_depth--;
@@ -4947,6 +5078,9 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         }
         SemaVar *v = lookup_var(s, e->as.ident.name);
         if (v != NULL) {
+            if (v->type != NULL && v->type->kind == STY_ERROR) {
+                return NULL;
+            }
             if (s->in_comptime_depth > 0u && v->comptime_depth < s->in_comptime_depth) {
                 cev_diag_errorf(s->diags, e->span,
                                 "cannot reference runtime local variable '%.*s' inside '@comptime(...)'",
@@ -7525,15 +7659,34 @@ static bool type_contains_result(const SemaType *t) {
     return false;
 }
 
+static void bind_destruct_pat_poison(Sema *s, CevDestructPat *pat, bool is_const) {
+    if (pat == NULL) return;
+    if (!pat->is_tuple) {
+        if (pat->name.len == 1u && pat->name.ptr[0] == '_') return;
+        size_t dummy_id = 0u;
+        if (declare_var(s, pat->name, s->ty_error, is_const, pat->span, &dummy_id)) {
+            s->scope->vars[s->scope->count - 1u].check_unused = false;
+        }
+        return;
+    }
+    for (size_t i = 0u; i < pat->elem_count; i++) {
+        bind_destruct_pat_poison(s, &pat->elems[i], is_const);
+    }
+}
+
 static bool check_stmt(Sema *s, CevStmt *st) {
     if (st == NULL) return false;
     switch (st->kind) {
     case STMT_DESTRUCT_VAR: {
         CevExpr *init = st->as.destruct_var.init;
         if (init == NULL) return false;
-        if (check_expr(s, init) == NULL) return false;
+        if (check_expr(s, init) == NULL) {
+            bind_destruct_pat_poison(s, &st->as.destruct_var.pattern, st->as.destruct_var.is_const);
+            return false;
+        }
         SemaType *init_ty = NULL;
         if (!resolve_destruct_pat_hint(s, &st->as.destruct_var.pattern, init, &init_ty)) {
+            bind_destruct_pat_poison(s, &st->as.destruct_var.pattern, st->as.destruct_var.is_const);
             return false;
         }
         if (init_ty == NULL) init_ty = init->sema_type;
@@ -7589,11 +7742,33 @@ static bool check_stmt(Sema *s, CevStmt *st) {
             if (ann == NULL) return false;
         }
         if (init != NULL) {
-            if (check_expr(s, init) == NULL) return false;
+            if (check_expr(s, init) == NULL) {
+                SemaType *poison_ty = (ann != NULL) ? ann : s->ty_error;
+                size_t dummy_id = 0u;
+                if (declare_var(s, st->as.var_decl.name, poison_ty, st->as.var_decl.is_const,
+                                st->span, &dummy_id)) {
+                    s->scope->vars[s->scope->count - 1u].check_unused = false;
+                }
+                return false;
+            }
             if (ann != NULL) {
-                if (!coerce_expr(s, init, ann)) return false;
+                if (!coerce_expr(s, init, ann)) {
+                    size_t dummy_id = 0u;
+                    if (declare_var(s, st->as.var_decl.name, ann, st->as.var_decl.is_const,
+                                    st->span, &dummy_id)) {
+                        s->scope->vars[s->scope->count - 1u].check_unused = false;
+                    }
+                    return false;
+                }
             } else {
-                if (!finalize_default_type(s, init)) return false;
+                if (!finalize_default_type(s, init)) {
+                    size_t dummy_id = 0u;
+                    if (declare_var(s, st->as.var_decl.name, s->ty_error, st->as.var_decl.is_const,
+                                    st->span, &dummy_id)) {
+                        s->scope->vars[s->scope->count - 1u].check_unused = false;
+                    }
+                    return false;
+                }
                 ann = init->sema_type;
             }
         }

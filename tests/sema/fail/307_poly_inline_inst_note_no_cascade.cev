@@ -1,0 +1,17 @@
+// EXPECT-ERROR: struct 'Bad' has no field 'len'
+// EXPECT-STDERR: note: in instantiation of 'describe(Bad)' called here
+// EXPECT-STDERR: struct 'Bad' has no field 'cap'
+// FORBID-STDERR: undeclared identifier
+struct Bad {
+    size: usize,
+}
+
+inline fn describe(v) {
+    return v.@field("len") + v.@field("cap");
+}
+
+fn main() i32 {
+    const b: Bad = Bad { size: 3 };
+    const n = describe(b);
+    return n.@cast(i32);
+}

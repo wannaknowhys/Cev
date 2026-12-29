@@ -1,0 +1,23 @@
+// EXPECT-ERROR: struct 'Bad' has no field 'missing'
+// EXPECT-STDERR: in instantiation of 'f8(Bad)' called here
+// EXPECT-STDERR: ... 3 instantiation frame(s) omitted
+// EXPECT-STDERR: in instantiation of 'f1(Bad)' called here
+// FORBID-STDERR: undeclared identifier
+struct Bad {
+    x: i32,
+}
+
+inline fn f8(v) { return v.@field("missing"); }
+inline fn f7(v) { return f8(v); }
+inline fn f6(v) { return f7(v); }
+inline fn f5(v) { return f6(v); }
+inline fn f4(v) { return f5(v); }
+inline fn f3(v) { return f4(v); }
+inline fn f2(v) { return f3(v); }
+inline fn f1(v) { return f2(v); }
+
+fn main() i32 {
+    const b: Bad = Bad { x: 1 };
+    const r = f1(b);
+    return r;
+}

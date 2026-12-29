@@ -193,6 +193,8 @@ bool cev_sema_check_c_abi_type(CevArena *arena,
             diags, span,
             "compile-time 'type' cannot cross C ABI 'extern' boundary");
         return false;
+    case STY_ERROR:
+        return false;
     default:
         return false;
     }

@@ -152,6 +152,29 @@ static void render_snippet(const char *src,
     fputc('\n', out);
 }
 
+static void print_diag_note(const CevUnit *unit,
+                            const char *filename,
+                            const char *src,
+                            size_t src_len,
+                            CevSpan note_span,
+                            const char *note_msg,
+                            FILE *out) {
+    if (note_msg == NULL) {
+        return;
+    }
+    if (note_span.line == 0u) {
+        fprintf(out, "note: %s\n", note_msg);
+        return;
+    }
+    const char *n_file = filename;
+    const char *n_src = src;
+    size_t n_len = src_len;
+    (void)cev_unit_get_source(unit, note_span.file_id, &n_file, &n_src, &n_len);
+    fprintf(out, "%s:%u:%u: note: %s\n",
+            n_file, note_span.line, note_span.col, note_msg);
+    render_snippet(n_src, n_len, note_span, '~', out);
+}
+
 static void print_diagnostics(const CevUnit *unit,
                               const char *filename,
                               const char *src,
@@ -169,13 +192,11 @@ static void print_diagnostics(const CevUnit *unit,
                 d_file, d->span.line, d->span.col, sev, d->msg);
         render_snippet(d_src, d_len, d->span, '^', out);
         if (d->has_note && d->note_msg != NULL) {
-            const char *n_file = filename;
-            const char *n_src = src;
-            size_t n_len = src_len;
-            (void)cev_unit_get_source(unit, d->note_span.file_id, &n_file, &n_src, &n_len);
-            fprintf(out, "%s:%u:%u: note: %s\n",
-                    n_file, d->note_span.line, d->note_span.col, d->note_msg);
-            render_snippet(n_src, n_len, d->note_span, '~', out);
+            print_diag_note(unit, filename, src, src_len, d->note_span, d->note_msg, out);
+        }
+        for (size_t k = 0u; k < d->extra_note_count; k++) {
+            print_diag_note(unit, filename, src, src_len,
+                            d->extra_notes[k].span, d->extra_notes[k].msg, out);
         }
     }
     size_t omitted = cev_unit_diag_omitted(unit);
