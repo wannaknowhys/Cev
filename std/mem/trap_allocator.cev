@@ -6,7 +6,7 @@ pub struct TrapAllocator {
     child: Allocator,
 }
 
-pub sync fn trap_init(child: Allocator) TrapAllocator {
+pub inline fn trap_init(child: Allocator) TrapAllocator {
     return TrapAllocator {
         child: child,
     };
@@ -45,7 +45,7 @@ global const TRAP_VTABLE: AllocatorVTable = AllocatorVTable {
     free: trap_free,
 };
 
-pub sync fn trap_allocator(self: .* TrapAllocator) Allocator {
+pub inline fn trap_allocator(self: .* TrapAllocator) Allocator {
     return Allocator {
         ctx: self.@cast(.* void),
         vtable: TRAP_VTABLE.&,

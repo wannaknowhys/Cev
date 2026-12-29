@@ -51,11 +51,8 @@ fn main() i32 {
     defer { buf.deinit(copied.&); }
     const content_ok: bool = str_mod.eql(buf.as_str(copied.&), expected);
 
-    var out: buf.Buf = buf.new(a);
+    var out: buf.Buf = fmt.format(a, "lines: {}\n", lines).@unwrap();
     defer { buf.deinit(out.&); }
-    fmt.append_str(out.&, "lines: ").@unwrap();
-    fmt.append_u64(out.&, lines).@unwrap();
-    fmt.append_str(out.&, "\n").@unwrap();
     stdio.stdout_write(buf.as_slice(out.&)).@unwrap();
 
     if ((lines == 3) && content_ok) { return 0; }

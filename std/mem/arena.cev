@@ -14,7 +14,7 @@ pub struct ArenaAllocator {
     min_chunk_size: usize,
 }
 
-pub sync fn arena_init(child: Allocator) ArenaAllocator {
+pub inline fn arena_init(child: Allocator) ArenaAllocator {
     return ArenaAllocator {
         child: child,
         current: null,
@@ -23,7 +23,7 @@ pub sync fn arena_init(child: Allocator) ArenaAllocator {
     };
 }
 
-pub sync fn arena_init_with_chunk_size(child: Allocator, min_chunk_size: usize) ArenaAllocator {
+pub inline fn arena_init_with_chunk_size(child: Allocator, min_chunk_size: usize) ArenaAllocator {
     var sz: usize = min_chunk_size;
     if (sz < 64) {
         sz = 64;
@@ -189,7 +189,7 @@ global const ARENA_VTABLE: AllocatorVTable = AllocatorVTable {
     free: arena_free,
 };
 
-pub sync fn arena_allocator(self: .* ArenaAllocator) Allocator {
+pub inline fn arena_allocator(self: .* ArenaAllocator) Allocator {
     return Allocator {
         ctx: self.@cast(.* void),
         vtable: ARENA_VTABLE.&,

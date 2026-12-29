@@ -74,16 +74,16 @@ global const LOG_BUF_CAP: usize = 65536;
 global var g_log: ?LogHandle = null;
 global var g_min_level: u8 = 1; // Level.Info
 
-sync fn level_prefix(lvl: Level) str {
-    switch (lvl) {
-        case .Debug: { return "[DEBUG]"; }
-        case .Info:  { return "[INFO]"; }
-        case .Warn:  { return "[WARN]"; }
-        case .Error: { return "[ERROR]"; }
-    }
+inline fn level_prefix(lvl: Level) str {
+    return switch (lvl) {
+        case .Debug: "[DEBUG]",
+        case .Info:  "[INFO]",
+        case .Warn:  "[WARN]",
+        case .Error: "[ERROR]",
+    };
 }
 
-sync fn hex_digit(v: u8) u8 {
+inline fn hex_digit(v: u8) u8 {
     if (v < 10) {
         return ('0' + v);
     }
@@ -281,11 +281,11 @@ fn fini() {
     }
 }
 
-pub sync fn set_level(lvl: Level) {
+pub inline fn set_level(lvl: Level) {
     @atomic_store(g_min_level.&, lvl.@cast(u8));
 }
 
-pub sync fn get_level() Level {
+pub inline fn get_level() Level {
     const raw: u8 = @atomic_load(g_min_level.&);
     return switch (raw.@cast(?Level)) {
         case .Some(lvl): lvl,
@@ -293,21 +293,21 @@ pub sync fn get_level() Level {
     };
 }
 
-pub fn set_file(path: str) void ! io.IoError {
+pub inline fn set_file(path: str) void ! io.IoError {
     if (g_log == null) {
         return .Invalid(0);
     }
     return g_log.?(.SetFile(path));
 }
 
-pub fn set_stderr() void ! io.IoError {
+pub inline fn set_stderr() void ! io.IoError {
     if (g_log == null) {
         return .Invalid(0);
     }
     return g_log.?(.SetStderr);
 }
 
-pub fn flush() void ! io.IoError {
+pub inline fn flush() void ! io.IoError {
     if (g_log == null) {
         return .Invalid(0);
     }
@@ -323,7 +323,7 @@ pub fn get_stats() LogStats ! io.IoError {
     return .Ok(s);
 }
 
-pub fn write_record(lvl: Level, tag: str, msg: str) {
+pub inline fn write_record(lvl: Level, tag: str, msg: str) {
     if (lvl.@cast(u8) < @atomic_load(g_min_level.&)) {
         return;
     }
@@ -334,19 +334,19 @@ pub fn write_record(lvl: Level, tag: str, msg: str) {
     _ = g_log.?(.Record(LogRecord { lvl: lvl, tag: tag, msg: msg }));
 }
 
-pub fn debug(tag: str, msg: str) {
+pub inline fn debug(tag: str, msg: str) {
     write_record(.Debug, tag, msg);
 }
 
-pub fn info(tag: str, msg: str) {
+pub inline fn info(tag: str, msg: str) {
     write_record(.Info, tag, msg);
 }
 
-pub fn warn(tag: str, msg: str) {
+pub inline fn warn(tag: str, msg: str) {
     write_record(.Warn, tag, msg);
 }
 
-pub fn err(tag: str, msg: str) {
+pub inline fn err(tag: str, msg: str) {
     write_record(.Error, tag, msg);
 }
 
@@ -360,7 +360,7 @@ pub fn hex(lvl: Level, tag: str, data: [] const u8) {
     _ = g_log.?(.Hex(HexRecord { lvl: lvl, tag: tag, data: data }));
 }
 
-pub fn write_raw(bytes: [] const u8) {
+pub inline fn write_raw(bytes: [] const u8) {
     if (bytes.len == 0) {
         return;
     }

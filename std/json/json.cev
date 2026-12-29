@@ -218,11 +218,11 @@ sync fn write_node_depth(b: .* buf.Buf, n: .* const reflect.Node, indent: usize,
     }
 }
 
-pub sync fn write_node(b: .* buf.Buf, n: .* const reflect.Node) void ! JsonError {
+pub inline fn write_node(b: .* buf.Buf, n: .* const reflect.Node) void ! JsonError {
     return write_node_depth(b, n, 0, 0);
 }
 
-pub sync fn write_node_pretty(b: .* buf.Buf, n: .* const reflect.Node, indent: usize) void ! JsonError {
+pub inline fn write_node_pretty(b: .* buf.Buf, n: .* const reflect.Node, indent: usize) void ! JsonError {
     return write_node_depth(b, n, indent, 0);
 }
 
@@ -447,14 +447,14 @@ sync fn skip_ws(p: .* Parser) {
     }
 }
 
-sync fn peek_byte(p: .* const Parser) u8 ! JsonError {
+inline fn peek_byte(p: .* const Parser) u8 ! JsonError {
     if (p.*.pos >= p.*.src.len) {
         return .UnexpectedEof(p.*.pos);
     }
     return .Ok(p.*.src[p.*.pos]);
 }
 
-sync fn expect_byte(p: .* Parser, want: u8) void ! JsonError {
+inline fn expect_byte(p: .* Parser, want: u8) void ! JsonError {
     if (p.*.pos >= p.*.src.len) {
         return .UnexpectedEof(p.*.pos);
     }

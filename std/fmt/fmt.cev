@@ -152,10 +152,8 @@ pub sync fn append_f64(b: .* buf.Buf, v: f64) void ! mem.AllocError {
 
 sync fn append_fixed_positive(b: .* buf.Buf, x: f64, max_frac: u32) void ! mem.AllocError {
     var scale: u64 = 1;
-    var k: u32 = 0;
-    while (k < max_frac) {
+    for (_ in 0..max_frac) {
         scale = scale * 10;
-        k += 1;
     }
     const scaled: u64 = ((x * scale.@cast(f64)) + 0.5).@cast(u64);
     const int_part: u64 = scaled / scale;

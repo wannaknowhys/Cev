@@ -138,7 +138,7 @@ pub inline fn reserve(v, additional: usize) void ! mem.AllocError {
     const next_buf: [] u8 = next_res!;
     if (v.*.len > 0) {
         const old_ptr: .* const u8 = v.*.ptr.?.@cast(.* const u8);
-        @memcpy(next_buf.ptr, old_ptr, v.*.len * elem_size);
+        _ = mem.copy(next_buf, old_ptr[0..(v.*.len * elem_size)]);
     }
     if (v.*.cap > 0) {
         const old_ptr: .* u8 = v.*.ptr.?.@cast(.* u8);

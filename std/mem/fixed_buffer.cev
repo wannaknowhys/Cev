@@ -17,7 +17,7 @@ pub struct FixedBufferAllocator {
     last_freed_ptr: usize,
 }
 
-pub sync fn fixed_buffer_init(buf: [] u8) FixedBufferAllocator {
+pub inline fn fixed_buffer_init(buf: [] u8) FixedBufferAllocator {
     return FixedBufferAllocator {
         buf: buf,
         end_index: 0,
@@ -25,7 +25,7 @@ pub sync fn fixed_buffer_init(buf: [] u8) FixedBufferAllocator {
     };
 }
 
-pub sync fn fixed_buffer_reset(self: .* FixedBufferAllocator) {
+pub inline fn fixed_buffer_reset(self: .* FixedBufferAllocator) {
     self.*.end_index = 0;
     self.*.last_freed_ptr = 0;
 }
@@ -102,7 +102,7 @@ global const FBA_VTABLE: AllocatorVTable = AllocatorVTable {
     free: fba_free,
 };
 
-pub sync fn fixed_buffer_allocator(self: .* FixedBufferAllocator) Allocator {
+pub inline fn fixed_buffer_allocator(self: .* FixedBufferAllocator) Allocator {
     return Allocator {
         ctx: self.@cast(.* void),
         vtable: FBA_VTABLE.&,

@@ -1654,7 +1654,9 @@ pub fn unused_pub() i32 {
 }
 
 fn main() i32 {
-    if (mem.is_power_of_two(8)) {
+    var b: [4] u8 = [1, 2, 3, 4];
+    mem.zero(b[0..4]);
+    if (b[0] == 0) {
         return 0;
     }
     return 1;
@@ -1674,8 +1676,8 @@ fn main() i32 {
         and r5.returncode == 0
         and "@cev_fn_unused_pub(" not in ir5
         and "define " in ir5
-        and "is_power_of_two" in ir5
-        and "align_forward(" not in ir5 and "align_backward(" not in ir5
+        and "mem__zero(" in ir5
+        and "arena_deinit(" not in ir5 and "arena_reset(" not in ir5
         and "warning:" not in p5.stderr
     ):
         print("[PASS] dce_pub_pruned_in_exe_with_std")

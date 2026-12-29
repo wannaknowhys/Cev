@@ -1,5 +1,5 @@
 // Demo: @offload runs the job on a dedicated OS thread; the job may
-// suspend (@sleep_ms) and resumes on that same thread (DESIGN 11.2).
+// suspend (time.sleep_ms) and resumes on that same thread (DESIGN 11.2).
 // Deterministic: prints 42, returns 0.
 const time = import "std/time";
 fn job() i32 {

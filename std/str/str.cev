@@ -38,15 +38,13 @@ pub sync fn compare(a: str, b: str) i32 {
     if (b.len < n) {
         n = b.len;
     }
-    var i: usize = 0;
-    while (i < n) {
+    for (i in 0..n) {
         if (a[i] < b[i]) {
             return -1;
         }
         if (a[i] > b[i]) {
             return 1;
         }
-        i += 1;
     }
     if (a.len < b.len) {
         return -1;
@@ -107,14 +105,12 @@ pub sync fn index_of(s: str, needle: str, from: usize) (usize, bool) {
         return (0, false);
     }
     const limit: usize = s.len - needle.len;
-    var i: usize = from;
-    while (i <= limit) {
+    for (i in from..=limit) {
         if (s[i] == needle[0]) {
             if (eql(s[i..(i + needle.len)], needle)) {
                 return (i, true);
             }
         }
-        i += 1;
     }
     return (0, false);
 }
@@ -210,8 +206,7 @@ pub sync fn parse_i64(s: str) i64 ! ParseError {
         limit = MIN_I64_MAG;
     }
     var acc: u64 = 0;
-    while (i < s.len) {
-        const c: u8 = s[i];
+    for (c in s[i..s.len]) {
         if ((c < '0') || (c > '9')) {
             return .InvalidChar;
         }
@@ -220,7 +215,6 @@ pub sync fn parse_i64(s: str) i64 ! ParseError {
             return .Overflow;
         }
         acc = (acc * 10) + d;
-        i += 1;
     }
     if (neg) {
         if (acc == MIN_I64_MAG) {

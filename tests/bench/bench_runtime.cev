@@ -51,10 +51,8 @@ fn bench_sync_call() bool {
     const ops: u64 = 2000000;
     const t0: time.Instant = time.now();
     var x: u64 = 1;
-    var i: u64 = 0;
-    while (i < ops) {
+    for (_ in 0..ops) {
         x = sync_step(x);
-        i += 1;
     }
     const dt: u64 = time.as_ns(time.elapsed(t0));
     @atomic_store(g_sink.&, x);
@@ -68,10 +66,8 @@ fn bench_async_fast_recurse() bool {
     const ops: u64 = rounds * depth.@cast(u64);
     const t0: time.Instant = time.now();
     var total: u64 = 0;
-    var r: u64 = 0;
-    while (r < rounds) {
+    for (r in 0..rounds) {
         total = total +% async_recurse(depth, r);
-        r += 1;
     }
     const dt: u64 = time.as_ns(time.elapsed(t0));
     @atomic_store(g_sink.&, total);
@@ -83,10 +79,8 @@ fn bench_spawn_throughput() bool {
     const ops: u32 = 10000;
     @atomic_store(g_spawn_done.&, 0);
     const t0: time.Instant = time.now();
-    var i: u32 = 0;
-    while (i < ops) {
+    for (i in 0..ops) {
         spawn spawn_worker(i);
-        i += 1;
     }
     while (@atomic_load(g_spawn_done.&) < ops) {
         @yield();
@@ -101,8 +95,7 @@ fn bench_await_all() bool {
     const ops: u64 = rounds * 8;
     const t0: time.Instant = time.now();
     var total: u64 = 0;
-    var r: u64 = 0;
-    while (r < rounds) {
+    for (r in 0..rounds) {
         const res = await.all(
             fanout_leaf(r +% 1),
             fanout_leaf(r +% 2),
@@ -114,7 +107,6 @@ fn bench_await_all() bool {
             fanout_leaf(r +% 8)
         );
         total = total +% res.0 +% res.1 +% res.2 +% res.3 +% res.4 +% res.5 +% res.6 +% res.7;
-        r += 1;
     }
     const dt: u64 = time.as_ns(time.elapsed(t0));
     @atomic_store(g_sink.&, total);
@@ -126,8 +118,7 @@ fn bench_await_any() bool {
     const rounds: u64 = 500;
     const t0: time.Instant = time.now();
     var total: u64 = 0;
-    var r: u64 = 0;
-    while (r < rounds) {
+    for (r in 0..rounds) {
         const w: u64 = await.any(
             race_leaf(r +% 1),
             race_leaf(r +% 2),
@@ -135,7 +126,6 @@ fn bench_await_any() bool {
             race_leaf(r +% 4)
         );
         total = total +% w;
-        r += 1;
     }
     const dt: u64 = time.as_ns(time.elapsed(t0));
     @atomic_store(g_sink.&, total);
@@ -154,10 +144,8 @@ fn bench_mem_arena() bool {
 
     const t0: time.Instant = time.now();
     var sum: u64 = 0;
-    var r: u64 = 0;
-    while (r < rounds) {
-        var i: u64 = 0;
-        while (i < per_round) {
+    for (_ in 0..rounds) {
+        for (i in 0..per_round) {
             const res: [] u8 ! mem.AllocError = mem.alloc(a, 64, 8);
             switch (res) {
                 case .Ok(b): {
@@ -169,10 +157,8 @@ fn bench_mem_arena() bool {
                     return false;
                 }
             }
-            i += 1;
         }
         mem.arena_reset(arena.&);
-        r += 1;
     }
     const dt: u64 = time.as_ns(time.elapsed(t0));
     mem.arena_deinit(arena.&);
@@ -186,8 +172,7 @@ fn bench_mem_mi_alloc() bool {
     const a: mem.Allocator = mem.general_purpose_allocator();
     const t0: time.Instant = time.now();
     var sum: u64 = 0;
-    var i: u64 = 0;
-    while (i < ops) {
+    for (i in 0..ops) {
         const res: [] u8 ! mem.AllocError = mem.alloc(a, 64, 8);
         switch (res) {
             case .Ok(b): {
@@ -197,7 +182,6 @@ fn bench_mem_mi_alloc() bool {
             }
             else: { return false; }
         }
-        i += 1;
     }
     const dt: u64 = time.as_ns(time.elapsed(t0));
     @atomic_store(g_sink.&, sum);
@@ -207,10 +191,8 @@ fn bench_mem_mi_alloc() bool {
 
 fn bench_fs_4k_rw() bool {
     const path: str = "temp/bench_io_4k.bin";
-    var k: usize = 0;
-    while (k < 4096) {
+    for (k in 0..4096) {
         g_io_buf[k] = (k & 255).@cast(u8);
-        k += 1;
     }
 
     const f_res: fs.File ! fs.IoError = fs.open_mode(path, .ReadWriteCreate);
@@ -223,8 +205,7 @@ fn bench_fs_4k_rw() bool {
     const blocks: u64 = 256;
     const ops: u64 = blocks * 2;
     const t0: time.Instant = time.now();
-    var b: u64 = 0;
-    while (b < blocks) {
+    for (b in 0..blocks) {
         const off: u64 = b * 4096;
         const wr: void ! fs.IoError = fs.write_all_at(f.&, g_io_buf[0..4096], off);
         switch (wr) {
@@ -234,11 +215,9 @@ fn bench_fs_4k_rw() bool {
                 return false;
             }
         }
-        b += 1;
     }
     var rsum: u64 = 0;
-    b = 0;
-    while (b < blocks) {
+    for (b in 0..blocks) {
         const off: u64 = b * 4096;
         const rd: void ! fs.IoError = fs.read_exact_at(f.&, g_io_buf[0..4096], off);
         switch (rd) {
@@ -248,7 +227,6 @@ fn bench_fs_4k_rw() bool {
                 return false;
             }
         }
-        b += 1;
     }
     const dt: u64 = time.as_ns(time.elapsed(t0));
     _ = fs.close(f.&);

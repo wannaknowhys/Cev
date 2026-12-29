@@ -75,16 +75,22 @@ extern sync fn cev_os_exit_now(code: i32);
 extern sync fn cev_os_abort_now();
 
 sync fn map_proc_err(rc: i32) OsError {
-    if (rc == -1) { return .NotFound; }
-    if (rc == -4) { return .Invalid; }
-    if (rc == -5) { return .InvalidUtf8; }
-    if (rc == -6) { return .OutOfMemory; }
-    if (rc < 0) { return .Invalid; }
+    if (rc < 0) {
+        return switch (rc) {
+            case -1: .NotFound,
+            case -4: .Invalid,
+            case -5: .InvalidUtf8,
+            case -6: .OutOfMemory,
+            else: .Invalid,
+        };
+    }
     const kind: i32 = cev_os_io_err_kind(rc);
-    if (kind == 1) { return .NotFound; }
-    if (kind == 2) { return .Permission; }
-    if (kind == 4) { return .Invalid; }
-    return .Other(rc);
+    return switch (kind) {
+        case 1: .NotFound,
+        case 2: .Permission,
+        case 4: .Invalid,
+        else: .Other(rc),
+    };
 }
 
 sync fn env_get_impl(alloc: mem.Allocator, name: str) buf.Buf ! OsError {
@@ -101,8 +107,7 @@ sync fn env_get_impl(alloc: mem.Allocator, name: str) buf.Buf ! OsError {
         return map_proc_err(rc0);
     }
 
-    var attempt: u32 = 0;
-    while (attempt < 4) {
+    for (_ in 0..4) {
         const cap: usize = needed.@cast(usize);
         var b: buf.Buf = buf.with_capacity(alloc, cap)!;
         errdefer { buf.deinit(b.&); }
@@ -115,7 +120,6 @@ sync fn env_get_impl(alloc: mem.Allocator, name: str) buf.Buf ! OsError {
         if (rc == -2) {
             buf.deinit(b.&);
             needed = got_need;
-            attempt += 1;
         } else {
             return map_proc_err(rc);
         }
@@ -302,7 +306,7 @@ pub sync fn free_env(e: .* EnvList) {
     e.*.raw = [];
 }
 
-pub fn set_env(name: str, val: str) void ! OsError {
+pub inline fn set_env(name: str, val: str) void ! OsError {
     if (g_env_svc == null) {
         return .Invalid;
     }
@@ -310,7 +314,7 @@ pub fn set_env(name: str, val: str) void ! OsError {
     return .Ok;
 }
 
-pub fn unset_env(name: str) void ! OsError {
+pub inline fn unset_env(name: str) void ! OsError {
     if (g_env_svc == null) {
         return .Invalid;
     }
@@ -408,8 +412,7 @@ pub sync fn cwd(alloc: mem.Allocator) buf.Buf ! OsError {
         return map_proc_err(rc0);
     }
 
-    var attempt: u32 = 0;
-    while (attempt < 4) {
+    for (_ in 0..4) {
         const cap: usize = needed.@cast(usize);
         var b: buf.Buf = buf.with_capacity(alloc, cap)!;
         errdefer { buf.deinit(b.&); }
@@ -422,7 +425,6 @@ pub sync fn cwd(alloc: mem.Allocator) buf.Buf ! OsError {
         if (rc == -2) {
             buf.deinit(b.&);
             needed = got_need;
-            attempt += 1;
         } else {
             return map_proc_err(rc);
         }
@@ -441,16 +443,16 @@ pub sync fn set_cwd(dir: str) void ! OsError {
     return .Ok;
 }
 
-pub sync fn pid() u32 {
+pub inline fn pid() u32 {
     return cev_os_pid();
 }
 
 // Immediate OS termination (_exit / ExitProcess); skips defer and package fini().
-pub sync fn exit(code: i32) {
+pub inline fn exit(code: i32) {
     cev_os_exit_now(code);
 }
 
 // Immediate abnormal process termination.
-pub sync fn abort() {
+pub inline fn abort() {
     cev_os_abort_now();
 }

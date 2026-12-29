@@ -8,11 +8,9 @@ handler (mem.AllocError) trap;
 
 sync fn fill_and_sum(bytes: [] u8) i64 {
     var total: i64 = 0;
-    var i: usize = 0;
-    while (i < 100) {
+    for (i in 0..100) {
         bytes[i] = (i + 1).@cast(u8);
         total += bytes[i].@cast(i64);
-        i += 1;
     }
     return total;
 }

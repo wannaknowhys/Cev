@@ -226,9 +226,7 @@ reentrant fn rx_port(owner: PeerHandle) (pipe.Cmd) pipe.Reply ! io.IoError {
             case .Pull(dst): {
                 var out_rep: pipe.Reply = .Pause;
                 var tmp: [256] u8;
-                var guard: u32 = 0;
-                while (guard < 32) {
-                    guard += 1;
+                for (_ in 0..32) {
                     var wire_n: usize = 0;
                     var up_paused: bool = false;
                     if (up != null) {

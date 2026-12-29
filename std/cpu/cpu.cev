@@ -5,6 +5,6 @@
 // via LLVM @llvm.readcyclecounter().
 // Note: this is a raw, unserialized hardware tick counter -- NOT nanoseconds and NOT
 // guaranteed to match variable CPU core frequency. Use std/time Instant for elapsed wall time.
-pub sync fn ticks() u64 {
+pub inline fn ticks() u64 {
     return @__read_cycle_counter();
 }

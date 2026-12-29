@@ -28,25 +28,25 @@ handler (mem.AllocError) PathError {
     return .OutOfMemory;
 }
 
-sync fn is_ascii_alpha(c: u8) bool {
+inline fn is_ascii_alpha(c: u8) bool {
     return ((c >= 'A') && (c <= 'Z')) || ((c >= 'a') && (c <= 'z'));
 }
 
-sync fn ascii_upper(c: u8) u8 {
+inline fn ascii_upper(c: u8) u8 {
     if ((c >= 'a') && (c <= 'z')) {
         return c - 32;
     }
     return c;
 }
 
-sync fn is_sep(flavor: Flavor, c: u8) bool {
+inline fn is_sep(flavor: Flavor, c: u8) bool {
     switch (flavor) {
         case .Posix: { return c == '/'; }
         case .Windows: { return (c == '\\') || (c == '/'); }
     }
 }
 
-sync fn flavor_sep(flavor: Flavor) u8 {
+inline fn flavor_sep(flavor: Flavor) u8 {
     switch (flavor) {
         case .Posix: { return '/'; }
         case .Windows: { return '\\'; }
@@ -130,16 +130,16 @@ sync fn parse_prefix(flavor: Flavor, p: str) (usize, bool) {
     }
 }
 
-pub sync fn is_absolute_for(flavor: Flavor, p: str) bool {
+pub inline fn is_absolute_for(flavor: Flavor, p: str) bool {
     const (_, is_abs) = parse_prefix(flavor, p);
     return is_abs;
 }
 
-pub sync fn is_absolute_posix(p: str) bool {
+pub inline fn is_absolute_posix(p: str) bool {
     return is_absolute_for(.Posix, p);
 }
 
-pub sync fn is_absolute_windows(p: str) bool {
+pub inline fn is_absolute_windows(p: str) bool {
     return is_absolute_for(.Windows, p);
 }
 
@@ -159,11 +159,11 @@ pub sync fn basename_for(flavor: Flavor, p: str) str {
     return p[i..end];
 }
 
-pub sync fn basename_posix(p: str) str {
+pub inline fn basename_posix(p: str) str {
     return basename_for(.Posix, p);
 }
 
-pub sync fn basename_windows(p: str) str {
+pub inline fn basename_windows(p: str) str {
     return basename_for(.Windows, p);
 }
 
@@ -189,11 +189,11 @@ pub sync fn dirname_for(flavor: Flavor, p: str) str {
     return p[0..i];
 }
 
-pub sync fn dirname_posix(p: str) str {
+pub inline fn dirname_posix(p: str) str {
     return dirname_for(.Posix, p);
 }
 
-pub sync fn dirname_windows(p: str) str {
+pub inline fn dirname_windows(p: str) str {
     return dirname_for(.Windows, p);
 }
 
@@ -227,11 +227,11 @@ pub sync fn extension_for(flavor: Flavor, p: str) str {
     return base[dot..base.len];
 }
 
-pub sync fn extension_posix(p: str) str {
+pub inline fn extension_posix(p: str) str {
     return extension_for(.Posix, p);
 }
 
-pub sync fn extension_windows(p: str) str {
+pub inline fn extension_windows(p: str) str {
     return extension_for(.Windows, p);
 }
 
@@ -244,25 +244,22 @@ pub sync fn stem_for(flavor: Flavor, p: str) str {
     return base[0..dot];
 }
 
-pub sync fn stem_posix(p: str) str {
+pub inline fn stem_posix(p: str) str {
     return stem_for(.Posix, p);
 }
 
-pub sync fn stem_windows(p: str) str {
+pub inline fn stem_windows(p: str) str {
     return stem_for(.Windows, p);
 }
 
 sync fn emit_normalized_prefix(flavor: Flavor, out: .* buf.Buf, prefix: str) void ! mem.AllocError {
     const sep: u8 = flavor_sep(flavor);
-    var i: usize = 0;
-    while (i < prefix.len) {
-        const c: u8 = prefix[i];
+    for (c in prefix) {
         if (is_sep(flavor, c)) {
             buf.push_byte(out, sep)!;
         } else {
             buf.push_byte(out, c)!;
         }
-        i += 1;
     }
     return .Ok;
 }
@@ -345,11 +342,11 @@ pub sync fn normalize_for(flavor: Flavor, alloc: mem.Allocator, p: str) buf.Buf 
     return .Ok(out);
 }
 
-pub sync fn normalize_posix(alloc: mem.Allocator, p: str) buf.Buf ! mem.AllocError {
+pub inline fn normalize_posix(alloc: mem.Allocator, p: str) buf.Buf ! mem.AllocError {
     return normalize_for(.Posix, alloc, p);
 }
 
-pub sync fn normalize_windows(alloc: mem.Allocator, p: str) buf.Buf ! mem.AllocError {
+pub inline fn normalize_windows(alloc: mem.Allocator, p: str) buf.Buf ! mem.AllocError {
     return normalize_for(.Windows, alloc, p);
 }
 
@@ -375,11 +372,11 @@ pub sync fn join_for(flavor: Flavor, alloc: mem.Allocator, a: str, b: str) buf.B
     return normalize_for(flavor, alloc, buf.as_str(tmp.&));
 }
 
-pub sync fn join_posix(alloc: mem.Allocator, a: str, b: str) buf.Buf ! mem.AllocError {
+pub inline fn join_posix(alloc: mem.Allocator, a: str, b: str) buf.Buf ! mem.AllocError {
     return join_for(.Posix, alloc, a, b);
 }
 
-pub sync fn join_windows(alloc: mem.Allocator, a: str, b: str) buf.Buf ! mem.AllocError {
+pub inline fn join_windows(alloc: mem.Allocator, a: str, b: str) buf.Buf ! mem.AllocError {
     return join_for(.Windows, alloc, a, b);
 }
 
@@ -392,12 +389,10 @@ sync fn roots_equal(flavor: Flavor, a: str, b: str) bool {
             return str_mod.eql(a, b);
         }
         case .Windows: {
-            var i: usize = 0;
-            while (i < a.len) {
-                if (ascii_upper(a[i]) != ascii_upper(b[i])) {
+            for (i, c in a) {
+                if (ascii_upper(c) != ascii_upper(b[i])) {
                     return false;
                 }
-                i += 1;
             }
             return true;
         }
@@ -426,12 +421,10 @@ sync fn seg_equal(flavor: Flavor, a: str, b: str) bool {
             if (a.len != b.len) {
                 return false;
             }
-            var i: usize = 0;
-            while (i < a.len) {
-                if (ascii_upper(a[i]) != ascii_upper(b[i])) {
+            for (i, c in a) {
+                if (ascii_upper(c) != ascii_upper(b[i])) {
                     return false;
                 }
-                i += 1;
             }
             return true;
         }
@@ -524,10 +517,10 @@ pub sync fn relative_for(flavor: Flavor, alloc: mem.Allocator, base: str, target
     return .Ok(out);
 }
 
-pub sync fn relative_posix(alloc: mem.Allocator, base: str, target: str) buf.Buf ! PathError {
+pub inline fn relative_posix(alloc: mem.Allocator, base: str, target: str) buf.Buf ! PathError {
     return relative_for(.Posix, alloc, base, target);
 }
 
-pub sync fn relative_windows(alloc: mem.Allocator, base: str, target: str) buf.Buf ! PathError {
+pub inline fn relative_windows(alloc: mem.Allocator, base: str, target: str) buf.Buf ! PathError {
     return relative_for(.Windows, alloc, base, target);
 }

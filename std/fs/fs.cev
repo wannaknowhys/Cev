@@ -182,7 +182,7 @@ sync fn acquire_inflight(f: .* File) bool {
     return false;
 }
 
-sync fn release_inflight(f: .* File) {
+inline fn release_inflight(f: .* File) {
     _ = @atomic_fetch_sub(f.*.state.&, 1);
 }
 
@@ -220,7 +220,7 @@ pub fn open(path: str, opts: OpenOptions) File ! IoError {
     });
 }
 
-pub fn open_mode(path: str, mode: OpenMode) File ! IoError {
+pub inline fn open_mode(path: str, mode: OpenMode) File ! IoError {
     var access: OpenAccess = .ReadOnly;
     var disp: OpenDisposition = .OpenExisting;
     switch (mode) {
@@ -366,10 +366,12 @@ pub fn truncate(f: .* File, new_size: u64) void ! IoError {
 }
 
 inline fn decode_file_kind(raw: u32) FileKind {
-    if (raw == 0) { return .File; }
-    if (raw == 1) { return .Dir; }
-    if (raw == 2) { return .Symlink; }
-    return .Other;
+    return switch (raw) {
+        case 0: .File,
+        case 1: .Dir,
+        case 2: .Symlink,
+        else: .Other,
+    };
 }
 
 fn stat_impl(p: str, follow_links: u32) Stat ! IoError {
@@ -558,8 +560,7 @@ pub fn read_dir(alloc: mem.Allocator, p: str) DirList ! IoError {
         return map_os_err(rc0);
     }
 
-    var attempt: u32 = 0;
-    while (attempt < 4) {
+    for (_ in 0..4) {
         var raw: [] u8 = [];
         if (needed > 0) {
             raw = mem.alloc(alloc, needed.@cast(usize), 1)!;
@@ -578,7 +579,6 @@ pub fn read_dir(alloc: mem.Allocator, p: str) DirList ! IoError {
                 mem.free(alloc, raw, 1);
             }
             needed = final_need;
-            attempt += 1;
         } else if (rc1 != 0) {
             if (rc1 == -6) { return .OutOfMemory; }
             if (rc1 < 0) { return .Invalid(0); }

@@ -68,16 +68,16 @@ pub struct Allocator {
     vtable: .* const AllocatorVTable,
 }
 
-pub sync fn is_power_of_two(n: usize) bool {
+pub inline fn is_power_of_two(n: usize) bool {
     return (n != 0) && ((n & (n - 1)) == 0);
 }
 
-sync fn dangling_empty_slice(align: usize) [] u8 {
+inline fn dangling_empty_slice(align: usize) [] u8 {
     const p: .* u8 = align.@cast(.* u8);
     return p[0..0];
 }
 
-sync fn safe_mode_trap() {
+inline fn safe_mode_trap() {
     // Traps via checked unsigned subtraction in Debug/ReleaseSafe;
     // wrapping/elided in ReleaseFast/ReleaseSmall.
     var z: usize = 0;
@@ -85,12 +85,12 @@ sync fn safe_mode_trap() {
     _ = t;
 }
 
-pub sync fn align_forward(addr: usize, align: usize) usize {
+pub inline fn align_forward(addr: usize, align: usize) usize {
     const mask: usize = align - 1;
     return (addr + mask) & @bnot(mask);
 }
 
-pub sync fn align_forward_checked(addr: usize, align: usize) usize ! AllocError {
+pub inline fn align_forward_checked(addr: usize, align: usize) usize ! AllocError {
     if (@not(is_power_of_two(align))) {
         return .InvalidAlign;
     }
@@ -102,12 +102,12 @@ pub sync fn align_forward_checked(addr: usize, align: usize) usize ! AllocError 
     return .Ok(sum & @bnot(mask));
 }
 
-pub sync fn align_backward(addr: usize, align: usize) usize {
+pub inline fn align_backward(addr: usize, align: usize) usize {
     const mask: usize = align - 1;
     return addr & @bnot(mask);
 }
 
-pub sync fn alloc(a: Allocator, len: usize, align: usize) [] u8 ! AllocError {
+pub inline fn alloc(a: Allocator, len: usize, align: usize) [] u8 ! AllocError {
     if (@not(is_power_of_two(align))) {
         return .InvalidAlign;
     }
@@ -117,11 +117,11 @@ pub sync fn alloc(a: Allocator, len: usize, align: usize) [] u8 ! AllocError {
     return a.vtable.*.alloc(a.ctx, len, align);
 }
 
-pub sync fn alloc_bytes(a: Allocator, len: usize) [] u8 ! AllocError {
+pub inline fn alloc_bytes(a: Allocator, len: usize) [] u8 ! AllocError {
     return alloc(a, len, 1);
 }
 
-pub sync fn resize(a: Allocator, buf: [] u8, align: usize, new_len: usize) bool {
+pub inline fn resize(a: Allocator, buf: [] u8, align: usize, new_len: usize) bool {
     if (@not(is_power_of_two(align))) {
         return false;
     }
@@ -131,7 +131,7 @@ pub sync fn resize(a: Allocator, buf: [] u8, align: usize, new_len: usize) bool 
     return a.vtable.*.resize(a.ctx, buf, align, new_len);
 }
 
-pub sync fn free(a: Allocator, buf: [] u8, align: usize) {
+pub inline fn free(a: Allocator, buf: [] u8, align: usize) {
     if (@not(is_power_of_two(align))) {
         safe_mode_trap();
         return;
@@ -148,7 +148,7 @@ pub sync fn zero(buf: [] u8) {
     }
 }
 
-pub sync fn copy(dst: [] u8, src: [] const u8) usize {
+pub inline fn copy(dst: [] u8, src: [] const u8) usize {
     var n: usize = dst.len;
     if (src.len < n) {
         n = src.len;
@@ -157,7 +157,7 @@ pub sync fn copy(dst: [] u8, src: [] const u8) usize {
     return n;
 }
 
-pub sync fn copy_overlapping(dst: [] u8, src: [] const u8) usize {
+pub inline fn copy_overlapping(dst: [] u8, src: [] const u8) usize {
     var n: usize = dst.len;
     if (src.len < n) {
         n = src.len;

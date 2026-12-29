@@ -44,14 +44,16 @@ pub sync fn map_os_err(code: i32) IoError {
         return .Invalid(0);
     }
     const kind: i32 = cev_os_io_err_kind(code);
-    if (kind == 1) { return .NotFound(code); }
-    if (kind == 2) { return .Permission(code); }
-    if (kind == 3) { return .Busy(code); }
-    if (kind == 4) { return .Invalid(code); }
-    if (kind == 6) { return .AlreadyExists(code); }
-    if (kind == 7) { return .BrokenPipe(code); }
-    if (kind == 8) { return .OutOfMemory; }
-    return .Other(code);
+    return switch (kind) {
+        case 1: .NotFound(code),
+        case 2: .Permission(code),
+        case 3: .Busy(code),
+        case 4: .Invalid(code),
+        case 6: .AlreadyExists(code),
+        case 7: .BrokenPipe(code),
+        case 8: .OutOfMemory,
+        else: .Other(code),
+    };
 }
 
 pub sync fn classify_rw_error(kind: i32,
@@ -68,12 +70,14 @@ pub sync fn classify_rw_error(kind: i32,
             return .Misaligned(code);
         }
     }
-    if (kind == 1) { return .NotFound(code); }
-    if (kind == 2) { return .Permission(code); }
-    if (kind == 3) { return .Busy(code); }
-    if (kind == 4) { return .Invalid(code); }
-    if (kind == 6) { return .AlreadyExists(code); }
-    if (kind == 7) { return .BrokenPipe(code); }
-    if (kind == 8) { return .OutOfMemory; }
-    return .Other(code);
+    return switch (kind) {
+        case 1: .NotFound(code),
+        case 2: .Permission(code),
+        case 3: .Busy(code),
+        case 4: .Invalid(code),
+        case 6: .AlreadyExists(code),
+        case 7: .BrokenPipe(code),
+        case 8: .OutOfMemory,
+        else: .Other(code),
+    };
 }

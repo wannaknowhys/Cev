@@ -40,7 +40,7 @@ global const PAGE_VTABLE: AllocatorVTable = AllocatorVTable {
     free: page_free_fn,
 };
 
-pub sync fn page_allocator() Allocator {
+pub inline fn page_allocator() Allocator {
     return Allocator {
         ctx: null,
         vtable: PAGE_VTABLE.&,
@@ -76,13 +76,13 @@ global const MI_VTABLE: AllocatorVTable = AllocatorVTable {
     free: mi_free_fn,
 };
 
-pub sync fn mi_allocator() Allocator {
+pub inline fn mi_allocator() Allocator {
     return Allocator {
         ctx: null,
         vtable: MI_VTABLE.&,
     };
 }
 
-pub sync fn general_purpose_allocator() Allocator {
+pub inline fn general_purpose_allocator() Allocator {
     return mi_allocator();
 }

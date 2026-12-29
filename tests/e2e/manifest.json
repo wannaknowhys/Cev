@@ -1838,7 +1838,7 @@
       "name": "IR mem.copy Debug: emits @.trap.memcpy_alias overlap guard and @llvm.memcpy",
       "file": "tests/e2e/compiler/55_mem_copy_and_aliasing.cev",
       "within": {
-        "start": "define preserve_nonecc i64 @cev_fn_p1_mem__copy(",
+        "start": "define internal preserve_nonecc i32 @cev_fn_test_disjoint_and_trunc(",
         "end": "\n}\n"
       },
       "contains": [
@@ -1854,7 +1854,7 @@
         "ReleaseFast"
       ],
       "within": {
-        "start": "define preserve_nonecc i64 @cev_fn_p1_mem__copy(",
+        "start": "define internal preserve_nonecc i32 @cev_fn_test_disjoint_and_trunc(",
         "end": "\n}\n"
       },
       "contains": [
@@ -1868,7 +1868,7 @@
       "name": "IR mem.copy_overlapping: lowers to @llvm.memmove",
       "file": "tests/e2e/compiler/55_mem_copy_and_aliasing.cev",
       "within": {
-        "start": "define preserve_nonecc i64 @cev_fn_p1_mem__copy_overlapping(",
+        "start": "define internal preserve_nonecc i32 @cev_fn_test_disjoint_and_trunc(",
         "end": "\n}\n"
       },
       "contains": [
