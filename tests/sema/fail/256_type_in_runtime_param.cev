@@ -1,0 +1,4 @@
+// EXPECT-ERROR: 'type' is only allowed in comptime context
+fn bad(t: type) void {
+    _ = t;
+}

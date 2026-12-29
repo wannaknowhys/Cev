@@ -1,0 +1,5 @@
+const c = import "containers";
+
+pub sync fn sum_meta(v: c.Vec(u32)) usize {
+    return v.len * 10 + v.cap;
+}

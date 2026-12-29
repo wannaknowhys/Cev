@@ -548,7 +548,7 @@ static void emit_extern_decls(LlCg *cg, const CevProgram *prog) {
 }
 
 static void emit_function(LlCg *cg, const CevFnDecl *fn) {
-    if (fn->is_inline) {
+    if (fn->is_inline || fn->is_comptime) {
         return;
     }
     if ((fn->is_extern || fn->is_handler) && fn->body == NULL) {
@@ -1441,8 +1441,10 @@ static const char *emit_ll_const_init(LlCg *cg, const CevExpr *e, const SemaType
                                  : e->as.unary.target->sema_type;
         return cev_llcg_intern_type_node(cg, qt);
     }
+    case EXPR_CALL:
     case EXPR_BUILTIN_CALL: {
-        if (cev_str_eq_cstr(e->as.builtin.name, "@comptime") && e->comptime_val != NULL) {
+        if (((e->kind == EXPR_CALL) || cev_str_eq_cstr(e->as.builtin.name, "@comptime")) &&
+            e->comptime_val != NULL) {
             const CevComptimeVal *cv = e->comptime_val;
             if (ty == NULL || cev_type_is_zst(ty)) return "zeroinitializer";
             if (ty->kind == STY_BOOL) {
@@ -1735,8 +1737,10 @@ static void emit_user_globals(LlCg *cg, const CevProgram *prog) {
         const CevGlobalDecl *gd = prog->globals[i];
         if (gd->resolved_type == NULL) continue;
         CevStr gn = cev_ll_global_sym(gd);
-        if (gd->init != NULL && gd->init->kind == EXPR_BUILTIN_CALL &&
-            cev_str_eq_cstr(gd->init->as.builtin.name, "@comptime") &&
+        if (gd->init != NULL &&
+            ((gd->init->kind == EXPR_BUILTIN_CALL &&
+              cev_str_eq_cstr(gd->init->as.builtin.name, "@comptime")) ||
+             gd->init->kind == EXPR_CALL) &&
             gd->init->comptime_val != NULL) {
             const CevComptimeVal *val = gd->init->comptime_val;
             const char **sub_syms = NULL;

@@ -1473,6 +1473,10 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
     }
 
     switch (e->kind) {
+    case EXPR_TYPE_ARG:
+    case EXPR_EMIT_STRUCT:
+    case EXPR_EMIT_ENUM:
+        return empty;
     case EXPR_RECEIVE: {
         const SemaType *qtype = e->sema_type;
         bool has_val = (qtype != NULL && qtype->kind != STY_VOID);
@@ -2273,6 +2277,14 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
         return make_local_op(b, dst);
     }
     case EXPR_CALL:
+        if (e->comptime_val != NULL) {
+            MirOperand op;
+            memset(&op, 0, sizeof(op));
+            op.kind = MIR_OP_COMPTIME_VAL;
+            op.type = e->sema_type;
+            op.as.comptime_val = e->comptime_val;
+            return op;
+        }
         return lower_call(b, e, false);
     case EXPR_BUILTIN_CALL: {
         CevStr n = e->as.builtin.name;
@@ -3736,7 +3748,8 @@ bool cev_mir_lower_program(const CevProgram *prog,
 
     uint32_t count = 0u;
     for (size_t i = 0u; i < prog->fn_count; i++) {
-        if (prog->fns[i]->body != NULL && prog->fns[i]->is_reachable && !prog->fns[i]->is_inline) {
+        if (prog->fns[i]->body != NULL && prog->fns[i]->is_reachable &&
+            !prog->fns[i]->is_inline && !prog->fns[i]->is_comptime) {
             count++;
         }
     }
@@ -3753,7 +3766,7 @@ bool cev_mir_lower_program(const CevProgram *prog,
 
     uint32_t idx = 0u;
     for (size_t i = 0u; i < prog->fn_count; i++) {
-        if (prog->fns[i]->body == NULL || prog->fns[i]->is_inline) {
+        if (prog->fns[i]->body == NULL || prog->fns[i]->is_inline || prog->fns[i]->is_comptime) {
             continue;
         }
         if (!prog->fns[i]->is_reachable) {

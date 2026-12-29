@@ -1,0 +1,9 @@
+// EXPECT-ERROR: compile error: RingBuf capacity must be > 0
+comptime fn RingBuf(T: type, cap: usize) type {
+    if (cap == 0) {
+        @compile_error("RingBuf capacity must be > 0");
+    }
+    return @emit struct { data: [cap] T };
+}
+
+typedef BadRing = RingBuf(u8, 0);

@@ -1,0 +1,10 @@
+// EXPECT-ERROR: comptime evaluation exceeded maximum step budget
+comptime fn Spin(n: usize) usize {
+    var x = n;
+    while (true) {
+        x = x +% 1;
+    }
+    return x;
+}
+
+global const X: usize = Spin(1);

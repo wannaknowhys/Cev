@@ -1106,7 +1106,8 @@ static bool vm_eval_const_ast_into(ComptimeVm *vm,
                                    uint64_t dst_off,
                                    CevSpan span) {
     if (e == NULL || ty == NULL || cev_type_is_zst(ty)) return true;
-    if (e->kind == EXPR_BUILTIN_CALL && cev_str_eq_cstr(e->as.builtin.name, "@comptime")) {
+    if ((e->kind == EXPR_BUILTIN_CALL && cev_str_eq_cstr(e->as.builtin.name, "@comptime")) ||
+        (e->kind == EXPR_CALL && e->comptime_val != NULL)) {
         if (e->comptime_val == NULL) {
             MirFn expr_mir;
             if (!cev_mir_lower_expr_as_fn(e->as.builtin.args[0], NULL, vm->arena, vm->diags, &expr_mir)) {
@@ -3087,7 +3088,8 @@ static CevAstWalkAction ct_walk_expr_pre(const CevAstWalkCtx *wctx, CevExpr *e, 
     (void)wctx;
     CtWalkUser *u = (CtWalkUser *)user;
     if (u->vm->diags->oom) return CEV_WALK_STOP;
-    if (e->kind == EXPR_BUILTIN_CALL && cev_str_eq_cstr(e->as.builtin.name, "@comptime")) {
+    if ((e->kind == EXPR_BUILTIN_CALL && cev_str_eq_cstr(e->as.builtin.name, "@comptime")) ||
+        (e->kind == EXPR_CALL && e->comptime_val != NULL)) {
         (void)eval_single_comptime_expr(u->vm, e, u->enclosing_fn);
         return CEV_WALK_SKIP_CHILDREN;
     }
@@ -3126,7 +3128,7 @@ bool cev_comptime_eval_program(CevProgram *prog,
     }
 
     for (size_t i = 0u; i < prog->fn_count && !diags->oom; i++) {
-        if (prog->fns[i]->body != NULL) {
+        if (prog->fns[i]->body != NULL && !prog->fns[i]->is_comptime) {
             u.enclosing_fn = prog->fns[i];
             wctx.stopped = false;
             if (!cev_ast_walk_expr(&wctx, prog->fns[i]->body, &cb, &u)) {

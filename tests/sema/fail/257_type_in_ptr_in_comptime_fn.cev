@@ -1,0 +1,4 @@
+// EXPECT-ERROR: 'type' is only allowed in comptime context
+comptime fn Bad(p: .* type) type {
+    return u32;
+}

@@ -1,0 +1,10 @@
+// EXPECT-ERROR: type mismatch
+comptime fn Box(T: type) type {
+    return @emit struct { ptr: ?.* T };
+}
+
+fn bad() void {
+    const a: Box(const u8) = Box(const u8){ ptr: null };
+    const b: Box(u8) = a;
+    _ = b;
+}

@@ -1,0 +1,55 @@
+// Syntax test: Step 3C-2 comptime fn, @emit struct/@emit enum, type calls, inline literals
+
+global const BASE_CAP: usize = 8;
+
+pub comptime fn next_pow2(n: usize) usize {
+    if (n == 0) {
+        @compile_error("capacity must be > 0");
+    }
+    var p: usize = 1;
+    while (p < n) {
+        p *= 2;
+    }
+    return p;
+}
+
+pub comptime fn Vec(T: type) type {
+    return @emit struct {
+        ptr: ?.* T,
+        len: usize,
+        cap: usize,
+    };
+}
+
+pub comptime fn RingBuf(T: type, cap: usize) type {
+    const real_cap = next_pow2(cap);
+    return @emit struct {
+        data: [real_cap] T,
+        head: usize,
+        len: usize,
+    };
+}
+
+pub comptime fn Either(L: type, R: type) type {
+    return @emit enum : u8 {
+        None = 0,
+        Left: L,
+        Right: R,
+    };
+}
+
+typedef U32Vec = Vec(u32);
+typedef StrSliceVec = Vec([] const u8);
+
+fn demo() void {
+    const v1: U32Vec = U32Vec{ ptr: null, len: 0, cap: 0 };
+    const v2: Vec(u32) = Vec(u32){ ptr: null, len: 0, cap: 0 };
+    const e1 = Either(i32, str).None;
+    const e2 = Either(i32, str).Left(42);
+    var buf: [BASE_CAP * 2] u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    _ = v1;
+    _ = v2;
+    _ = e1;
+    _ = e2;
+    _ = buf;
+}

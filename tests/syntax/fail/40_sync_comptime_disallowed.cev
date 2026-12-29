@@ -1,0 +1,4 @@
+// EXPECT-ERROR: 'comptime fn' cannot be declared 'sync'
+sync comptime fn Bad(T: type) type {
+    return T;
+}

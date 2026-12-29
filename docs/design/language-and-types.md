@@ -385,7 +385,7 @@ native boundary → explicit conversion → dynamic value
 - **后续演进定调与架构边界（*[规划中，待 Step 3C 分期实施]*，2026-12-28 拍板）**：
   1. **`comptime` 定位为编译期函数/块入口，不做 C++ 模板语法**：`comptime` 仅作为编译期执行入口（`@comptime(...)`、`comptime (inst) { ... }`、`comptime fn`），拒绝在类型声明与函数签名上堆砌 C++ `<T>` 式模板参数语法；算法/反射/异构参数包继续以实变量优先的 `inline fn` 为核心。
   2. **两类类型合成的分工（零字符串宏）**：
-     - **固定字段容器**（`Vec(T)`、`Map(K, V)`）：走 **`comptime fn` + `@emit struct { ... }`**（只在编译期运行，按 `(fn, 规范实参)` 缓存为唯一静态名义 `struct`，严格遵守「类型不进运行时」）；
+     - **固定字段容器**（`Vec(T)`、`Map(K, V)`、`RingBuf(T, cap)`）：走 **`comptime fn` + `@emit struct` / `@emit enum`**（已落地，见 §13.9；只在编译期运行，按 `(定义处 comptime fn ID, 规范实参)` 缓存为唯一静态名义类型，纯数据布局、零成员方法，严格遵守「类型不进运行时」）；
      - **动态字段类型**（`SoA(T)`、`Partial(T)`、`.proto`）：未来按需提供瘦身的结构化类型物化内建（如 `@struct_type(fields)` / `@enum_type(variants)`，直接校验结构化字段名与类型，与只读 `TypeNode` 解耦，绝不开放 `@emit` 字符串拼接造标识符）。
   3. **多维矩阵回归原生数组模型**：静态维矩阵直接使用原生多维数组 `[M][N] T`（现有 `TypeNode` 已可直接反射维度并喂给 `mat_chain`），动态维矩阵归属 `§13` 三禁注记中规划的原生多维动态数组描述符（如 `Matrix[][4]`），不用 const-generic 模板结构体强包一维拍平数组。
   4. **展开边界——严格局部显式绑定，禁止隐式全局/顶层声明注入**：语言内 `comptime` 与 `@emit` 仅作用于局部表达式、局部语句块或显式命名的类型绑定（如 `typedef VecU32 = Vec(u32);`），**绝不向包顶层命名空间隐式注入新符号**，以保证顶层符号表在 Parser 阶段 100% 静态可扫、包内多文件无序合并线性无环、代码可 grep 且不破坏跨包/未来动态库导出表面。针对 `.proto` / SQL / OpenAPI 等批量外部协议生成：
@@ -406,3 +406,19 @@ native boundary → explicit conversion → dynamic value
   - **只读放行、自动推导**：对可变数组 `[N] T`（非 `const`）或可变切片 `[] T` 使用 `for (x.& in seq)` 时，`x` 推导为可变指针 `.* T`（允许原地修改 `x.* = ...`）；对只读切片 `[] const T`、只读数组 `const [N] T` 或 `str` 使用 `for (x.& in seq)` 时，放行并将 `x` 推导为只读指针 `.* const T` / `.* const u8`（企图通过 `x.*` 写入编译报错）。
   - **安全禁令**：禁止对临时右值数组（如 `for (x.& in [1, 2, 3])`）取元素地址；对局部数组执行 `for (x.& in local_arr)` 自动标记数组根地址已取并接入 Route A 逃逸污点追踪（阻止返回或逃逸指向局部数组元素的指针）。
 - **明确排除项**：不引入 `do-while` 与 C 式三段 `for (init; cond; step)`；跨编译期静态展开（遍历 `TypeNode.fields` / `args...`）归属 Step 3C-3（*[规划中]*）。
+
+### 13.9 `comptime fn`、`@emit struct`/`@emit enum` 固定字段类型合成与 `@compile_error`（2026-12-28 拍板落地）
+
+- **核心定位与「类型不进运行时」硬红线**：
+  - 新增 `comptime` 关键字与内置编译期类型名 `type`（`[pub] comptime fn Name(T: type, cap: usize) type { ... }`），同时支持返回标量编译期常量（整数/`bool`/`str`，如 `comptime fn next_pow2(n: usize) usize`）。
+  - **`type` 严格编译期隔离**：`type` 仅允许出现在 `comptime fn` 顶层形参/返回类型及体内局部变量标注中（复合类型内部如 `.* type`/`[] type`/`?type`/`(type, i32)`、`struct` 字段、`enum` 载荷、`global` 与一切运行期函数签名/局部均在 Sema 报错拦截）。
+  - **`comptime fn` 永不落盘为运行期符号**：禁止与 `sync`/`inline`/`extern`/`reentrant`/`handler` 混用，禁止无体声明，禁止命名为 `main`/`init`/`fini`/`on_exit`，禁止取函数指针或将返回的 `type` 作为运行期值使用；标量返回调用（如 `next_pow2(17)`）在前端直接折叠为常量（支持 `[N] T`、`global const`、运行期表达式与 `@comptime(...)`），绝不发射 LLVM IR 函数符号，全量支持 `--freestanding`。
+- **`@emit struct` / `@emit enum` 纯数据布局（零 OOP / 零成员方法）**：
+  - 仅允许出现在 `comptime fn` 体内，复刻顶层 `struct`/`enum` 的纯数据字段与变体语法（含可选 `: TagType` 与载荷变体），**绝不支持在类型体内附带成员方法或 `self`**（不做 class/OOP；行为由包级自由函数与 Step 3C-3 多态 `inline fn` 承担）。
+  - **定义点包卫生**：求值期自动切换至 `comptime fn` 定义所在包/文件作用域（如 `containers.Vec(T)` 内部引用 `mem.Allocator` 无需调用方导入 `std/mem`），合成类型继承 `is_pub = fn.is_pub`。
+  - **跨包名义身份与递归容器**：以 `(定义处 comptime fn ID, 规范实参列表)` 为全局缓存键（其中类型参数区分 `const` 修饰，如 `Box(u8)` 与 `Box(const u8)` 严格区分，`typedef` 透明归一），故不同包调用 `vec.Vec(u32)` 天然获得同一个名义类型且可直接跨包传参；顶层 `return @emit struct`/`@emit enum` 采用 3 态缓存（`EVALUATING → SHELL_READY → DONE`）先注册壳体再解析字段，原生支持递归指针容器（如 `Node(T)` 含 `next: ?.* Node(T)`）与内部辅助结构（如 `Map(K, V)` 的局部 `const Slot = @emit struct { ... }`），同时按值自递归由 `cev_type_layout` 捕循环大小报错、未产出壳体的互调环立即报循环求值错。
+  - **命名与反射**：合成类型保留人类可读规范名（如 `Vec(u32)`、`RingBuf(u8, 64)`，供诊断与 `@type(...)` 反射使用）与安全 ASCII LLVM 符号名（`__cev_ct_<id>_<fn>`），与 `std/reflect.TypeNode` 规范指针身份 100% 统一。
+- **双构造形式、`[N] T` 编译期长度与 `@compile_error`**：
+  - 同时支持 `typedef` 命名构造（`typedef U32Vec = Vec(u32); U32Vec{ ... }`、`MyEither.Left(42)`）与直接内联构造（`Vec(u32){ ... }`、`vec.Vec(u32){ ... }`、`Either(i32, str).Left(42)`、`Either(i32, str).None`）。
+  - 数组长度 `[N] T` 放开至任意编译期 `usize` 常量表达式（整数字面量、`@size`/`@align`、按需 3 态防环解析的 `global const`、`comptime` 局部/形参、`comptime fn` 标量调用及溢出检查的整数算术/位运算表达式，结果须 `> 0`）。
+  - 新增 **`@compile_error(msg)`**：在 `comptime fn` 内接受编译期 `str`（在普通代码内接受字符串字面量），命中时立即以清晰报错中断当前编译与求值链，避免模板式级联长报错；求值器保留硬预算（1M 步 / 128 层深度）与全档位整数溢出/除零拦截。

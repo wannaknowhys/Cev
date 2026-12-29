@@ -9,6 +9,8 @@
 typedef struct CevType CevType;
 typedef struct CevExpr CevExpr;
 typedef struct CevStmt CevStmt;
+typedef struct CevStructField CevStructField;
+typedef struct CevEnumVariant CevEnumVariant;
 typedef struct CevEnumDecl CevEnumDecl;
 typedef struct CevGlobalDecl CevGlobalDecl;
 typedef struct CevFnDecl CevFnDecl;
@@ -17,6 +19,7 @@ typedef struct CevComptimeVal CevComptimeVal;
 
 typedef enum {
     TY_NAMED = 0,
+    TY_CALL,
     TY_PTR,
     TY_ARRAY,
     TY_CONST,
@@ -35,6 +38,12 @@ struct CevType {
             CevStr pkg_alias; /* empty if unqualified */
             CevStr name;
         } named;
+        struct {
+            CevStr pkg_alias; /* empty if unqualified */
+            CevStr name;
+            CevExpr **args;
+            size_t arg_count;
+        } call;
         struct {
             CevType *inner;
         } ptr;
@@ -108,6 +117,9 @@ typedef enum {
     EXPR_TYPE_ALIGN,     /* @align(Type) */
     EXPR_TYPE_INFO,      /* @type(Type) -> .* const reflect.TypeNode */
     EXPR_TYPE_OF,        /* @type_of(expr) -> .* const reflect.TypeNode */
+    EXPR_TYPE_ARG,       /* type expression used as comptime argument or comptime value */
+    EXPR_EMIT_STRUCT,    /* @emit struct { ... } inside comptime fn */
+    EXPR_EMIT_ENUM,      /* @emit enum [: Tag] { ... } inside comptime fn */
     EXPR_CALL,           /* callee(args...) */
     EXPR_BUILTIN_CALL,   /* @name(args...) */
     EXPR_BINARY,         /* lhs op rhs */
@@ -199,6 +211,7 @@ struct CevExpr {
         struct {
             CevStr pkg_alias; /* empty if unqualified */
             CevStr type_name;
+            CevType *type_expr; /* non-NULL for inline comptime type call e.g. Vec(u32){ ... } */
             CevStructInitField *fields;
             size_t field_count;
         } struct_lit;
@@ -218,6 +231,15 @@ struct CevExpr {
             CevType *type;
             SemaType *resolved_type;
         } type_query;
+        struct {
+            CevStructField *fields;
+            size_t field_count;
+        } emit_struct;
+        struct {
+            CevType *tag_type; /* optional ': IntType', NULL -> u32 */
+            CevEnumVariant *variants;
+            size_t variant_count;
+        } emit_enum;
         struct {
             CevExpr *target;
             CevFnDecl *resolved_handler; /* populated by sema for EXPR_POSTFIX_UNWRAP */
@@ -453,6 +475,7 @@ struct CevFnDecl {
     bool is_extern;
     bool is_reentrant;
     bool is_inline;       /* true for frontend-expanded 'inline fn' (adaptive sync/async) */
+    bool is_comptime;     /* true for compile-time-only 'comptime fn' */
     bool inline_is_async; /* populated by sema_callgraph: transitive async effect of inline fn */
     bool is_handler;      /* true for package-local 'handler (e: E_in) E_out / trap' */
     bool is_handler_trap; /* true when target is 'trap' */
@@ -479,12 +502,12 @@ struct CevFnDecl {
     CevSpan span;
 };
 
-typedef struct {
+struct CevStructField {
     CevStr name;
     CevType *type;
     SemaType *resolved_type;
     CevSpan span;
-} CevStructField;
+};
 
 typedef struct {
     CevStr name;
@@ -512,7 +535,7 @@ typedef struct {
     CevSpan span;
 } CevTypedefDecl;
 
-typedef struct {
+struct CevEnumVariant {
     CevStr name;
     CevType *payload_type;       /* NULL if no payload */
     SemaType *resolved_payload;  /* populated by sema */
@@ -520,7 +543,7 @@ typedef struct {
     int64_t tag_signed;
     uint64_t tag_unsigned;
     CevSpan span;
-} CevEnumVariant;
+};
 
 struct CevEnumDecl {
     CevStr name;

@@ -1,0 +1,9 @@
+// EXPECT-ERROR: compile-time 'type' returned by 'Vec' cannot be used as a runtime value
+comptime fn Vec(T: type) type {
+    return @emit struct { ptr: ?.* T, len: usize };
+}
+
+fn bad() void {
+    const x = Vec(u32);
+    _ = x;
+}

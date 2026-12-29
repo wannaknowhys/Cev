@@ -91,6 +91,22 @@ static CevExpr *parse_unary(Parser *p);
 static CevExpr *parse_expr(Parser *p);
 static CevExpr *parse_block(Parser *p);
 static CevStmt *parse_stmt(Parser *p);
+static CevExpr **parse_comptime_arg_list(Parser *p, size_t *out_count, CevSpan *out_end_span);
+static bool parse_struct_fields_body(Parser *p,
+                                     CevStructField **out_fields,
+                                     size_t *out_count,
+                                     CevSpan *out_end_span);
+static bool parse_enum_variants_body(Parser *p,
+                                     CevSpan kw_span,
+                                     const char *err_subject,
+                                     CevStr display_name,
+                                     CevEnumVariant **out_variants,
+                                     size_t *out_count,
+                                     CevSpan *out_end_span);
+static bool parse_struct_lit_body(Parser *p,
+                                  CevStructInitField **out_fields,
+                                  size_t *out_count,
+                                  CevSpan *out_end_span);
 
 static bool can_start_type(CevTokenKind k) {
     return k == TOK_KW_CONST || k == TOK_DOT_STAR || k == TOK_QUESTION || k == TOK_LBRACKET ||
@@ -364,6 +380,22 @@ static CevType *parse_type_atom(Parser *p) {
             name = nt->text;
             sp = span_cover(t->span, nt->span);
         }
+        if (cur(p)->kind == TOK_LPAREN && is_adjacent(prev_tok(p), cur(p))) {
+            size_t arg_count = 0u;
+            CevSpan end_span = cur(p)->span;
+            size_t err_before = p->diags->count;
+            CevExpr **args = parse_comptime_arg_list(p, &arg_count, &end_span);
+            if (p->diags->count > err_before || p->fatal) return NULL;
+            CevType *node = alloc_node(p, sizeof(CevType));
+            if (node == NULL) return NULL;
+            node->kind = TY_CALL;
+            node->span = span_cover(t->span, end_span);
+            node->as.call.pkg_alias = pkg_alias;
+            node->as.call.name = name;
+            node->as.call.args = args;
+            node->as.call.arg_count = arg_count;
+            return node;
+        }
         CevType *node = alloc_node(p, sizeof(CevType));
         if (node == NULL) return NULL;
         node->kind = TY_NAMED;
@@ -417,7 +449,8 @@ static bool is_prefix_builtin(CevStr name) {
            cev_str_eq_cstr(name, "@memmove") ||
            cev_str_eq_cstr(name, "@offload") ||
            cev_str_eq_cstr(name, "@mode_require") ||
-           cev_str_eq_cstr(name, "@comptime");
+           cev_str_eq_cstr(name, "@comptime") ||
+           cev_str_eq_cstr(name, "@compile_error");
 }
 
 static bool is_postfix_only_builtin_bare(CevStr name) {
@@ -439,6 +472,179 @@ static bool is_prefix_only_name(CevStr name) {
            cev_str_eq_cstr(name, "mode_require") ||
            cev_str_eq_cstr(name, "memcpy") ||
            cev_str_eq_cstr(name, "memmove");
+}
+
+static CevExpr **parse_comptime_arg_list(Parser *p, size_t *out_count, CevSpan *out_end_span) {
+    *out_count = 0u;
+    if (!expect(p, TOK_LPAREN, "'('")) {
+        return NULL;
+    }
+    if (cur(p)->kind == TOK_RPAREN) {
+        *out_end_span = advance(p)->span;
+        return NULL;
+    }
+
+    size_t cap = 4u;
+    size_t count = 0u;
+    CevExpr **args = alloc_node(p, cap * sizeof(CevExpr *));
+    if (args == NULL) return NULL;
+
+    for (;;) {
+        CevExpr *arg = NULL;
+        size_t saved_pos = p->pos;
+        size_t saved_diags = p->diags->count;
+        size_t saved_errs = p->diags->error_count;
+        bool saved_reflect = p->uses_reflect;
+        bool saved_fatal = p->fatal;
+
+        CevType *ty = parse_type(p);
+        if (ty != NULL &&
+            p->diags->count == saved_diags &&
+            !p->fatal &&
+            (cur(p)->kind == TOK_COMMA || cur(p)->kind == TOK_RPAREN)) {
+            arg = alloc_node(p, sizeof(CevExpr));
+            if (arg == NULL) return NULL;
+            arg->kind = EXPR_TYPE_ARG;
+            arg->span = ty->span;
+            arg->as.type_query.type = ty;
+            arg->as.type_query.resolved_type = NULL;
+        } else {
+            p->pos = saved_pos;
+            p->diags->count = saved_diags;
+            p->diags->error_count = saved_errs;
+            p->uses_reflect = saved_reflect;
+            p->fatal = saved_fatal;
+            arg = parse_expr(p);
+            if (arg == NULL) {
+                return NULL;
+            }
+        }
+
+        if (count == cap) {
+            size_t new_cap = cap * 2u;
+            CevExpr **new_args = alloc_node(p, new_cap * sizeof(CevExpr *));
+            if (new_args == NULL) return NULL;
+            memcpy(new_args, args, count * sizeof(CevExpr *));
+            args = new_args;
+            cap = new_cap;
+        }
+        args[count++] = arg;
+
+        if (match(p, TOK_COMMA)) {
+            if (cur(p)->kind == TOK_RPAREN) {
+                break;
+            }
+            continue;
+        }
+        break;
+    }
+
+    if (!expect(p, TOK_RPAREN, "')'")) {
+        return NULL;
+    }
+    *out_end_span = prev_tok(p)->span;
+    *out_count = count;
+    return args;
+}
+
+static bool is_unambiguous_type_expr_start(CevTokenKind k) {
+    return k == TOK_DOT_STAR || k == TOK_QUESTION || k == TOK_KW_CONST ||
+           k == TOK_KW_FN || k == TOK_KW_SYNC || k == TOK_KW_EXTERN ||
+           k == TOK_KW_REENTRANT;
+}
+
+static bool peek_starts_array_type_elem(const Parser *p) {
+    size_t idx = p->pos;
+    while (idx < p->count && p->tokens[idx].kind == TOK_LBRACKET) {
+        size_t depth = 1u;
+        idx++;
+        while (idx < p->count && depth > 0u) {
+            CevTokenKind k = p->tokens[idx].kind;
+            if (k == TOK_LBRACKET) depth++;
+            else if (k == TOK_RBRACKET) depth--;
+            else if (k == TOK_EOF) return false;
+            idx++;
+        }
+    }
+    if (idx >= p->count) return false;
+    CevTokenKind k = p->tokens[idx].kind;
+    return k == TOK_IDENT || is_unambiguous_type_expr_start(k);
+}
+
+static bool peek_is_call_struct_lit(const Parser *p) {
+    size_t idx = p->pos;
+    if (idx >= p->count || p->tokens[idx].kind != TOK_IDENT) return false;
+    idx++;
+    if (idx + 1u < p->count &&
+        p->tokens[idx].kind == TOK_DOT &&
+        p->tokens[idx + 1u].kind == TOK_IDENT) {
+        idx += 2u;
+    }
+    if (idx >= p->count || p->tokens[idx].kind != TOK_LPAREN) return false;
+    size_t depth = 1u;
+    idx++;
+    while (idx < p->count && depth > 0u) {
+        CevTokenKind k = p->tokens[idx].kind;
+        if (k == TOK_LPAREN) depth++;
+        else if (k == TOK_RPAREN) depth--;
+        else if (k == TOK_EOF) return false;
+        idx++;
+    }
+    if (idx >= p->count || p->tokens[idx].kind != TOK_LBRACE) return false;
+    if (idx + 1u < p->count && p->tokens[idx + 1u].kind == TOK_RBRACE) return true;
+    if (idx + 2u < p->count &&
+        p->tokens[idx + 1u].kind == TOK_IDENT &&
+        p->tokens[idx + 2u].kind == TOK_COLON) {
+        return true;
+    }
+    return false;
+}
+
+static bool parse_struct_lit_body(Parser *p,
+                                  CevStructInitField **out_fields,
+                                  size_t *out_count,
+                                  CevSpan *out_end_span) {
+    if (!expect(p, TOK_LBRACE, "'{' for struct literal")) return false;
+    size_t cap = 4u;
+    size_t count = 0u;
+    CevStructInitField *fields = NULL;
+    if (cur(p)->kind != TOK_RBRACE) {
+        fields = alloc_node(p, cap * sizeof(CevStructInitField));
+        if (fields == NULL) return false;
+        for (;;) {
+            const CevToken *fname = cur(p);
+            if (fname->kind != TOK_IDENT) {
+                cev_diag_errorf(p->diags, fname->span, "expected field name in struct literal");
+                return false;
+            }
+            advance(p);
+            if (!expect(p, TOK_COLON, "':' after field name")) return false;
+            CevExpr *fval = parse_expr(p);
+            if (fval == NULL) return false;
+            if (count == cap) {
+                size_t new_cap = cap * 2u;
+                CevStructInitField *next_f = alloc_node(p, new_cap * sizeof(CevStructInitField));
+                if (next_f == NULL) return false;
+                memcpy(next_f, fields, count * sizeof(CevStructInitField));
+                fields = next_f;
+                cap = new_cap;
+            }
+            fields[count].name = fname->text;
+            fields[count].value = fval;
+            fields[count].span = span_cover(fname->span, fval->span);
+            count++;
+            if (match(p, TOK_COMMA)) {
+                if (cur(p)->kind == TOK_RBRACE) break;
+                continue;
+            }
+            break;
+        }
+    }
+    if (!expect(p, TOK_RBRACE, "'}' after struct literal")) return false;
+    *out_fields = fields;
+    *out_count = count;
+    *out_end_span = prev_tok(p)->span;
+    return true;
 }
 
 static CevExpr **parse_arg_list(Parser *p, size_t *out_count, CevSpan *out_end_span) {
@@ -1070,6 +1276,24 @@ static CevExpr *parse_primary(Parser *p) {
             blk->as.block.label_span = t->span;
             return blk;
         }
+        if (peek_is_call_struct_lit(p)) {
+            CevType *ty = parse_type_atom(p);
+            if (ty == NULL) return NULL;
+            CevStructInitField *fields = NULL;
+            size_t count = 0u;
+            CevSpan end_sp = ty->span;
+            if (!parse_struct_lit_body(p, &fields, &count, &end_sp)) return NULL;
+            CevExpr *node = alloc_node(p, sizeof(CevExpr));
+            if (node == NULL) return NULL;
+            node->kind = EXPR_STRUCT_LIT;
+            node->span = span_cover(t->span, end_sp);
+            node->as.struct_lit.pkg_alias = ty->as.call.pkg_alias;
+            node->as.struct_lit.type_name = ty->as.call.name;
+            node->as.struct_lit.type_expr = ty;
+            node->as.struct_lit.fields = fields;
+            node->as.struct_lit.field_count = count;
+            return node;
+        }
         bool is_qual_struct_lit = (peek(p, 1u)->kind == TOK_DOT &&
                                    peek(p, 2u)->kind == TOK_IDENT &&
                                    peek(p, 3u)->kind == TOK_LBRACE);
@@ -1085,49 +1309,17 @@ static CevExpr *parse_primary(Parser *p) {
             } else {
                 advance(p); /* struct name */
             }
-            advance(p); /* '{' */
-            size_t cap = 4u;
-            size_t count = 0u;
             CevStructInitField *fields = NULL;
-            if (cur(p)->kind != TOK_RBRACE) {
-                fields = alloc_node(p, cap * sizeof(CevStructInitField));
-                if (fields == NULL) return NULL;
-                for (;;) {
-                    const CevToken *fname = cur(p);
-                    if (fname->kind != TOK_IDENT) {
-                        cev_diag_errorf(p->diags, fname->span, "expected field name in struct literal");
-                        return NULL;
-                    }
-                    advance(p);
-                    if (!expect(p, TOK_COLON, "':' after field name")) return NULL;
-                    CevExpr *fval = parse_expr(p);
-                    if (fval == NULL) return NULL;
-                    if (count == cap) {
-                        size_t new_cap = cap * 2u;
-                        CevStructInitField *next_f = alloc_node(p, new_cap * sizeof(CevStructInitField));
-                        if (next_f == NULL) return NULL;
-                        memcpy(next_f, fields, count * sizeof(CevStructInitField));
-                        fields = next_f;
-                        cap = new_cap;
-                    }
-                    fields[count].name = fname->text;
-                    fields[count].value = fval;
-                    fields[count].span = span_cover(fname->span, fval->span);
-                    count++;
-                    if (match(p, TOK_COMMA)) {
-                        if (cur(p)->kind == TOK_RBRACE) break;
-                        continue;
-                    }
-                    break;
-                }
-            }
-            if (!expect(p, TOK_RBRACE, "'}' after struct literal")) return NULL;
+            size_t count = 0u;
+            CevSpan end_sp = t->span;
+            if (!parse_struct_lit_body(p, &fields, &count, &end_sp)) return NULL;
             CevExpr *node = alloc_node(p, sizeof(CevExpr));
             if (node == NULL) return NULL;
             node->kind = EXPR_STRUCT_LIT;
-            node->span = span_cover(t->span, prev_tok(p)->span);
+            node->span = span_cover(t->span, end_sp);
             node->as.struct_lit.pkg_alias = pkg_alias;
             node->as.struct_lit.type_name = type_name;
+            node->as.struct_lit.type_expr = NULL;
             node->as.struct_lit.fields = fields;
             node->as.struct_lit.field_count = count;
             return node;
@@ -1141,10 +1333,39 @@ static CevExpr *parse_primary(Parser *p) {
         return node;
     }
 
+    if (is_unambiguous_type_expr_start(t->kind)) {
+        CevType *ty = parse_type(p);
+        if (ty == NULL) return NULL;
+        CevExpr *node = alloc_node(p, sizeof(CevExpr));
+        if (node == NULL) return NULL;
+        node->kind = EXPR_TYPE_ARG;
+        node->span = ty->span;
+        node->as.type_query.type = ty;
+        node->as.type_query.resolved_type = NULL;
+        return node;
+    }
+
     if (t->kind == TOK_LBRACKET) {
         advance(p);
         if (cur(p)->kind == TOK_RBRACKET) {
             advance(p);
+            if (peek_starts_array_type_elem(p) || cur(p)->kind == TOK_LPAREN) {
+                CevType *elem = parse_type_atom(p);
+                if (elem == NULL) return NULL;
+                CevType *arr_ty = alloc_node(p, sizeof(CevType));
+                if (arr_ty == NULL) return NULL;
+                arr_ty->kind = TY_ARRAY;
+                arr_ty->span = span_cover(t->span, elem->span);
+                arr_ty->as.array.len_expr = NULL;
+                arr_ty->as.array.elem = elem;
+                CevExpr *node = alloc_node(p, sizeof(CevExpr));
+                if (node == NULL) return NULL;
+                node->kind = EXPR_TYPE_ARG;
+                node->span = arr_ty->span;
+                node->as.type_query.type = arr_ty;
+                node->as.type_query.resolved_type = NULL;
+                return node;
+            }
             CevExpr *node = alloc_node(p, sizeof(CevExpr));
             if (node == NULL) return NULL;
             node->kind = EXPR_ARRAY_LIT;
@@ -1155,6 +1376,7 @@ static CevExpr *parse_primary(Parser *p) {
         }
         size_t cap = 4u;
         size_t count = 0u;
+        bool had_comma = false;
         CevExpr **elems = alloc_node(p, cap * sizeof(CevExpr *));
         if (elems == NULL) return NULL;
         for (;;) {
@@ -1170,12 +1392,30 @@ static CevExpr *parse_primary(Parser *p) {
             }
             elems[count++] = el;
             if (match(p, TOK_COMMA)) {
+                had_comma = true;
                 if (cur(p)->kind == TOK_RBRACKET) break;
                 continue;
             }
             break;
         }
         if (!expect(p, TOK_RBRACKET, "']' after array literal")) return NULL;
+        if (count == 1u && !had_comma && peek_starts_array_type_elem(p)) {
+            CevType *elem = parse_type_atom(p);
+            if (elem == NULL) return NULL;
+            CevType *arr_ty = alloc_node(p, sizeof(CevType));
+            if (arr_ty == NULL) return NULL;
+            arr_ty->kind = TY_ARRAY;
+            arr_ty->span = span_cover(t->span, elem->span);
+            arr_ty->as.array.len_expr = elems[0];
+            arr_ty->as.array.elem = elem;
+            CevExpr *node = alloc_node(p, sizeof(CevExpr));
+            if (node == NULL) return NULL;
+            node->kind = EXPR_TYPE_ARG;
+            node->span = arr_ty->span;
+            node->as.type_query.type = arr_ty;
+            node->as.type_query.resolved_type = NULL;
+            return node;
+        }
         CevExpr *node = alloc_node(p, sizeof(CevExpr));
         if (node == NULL) return NULL;
         node->kind = EXPR_ARRAY_LIT;
@@ -1187,6 +1427,48 @@ static CevExpr *parse_primary(Parser *p) {
 
     if (t->kind == TOK_BUILTIN) {
         advance(p);
+        if (cev_str_eq_cstr(t->text, "@emit")) {
+            if (cur(p)->kind == TOK_KW_STRUCT) {
+                advance(p);
+                CevStructField *fields = NULL;
+                size_t fcount = 0u;
+                CevSpan end_sp = prev_tok(p)->span;
+                if (!parse_struct_fields_body(p, &fields, &fcount, &end_sp)) return NULL;
+                CevExpr *node = alloc_node(p, sizeof(CevExpr));
+                if (node == NULL) return NULL;
+                node->kind = EXPR_EMIT_STRUCT;
+                node->span = span_cover(t->span, end_sp);
+                node->as.emit_struct.fields = fields;
+                node->as.emit_struct.field_count = fcount;
+                return node;
+            }
+            if (cur(p)->kind == TOK_KW_ENUM) {
+                const CevToken *ekw = advance(p);
+                CevType *tag_ty = NULL;
+                if (match(p, TOK_COLON)) {
+                    tag_ty = parse_type(p);
+                    if (tag_ty == NULL) return NULL;
+                }
+                CevEnumVariant *variants = NULL;
+                size_t vcount = 0u;
+                CevSpan end_sp = ekw->span;
+                if (!parse_enum_variants_body(p, ekw->span, "@emit enum", cev_str_from("", 0u),
+                                              &variants, &vcount, &end_sp)) {
+                    return NULL;
+                }
+                CevExpr *node = alloc_node(p, sizeof(CevExpr));
+                if (node == NULL) return NULL;
+                node->kind = EXPR_EMIT_ENUM;
+                node->span = span_cover(t->span, end_sp);
+                node->as.emit_enum.tag_type = tag_ty;
+                node->as.emit_enum.variants = variants;
+                node->as.emit_enum.variant_count = vcount;
+                return node;
+            }
+            cev_diag_errorf(p->diags, cur(p)->span,
+                            "expected 'struct' or 'enum' after '@emit'");
+            return NULL;
+        }
         if (cev_str_eq_cstr(t->text, "@size") ||
             cev_str_eq_cstr(t->text, "@align") ||
             cev_str_eq_cstr(t->text, "@type")) {
@@ -2446,27 +2728,40 @@ static CevFnDecl *parse_fn_decl(Parser *p) {
     bool is_sync = false;
     bool is_reentrant = false;
     bool is_inline = false;
+    bool is_comptime = false;
     if (cur(p)->kind == TOK_KW_AWAIT) {
         cev_diag_errorf(p->diags, cur(p)->span,
                         "cannot use 'await' on non-extern function (normal 'fn' is already async; use 'extern await fn' for blocking C functions)");
         return NULL;
     }
-    if (cur(p)->kind == TOK_KW_INLINE) {
+    if (cur(p)->kind == TOK_KW_COMPTIME) {
+        is_comptime = true;
+        advance(p);
+        if (cur(p)->kind == TOK_KW_SYNC || cur(p)->kind == TOK_KW_INLINE ||
+            cur(p)->kind == TOK_KW_EXTERN || cur(p)->kind == TOK_KW_REENTRANT ||
+            cur(p)->kind == TOK_KW_AWAIT) {
+            cev_diag_errorf(p->diags, cur(p)->span,
+                            "'comptime fn' cannot be combined with 'sync', 'inline', 'extern', 'reentrant', or 'await'");
+            return NULL;
+        }
+    } else if (cur(p)->kind == TOK_KW_INLINE) {
         is_inline = true;
         advance(p);
         if (cur(p)->kind == TOK_KW_SYNC || cur(p)->kind == TOK_KW_EXTERN ||
-            cur(p)->kind == TOK_KW_REENTRANT || cur(p)->kind == TOK_KW_AWAIT) {
+            cur(p)->kind == TOK_KW_REENTRANT || cur(p)->kind == TOK_KW_AWAIT ||
+            cur(p)->kind == TOK_KW_COMPTIME) {
             cev_diag_errorf(p->diags, cur(p)->span,
-                            "'inline fn' cannot be combined with 'sync', 'extern', 'reentrant', or 'await' (it adapts to its caller context)");
+                            "'inline fn' cannot be combined with 'sync', 'extern', 'reentrant', 'comptime', or 'await' (it adapts to its caller context)");
             return NULL;
         }
     } else if (cur(p)->kind == TOK_KW_REENTRANT) {
         is_reentrant = true;
         advance(p);
         if (cur(p)->kind == TOK_KW_SYNC || cur(p)->kind == TOK_KW_EXTERN ||
-            cur(p)->kind == TOK_KW_AWAIT || cur(p)->kind == TOK_KW_INLINE) {
+            cur(p)->kind == TOK_KW_AWAIT || cur(p)->kind == TOK_KW_INLINE ||
+            cur(p)->kind == TOK_KW_COMPTIME) {
             cev_diag_errorf(p->diags, cur(p)->span,
-                            "'reentrant fn' cannot be combined with 'sync', 'extern', 'inline', or 'await'");
+                            "'reentrant fn' cannot be combined with 'sync', 'extern', 'inline', 'comptime', or 'await'");
             return NULL;
         }
     } else if (cur(p)->kind == TOK_KW_EXTERN) {
@@ -2499,6 +2794,11 @@ static CevFnDecl *parse_fn_decl(Parser *p) {
         if (cur(p)->kind == TOK_KW_INLINE) {
             cev_diag_errorf(p->diags, cur(p)->span,
                             "'inline fn' cannot be declared 'sync' (write 'inline fn'; it adapts to sync and async callers)");
+            return NULL;
+        }
+        if (cur(p)->kind == TOK_KW_COMPTIME) {
+            cev_diag_errorf(p->diags, cur(p)->span,
+                            "'comptime fn' cannot be declared 'sync' (write 'comptime fn')");
             return NULL;
         }
     }
@@ -2644,6 +2944,7 @@ static CevFnDecl *parse_fn_decl(Parser *p) {
     fn->is_extern = is_extern;
     fn->is_reentrant = is_reentrant;
     fn->is_inline = is_inline;
+    fn->is_comptime = is_comptime;
     fn->requires_offload = false;
     fn->lower_as_frame = false;
     fn->params = params;
@@ -2660,37 +2961,31 @@ static CevFnDecl *parse_fn_decl(Parser *p) {
     return fn;
 }
 
-static CevStructDecl *parse_struct_decl(Parser *p) {
-    const CevToken *kw = cur(p);
-    if (!expect(p, TOK_KW_STRUCT, "'struct'")) return NULL;
-    const CevToken *name = cur(p);
-    if (name->kind != TOK_IDENT) {
-        cev_diag_errorf(p->diags, name->span, "expected struct name after 'struct'");
-        return NULL;
-    }
-    advance(p);
-    if (!expect(p, TOK_LBRACE, "'{' after struct name")) return NULL;
-
+static bool parse_struct_fields_body(Parser *p,
+                                     CevStructField **out_fields,
+                                     size_t *out_count,
+                                     CevSpan *out_end_span) {
+    if (!expect(p, TOK_LBRACE, "'{' before struct fields")) return false;
     size_t cap = 4u;
     size_t count = 0u;
     CevStructField *fields = NULL;
     if (cur(p)->kind != TOK_RBRACE) {
         fields = alloc_node(p, cap * sizeof(CevStructField));
-        if (fields == NULL) return NULL;
+        if (fields == NULL) return false;
         for (;;) {
             const CevToken *fname = cur(p);
             if (fname->kind != TOK_IDENT) {
                 cev_diag_errorf(p->diags, fname->span, "expected field name in struct");
-                return NULL;
+                return false;
             }
             advance(p);
-            if (!expect(p, TOK_COLON, "':' after field name")) return NULL;
+            if (!expect(p, TOK_COLON, "':' after field name")) return false;
             CevType *ftype = parse_type(p);
-            if (ftype == NULL) return NULL;
+            if (ftype == NULL) return false;
             if (count == cap) {
                 size_t new_cap = cap * 2u;
                 CevStructField *next_f = alloc_node(p, new_cap * sizeof(CevStructField));
-                if (next_f == NULL) return NULL;
+                if (next_f == NULL) return false;
                 memcpy(next_f, fields, count * sizeof(CevStructField));
                 fields = next_f;
                 cap = new_cap;
@@ -2707,54 +3002,63 @@ static CevStructDecl *parse_struct_decl(Parser *p) {
             break;
         }
     }
+    if (!expect(p, TOK_RBRACE, "'}' after struct fields")) return false;
+    *out_fields = fields;
+    *out_count = count;
+    *out_end_span = prev_tok(p)->span;
+    return true;
+}
 
-    if (!expect(p, TOK_RBRACE, "'}' after struct fields")) return NULL;
+static CevStructDecl *parse_struct_decl(Parser *p) {
+    const CevToken *kw = cur(p);
+    if (!expect(p, TOK_KW_STRUCT, "'struct'")) return NULL;
+    const CevToken *name = cur(p);
+    if (name->kind != TOK_IDENT) {
+        cev_diag_errorf(p->diags, name->span, "expected struct name after 'struct'");
+        return NULL;
+    }
+    advance(p);
+    CevStructField *fields = NULL;
+    size_t count = 0u;
+    CevSpan end_sp = name->span;
+    if (!parse_struct_fields_body(p, &fields, &count, &end_sp)) return NULL;
     CevStructDecl *st = alloc_node(p, sizeof(CevStructDecl));
     if (st == NULL) return NULL;
     st->name = name->text;
     st->fields = fields;
     st->field_count = count;
     st->resolved_type = NULL;
-    st->span = span_cover(kw->span, prev_tok(p)->span);
+    st->span = span_cover(kw->span, end_sp);
     return st;
 }
 
-static CevEnumDecl *parse_enum_decl(Parser *p) {
-    const CevToken *kw = cur(p);
-    if (!expect(p, TOK_KW_ENUM, "'enum'")) return NULL;
-    const CevToken *name = cur(p);
-    if (name->kind != TOK_IDENT) {
-        cev_diag_errorf(p->diags, name->span, "expected enum name after 'enum'");
-        return NULL;
-    }
-    advance(p);
-
-    CevType *tag_ty = NULL;
-    if (match(p, TOK_COLON)) {
-        tag_ty = parse_type(p);
-        if (tag_ty == NULL) return NULL;
-    }
-
-    if (!expect(p, TOK_LBRACE, "'{' after enum header")) return NULL;
+static bool parse_enum_variants_body(Parser *p,
+                                     CevSpan kw_span,
+                                     const char *err_subject,
+                                     CevStr display_name,
+                                     CevEnumVariant **out_variants,
+                                     size_t *out_count,
+                                     CevSpan *out_end_span) {
+    if (!expect(p, TOK_LBRACE, "'{' after enum header")) return false;
 
     size_t cap = 4u;
     size_t count = 0u;
     CevEnumVariant *variants = NULL;
     if (cur(p)->kind != TOK_RBRACE) {
         variants = alloc_node(p, cap * sizeof(CevEnumVariant));
-        if (variants == NULL) return NULL;
+        if (variants == NULL) return false;
         for (;;) {
             const CevToken *vname = cur(p);
             if (vname->kind != TOK_IDENT) {
                 cev_diag_errorf(p->diags, vname->span, "expected variant name in enum");
-                return NULL;
+                return false;
             }
             advance(p);
             CevType *pay_ty = NULL;
             CevSpan vend = vname->span;
             if (match(p, TOK_COLON)) {
                 pay_ty = parse_type(p);
-                if (pay_ty == NULL) return NULL;
+                if (pay_ty == NULL) return false;
                 vend = pay_ty->span;
             }
             CevExpr *tag_expr = NULL;
@@ -2767,7 +3071,7 @@ static CevEnumDecl *parse_enum_decl(Parser *p) {
                     if (next->kind != TOK_INT_LIT || !is_adjacent(t, next)) {
                         cev_diag_errorf(p->diags, t->span,
                                         "expected integer literal after '=' in enum variant");
-                        return NULL;
+                        return false;
                     }
                     is_neg = true;
                     advance(p);
@@ -2777,10 +3081,10 @@ static CevEnumDecl *parse_enum_decl(Parser *p) {
                 } else {
                     cev_diag_errorf(p->diags, t->span,
                                     "expected integer literal after '=' in enum variant");
-                    return NULL;
+                    return false;
                 }
                 tag_expr = alloc_node(p, sizeof(CevExpr));
-                if (tag_expr == NULL) return NULL;
+                if (tag_expr == NULL) return false;
                 tag_expr->kind = EXPR_INT;
                 tag_expr->span = span_cover(lit_start, t->span);
                 tag_expr->as.num_lit.text = t->text;
@@ -2790,7 +3094,7 @@ static CevEnumDecl *parse_enum_decl(Parser *p) {
             if (count == cap) {
                 size_t new_cap = cap * 2u;
                 CevEnumVariant *next_v = alloc_node(p, new_cap * sizeof(CevEnumVariant));
-                if (next_v == NULL) return NULL;
+                if (next_v == NULL) return false;
                 memcpy(next_v, variants, count * sizeof(CevEnumVariant));
                 variants = next_v;
                 cap = new_cap;
@@ -2810,11 +3114,44 @@ static CevEnumDecl *parse_enum_decl(Parser *p) {
     }
 
     if (count == 0u) {
-        cev_diag_errorf(p->diags, kw->span, "enum '%.*s' must declare at least one variant",
-                        (int)name->text.len, name->text.ptr);
+        if (display_name.len > 0u) {
+            cev_diag_errorf(p->diags, kw_span, "%s '%.*s' must declare at least one variant",
+                            err_subject, (int)display_name.len, display_name.ptr);
+        } else {
+            cev_diag_errorf(p->diags, kw_span, "%s must declare at least one variant",
+                            err_subject);
+        }
+        return false;
+    }
+    if (!expect(p, TOK_RBRACE, "'}' after enum variants")) return false;
+    *out_variants = variants;
+    *out_count = count;
+    *out_end_span = prev_tok(p)->span;
+    return true;
+}
+
+static CevEnumDecl *parse_enum_decl(Parser *p) {
+    const CevToken *kw = cur(p);
+    if (!expect(p, TOK_KW_ENUM, "'enum'")) return NULL;
+    const CevToken *name = cur(p);
+    if (name->kind != TOK_IDENT) {
+        cev_diag_errorf(p->diags, name->span, "expected enum name after 'enum'");
         return NULL;
     }
-    if (!expect(p, TOK_RBRACE, "'}' after enum variants")) return NULL;
+    advance(p);
+
+    CevType *tag_ty = NULL;
+    if (match(p, TOK_COLON)) {
+        tag_ty = parse_type(p);
+        if (tag_ty == NULL) return NULL;
+    }
+
+    CevEnumVariant *variants = NULL;
+    size_t count = 0u;
+    CevSpan end_sp = name->span;
+    if (!parse_enum_variants_body(p, kw->span, "enum", name->text, &variants, &count, &end_sp)) {
+        return NULL;
+    }
 
     CevEnumDecl *ed = alloc_node(p, sizeof(CevEnumDecl));
     if (ed == NULL) return NULL;
@@ -2825,7 +3162,7 @@ static CevEnumDecl *parse_enum_decl(Parser *p) {
     ed->variant_count = count;
     ed->has_payload = false;
     ed->resolved_type = NULL;
-    ed->span = span_cover(kw->span, prev_tok(p)->span);
+    ed->span = span_cover(kw->span, end_sp);
     return ed;
 }
 
@@ -2981,6 +3318,7 @@ static CevFnDecl *parse_handler_decl(Parser *p) {
 static bool is_toplevel_sync_tok(CevTokenKind k) {
     return k == TOK_EOF || k == TOK_KW_PUB || k == TOK_KW_CONST ||
            k == TOK_KW_FN || k == TOK_KW_SYNC || k == TOK_KW_INLINE ||
+           k == TOK_KW_COMPTIME ||
            k == TOK_KW_REENTRANT || k == TOK_KW_EXTERN ||
            k == TOK_KW_STRUCT || k == TOK_KW_ENUM ||
            k == TOK_KW_TYPEDEF || k == TOK_KW_GLOBAL;

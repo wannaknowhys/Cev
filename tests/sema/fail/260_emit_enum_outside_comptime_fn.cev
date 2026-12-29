@@ -1,0 +1,4 @@
+// EXPECT-ERROR: '@emit enum' is only allowed inside 'comptime fn'
+fn bad() void {
+    _ = @emit enum { A };
+}

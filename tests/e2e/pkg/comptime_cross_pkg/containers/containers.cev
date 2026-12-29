@@ -1,0 +1,19 @@
+const mem = import "std/mem";
+
+pub comptime fn Vec(T: type) type {
+    return @emit struct {
+        ptr: ?.* T,
+        len: usize,
+        cap: usize,
+        alloc: mem.Allocator,
+    };
+}
+
+pub sync fn make_empty_u32_vec() Vec(u32) {
+    return Vec(u32){
+        ptr: null,
+        len: 2,
+        cap: 8,
+        alloc: mem.general_purpose_allocator(),
+    };
+}

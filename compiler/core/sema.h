@@ -23,7 +23,8 @@ typedef enum {
     STY_FN,
     STY_REENTRANT,
     STY_OPT,
-    STY_TUPLE
+    STY_TUPLE,
+    STY_TYPE
 } SemaTypeKind;
 
 struct SemaType {

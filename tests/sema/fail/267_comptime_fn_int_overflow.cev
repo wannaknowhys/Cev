@@ -1,0 +1,6 @@
+// EXPECT-ERROR: integer overflow in comptime multiplication
+comptime fn Big(n: u8) u8 {
+    return n * 20;
+}
+
+global const X: u8 = Big(20);

@@ -1,0 +1,7 @@
+// EXPECT-ERROR: array length must be a positive integer
+global const ZERO: usize = 0;
+
+fn bad() void {
+    var a: [ZERO] u8;
+    _ = a;
+}

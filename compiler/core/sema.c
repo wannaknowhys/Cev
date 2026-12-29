@@ -48,6 +48,67 @@ struct TargetFrame {
     size_t break_val_cap;
 };
 
+typedef enum {
+    CTV_NONE = 0,
+    CTV_TYPE,
+    CTV_INT,
+    CTV_BOOL,
+    CTV_STR
+} CtValKind;
+
+typedef struct {
+    CtValKind kind;
+    SemaType *ty;          /* concrete SemaType (for CTV_INT/BOOL/STR; s->ty_type for CTV_TYPE) */
+    SemaType *type_val;    /* non-NULL when kind == CTV_TYPE */
+    bool is_signed;
+    int64_t i64;
+    uint64_t u64;
+    bool bval;
+    const uint8_t *sbytes;
+    size_t slen;
+} CtVal;
+
+typedef struct {
+    CevStr name;
+    bool is_const;
+    CtVal val;
+} CtLocal;
+
+typedef struct CtScope CtScope;
+struct CtScope {
+    CtScope *parent;
+    CtLocal *vars;
+    size_t count;
+    size_t cap;
+};
+
+typedef struct CtEvalCtx CtEvalCtx;
+struct CtEvalCtx {
+    CtScope *scope;
+    const CevFnDecl *fn;
+    size_t depth;
+    size_t steps;
+    bool has_return;
+    CtVal ret_val;
+    bool has_break;
+    bool has_continue;
+    bool has_target_label;
+    CevStr target_label;
+    bool failed;
+    size_t active_cache_idx;
+    bool has_active_cache;
+    bool in_tail_return;
+    size_t aux_emit_ordinal;
+};
+
+typedef struct {
+    const CevFnDecl *fn;
+    CtVal *args;
+    size_t arg_count;
+    uint8_t state; /* 1 = EVALUATING, 2 = SHELL_READY, 3 = DONE */
+    CtVal result;
+} CtFnCacheEntry;
+
 typedef struct {
     CevArena *arena;
     CevDiagList *diags;
@@ -64,6 +125,14 @@ typedef struct {
     const CevExpr *allow_sync_spawn_call;
     size_t cur_receive_count;
     size_t in_comptime_depth;
+    bool allow_type_type;
+    CtEvalCtx *ct_ctx;
+    CtFnCacheEntry *ct_cache;
+    size_t ct_cache_count;
+    size_t ct_cache_cap;
+    size_t next_ct_decl_id;
+    uint8_t *global_ct_state; /* 0 = unvisited, 1 = visiting, 2 = done */
+    CtVal *global_ct_vals;
     uint8_t *typedef_state; /* 0 = unvisited, 1 = visiting, 2 = done */
     bool decl_types_ready;  /* true once Pass 0 has resolved all struct/enum/typedef decls */
 
@@ -82,6 +151,7 @@ typedef struct {
     SemaType *ty_f32;
     SemaType *ty_f64;
     SemaType *ty_str;
+    SemaType *ty_type;
     SemaType *ty_untyped_int;
     SemaType *ty_untyped_char;
     SemaType *ty_untyped_float;
@@ -148,6 +218,7 @@ static void init_builtin_types(Sema *s) {
     s->ty_f32 = make_float_type(s, 32u);
     s->ty_f64 = make_float_type(s, 64u);
     s->ty_str = make_type(s, STY_STR);
+    s->ty_type = make_type(s, STY_TYPE);
     s->ty_untyped_int = make_type(s, STY_UNTYPED_INT);
     s->ty_untyped_char = make_type(s, STY_UNTYPED_CHAR);
     s->ty_untyped_float = make_type(s, STY_UNTYPED_FLOAT);
@@ -190,6 +261,7 @@ static void format_type_name(const SemaType *t, char *buf, size_t cap, size_t *p
     case STY_VOID: n = snprintf(buf + *pos, cap - *pos, "void"); break;
     case STY_BOOL: n = snprintf(buf + *pos, cap - *pos, "bool"); break;
     case STY_STR: n = snprintf(buf + *pos, cap - *pos, "str"); break;
+    case STY_TYPE: n = snprintf(buf + *pos, cap - *pos, "type"); break;
     case STY_UNTYPED_INT: n = snprintf(buf + *pos, cap - *pos, "int-literal"); break;
     case STY_UNTYPED_CHAR: n = snprintf(buf + *pos, cap - *pos, "char-literal"); break;
     case STY_UNTYPED_FLOAT: n = snprintf(buf + *pos, cap - *pos, "float-literal"); break;
@@ -315,6 +387,7 @@ static bool same_base_type(const SemaType *a, const SemaType *b, bool check_cons
     case STY_VOID:
     case STY_BOOL:
     case STY_STR:
+    case STY_TYPE:
     case STY_UNTYPED_INT:
     case STY_UNTYPED_CHAR:
     case STY_UNTYPED_FLOAT:
@@ -813,11 +886,23 @@ static bool is_builtin_type_name(CevStr n) {
            cev_str_eq_cstr(n, "u16") || cev_str_eq_cstr(n, "u32") ||
            cev_str_eq_cstr(n, "u64") || cev_str_eq_cstr(n, "usize") ||
            cev_str_eq_cstr(n, "f32") || cev_str_eq_cstr(n, "f64") ||
-           cev_str_eq_cstr(n, "str");
+           cev_str_eq_cstr(n, "str") || cev_str_eq_cstr(n, "type");
 }
 
 static SemaType *resolve_type(Sema *s, const CevType *t);
 static bool check_c_abi_type(Sema *s, const SemaType *t, bool allow_void, CevSpan span);
+static bool int_type_bounds(const SemaType *t, int64_t *out_min, int64_t *out_max, uint64_t *out_umax);
+static bool extract_int_pat_value(CevExpr *lit, const SemaType *ty, int64_t *out_s, uint64_t *out_u);
+static CevGlobalDecl *lookup_global(const Sema *s, CevStr name);
+static bool eval_comptime_fn_call(Sema *s,
+                                  CevFnDecl *fn,
+                                  CevExpr **args,
+                                  size_t arg_count,
+                                  CevSpan call_span,
+                                  CtVal *out_val);
+static bool eval_comptime_usize(Sema *s, const CevExpr *e, uint64_t *out_val);
+static CevComptimeVal *ct_val_to_comptime_val(Sema *s, const CtVal *v);
+static CtLocal *ct_lookup_var(CtScope *sc, CevStr name);
 
 static SemaType *resolve_typedef_idx(Sema *s, size_t idx) {
     CevTypedefDecl *td = s->prog->typedefs[idx];
@@ -1143,6 +1228,26 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
                             (int)n.len, n.ptr);
             return NULL;
         }
+        if (cev_str_eq_cstr(n, "type")) {
+            if (!s->allow_type_type) {
+                cev_diag_errorf(s->diags, t->span,
+                                "'type' is only allowed in comptime context");
+                return NULL;
+            }
+            return s->ty_type;
+        }
+        if (s->ct_ctx != NULL) {
+            CtLocal *lv = ct_lookup_var(s->ct_ctx->scope, n);
+            if (lv != NULL) {
+                if (lv->val.kind != CTV_TYPE || lv->val.type_val == NULL) {
+                    cev_diag_errorf(s->diags, t->span,
+                                    "comptime variable '%.*s' is not a type",
+                                    (int)n.len, n.ptr);
+                    return NULL;
+                }
+                return lv->val.type_val;
+            }
+        }
         if (cev_str_eq_cstr(n, "void")) return s->ty_void;
         if (cev_str_eq_cstr(n, "bool")) return s->ty_bool;
         if (cev_str_eq_cstr(n, "i8")) return s->ty_i8;
@@ -1175,8 +1280,71 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
         cev_diag_errorf(s->diags, t->span, "unknown type '%.*s'", (int)n.len, n.ptr);
         return NULL;
     }
+    case TY_CALL: {
+        bool saved_allow = s->allow_type_type;
+        s->allow_type_type = false;
+        CevFnDecl *fn = NULL;
+        if (t->as.call.pkg_alias.len > 0u) {
+            uint32_t target_pkg = 0u;
+            if (!resolve_import_alias(s, t->as.call.pkg_alias, &target_pkg)) {
+                cev_diag_errorf(s->diags, t->span, "unknown package alias '%.*s'",
+                                (int)t->as.call.pkg_alias.len, t->as.call.pkg_alias.ptr);
+                s->allow_type_type = saved_allow;
+                return NULL;
+            }
+            fn = lookup_fn_in_pkg(s, target_pkg, t->as.call.name);
+            if (fn == NULL) {
+                cev_diag_errorf(s->diags, t->span, "package '%.*s' has no comptime function '%.*s'",
+                                (int)t->as.call.pkg_alias.len, t->as.call.pkg_alias.ptr,
+                                (int)t->as.call.name.len, t->as.call.name.ptr);
+                s->allow_type_type = saved_allow;
+                return NULL;
+            }
+            if (target_pkg != s->cur_pkg_id && !fn->is_pub) {
+                CevStr pn = pkg_display_name(s, target_pkg);
+                cev_diag_errorf(s->diags, t->span,
+                                "cannot access private comptime function '%.*s' from package '%.*s'",
+                                (int)fn->name.len, fn->name.ptr, (int)pn.len, pn.ptr);
+                s->allow_type_type = saved_allow;
+                return NULL;
+            }
+        } else {
+            fn = lookup_fn(s, t->as.call.name);
+            if (fn == NULL) {
+                cev_diag_errorf(s->diags, t->span, "unknown type constructor '%.*s'",
+                                (int)t->as.call.name.len, t->as.call.name.ptr);
+                s->allow_type_type = saved_allow;
+                return NULL;
+            }
+        }
+        if (!fn->is_comptime) {
+            cev_diag_errorf(s->diags, t->span,
+                            "'%.*s' is not a 'comptime fn' and cannot be called in type position",
+                            (int)fn->name.len, fn->name.ptr);
+            s->allow_type_type = saved_allow;
+            return NULL;
+        }
+        CtVal res;
+        memset(&res, 0, sizeof(res));
+        if (!eval_comptime_fn_call(s, fn, t->as.call.args, t->as.call.arg_count, t->span, &res)) {
+            s->allow_type_type = saved_allow;
+            return NULL;
+        }
+        s->allow_type_type = saved_allow;
+        if (res.kind != CTV_TYPE || res.type_val == NULL) {
+            cev_diag_errorf(s->diags, t->span,
+                            "comptime function '%.*s' returned '%s', expected 'type'",
+                            (int)fn->name.len, fn->name.ptr,
+                            res.ty != NULL ? type_str(s, res.ty) : "<non-type>");
+            return NULL;
+        }
+        return res.type_val;
+    }
     case TY_CONST: {
+        bool saved_allow = s->allow_type_type;
+        s->allow_type_type = false;
         SemaType *inner = resolve_type(s, t->as.const_qual.inner);
+        s->allow_type_type = saved_allow;
         if (inner == NULL) return NULL;
         if (inner->kind == STY_VOID) {
             cev_diag_errorf(s->diags, t->span, "'const void' is not allowed");
@@ -1185,7 +1353,10 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
         return with_const(s, inner);
     }
     case TY_PTR: {
+        bool saved_allow = s->allow_type_type;
+        s->allow_type_type = false;
         SemaType *inner = resolve_type(s, t->as.ptr.inner);
+        s->allow_type_type = saved_allow;
         if (inner == NULL) return NULL;
         SemaType *ptr = make_type(s, STY_PTR);
         if (ptr == NULL) return NULL;
@@ -1193,8 +1364,11 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
         return ptr;
     }
     case TY_ARRAY: {
+        bool saved_allow = s->allow_type_type;
+        s->allow_type_type = false;
         if (t->as.array.len_expr == NULL) {
             SemaType *elem = resolve_type(s, t->as.array.elem);
+            s->allow_type_type = saved_allow;
             if (elem == NULL) return NULL;
             if (elem->kind == STY_VOID) {
                 cev_diag_errorf(s->diags, t->span, "slice element cannot be 'void'");
@@ -1206,43 +1380,18 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
             return sl;
         }
         uint64_t len = 0u;
-        if (t->as.array.len_expr->kind == EXPR_TYPE_SIZE ||
-            t->as.array.len_expr->kind == EXPR_TYPE_ALIGN) {
-            SemaType *qt = resolve_type(s, t->as.array.len_expr->as.type_query.type);
-            if (qt == NULL) return NULL;
-            t->as.array.len_expr->as.type_query.resolved_type = qt;
-            CevTypeLayout qlo = { 0u, 1u };
-            CevLayoutStatus qst = cev_type_layout(qt, &s->arena->allocator, &qlo);
-            if (qst == CEV_LAYOUT_ERR_OOM) {
-                s->diags->oom = true;
-                return NULL;
-            }
-            if (qst != CEV_LAYOUT_OK) {
-                cev_diag_errorf(s->diags, t->as.array.len_expr->span,
-                                "cannot evaluate layout of '%s' in array length (%s)",
-                                type_str(s, qt), cev_layout_status_name(qst));
-                return NULL;
-            }
-            len = (t->as.array.len_expr->kind == EXPR_TYPE_SIZE) ? qlo.size : qlo.align;
-            if (len == 0u) {
-                cev_diag_errorf(s->diags, t->as.array.len_expr->span,
-                                "array length must be a positive integer (got 0)");
-                return NULL;
-            }
-        } else {
-            if (t->as.array.len_expr->kind != EXPR_INT ||
-                t->as.array.len_expr->as.num_lit.is_neg) {
-                cev_diag_errorf(s->diags, t->as.array.len_expr->span,
-                                "array length must be a non-negative integer literal or @size/@align");
-                return NULL;
-            }
-            if (!parse_u64_literal(t->as.array.len_expr->as.num_lit.text, &len) || len == 0u) {
-                cev_diag_errorf(s->diags, t->as.array.len_expr->span,
-                                "array length must be a positive integer");
-                return NULL;
-            }
+        if (!eval_comptime_usize(s, t->as.array.len_expr, &len)) {
+            s->allow_type_type = saved_allow;
+            return NULL;
+        }
+        if (len == 0u) {
+            cev_diag_errorf(s->diags, t->as.array.len_expr->span,
+                            "array length must be a positive integer (got 0)");
+            s->allow_type_type = saved_allow;
+            return NULL;
         }
         SemaType *elem = resolve_type(s, t->as.array.elem);
+        s->allow_type_type = saved_allow;
         if (elem == NULL) return NULL;
         if (elem->kind == STY_VOID) {
             cev_diag_errorf(s->diags, t->span, "array element cannot be 'void'");
@@ -1268,8 +1417,13 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
         return arr;
     }
     case TY_FN: {
+        bool saved_allow = s->allow_type_type;
+        s->allow_type_type = false;
         SemaType *ft = make_type(s, STY_FN);
-        if (ft == NULL) return NULL;
+        if (ft == NULL) {
+            s->allow_type_type = saved_allow;
+            return NULL;
+        }
         ft->as.fn.is_sync = t->as.fn_type.is_sync;
         ft->as.fn.is_extern = t->as.fn_type.is_extern;
         ft->as.fn.param_count = t->as.fn_type.param_count;
@@ -1280,19 +1434,25 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
                 s->arena, t->as.fn_type.param_count * sizeof(SemaType *), sizeof(void *));
             if (ft->as.fn.param_types == NULL) {
                 s->diags->oom = true;
+                s->allow_type_type = saved_allow;
                 return NULL;
             }
             for (size_t i = 0u; i < t->as.fn_type.param_count; i++) {
                 SemaType *pt = resolve_type(s, t->as.fn_type.param_types[i]);
-                if (pt == NULL) return NULL;
+                if (pt == NULL) {
+                    s->allow_type_type = saved_allow;
+                    return NULL;
+                }
                 if (ft->as.fn.is_extern &&
                     !check_c_abi_type(s, pt, false, t->as.fn_type.param_types[i]->span)) {
+                    s->allow_type_type = saved_allow;
                     return NULL;
                 }
                 ft->as.fn.param_types[i] = pt;
             }
         }
         ft->as.fn.ret_type = resolve_type(s, t->as.fn_type.ret_type);
+        s->allow_type_type = saved_allow;
         if (ft->as.fn.ret_type == NULL) return NULL;
         if (ft->as.fn.is_extern &&
             !check_c_abi_type(s, ft->as.fn.ret_type, true,
@@ -1302,47 +1462,76 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
         return ft;
     }
     case TY_REENTRANT: {
+        bool saved_allow = s->allow_type_type;
+        s->allow_type_type = false;
         SemaType *rt = make_type(s, STY_REENTRANT);
-        if (rt == NULL) return NULL;
+        if (rt == NULL) {
+            s->allow_type_type = saved_allow;
+            return NULL;
+        }
         rt->as.reentrant.qe_type = (t->as.reentrant_type.qe_type != NULL)
                                        ? resolve_type(s, t->as.reentrant_type.qe_type)
                                        : s->ty_void;
-        if (rt->as.reentrant.qe_type == NULL) return NULL;
+        if (rt->as.reentrant.qe_type == NULL) {
+            s->allow_type_type = saved_allow;
+            return NULL;
+        }
         rt->as.reentrant.reply_type = (t->as.reentrant_type.reply_type != NULL)
                                           ? resolve_type(s, t->as.reentrant_type.reply_type)
                                           : s->ty_void;
+        s->allow_type_type = saved_allow;
         if (rt->as.reentrant.reply_type == NULL) return NULL;
         return rt;
     }
     case TY_RESULT: {
+        bool saved_allow = s->allow_type_type;
+        s->allow_type_type = false;
         SemaType *ok_ty = resolve_type(s, t->as.result.ok_type);
-        if (ok_ty == NULL) return NULL;
+        if (ok_ty == NULL) {
+            s->allow_type_type = saved_allow;
+            return NULL;
+        }
         SemaType *err_ty = resolve_type(s, t->as.result.err_type);
+        s->allow_type_type = saved_allow;
         if (err_ty == NULL) return NULL;
         return make_result_type(s, ok_ty, err_ty, t->span,
                                 t->as.result.ok_type->span, t->as.result.err_type->span);
     }
     case TY_OPT: {
+        bool saved_allow = s->allow_type_type;
+        s->allow_type_type = false;
         SemaType *inner = resolve_type(s, t->as.opt.inner);
+        s->allow_type_type = saved_allow;
         if (inner == NULL) return NULL;
         return make_opt_type(s, inner, t->span);
     }
     case TY_TUPLE: {
+        bool saved_allow = s->allow_type_type;
+        s->allow_type_type = false;
         if (t->as.tuple.elem_count == 0u) {
+            s->allow_type_type = saved_allow;
             return s->ty_void;
         }
         SemaType *tup = make_type(s, STY_TUPLE);
-        if (tup == NULL) return NULL;
+        if (tup == NULL) {
+            s->allow_type_type = saved_allow;
+            return NULL;
+        }
         SemaType **elems = cev_arena_alloc(
             s->arena, t->as.tuple.elem_count * sizeof(SemaType *), sizeof(void *));
         if (elems == NULL) {
             s->diags->oom = true;
+            s->allow_type_type = saved_allow;
             return NULL;
         }
         for (size_t i = 0u; i < t->as.tuple.elem_count; i++) {
             elems[i] = resolve_type(s, t->as.tuple.elems[i]);
-            if (elems[i] == NULL) return NULL;
+            if (elems[i] == NULL) {
+                s->allow_type_type = saved_allow;
+                return NULL;
+            }
         }
+        s->allow_type_type = saved_allow;
         tup->as.tuple.elems = elems;
         tup->as.tuple.elem_count = t->as.tuple.elem_count;
         if (s->decl_types_ready) {
@@ -1366,6 +1555,1963 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
 
 static bool check_c_abi_type(Sema *s, const SemaType *t, bool allow_void, CevSpan span) {
     return cev_sema_check_c_abi_type(s->arena, s->diags, t, allow_void, span);
+}
+
+/* =========================================================================
+ * Step 3C-2: Compile-Time Function ('comptime fn') & '@emit struct/enum'
+ * ========================================================================= */
+
+#define CEV_CT_FN_MAX_STEPS 1000000u
+#define CEV_CT_FN_MAX_DEPTH 128u
+
+static bool ct_type_is_supported_val(const SemaType *t) {
+    if (t == NULL) return false;
+    return t->kind == STY_TYPE || t->kind == STY_INT ||
+           t->kind == STY_BOOL || t->kind == STY_STR;
+}
+
+static CtLocal *ct_lookup_var(CtScope *sc, CevStr name) {
+    for (CtScope *cur = sc; cur != NULL; cur = cur->parent) {
+        for (size_t i = cur->count; i > 0u; i--) {
+            if (cev_str_eq(cur->vars[i - 1u].name, name)) {
+                return &cur->vars[i - 1u];
+            }
+        }
+    }
+    return NULL;
+}
+
+static bool ct_push_scope(Sema *s, CtEvalCtx *ctx) {
+    CtScope *sc = cev_arena_alloc(s->arena, sizeof(CtScope), sizeof(void *));
+    if (sc == NULL) {
+        s->diags->oom = true;
+        ctx->failed = true;
+        return false;
+    }
+    memset(sc, 0, sizeof(*sc));
+    sc->parent = ctx->scope;
+    ctx->scope = sc;
+    return true;
+}
+
+static void ct_pop_scope(CtEvalCtx *ctx) {
+    if (ctx->scope != NULL) {
+        ctx->scope = ctx->scope->parent;
+    }
+}
+
+static bool ct_declare_var(Sema *s, CtEvalCtx *ctx, CevStr name, bool is_const, CtVal val, CevSpan span) {
+    CtScope *sc = ctx->scope;
+    for (size_t i = 0u; i < sc->count; i++) {
+        if (cev_str_eq(sc->vars[i].name, name)) {
+            cev_diag_errorf(s->diags, span, "duplicate comptime variable '%.*s' in the same scope",
+                            (int)name.len, name.ptr);
+            ctx->failed = true;
+            return false;
+        }
+    }
+    if (sc->count == sc->cap) {
+        size_t ncap = sc->cap == 0u ? 8u : sc->cap * 2u;
+        CtLocal *nv = cev_arena_alloc(s->arena, ncap * sizeof(CtLocal), sizeof(void *));
+        if (nv == NULL) {
+            s->diags->oom = true;
+            ctx->failed = true;
+            return false;
+        }
+        if (sc->count > 0u) memcpy(nv, sc->vars, sc->count * sizeof(CtLocal));
+        sc->vars = nv;
+        sc->cap = ncap;
+    }
+    sc->vars[sc->count].name = name;
+    sc->vars[sc->count].is_const = is_const;
+    sc->vars[sc->count].val = val;
+    sc->count++;
+    return true;
+}
+
+static bool ct_step(Sema *s, CtEvalCtx *ctx, CevSpan span) {
+    if (ctx == NULL) return true;
+    if (++ctx->steps > CEV_CT_FN_MAX_STEPS) {
+        if (!ctx->failed) {
+            cev_diag_errorf(s->diags, span,
+                            "comptime evaluation exceeded maximum step budget (%u steps)",
+                            (unsigned)CEV_CT_FN_MAX_STEPS);
+            ctx->failed = true;
+        }
+        return false;
+    }
+    return true;
+}
+
+static bool ct_val_eq(const CtVal *a, const CtVal *b) {
+    if (a->kind != b->kind) return false;
+    switch (a->kind) {
+    case CTV_NONE:
+        return true;
+    case CTV_TYPE:
+        return same_base_type(a->type_val, b->type_val, true);
+    case CTV_INT:
+        if (!same_base_type(a->ty, b->ty, false)) return false;
+        return a->is_signed ? (a->i64 == b->i64) : (a->u64 == b->u64);
+    case CTV_BOOL:
+        return a->bval == b->bval;
+    case CTV_STR:
+        return a->slen == b->slen &&
+               (a->slen == 0u || memcmp(a->sbytes, b->sbytes, a->slen) == 0);
+    }
+    return false;
+}
+
+static bool ct_coerce_val(Sema *s, CtVal *val, SemaType *target, CevSpan span) {
+    if (target == NULL) return false;
+    if (target->kind == STY_TYPE) {
+        if (val->kind != CTV_TYPE || val->type_val == NULL) {
+            cev_diag_errorf(s->diags, span, "expected compile-time 'type', got '%s'",
+                            val->ty != NULL ? type_str(s, val->ty) : "<none>");
+            return false;
+        }
+        val->ty = s->ty_type;
+        return true;
+    }
+    if (target->kind == STY_BOOL) {
+        if (val->kind != CTV_BOOL) {
+            cev_diag_errorf(s->diags, span, "expected 'bool' in comptime expression, got '%s'",
+                            val->ty != NULL ? type_str(s, val->ty) : "<none>");
+            return false;
+        }
+        val->ty = s->ty_bool;
+        return true;
+    }
+    if (target->kind == STY_STR) {
+        if (val->kind != CTV_STR) {
+            cev_diag_errorf(s->diags, span, "expected 'str' in comptime expression, got '%s'",
+                            val->ty != NULL ? type_str(s, val->ty) : "<none>");
+            return false;
+        }
+        val->ty = s->ty_str;
+        return true;
+    }
+    if (target->kind == STY_INT) {
+        if (val->kind != CTV_INT) {
+            cev_diag_errorf(s->diags, span, "expected integer '%s' in comptime expression, got '%s'",
+                            type_str(s, target),
+                            val->ty != NULL ? type_str(s, val->ty) : "<none>");
+            return false;
+        }
+        if (val->ty != NULL && val->ty->kind == STY_INT) {
+            if (!same_base_type(val->ty, target, false)) {
+                cev_diag_errorf(s->diags, span,
+                                "type mismatch in comptime expression: expected '%s', got '%s'",
+                                type_str(s, target), type_str(s, val->ty));
+                return false;
+            }
+            return true;
+        }
+        /* Untyped integer literal -> check exact range for target integer type. */
+        int64_t min_s = 0, max_s = 0;
+        uint64_t max_u = 0u;
+        int_type_bounds(target, &min_s, &max_s, &max_u);
+        if (target->as.int_ty.is_signed) {
+            if (val->is_signed) {
+                if (val->i64 < min_s || val->i64 > max_s) {
+                    cev_diag_errorf(s->diags, span, "integer value out of range for '%s'",
+                                    type_str(s, target));
+                    return false;
+                }
+                val->u64 = (uint64_t)val->i64;
+            } else {
+                if (val->u64 > (uint64_t)max_s) {
+                    cev_diag_errorf(s->diags, span, "integer value out of range for '%s'",
+                                    type_str(s, target));
+                    return false;
+                }
+                val->i64 = (int64_t)val->u64;
+                val->is_signed = true;
+            }
+        } else {
+            if (val->is_signed) {
+                if (val->i64 < 0 || (uint64_t)val->i64 > max_u) {
+                    cev_diag_errorf(s->diags, span, "integer value out of range for '%s'",
+                                    type_str(s, target));
+                    return false;
+                }
+                val->u64 = (uint64_t)val->i64;
+                val->is_signed = false;
+            } else {
+                if (val->u64 > max_u) {
+                    cev_diag_errorf(s->diags, span, "integer value out of range for '%s'",
+                                    type_str(s, target));
+                    return false;
+                }
+                val->i64 = (int64_t)val->u64;
+            }
+        }
+        val->ty = target;
+        return true;
+    }
+    cev_diag_errorf(s->diags, span, "unsupported comptime value type '%s'", type_str(s, target));
+    return false;
+}
+
+static bool ct_finalize_default(Sema *s, CtVal *val, CevSpan span) {
+    if (val->kind == CTV_INT && (val->ty == NULL || val->ty->kind == STY_UNTYPED_INT ||
+                                 val->ty->kind == STY_UNTYPED_CHAR)) {
+        return ct_coerce_val(s, val, s->ty_i32, span);
+    }
+    return true;
+}
+
+static bool ct_eval_expr(Sema *s, CtEvalCtx *ctx, const CevExpr *e, SemaType *hint, CtVal *out);
+static bool ct_eval_stmt(Sema *s, CtEvalCtx *ctx, const CevStmt *st);
+
+static bool eval_global_const_ct(Sema *s, CevGlobalDecl *gd, CevSpan use_span, CtVal *out) {
+    if (!gd->is_const || gd->init == NULL) {
+        cev_diag_errorf(s->diags, use_span,
+                        "global '%.*s' is not a compile-time constant",
+                        (int)gd->name.len, gd->name.ptr);
+        return false;
+    }
+    size_t gidx = SIZE_MAX;
+    for (size_t i = 0u; i < s->prog->global_count; i++) {
+        if (s->prog->globals[i] == gd) {
+            gidx = i;
+            break;
+        }
+    }
+    if (gidx == SIZE_MAX || s->global_ct_state == NULL) return false;
+    if (s->global_ct_state[gidx] == 2u) {
+        *out = s->global_ct_vals[gidx];
+        return true;
+    }
+    if (s->global_ct_state[gidx] == 1u) {
+        cev_diag_errorf(s->diags, use_span,
+                        "cyclic compile-time constant global '%.*s'",
+                        (int)gd->name.len, gd->name.ptr);
+        return false;
+    }
+    s->global_ct_state[gidx] = 1u;
+    uint32_t saved_pkg = s->cur_pkg_id;
+    uint32_t saved_file = s->cur_file_id;
+    CtEvalCtx *saved_ctx = s->ct_ctx;
+    s->cur_pkg_id = gd->pkg_id;
+    s->cur_file_id = gd->file_id;
+    s->ct_ctx = NULL;
+
+    SemaType *hint = gd->resolved_type;
+    if (hint == NULL && gd->type != NULL) {
+        hint = resolve_type(s, gd->type);
+    }
+    CtEvalCtx tmp_ctx;
+    memset(&tmp_ctx, 0, sizeof(tmp_ctx));
+    CtVal res;
+    memset(&res, 0, sizeof(res));
+    bool ok = ct_eval_expr(s, &tmp_ctx, gd->init, hint, &res);
+    if (ok && hint != NULL) {
+        ok = ct_coerce_val(s, &res, hint, gd->init->span);
+    } else if (ok) {
+        ok = ct_finalize_default(s, &res, gd->init->span);
+    }
+    s->cur_pkg_id = saved_pkg;
+    s->cur_file_id = saved_file;
+    s->ct_ctx = saved_ctx;
+    if (!ok) {
+        s->global_ct_state[gidx] = 0u;
+        return false;
+    }
+    s->global_ct_vals[gidx] = res;
+    s->global_ct_state[gidx] = 2u;
+    *out = res;
+    return true;
+}
+
+static bool ct_eval_type_arg_as_type(Sema *s, const CevExpr *arg, SemaType **out_ty) {
+    if (arg == NULL) return false;
+    if (arg->kind == EXPR_TYPE_ARG) {
+        SemaType *rt = resolve_type(s, arg->as.type_query.type);
+        if (rt == NULL) return false;
+        *out_ty = rt;
+        return true;
+    }
+    if (arg->kind == EXPR_IDENT) {
+        CevType tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        tmp.kind = TY_NAMED;
+        tmp.span = arg->span;
+        tmp.as.named.name = arg->as.ident.name;
+        SemaType *rt = resolve_type(s, &tmp);
+        if (rt == NULL) return false;
+        *out_ty = rt;
+        return true;
+    }
+    if (arg->kind == EXPR_POSTFIX_FIELD && arg->as.field.target->kind == EXPR_IDENT) {
+        CevType tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        tmp.kind = TY_NAMED;
+        tmp.span = arg->span;
+        tmp.as.named.pkg_alias = arg->as.field.target->as.ident.name;
+        tmp.as.named.name = arg->as.field.field;
+        SemaType *rt = resolve_type(s, &tmp);
+        if (rt == NULL) return false;
+        *out_ty = rt;
+        return true;
+    }
+    if (arg->kind == EXPR_CALL) {
+        const CevExpr *callee = arg->as.call.callee;
+        CevType tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        tmp.kind = TY_CALL;
+        tmp.span = arg->span;
+        tmp.as.call.args = arg->as.call.args;
+        tmp.as.call.arg_count = arg->as.call.arg_count;
+        if (callee->kind == EXPR_IDENT) {
+            tmp.as.call.name = callee->as.ident.name;
+        } else if (callee->kind == EXPR_POSTFIX_FIELD && callee->as.field.target->kind == EXPR_IDENT) {
+            tmp.as.call.pkg_alias = callee->as.field.target->as.ident.name;
+            tmp.as.call.name = callee->as.field.field;
+        } else {
+            cev_diag_errorf(s->diags, arg->span, "expected compile-time type argument");
+            return false;
+        }
+        SemaType *rt = resolve_type(s, &tmp);
+        if (rt == NULL) return false;
+        *out_ty = rt;
+        return true;
+    }
+    if (arg->kind == EXPR_TUPLE_LIT) {
+        if (arg->as.tuple_lit.elem_count == 0u) {
+            *out_ty = s->ty_void;
+            return true;
+        }
+        SemaType **elems = cev_arena_alloc(
+            s->arena, arg->as.tuple_lit.elem_count * sizeof(SemaType *), sizeof(void *));
+        if (elems == NULL) {
+            s->diags->oom = true;
+            return false;
+        }
+        for (size_t i = 0u; i < arg->as.tuple_lit.elem_count; i++) {
+            if (!ct_eval_type_arg_as_type(s, arg->as.tuple_lit.elems[i], &elems[i])) {
+                return false;
+            }
+        }
+        SemaType *tup = make_type(s, STY_TUPLE);
+        if (tup == NULL) return false;
+        tup->as.tuple.elems = elems;
+        tup->as.tuple.elem_count = arg->as.tuple_lit.elem_count;
+        *out_ty = tup;
+        return true;
+    }
+    cev_diag_errorf(s->diags, arg->span, "expected compile-time type argument");
+    return false;
+}
+
+static bool ct_eval_type_arg_as_val(Sema *s, CtEvalCtx *ctx, const CevType *ty, SemaType *hint, CtVal *out) {
+    if (ty->kind == TY_NAMED) {
+        if (ty->as.named.pkg_alias.len == 0u) {
+            if (ctx != NULL) {
+                CtLocal *lv = ct_lookup_var(ctx->scope, ty->as.named.name);
+                if (lv != NULL) {
+                    *out = lv->val;
+                    return true;
+                }
+            }
+            CevGlobalDecl *gd = lookup_global(s, ty->as.named.name);
+            if (gd != NULL) {
+                return eval_global_const_ct(s, gd, ty->span, out);
+            }
+        } else {
+            uint32_t tpkg = 0u;
+            if (!resolve_import_alias(s, ty->as.named.pkg_alias, &tpkg)) {
+                cev_diag_errorf(s->diags, ty->span, "unknown package alias '%.*s'",
+                                (int)ty->as.named.pkg_alias.len, ty->as.named.pkg_alias.ptr);
+                return false;
+            }
+            CevGlobalDecl *gd = lookup_global_in_pkg(s, tpkg, ty->as.named.name);
+            if (gd != NULL) {
+                if (tpkg != s->cur_pkg_id && !gd->is_pub) {
+                    CevStr pn = pkg_display_name(s, tpkg);
+                    cev_diag_errorf(s->diags, ty->span,
+                                    "cannot access private global '%.*s' from package '%.*s'",
+                                    (int)gd->name.len, gd->name.ptr, (int)pn.len, pn.ptr);
+                    return false;
+                }
+                return eval_global_const_ct(s, gd, ty->span, out);
+            }
+        }
+        cev_diag_errorf(s->diags, ty->span,
+                        "expected compile-time value%s%s, got type or unknown symbol '%.*s'",
+                        hint != NULL ? " of type " : "",
+                        hint != NULL ? type_str(s, hint) : "",
+                        (int)ty->as.named.name.len, ty->as.named.name.ptr);
+        return false;
+    }
+    if (ty->kind == TY_CALL) {
+        CevFnDecl *fn = NULL;
+        if (ty->as.call.pkg_alias.len > 0u) {
+            uint32_t tpkg = 0u;
+            if (!resolve_import_alias(s, ty->as.call.pkg_alias, &tpkg)) {
+                cev_diag_errorf(s->diags, ty->span, "unknown package alias '%.*s'",
+                                (int)ty->as.call.pkg_alias.len, ty->as.call.pkg_alias.ptr);
+                return false;
+            }
+            fn = lookup_fn_in_pkg(s, tpkg, ty->as.call.name);
+            if (fn != NULL && tpkg != s->cur_pkg_id && !fn->is_pub) {
+                CevStr pn = pkg_display_name(s, tpkg);
+                cev_diag_errorf(s->diags, ty->span,
+                                "cannot access private comptime function '%.*s' from package '%.*s'",
+                                (int)fn->name.len, fn->name.ptr, (int)pn.len, pn.ptr);
+                return false;
+            }
+        } else {
+            fn = lookup_fn(s, ty->as.call.name);
+        }
+        if (fn == NULL || !fn->is_comptime) {
+            cev_diag_errorf(s->diags, ty->span,
+                            "'%.*s' is not a 'comptime fn'",
+                            (int)ty->as.call.name.len, ty->as.call.name.ptr);
+            return false;
+        }
+        return eval_comptime_fn_call(s, fn, ty->as.call.args, ty->as.call.arg_count, ty->span, out);
+    }
+    cev_diag_errorf(s->diags, ty->span, "expected compile-time value, got type expression");
+    return false;
+}
+
+static bool ct_eval_int_binop(Sema *s,
+                              CevTokenKind op,
+                              CtVal lhs,
+                              CtVal rhs,
+                              CevSpan span,
+                              CtVal *out) {
+    SemaType *ty = NULL;
+    if (lhs.ty != NULL && lhs.ty->kind == STY_INT) {
+        ty = lhs.ty;
+    } else if (rhs.ty != NULL && rhs.ty->kind == STY_INT) {
+        ty = rhs.ty;
+    } else {
+        ty = s->ty_i64;
+    }
+    if (!ct_coerce_val(s, &lhs, ty, span) || !ct_coerce_val(s, &rhs, ty, span)) {
+        return false;
+    }
+    uint8_t bits = ty->as.int_ty.is_size ? 64u : ty->as.int_ty.bits;
+    bool is_signed = ty->as.int_ty.is_signed;
+    int64_t min_s = 0, max_s = 0;
+    uint64_t max_u = 0u;
+    int_type_bounds(ty, &min_s, &max_s, &max_u);
+    uint64_t mask = (bits == 64u) ? UINT64_MAX : ((1ULL << bits) - 1ULL);
+
+    if (op == TOK_EQ_EQ || op == TOK_NEQ || op == TOK_LT || op == TOK_LE ||
+        op == TOK_GT || op == TOK_GE) {
+        bool res = false;
+        if (is_signed) {
+            if (op == TOK_EQ_EQ) res = lhs.i64 == rhs.i64;
+            else if (op == TOK_NEQ) res = lhs.i64 != rhs.i64;
+            else if (op == TOK_LT) res = lhs.i64 < rhs.i64;
+            else if (op == TOK_LE) res = lhs.i64 <= rhs.i64;
+            else if (op == TOK_GT) res = lhs.i64 > rhs.i64;
+            else res = lhs.i64 >= rhs.i64;
+        } else {
+            if (op == TOK_EQ_EQ) res = lhs.u64 == rhs.u64;
+            else if (op == TOK_NEQ) res = lhs.u64 != rhs.u64;
+            else if (op == TOK_LT) res = lhs.u64 < rhs.u64;
+            else if (op == TOK_LE) res = lhs.u64 <= rhs.u64;
+            else if (op == TOK_GT) res = lhs.u64 > rhs.u64;
+            else res = lhs.u64 >= rhs.u64;
+        }
+        memset(out, 0, sizeof(*out));
+        out->kind = CTV_BOOL;
+        out->ty = s->ty_bool;
+        out->bval = res;
+        return true;
+    }
+
+    int64_t rs = 0;
+    uint64_t ru = 0u;
+    switch (op) {
+    case TOK_PLUS:
+        if (is_signed) {
+            if ((rhs.i64 > 0 && lhs.i64 > max_s - rhs.i64) ||
+                (rhs.i64 < 0 && lhs.i64 < min_s - rhs.i64)) {
+                cev_diag_errorf(s->diags, span, "integer overflow in comptime addition");
+                return false;
+            }
+            rs = (int64_t)((uint64_t)lhs.i64 + (uint64_t)rhs.i64);
+            ru = (uint64_t)rs;
+        } else {
+            if (lhs.u64 > max_u - rhs.u64) {
+                cev_diag_errorf(s->diags, span, "integer overflow in comptime addition");
+                return false;
+            }
+            ru = lhs.u64 + rhs.u64;
+            rs = (int64_t)ru;
+        }
+        break;
+    case TOK_MINUS:
+        if (is_signed) {
+            if ((rhs.i64 > 0 && lhs.i64 < min_s + rhs.i64) ||
+                (rhs.i64 < 0 && lhs.i64 > max_s + rhs.i64)) {
+                cev_diag_errorf(s->diags, span, "integer overflow in comptime subtraction");
+                return false;
+            }
+            rs = (int64_t)((uint64_t)lhs.i64 - (uint64_t)rhs.i64);
+            ru = (uint64_t)rs;
+        } else {
+            if (lhs.u64 < rhs.u64) {
+                cev_diag_errorf(s->diags, span, "integer underflow in comptime subtraction");
+                return false;
+            }
+            ru = lhs.u64 - rhs.u64;
+            rs = (int64_t)ru;
+        }
+        break;
+    case TOK_STAR:
+        if (is_signed) {
+            uint64_t ua = lhs.i64 < 0 ? (0ULL - (uint64_t)lhs.i64) : (uint64_t)lhs.i64;
+            uint64_t ub = rhs.i64 < 0 ? (0ULL - (uint64_t)rhs.i64) : (uint64_t)rhs.i64;
+            bool neg = (lhs.i64 < 0) != (rhs.i64 < 0);
+            uint64_t lim = neg ? (0ULL - (uint64_t)min_s) : (uint64_t)max_s;
+            if (ua != 0u && ub != 0u && ua > lim / ub) {
+                cev_diag_errorf(s->diags, span, "integer overflow in comptime multiplication");
+                return false;
+            }
+            uint64_t prod = ua * ub;
+            rs = neg ? (int64_t)(0ULL - prod) : (int64_t)prod;
+            ru = (uint64_t)rs;
+        } else {
+            if (rhs.u64 != 0u && lhs.u64 > max_u / rhs.u64) {
+                cev_diag_errorf(s->diags, span, "integer overflow in comptime multiplication");
+                return false;
+            }
+            ru = lhs.u64 * rhs.u64;
+            rs = (int64_t)ru;
+        }
+        break;
+    case TOK_SLASH:
+        if (is_signed) {
+            if (rhs.i64 == 0) {
+                cev_diag_errorf(s->diags, span, "division by zero in comptime expression");
+                return false;
+            }
+            if (lhs.i64 == min_s && rhs.i64 == -1) {
+                cev_diag_errorf(s->diags, span, "integer overflow in comptime division");
+                return false;
+            }
+            rs = lhs.i64 / rhs.i64;
+            ru = (uint64_t)rs;
+        } else {
+            if (rhs.u64 == 0u) {
+                cev_diag_errorf(s->diags, span, "division by zero in comptime expression");
+                return false;
+            }
+            ru = lhs.u64 / rhs.u64;
+            rs = (int64_t)ru;
+        }
+        break;
+    case TOK_PERCENT:
+        if (is_signed) {
+            if (rhs.i64 == 0) {
+                cev_diag_errorf(s->diags, span, "modulo by zero in comptime expression");
+                return false;
+            }
+            if (lhs.i64 == min_s && rhs.i64 == -1) {
+                cev_diag_errorf(s->diags, span, "integer overflow in comptime modulo");
+                return false;
+            }
+            rs = lhs.i64 % rhs.i64;
+            ru = (uint64_t)rs;
+        } else {
+            if (rhs.u64 == 0u) {
+                cev_diag_errorf(s->diags, span, "modulo by zero in comptime expression");
+                return false;
+            }
+            ru = lhs.u64 % rhs.u64;
+            rs = (int64_t)ru;
+        }
+        break;
+    case TOK_PLUS_WRAP:
+    case TOK_MINUS_WRAP:
+    case TOK_STAR_WRAP: {
+        uint64_t raw = (op == TOK_PLUS_WRAP)
+                           ? ((lhs.u64 + rhs.u64) & mask)
+                           : ((op == TOK_MINUS_WRAP) ? ((lhs.u64 - rhs.u64) & mask)
+                                                     : ((lhs.u64 * rhs.u64) & mask));
+        if (is_signed && bits < 64u && (raw & (1ULL << (bits - 1u))) != 0u) {
+            rs = (int64_t)(raw | ~mask);
+            ru = (uint64_t)rs;
+        } else {
+            ru = raw;
+            rs = (int64_t)raw;
+        }
+        break;
+    }
+    case TOK_AMP:
+        ru = (lhs.u64 & rhs.u64) & mask;
+        rs = (is_signed && bits < 64u && (ru & (1ULL << (bits - 1u))) != 0u)
+                 ? (int64_t)(ru | ~mask)
+                 : (int64_t)ru;
+        break;
+    case TOK_PIPE:
+        ru = (lhs.u64 | rhs.u64) & mask;
+        rs = (is_signed && bits < 64u && (ru & (1ULL << (bits - 1u))) != 0u)
+                 ? (int64_t)(ru | ~mask)
+                 : (int64_t)ru;
+        break;
+    case TOK_CARET:
+        ru = (lhs.u64 ^ rhs.u64) & mask;
+        rs = (is_signed && bits < 64u && (ru & (1ULL << (bits - 1u))) != 0u)
+                 ? (int64_t)(ru | ~mask)
+                 : (int64_t)ru;
+        break;
+    case TOK_SHL:
+        if (is_signed && rhs.i64 < 0) {
+            cev_diag_errorf(s->diags, span, "negative shift count in comptime expression");
+            return false;
+        }
+        if (rhs.u64 >= (uint64_t)bits) {
+            cev_diag_errorf(s->diags, span, "shift count out of range in comptime expression");
+            return false;
+        }
+        ru = (lhs.u64 << rhs.u64) & mask;
+        rs = (is_signed && bits < 64u && (ru & (1ULL << (bits - 1u))) != 0u)
+                 ? (int64_t)(ru | ~mask)
+                 : (int64_t)ru;
+        break;
+    case TOK_SHR:
+        if (is_signed && rhs.i64 < 0) {
+            cev_diag_errorf(s->diags, span, "negative shift count in comptime expression");
+            return false;
+        }
+        if (rhs.u64 >= (uint64_t)bits) {
+            cev_diag_errorf(s->diags, span, "shift count out of range in comptime expression");
+            return false;
+        }
+        if (is_signed) {
+            rs = (lhs.i64 < 0)
+                     ? (int64_t)(~((~(uint64_t)lhs.i64) >> rhs.u64))
+                     : (int64_t)((uint64_t)lhs.i64 >> rhs.u64);
+            ru = (uint64_t)rs;
+        } else {
+            ru = (lhs.u64 & mask) >> rhs.u64;
+            rs = (int64_t)ru;
+        }
+        break;
+    default:
+        cev_diag_errorf(s->diags, span, "unsupported operator '%s' in comptime expression",
+                        cev_token_kind_name(op));
+        return false;
+    }
+
+    memset(out, 0, sizeof(*out));
+    out->kind = CTV_INT;
+    out->ty = ty;
+    out->is_signed = is_signed;
+    out->i64 = rs;
+    out->u64 = ru;
+    return true;
+}
+
+static CevStr ct_format_inst_name(Sema *s, const CtEvalCtx *ctx, bool is_aux) {
+    CevBuf b;
+    cev_buf_init(&b, s->arena);
+    if (ctx != NULL && ctx->fn != NULL) {
+        cev_buf_put_str(&b, ctx->fn->name);
+        if (ctx->has_active_cache && ctx->active_cache_idx < s->ct_cache_count) {
+            const CtFnCacheEntry *ent = &s->ct_cache[ctx->active_cache_idx];
+            cev_buf_putc(&b, '(');
+            for (size_t i = 0u; i < ent->arg_count; i++) {
+                if (i > 0u) cev_buf_puts(&b, ", ");
+                const CtVal *a = &ent->args[i];
+                if (a->kind == CTV_TYPE) {
+                    cev_buf_puts(&b, type_str(s, a->type_val));
+                } else if (a->kind == CTV_INT) {
+                    if (a->is_signed) cev_buf_printf(&b, "%lld", (long long)a->i64);
+                    else cev_buf_printf(&b, "%llu", (unsigned long long)a->u64);
+                } else if (a->kind == CTV_BOOL) {
+                    cev_buf_puts(&b, a->bval ? "true" : "false");
+                } else if (a->kind == CTV_STR) {
+                    cev_buf_putc(&b, '"');
+                    cev_buf_put_str(&b, cev_str_from((const char *)a->sbytes, a->slen));
+                    cev_buf_putc(&b, '"');
+                }
+            }
+            cev_buf_putc(&b, ')');
+        }
+    } else {
+        cev_buf_puts(&b, "__ct");
+    }
+    if (is_aux && ctx != NULL) {
+        cev_buf_printf(&b, ".__emit_%zu", ctx->aux_emit_ordinal);
+    }
+    if (b.oom) {
+        s->diags->oom = true;
+        return cev_str_from("__ct", 4u);
+    }
+    return cev_buf_finish(&b);
+}
+
+static CevStr ct_make_link_name(Sema *s, const CtEvalCtx *ctx) {
+    char buf[96];
+    CevStr fn_nm = (ctx != NULL && ctx->fn != NULL) ? ctx->fn->name : cev_str_from("anon", 4u);
+    int n = snprintf(buf, sizeof(buf), "__cev_ct_%zu_%.*s",
+                     s->next_ct_decl_id++, (int)fn_nm.len, fn_nm.ptr);
+    if (n <= 0) return cev_str_from("__cev_ct", 8u);
+    char *copy = cev_arena_alloc(s->arena, (size_t)n + 1u, 1u);
+    if (copy == NULL) {
+        s->diags->oom = true;
+        return cev_str_from("__cev_ct", 8u);
+    }
+    memcpy(copy, buf, (size_t)n + 1u);
+    return cev_str_from(copy, (size_t)n);
+}
+
+static bool ct_emit_struct(Sema *s, CtEvalCtx *ctx, const CevExpr *e, CtVal *out) {
+    if (ctx == NULL || ctx->fn == NULL) {
+        cev_diag_errorf(s->diags, e->span, "'@emit struct' is only allowed inside 'comptime fn'");
+        return false;
+    }
+    bool is_tail = ctx->in_tail_return && ctx->has_active_cache &&
+                   ctx->active_cache_idx < s->ct_cache_count;
+    CevStructDecl *sd = cev_arena_alloc(s->arena, sizeof(CevStructDecl), sizeof(void *));
+    if (sd == NULL) {
+        s->diags->oom = true;
+        ctx->failed = true;
+        return false;
+    }
+    memset(sd, 0, sizeof(*sd));
+    sd->name = ct_format_inst_name(s, ctx, !is_tail);
+    if (!is_tail) ctx->aux_emit_ordinal++;
+    sd->link_name = ct_make_link_name(s, ctx);
+    sd->pkg_id = ctx->fn->pkg_id;
+    sd->file_id = ctx->fn->file_id;
+    sd->is_pub = ctx->fn->is_pub;
+    sd->field_count = e->as.emit_struct.field_count;
+    sd->span = e->span;
+    if (sd->field_count > 0u) {
+        sd->fields = cev_arena_alloc(s->arena, sd->field_count * sizeof(CevStructField), sizeof(void *));
+        if (sd->fields == NULL) {
+            s->diags->oom = true;
+            ctx->failed = true;
+            return false;
+        }
+        memcpy(sd->fields, e->as.emit_struct.fields, sd->field_count * sizeof(CevStructField));
+        for (size_t j = 0u; j < sd->field_count; j++) {
+            sd->fields[j].resolved_type = NULL;
+        }
+    }
+
+    SemaType *st = make_type(s, STY_STRUCT);
+    if (st == NULL) {
+        ctx->failed = true;
+        return false;
+    }
+    st->as.strct.decl = sd;
+    sd->resolved_type = st;
+
+    size_t new_count = s->prog->struct_count + 1u;
+    CevStructDecl **next_structs = cev_arena_alloc(
+        s->arena, new_count * sizeof(CevStructDecl *), sizeof(void *));
+    if (next_structs == NULL) {
+        s->diags->oom = true;
+        ctx->failed = true;
+        return false;
+    }
+    if (s->prog->struct_count > 0u) {
+        memcpy(next_structs, s->prog->structs, s->prog->struct_count * sizeof(CevStructDecl *));
+    }
+    next_structs[s->prog->struct_count] = sd;
+    s->prog->structs = next_structs;
+    s->prog->struct_count = new_count;
+
+    CtVal tv;
+    memset(&tv, 0, sizeof(tv));
+    tv.kind = CTV_TYPE;
+    tv.ty = s->ty_type;
+    tv.type_val = st;
+
+    /* Pre-register shell in cache slot on tail return so recursive Node(T) resolves cleanly. */
+    if (is_tail) {
+        s->ct_cache[ctx->active_cache_idx].state = 2u; /* SHELL_READY */
+        s->ct_cache[ctx->active_cache_idx].result = tv;
+    }
+
+    bool saved_tail = ctx->in_tail_return;
+    ctx->in_tail_return = false;
+    for (size_t j = 0u; j < sd->field_count; j++) {
+        for (size_t k = 0u; k < j; k++) {
+            if (cev_str_eq(sd->fields[k].name, sd->fields[j].name)) {
+                cev_diag_errorf_note(s->diags, sd->fields[j].span, sd->fields[k].span,
+                                     "previous field here",
+                                     "duplicate field '%.*s' in struct '%.*s'",
+                                     (int)sd->fields[j].name.len, sd->fields[j].name.ptr,
+                                     (int)sd->name.len, sd->name.ptr);
+                ctx->failed = true;
+                ctx->in_tail_return = saved_tail;
+                return false;
+            }
+        }
+        SemaType *ft = resolve_type(s, sd->fields[j].type);
+        if (ft == NULL) {
+            ctx->failed = true;
+            ctx->in_tail_return = saved_tail;
+            return false;
+        }
+        if (ft->kind == STY_VOID) {
+            cev_diag_errorf(s->diags, sd->fields[j].span, "struct field cannot have type 'void'");
+            ctx->failed = true;
+            ctx->in_tail_return = saved_tail;
+            return false;
+        }
+        sd->fields[j].resolved_type = ft;
+    }
+    ctx->in_tail_return = saved_tail;
+    *out = tv;
+    return true;
+}
+
+static bool ct_emit_enum(Sema *s, CtEvalCtx *ctx, const CevExpr *e, CtVal *out) {
+    if (ctx == NULL || ctx->fn == NULL) {
+        cev_diag_errorf(s->diags, e->span, "'@emit enum' is only allowed inside 'comptime fn'");
+        return false;
+    }
+    bool is_tail = ctx->in_tail_return && ctx->has_active_cache &&
+                   ctx->active_cache_idx < s->ct_cache_count;
+    CevEnumDecl *ed = cev_arena_alloc(s->arena, sizeof(CevEnumDecl), sizeof(void *));
+    if (ed == NULL) {
+        s->diags->oom = true;
+        ctx->failed = true;
+        return false;
+    }
+    memset(ed, 0, sizeof(*ed));
+    ed->name = ct_format_inst_name(s, ctx, !is_tail);
+    if (!is_tail) ctx->aux_emit_ordinal++;
+    ed->link_name = ct_make_link_name(s, ctx);
+    ed->pkg_id = ctx->fn->pkg_id;
+    ed->file_id = ctx->fn->file_id;
+    ed->is_pub = ctx->fn->is_pub;
+    ed->tag_type = e->as.emit_enum.tag_type;
+    ed->variant_count = e->as.emit_enum.variant_count;
+    ed->span = e->span;
+    if (ed->variant_count > 0u) {
+        ed->variants = cev_arena_alloc(s->arena, ed->variant_count * sizeof(CevEnumVariant), sizeof(void *));
+        if (ed->variants == NULL) {
+            s->diags->oom = true;
+            ctx->failed = true;
+            return false;
+        }
+        memcpy(ed->variants, e->as.emit_enum.variants, ed->variant_count * sizeof(CevEnumVariant));
+        for (size_t j = 0u; j < ed->variant_count; j++) {
+            ed->variants[j].resolved_payload = NULL;
+        }
+    }
+
+    SemaType *et = make_type(s, STY_ENUM);
+    if (et == NULL) {
+        ctx->failed = true;
+        return false;
+    }
+    et->as.enm.decl = ed;
+    ed->resolved_type = et;
+
+    size_t new_count = s->prog->enum_count + 1u;
+    CevEnumDecl **next_enums = cev_arena_alloc(
+        s->arena, new_count * sizeof(CevEnumDecl *), sizeof(void *));
+    if (next_enums == NULL) {
+        s->diags->oom = true;
+        ctx->failed = true;
+        return false;
+    }
+    if (s->prog->enum_count > 0u) {
+        memcpy(next_enums, s->prog->enums, s->prog->enum_count * sizeof(CevEnumDecl *));
+    }
+    next_enums[s->prog->enum_count] = ed;
+    s->prog->enums = next_enums;
+    s->prog->enum_count = new_count;
+
+    CtVal tv;
+    memset(&tv, 0, sizeof(tv));
+    tv.kind = CTV_TYPE;
+    tv.ty = s->ty_type;
+    tv.type_val = et;
+
+    if (is_tail) {
+        s->ct_cache[ctx->active_cache_idx].state = 2u; /* SHELL_READY */
+        s->ct_cache[ctx->active_cache_idx].result = tv;
+    }
+
+    bool saved_tail = ctx->in_tail_return;
+    ctx->in_tail_return = false;
+    if (ed->tag_type == NULL) {
+        ed->resolved_tag_type = s->ty_u32;
+    } else {
+        SemaType *rt = resolve_type(s, ed->tag_type);
+        if (rt == NULL) {
+            ctx->failed = true;
+            ctx->in_tail_return = saved_tail;
+            return false;
+        }
+        if (rt->kind != STY_INT || rt->is_const) {
+            cev_diag_errorf(s->diags, ed->tag_type->span,
+                            "enum tag type must be a non-const integer type, got '%s'",
+                            type_str(s, rt));
+            ctx->failed = true;
+            ctx->in_tail_return = saved_tail;
+            return false;
+        }
+        ed->resolved_tag_type = rt;
+    }
+
+    int64_t min_s = 0, max_s = 0;
+    uint64_t max_u = 0u;
+    int_type_bounds(ed->resolved_tag_type, &min_s, &max_s, &max_u);
+    (void)min_s;
+    bool is_signed_tag = ed->resolved_tag_type->as.int_ty.is_signed;
+    bool have_prev = false;
+    int64_t prev_s = 0;
+    uint64_t prev_u = 0u;
+    ed->has_payload = false;
+
+    for (size_t j = 0u; j < ed->variant_count; j++) {
+        CevEnumVariant *v = &ed->variants[j];
+        for (size_t k = 0u; k < j; k++) {
+            if (cev_str_eq(ed->variants[k].name, v->name)) {
+                cev_diag_errorf_note(s->diags, v->span, ed->variants[k].span,
+                                     "previous variant here",
+                                     "duplicate variant '%.*s' in enum '%.*s'",
+                                     (int)v->name.len, v->name.ptr,
+                                     (int)ed->name.len, ed->name.ptr);
+                ctx->failed = true;
+                ctx->in_tail_return = saved_tail;
+                return false;
+            }
+        }
+        if (v->payload_type != NULL) {
+            SemaType *pt = resolve_type(s, v->payload_type);
+            if (pt == NULL) {
+                ctx->failed = true;
+                ctx->in_tail_return = saved_tail;
+                return false;
+            }
+            if (pt->kind == STY_VOID) {
+                cev_diag_errorf(s->diags, v->span, "enum variant payload cannot have type 'void'");
+                ctx->failed = true;
+                ctx->in_tail_return = saved_tail;
+                return false;
+            }
+            v->resolved_payload = pt;
+            ed->has_payload = true;
+        }
+        if (v->tag_expr != NULL) {
+            if (!int_literal_fits(v->tag_expr->as.num_lit.text,
+                                  v->tag_expr->as.num_lit.is_neg,
+                                  ed->resolved_tag_type)) {
+                cev_diag_errorf(s->diags, v->tag_expr->span,
+                                "enum tag value out of range for '%s'",
+                                type_str(s, ed->resolved_tag_type));
+                ctx->failed = true;
+                ctx->in_tail_return = saved_tail;
+                return false;
+            }
+            extract_int_pat_value(v->tag_expr, ed->resolved_tag_type,
+                                  &v->tag_signed, &v->tag_unsigned);
+        } else if (is_signed_tag) {
+            if (!have_prev) v->tag_signed = 0;
+            else if (prev_s == max_s) {
+                cev_diag_errorf(s->diags, v->span, "enum tag value overflows '%s'",
+                                type_str(s, ed->resolved_tag_type));
+                ctx->failed = true;
+                ctx->in_tail_return = saved_tail;
+                return false;
+            } else {
+                v->tag_signed = prev_s + 1;
+            }
+        } else {
+            if (!have_prev) v->tag_unsigned = 0u;
+            else if (prev_u == max_u) {
+                cev_diag_errorf(s->diags, v->span, "enum tag value overflows '%s'",
+                                type_str(s, ed->resolved_tag_type));
+                ctx->failed = true;
+                ctx->in_tail_return = saved_tail;
+                return false;
+            } else {
+                v->tag_unsigned = prev_u + 1u;
+            }
+        }
+        prev_s = v->tag_signed;
+        prev_u = v->tag_unsigned;
+        have_prev = true;
+        for (size_t k = 0u; k < j; k++) {
+            bool dup = is_signed_tag
+                           ? (ed->variants[k].tag_signed == v->tag_signed)
+                           : (ed->variants[k].tag_unsigned == v->tag_unsigned);
+            if (dup) {
+                cev_diag_errorf_note(s->diags, v->span, ed->variants[k].span,
+                                     "previous variant with same tag value here",
+                                     "duplicate enum tag value for variant '%.*s'",
+                                     (int)v->name.len, v->name.ptr);
+                ctx->failed = true;
+                ctx->in_tail_return = saved_tail;
+                return false;
+            }
+        }
+    }
+    ctx->in_tail_return = saved_tail;
+    *out = tv;
+    return true;
+}
+
+static bool ct_eval_expr(Sema *s, CtEvalCtx *ctx, const CevExpr *e, SemaType *hint, CtVal *out) {
+    if (e == NULL || (ctx != NULL && ctx->failed)) return false;
+    if (!ct_step(s, ctx, e->span)) return false;
+    memset(out, 0, sizeof(*out));
+
+    switch (e->kind) {
+    case EXPR_INT: {
+        uint64_t mag = 0u;
+        if (!parse_u64_literal(e->as.num_lit.text, &mag)) {
+            cev_diag_errorf(s->diags, e->span, "integer literal out of 64-bit range");
+            return false;
+        }
+        out->kind = CTV_INT;
+        out->ty = s->ty_untyped_int;
+        if (e->as.num_lit.is_neg) {
+            if (mag > (uint64_t)INT64_MAX + 1ULL) {
+                cev_diag_errorf(s->diags, e->span, "negative integer literal out of i64 range");
+                return false;
+            }
+            out->is_signed = true;
+            out->i64 = (mag == (uint64_t)INT64_MAX + 1ULL) ? INT64_MIN : -(int64_t)mag;
+            out->u64 = (uint64_t)out->i64;
+        } else {
+            out->is_signed = false;
+            out->u64 = mag;
+            out->i64 = (int64_t)mag;
+        }
+        return true;
+    }
+    case EXPR_CHAR:
+        out->kind = CTV_INT;
+        out->ty = s->ty_untyped_char;
+        out->is_signed = false;
+        out->u64 = (uint64_t)e->as.char_lit.value;
+        out->i64 = (int64_t)e->as.char_lit.value;
+        return true;
+    case EXPR_BOOL:
+        out->kind = CTV_BOOL;
+        out->ty = s->ty_bool;
+        out->bval = e->as.bool_lit.value;
+        return true;
+    case EXPR_STR:
+        out->kind = CTV_STR;
+        out->ty = s->ty_str;
+        out->sbytes = e->as.str_lit.bytes;
+        out->slen = e->as.str_lit.byte_len;
+        return true;
+    case EXPR_TYPE_ARG: {
+        if (hint != NULL && hint->kind != STY_TYPE) {
+            return ct_eval_type_arg_as_val(s, ctx, e->as.type_query.type, hint, out);
+        }
+        SemaType *rt = resolve_type(s, e->as.type_query.type);
+        if (rt == NULL) return false;
+        out->kind = CTV_TYPE;
+        out->ty = s->ty_type;
+        out->type_val = rt;
+        return true;
+    }
+    case EXPR_EMIT_STRUCT:
+        return ct_emit_struct(s, ctx, e, out);
+    case EXPR_EMIT_ENUM:
+        return ct_emit_enum(s, ctx, e, out);
+    case EXPR_IDENT: {
+        CevStr nm = e->as.ident.name;
+        if (ctx != NULL) {
+            CtLocal *lv = ct_lookup_var(ctx->scope, nm);
+            if (lv != NULL) {
+                *out = lv->val;
+                return true;
+            }
+        }
+        CevGlobalDecl *gd = lookup_global(s, nm);
+        if (gd != NULL) {
+            return eval_global_const_ct(s, gd, e->span, out);
+        }
+        /* Allow builtin/named type identifiers as comptime type expressions. */
+        CevType tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        tmp.kind = TY_NAMED;
+        tmp.span = e->span;
+        tmp.as.named.name = nm;
+        SemaType *rt = resolve_type(s, &tmp);
+        if (rt != NULL) {
+            out->kind = CTV_TYPE;
+            out->ty = s->ty_type;
+            out->type_val = rt;
+            return true;
+        }
+        return false;
+    }
+    case EXPR_POSTFIX_FIELD: {
+        if (e->as.field.target->kind == EXPR_IDENT) {
+            uint32_t tpkg = 0u;
+            if (resolve_import_alias(s, e->as.field.target->as.ident.name, &tpkg)) {
+                CevGlobalDecl *gd = lookup_global_in_pkg(s, tpkg, e->as.field.field);
+                if (gd != NULL) {
+                    if (tpkg != s->cur_pkg_id && !gd->is_pub) {
+                        CevStr pn = pkg_display_name(s, tpkg);
+                        cev_diag_errorf(s->diags, e->span,
+                                        "cannot access private global '%.*s' from package '%.*s'",
+                                        (int)gd->name.len, gd->name.ptr, (int)pn.len, pn.ptr);
+                        return false;
+                    }
+                    return eval_global_const_ct(s, gd, e->span, out);
+                }
+                CevType tmp;
+                memset(&tmp, 0, sizeof(tmp));
+                tmp.kind = TY_NAMED;
+                tmp.span = e->span;
+                tmp.as.named.pkg_alias = e->as.field.target->as.ident.name;
+                tmp.as.named.name = e->as.field.field;
+                SemaType *rt = resolve_type(s, &tmp);
+                if (rt != NULL) {
+                    out->kind = CTV_TYPE;
+                    out->ty = s->ty_type;
+                    out->type_val = rt;
+                    return true;
+                }
+                return false;
+            }
+        }
+        cev_diag_errorf(s->diags, e->span, "unsupported field expression in comptime evaluation");
+        return false;
+    }
+    case EXPR_TYPE_SIZE:
+    case EXPR_TYPE_ALIGN: {
+        SemaType *qt = resolve_type(s, e->as.type_query.type);
+        if (qt == NULL) return false;
+        CevTypeLayout qlo = { 0u, 1u };
+        CevLayoutStatus qst = cev_type_layout(qt, &s->arena->allocator, &qlo);
+        if (qst == CEV_LAYOUT_ERR_OOM) {
+            s->diags->oom = true;
+            return false;
+        }
+        if (qst != CEV_LAYOUT_OK) {
+            cev_diag_errorf(s->diags, e->span,
+                            "cannot evaluate layout of '%s' in comptime expression (%s)",
+                            type_str(s, qt), cev_layout_status_name(qst));
+            return false;
+        }
+        uint64_t val = (e->kind == EXPR_TYPE_SIZE) ? qlo.size : qlo.align;
+        out->kind = CTV_INT;
+        out->ty = s->ty_usize;
+        out->is_signed = false;
+        out->u64 = val;
+        out->i64 = (int64_t)val;
+        return true;
+    }
+    case EXPR_POSTFIX_CAST: {
+        SemaType *dst = resolve_type(s, e->as.cast.type);
+        if (dst == NULL) return false;
+        CtVal src;
+        if (!ct_eval_expr(s, ctx, e->as.cast.target, dst, &src)) return false;
+        if (dst->kind != STY_INT || src.kind != CTV_INT) {
+            cev_diag_errorf(s->diags, e->span,
+                            "comptime '.@cast' only supports integer-to-integer casts");
+            return false;
+        }
+        uint8_t bits = dst->as.int_ty.is_size ? 64u : dst->as.int_ty.bits;
+        uint64_t mask = (bits == 64u) ? UINT64_MAX : ((1ULL << bits) - 1ULL);
+        uint64_t raw = src.u64 & mask;
+        out->kind = CTV_INT;
+        out->ty = dst;
+        out->is_signed = dst->as.int_ty.is_signed;
+        if (out->is_signed && bits < 64u && (raw & (1ULL << (bits - 1u))) != 0u) {
+            out->i64 = (int64_t)(raw | ~mask);
+            out->u64 = (uint64_t)out->i64;
+        } else {
+            out->u64 = raw;
+            out->i64 = (int64_t)raw;
+        }
+        return true;
+    }
+    case EXPR_BUILTIN_CALL: {
+        CevStr bn = e->as.builtin.name;
+        if (cev_str_eq_cstr(bn, "@compile_error")) {
+            if (e->as.builtin.arg_count != 1u) {
+                cev_diag_errorf(s->diags, e->span,
+                                "builtin '@compile_error' expects 1 string argument, got %zu",
+                                e->as.builtin.arg_count);
+                if (ctx != NULL) ctx->failed = true;
+                return false;
+            }
+            CtVal mv;
+            if (!ct_eval_expr(s, ctx, e->as.builtin.args[0], s->ty_str, &mv)) {
+                if (ctx != NULL) ctx->failed = true;
+                return false;
+            }
+            if (mv.kind != CTV_STR) {
+                cev_diag_errorf(s->diags, e->as.builtin.args[0]->span,
+                                "'@compile_error' argument must be a compile-time 'str'");
+                if (ctx != NULL) ctx->failed = true;
+                return false;
+            }
+            cev_diag_errorf(s->diags, e->span, "compile error: %.*s",
+                            (int)mv.slen, (const char *)mv.sbytes);
+            if (ctx != NULL) ctx->failed = true;
+            return false;
+        }
+        if (cev_str_eq_cstr(bn, "@not")) {
+            if (e->as.builtin.arg_count != 1u) {
+                cev_diag_errorf(s->diags, e->span, "'@not' expects 1 argument");
+                return false;
+            }
+            CtVal v;
+            if (!ct_eval_expr(s, ctx, e->as.builtin.args[0], s->ty_bool, &v)) return false;
+            if (v.kind != CTV_BOOL) {
+                cev_diag_errorf(s->diags, e->span, "'@not' expects 'bool'");
+                return false;
+            }
+            out->kind = CTV_BOOL;
+            out->ty = s->ty_bool;
+            out->bval = !v.bval;
+            return true;
+        }
+        if (cev_str_eq_cstr(bn, "@neg")) {
+            if (e->as.builtin.arg_count != 1u) {
+                cev_diag_errorf(s->diags, e->span, "'@neg' expects 1 argument");
+                return false;
+            }
+            CtVal v;
+            if (!ct_eval_expr(s, ctx, e->as.builtin.args[0], hint, &v)) return false;
+            if (v.kind != CTV_INT) {
+                cev_diag_errorf(s->diags, e->span, "'@neg' expects an integer");
+                return false;
+            }
+            if (v.ty == NULL || v.ty->kind != STY_INT) {
+                if (hint != NULL && hint->kind == STY_INT) {
+                    if (!ct_coerce_val(s, &v, hint, e->span)) return false;
+                } else {
+                    if (!ct_coerce_val(s, &v, s->ty_i64, e->span)) return false;
+                }
+            }
+            if (!v.is_signed) {
+                cev_diag_errorf(s->diags, e->span, "cannot negate unsigned integer in comptime expression");
+                return false;
+            }
+            int64_t min_s = 0, max_s = 0;
+            uint64_t max_u = 0u;
+            int_type_bounds(v.ty, &min_s, &max_s, &max_u);
+            if (v.i64 == min_s) {
+                cev_diag_errorf(s->diags, e->span, "integer overflow in comptime '@neg'");
+                return false;
+            }
+            out->kind = CTV_INT;
+            out->ty = v.ty;
+            out->is_signed = true;
+            out->i64 = -v.i64;
+            out->u64 = (uint64_t)out->i64;
+            return true;
+        }
+        if (cev_str_eq_cstr(bn, "@bnot")) {
+            if (e->as.builtin.arg_count != 1u) {
+                cev_diag_errorf(s->diags, e->span, "'@bnot' expects 1 argument");
+                return false;
+            }
+            CtVal v;
+            if (!ct_eval_expr(s, ctx, e->as.builtin.args[0], hint, &v)) return false;
+            if (v.kind != CTV_INT) {
+                cev_diag_errorf(s->diags, e->span, "'@bnot' expects an integer");
+                return false;
+            }
+            if (v.ty == NULL || v.ty->kind != STY_INT) {
+                if (!ct_coerce_val(s, &v, (hint != NULL && hint->kind == STY_INT) ? hint : s->ty_usize, e->span)) {
+                    return false;
+                }
+            }
+            uint8_t bits = v.ty->as.int_ty.is_size ? 64u : v.ty->as.int_ty.bits;
+            uint64_t mask = (bits == 64u) ? UINT64_MAX : ((1ULL << bits) - 1ULL);
+            uint64_t raw = (~v.u64) & mask;
+            out->kind = CTV_INT;
+            out->ty = v.ty;
+            out->is_signed = v.is_signed;
+            if (v.is_signed && bits < 64u && (raw & (1ULL << (bits - 1u))) != 0u) {
+                out->i64 = (int64_t)(raw | ~mask);
+                out->u64 = (uint64_t)out->i64;
+            } else {
+                out->u64 = raw;
+                out->i64 = (int64_t)raw;
+            }
+            return true;
+        }
+        cev_diag_errorf(s->diags, e->span,
+                        "builtin '%.*s' is not supported in 'comptime fn' evaluation",
+                        (int)bn.len, bn.ptr);
+        return false;
+    }
+    case EXPR_BINARY: {
+        CevTokenKind op = e->as.binary.op;
+        if (op == TOK_AND_AND || op == TOK_OR_OR) {
+            CtVal lv;
+            if (!ct_eval_expr(s, ctx, e->as.binary.lhs, s->ty_bool, &lv)) return false;
+            if (lv.kind != CTV_BOOL) {
+                cev_diag_errorf(s->diags, e->as.binary.lhs->span, "expected 'bool' operand");
+                return false;
+            }
+            if (op == TOK_AND_AND && !lv.bval) {
+                *out = lv;
+                return true;
+            }
+            if (op == TOK_OR_OR && lv.bval) {
+                *out = lv;
+                return true;
+            }
+            CtVal rv;
+            if (!ct_eval_expr(s, ctx, e->as.binary.rhs, s->ty_bool, &rv)) return false;
+            if (rv.kind != CTV_BOOL) {
+                cev_diag_errorf(s->diags, e->as.binary.rhs->span, "expected 'bool' operand");
+                return false;
+            }
+            *out = rv;
+            return true;
+        }
+        CtVal lv, rv;
+        SemaType *op_hint = (op == TOK_EQ_EQ || op == TOK_NEQ || op == TOK_LT ||
+                             op == TOK_LE || op == TOK_GT || op == TOK_GE)
+                                ? NULL
+                                : hint;
+        if (!ct_eval_expr(s, ctx, e->as.binary.lhs, op_hint, &lv)) return false;
+        SemaType *rhs_hint = (lv.kind == CTV_INT && lv.ty != NULL && lv.ty->kind == STY_INT)
+                                 ? lv.ty
+                                 : op_hint;
+        if (!ct_eval_expr(s, ctx, e->as.binary.rhs, rhs_hint, &rv)) return false;
+        if ((op == TOK_EQ_EQ || op == TOK_NEQ) &&
+            (lv.kind == CTV_BOOL || lv.kind == CTV_TYPE || lv.kind == CTV_STR)) {
+            if (lv.kind != rv.kind) {
+                cev_diag_errorf(s->diags, e->span, "incompatible types in comptime comparison");
+                return false;
+            }
+            bool eq = ct_val_eq(&lv, &rv);
+            out->kind = CTV_BOOL;
+            out->ty = s->ty_bool;
+            out->bval = (op == TOK_EQ_EQ) ? eq : !eq;
+            return true;
+        }
+        if (lv.kind != CTV_INT || rv.kind != CTV_INT) {
+            cev_diag_errorf(s->diags, e->span, "expected integer operands in comptime binary expression");
+            return false;
+        }
+        if (lv.ty != NULL && lv.ty->kind == STY_UNTYPED_INT &&
+            rv.ty != NULL && rv.ty->kind == STY_UNTYPED_INT &&
+            op_hint != NULL && op_hint->kind == STY_INT) {
+            if (!ct_coerce_val(s, &lv, op_hint, e->as.binary.lhs->span)) return false;
+        }
+        return ct_eval_int_binop(s, op, lv, rv, e->span, out);
+    }
+    case EXPR_IF: {
+        CtVal cv;
+        if (!ct_eval_expr(s, ctx, e->as.if_expr.cond, s->ty_bool, &cv)) return false;
+        if (cv.kind != CTV_BOOL) {
+            cev_diag_errorf(s->diags, e->as.if_expr.cond->span, "'if' condition must be 'bool'");
+            return false;
+        }
+        if (cv.bval) {
+            return ct_eval_expr(s, ctx, e->as.if_expr.then_branch, hint, out);
+        }
+        if (e->as.if_expr.else_branch != NULL) {
+            return ct_eval_expr(s, ctx, e->as.if_expr.else_branch, hint, out);
+        }
+        out->kind = CTV_NONE;
+        out->ty = s->ty_void;
+        return true;
+    }
+    case EXPR_BLOCK: {
+        if (ctx == NULL) {
+            cev_diag_errorf(s->diags, e->span, "block expression requires a comptime function context");
+            return false;
+        }
+        if (!ct_push_scope(s, ctx)) return false;
+        for (size_t i = 0u; i < e->as.block.stmt_count; i++) {
+            if (!ct_eval_stmt(s, ctx, e->as.block.stmts[i])) {
+                ct_pop_scope(ctx);
+                return false;
+            }
+            if (ctx->has_return || ctx->has_break || ctx->has_continue) {
+                break;
+            }
+        }
+        ct_pop_scope(ctx);
+        out->kind = CTV_NONE;
+        out->ty = s->ty_void;
+        return true;
+    }
+    case EXPR_SWITCH: {
+        CtVal cv;
+        if (!ct_eval_expr(s, ctx, e->as.switch_expr.cond, NULL, &cv)) return false;
+        const CevSwitchArm *matched = NULL;
+        for (size_t ai = 0u; ai < e->as.switch_expr.arm_count && matched == NULL; ai++) {
+            const CevSwitchArm *arm = &e->as.switch_expr.arms[ai];
+            if (arm->is_else) {
+                matched = arm;
+                break;
+            }
+            for (size_t pi = 0u; pi < arm->pat_count; pi++) {
+                const CevSwitchPat *pat = &arm->pats[pi];
+                if (pat->kind != SPAT_EXPR || pat->lit_expr == NULL) continue;
+                CtVal pv;
+                if (!ct_eval_expr(s, ctx, pat->lit_expr, cv.ty, &pv)) return false;
+                if (cv.kind == CTV_INT && pv.kind == CTV_INT) {
+                    SemaType *cty = (cv.ty != NULL && cv.ty->kind == STY_INT) ? cv.ty : s->ty_i64;
+                    CtVal c1 = cv, c2 = pv;
+                    if (ct_coerce_val(s, &c1, cty, pat->span) && ct_coerce_val(s, &c2, cty, pat->span) &&
+                        ct_val_eq(&c1, &c2)) {
+                        matched = arm;
+                        break;
+                    }
+                } else if (ct_val_eq(&cv, &pv)) {
+                    matched = arm;
+                    break;
+                }
+            }
+        }
+        if (matched == NULL) {
+            cev_diag_errorf(s->diags, e->span, "non-exhaustive 'switch' in comptime evaluation");
+            return false;
+        }
+        return ct_eval_expr(s, ctx, matched->body, hint, out);
+    }
+    case EXPR_CALL: {
+        const CevExpr *callee = e->as.call.callee;
+        CevFnDecl *fn = NULL;
+        if (callee->kind == EXPR_IDENT) {
+            fn = lookup_fn(s, callee->as.ident.name);
+        } else if (callee->kind == EXPR_POSTFIX_FIELD && callee->as.field.target->kind == EXPR_IDENT) {
+            uint32_t tpkg = 0u;
+            if (!resolve_import_alias(s, callee->as.field.target->as.ident.name, &tpkg)) {
+                cev_diag_errorf(s->diags, callee->span, "unknown package alias '%.*s'",
+                                (int)callee->as.field.target->as.ident.name.len,
+                                callee->as.field.target->as.ident.name.ptr);
+                return false;
+            }
+            fn = lookup_fn_in_pkg(s, tpkg, callee->as.field.field);
+            if (fn != NULL && tpkg != s->cur_pkg_id && !fn->is_pub) {
+                CevStr pn = pkg_display_name(s, tpkg);
+                cev_diag_errorf(s->diags, callee->span,
+                                "cannot access private comptime function '%.*s' from package '%.*s'",
+                                (int)fn->name.len, fn->name.ptr, (int)pn.len, pn.ptr);
+                return false;
+            }
+        }
+        if (fn == NULL || !fn->is_comptime) {
+            cev_diag_errorf(s->diags, e->span,
+                            "only 'comptime fn' calls are allowed inside compile-time type/length expressions");
+            return false;
+        }
+        return eval_comptime_fn_call(s, fn, e->as.call.args, e->as.call.arg_count, e->span, out);
+    }
+    default:
+        cev_diag_errorf(s->diags, e->span, "unsupported expression in 'comptime fn' evaluation");
+        return false;
+    }
+}
+
+static bool ct_eval_stmt(Sema *s, CtEvalCtx *ctx, const CevStmt *st) {
+    if (st == NULL || ctx->failed) return false;
+    if (!ct_step(s, ctx, st->span)) return false;
+
+    switch (st->kind) {
+    case STMT_VAR: {
+        SemaType *ann = NULL;
+        if (st->as.var_decl.type != NULL) {
+            bool saved_allow = s->allow_type_type;
+            s->allow_type_type = true;
+            ann = resolve_type(s, st->as.var_decl.type);
+            s->allow_type_type = saved_allow;
+            if (ann == NULL) {
+                ctx->failed = true;
+                return false;
+            }
+            if (!ct_type_is_supported_val(ann)) {
+                cev_diag_errorf(s->diags, st->span,
+                                "unsupported local type '%s' inside 'comptime fn'",
+                                type_str(s, ann));
+                ctx->failed = true;
+                return false;
+            }
+        }
+        if (st->as.var_decl.init == NULL) {
+            cev_diag_errorf(s->diags, st->span,
+                            "local variable '%.*s' inside 'comptime fn' requires an initializer",
+                            (int)st->as.var_decl.name.len, st->as.var_decl.name.ptr);
+            ctx->failed = true;
+            return false;
+        }
+        CtVal val;
+        if (!ct_eval_expr(s, ctx, st->as.var_decl.init, ann, &val)) {
+            ctx->failed = true;
+            return false;
+        }
+        if (ann != NULL) {
+            if (!ct_coerce_val(s, &val, ann, st->as.var_decl.init->span)) {
+                ctx->failed = true;
+                return false;
+            }
+        } else if (!ct_finalize_default(s, &val, st->as.var_decl.init->span)) {
+            ctx->failed = true;
+            return false;
+        }
+        return ct_declare_var(s, ctx, st->as.var_decl.name, st->as.var_decl.is_const, val, st->span);
+    }
+    case STMT_ASSIGN: {
+        if (st->as.assign.lhs->kind != EXPR_IDENT) {
+            cev_diag_errorf(s->diags, st->as.assign.lhs->span,
+                            "unsupported assignment target in 'comptime fn'");
+            ctx->failed = true;
+            return false;
+        }
+        CtLocal *lv = ct_lookup_var(ctx->scope, st->as.assign.lhs->as.ident.name);
+        if (lv == NULL) {
+            cev_diag_errorf(s->diags, st->as.assign.lhs->span,
+                            "use of undeclared comptime variable '%.*s'",
+                            (int)st->as.assign.lhs->as.ident.name.len,
+                            st->as.assign.lhs->as.ident.name.ptr);
+            ctx->failed = true;
+            return false;
+        }
+        if (lv->is_const) {
+            cev_diag_errorf(s->diags, st->span, "cannot assign to 'const' comptime variable '%.*s'",
+                            (int)lv->name.len, lv->name.ptr);
+            ctx->failed = true;
+            return false;
+        }
+        CtVal rv;
+        if (!ct_eval_expr(s, ctx, st->as.assign.rhs, lv->val.ty, &rv)) {
+            ctx->failed = true;
+            return false;
+        }
+        if (st->as.assign.op == TOK_ASSIGN) {
+            if (!ct_coerce_val(s, &rv, lv->val.ty, st->as.assign.rhs->span)) {
+                ctx->failed = true;
+                return false;
+            }
+            lv->val = rv;
+            return true;
+        }
+        CtVal combined;
+        if (!ct_eval_int_binop(s, st->as.assign.op, lv->val, rv, st->span, &combined)) {
+            ctx->failed = true;
+            return false;
+        }
+        lv->val = combined;
+        return true;
+    }
+    case STMT_RETURN: {
+        if (st->as.ret.value == NULL) {
+            cev_diag_errorf(s->diags, st->span, "'comptime fn' must return a value");
+            ctx->failed = true;
+            return false;
+        }
+        bool saved_tail = ctx->in_tail_return;
+        ctx->in_tail_return = true;
+        CtVal rv;
+        bool ok = ct_eval_expr(s, ctx, st->as.ret.value, ctx->fn->resolved_ret_type, &rv);
+        ctx->in_tail_return = saved_tail;
+        if (!ok) {
+            ctx->failed = true;
+            return false;
+        }
+        if (!ct_coerce_val(s, &rv, ctx->fn->resolved_ret_type, st->as.ret.value->span)) {
+            ctx->failed = true;
+            return false;
+        }
+        ctx->has_return = true;
+        ctx->ret_val = rv;
+        return true;
+    }
+    case STMT_WHILE: {
+        for (;;) {
+            if (!ct_step(s, ctx, st->span)) return false;
+            CtVal cv;
+            if (!ct_eval_expr(s, ctx, st->as.while_stmt.cond, s->ty_bool, &cv)) {
+                ctx->failed = true;
+                return false;
+            }
+            if (cv.kind != CTV_BOOL) {
+                cev_diag_errorf(s->diags, st->as.while_stmt.cond->span, "'while' condition must be 'bool'");
+                ctx->failed = true;
+                return false;
+            }
+            if (!cv.bval) break;
+            CtVal dummy;
+            if (!ct_eval_expr(s, ctx, st->as.while_stmt.body, NULL, &dummy)) {
+                ctx->failed = true;
+                return false;
+            }
+            if (ctx->has_return) break;
+            if (ctx->has_break) {
+                if (!ctx->has_target_label ||
+                    (st->as.while_stmt.has_label && cev_str_eq(st->as.while_stmt.label, ctx->target_label))) {
+                    ctx->has_break = false;
+                    ctx->has_target_label = false;
+                }
+                break;
+            }
+            if (ctx->has_continue) {
+                if (!ctx->has_target_label ||
+                    (st->as.while_stmt.has_label && cev_str_eq(st->as.while_stmt.label, ctx->target_label))) {
+                    ctx->has_continue = false;
+                    ctx->has_target_label = false;
+                    continue;
+                }
+                break;
+            }
+        }
+        return true;
+    }
+    case STMT_FOR: {
+        if (!st->as.for_stmt.is_range) {
+            cev_diag_errorf(s->diags, st->span,
+                            "Step 3C-2 'comptime fn' supports integer range 'for' loops (slice/field unrolling is Step 3C-3)");
+            ctx->failed = true;
+            return false;
+        }
+        CtVal lo, hi;
+        if (!ct_eval_expr(s, ctx, st->as.for_stmt.range_lo, NULL, &lo) ||
+            !ct_eval_expr(s, ctx, st->as.for_stmt.range_hi, lo.ty, &hi)) {
+            ctx->failed = true;
+            return false;
+        }
+        SemaType *rty = (lo.ty != NULL && lo.ty->kind == STY_INT)
+                            ? lo.ty
+                            : ((hi.ty != NULL && hi.ty->kind == STY_INT) ? hi.ty : s->ty_i32);
+        if (!ct_coerce_val(s, &lo, rty, st->as.for_stmt.range_lo->span) ||
+            !ct_coerce_val(s, &hi, rty, st->as.for_stmt.range_hi->span)) {
+            ctx->failed = true;
+            return false;
+        }
+        bool is_s = rty->as.int_ty.is_signed;
+        bool inc = st->as.for_stmt.range_inclusive;
+        CtVal cur = lo;
+        for (;;) {
+            bool cond = false;
+            if (is_s) cond = inc ? (cur.i64 <= hi.i64) : (cur.i64 < hi.i64);
+            else cond = inc ? (cur.u64 <= hi.u64) : (cur.u64 < hi.u64);
+            if (!cond) break;
+            if (!ct_step(s, ctx, st->span)) return false;
+            if (!ct_push_scope(s, ctx)) return false;
+            if (!st->as.for_stmt.val_is_discard) {
+                if (!ct_declare_var(s, ctx, st->as.for_stmt.val_name, true, cur, st->as.for_stmt.val_span)) {
+                    ct_pop_scope(ctx);
+                    return false;
+                }
+            }
+            CtVal dummy;
+            bool ok = ct_eval_expr(s, ctx, st->as.for_stmt.body, NULL, &dummy);
+            ct_pop_scope(ctx);
+            if (!ok) {
+                ctx->failed = true;
+                return false;
+            }
+            if (ctx->has_return) break;
+            if (ctx->has_break) {
+                if (!ctx->has_target_label ||
+                    (st->as.for_stmt.has_label && cev_str_eq(st->as.for_stmt.label, ctx->target_label))) {
+                    ctx->has_break = false;
+                    ctx->has_target_label = false;
+                }
+                break;
+            }
+            if (ctx->has_continue) {
+                if (!ctx->has_target_label ||
+                    (st->as.for_stmt.has_label && cev_str_eq(st->as.for_stmt.label, ctx->target_label))) {
+                    ctx->has_continue = false;
+                    ctx->has_target_label = false;
+                } else {
+                    break;
+                }
+            }
+            /* Overflow-proof termination at inclusive end (safe at T::MAX). */
+            if (inc && (is_s ? (cur.i64 == hi.i64) : (cur.u64 == hi.u64))) {
+                break;
+            }
+            if (is_s) {
+                cur.i64 = (int64_t)((uint64_t)cur.i64 + 1ULL);
+                cur.u64 = (uint64_t)cur.i64;
+            } else {
+                cur.u64 += 1ULL;
+                cur.i64 = (int64_t)cur.u64;
+            }
+        }
+        return true;
+    }
+    case STMT_BREAK:
+        ctx->has_break = true;
+        ctx->has_target_label = st->as.brk.has_label;
+        ctx->target_label = st->as.brk.label;
+        return true;
+    case STMT_CONTINUE:
+        ctx->has_continue = true;
+        ctx->has_target_label = st->as.cont.has_label;
+        ctx->target_label = st->as.cont.label;
+        return true;
+    case STMT_EXPR: {
+        CtVal dummy;
+        if (!ct_eval_expr(s, ctx, st->as.expr_stmt.expr, NULL, &dummy)) {
+            ctx->failed = true;
+            return false;
+        }
+        return true;
+    }
+    default:
+        cev_diag_errorf(s->diags, st->span, "unsupported statement inside 'comptime fn'");
+        ctx->failed = true;
+        return false;
+    }
+}
+
+static bool eval_comptime_fn_call(Sema *s,
+                                  CevFnDecl *fn,
+                                  CevExpr **args,
+                                  size_t arg_count,
+                                  CevSpan call_span,
+                                  CtVal *out_val) {
+    if (fn == NULL || !fn->is_comptime) return false;
+    if (arg_count != fn->param_count) {
+        cev_diag_errorf(s->diags, call_span,
+                        "comptime function '%.*s' expects %zu argument(s), got %zu",
+                        (int)fn->name.len, fn->name.ptr, fn->param_count, arg_count);
+        return false;
+    }
+    size_t cur_depth = (s->ct_ctx != NULL) ? s->ct_ctx->depth : 0u;
+    if (cur_depth >= CEV_CT_FN_MAX_DEPTH) {
+        cev_diag_errorf(s->diags, call_span,
+                        "comptime function recursion depth exceeded (%u)",
+                        (unsigned)CEV_CT_FN_MAX_DEPTH);
+        return false;
+    }
+
+    CtVal *eval_args = NULL;
+    if (arg_count > 0u) {
+        eval_args = cev_arena_alloc(s->arena, arg_count * sizeof(CtVal), sizeof(void *));
+        if (eval_args == NULL) {
+            s->diags->oom = true;
+            return false;
+        }
+    }
+    for (size_t i = 0u; i < arg_count; i++) {
+        SemaType *pty = fn->params[i].resolved_type;
+        if (pty == NULL) return false;
+        memset(&eval_args[i], 0, sizeof(CtVal));
+        if (pty->kind == STY_TYPE) {
+            SemaType *at = NULL;
+            if (!ct_eval_type_arg_as_type(s, args[i], &at)) return false;
+            eval_args[i].kind = CTV_TYPE;
+            eval_args[i].ty = s->ty_type;
+            eval_args[i].type_val = at;
+        } else {
+            if (!ct_eval_expr(s, s->ct_ctx, args[i], pty, &eval_args[i])) return false;
+            if (!ct_coerce_val(s, &eval_args[i], pty, args[i]->span)) return false;
+        }
+    }
+
+    /* Deduplication cache lookup by (defining fn_decl, canonical args). */
+    for (size_t ci = 0u; ci < s->ct_cache_count; ci++) {
+        const CtFnCacheEntry *ent = &s->ct_cache[ci];
+        if (ent->fn != fn || ent->arg_count != arg_count) continue;
+        bool match = true;
+        for (size_t k = 0u; k < arg_count; k++) {
+            if (!ct_val_eq(&ent->args[k], &eval_args[k])) {
+                match = false;
+                break;
+            }
+        }
+        if (!match) continue;
+        if (ent->state == 1u) {
+            cev_diag_errorf(s->diags, call_span,
+                            "cyclic comptime function evaluation: '%.*s(...)'",
+                            (int)fn->name.len, fn->name.ptr);
+            return false;
+        }
+        *out_val = ent->result;
+        return true;
+    }
+
+    if (s->ct_cache_count == s->ct_cache_cap) {
+        size_t ncap = s->ct_cache_cap == 0u ? 16u : s->ct_cache_cap * 2u;
+        CtFnCacheEntry *nc = cev_arena_alloc(s->arena, ncap * sizeof(CtFnCacheEntry), sizeof(void *));
+        if (nc == NULL) {
+            s->diags->oom = true;
+            return false;
+        }
+        if (s->ct_cache_count > 0u) {
+            memcpy(nc, s->ct_cache, s->ct_cache_count * sizeof(CtFnCacheEntry));
+        }
+        s->ct_cache = nc;
+        s->ct_cache_cap = ncap;
+    }
+    size_t cache_idx = s->ct_cache_count++;
+    s->ct_cache[cache_idx].fn = fn;
+    s->ct_cache[cache_idx].args = eval_args;
+    s->ct_cache[cache_idx].arg_count = arg_count;
+    s->ct_cache[cache_idx].state = 1u; /* EVALUATING */
+    memset(&s->ct_cache[cache_idx].result, 0, sizeof(CtVal));
+
+    /* Switch to defining package/file scope (hygienic evaluation). */
+    uint32_t saved_pkg = s->cur_pkg_id;
+    uint32_t saved_file = s->cur_file_id;
+    CtEvalCtx *saved_ctx = s->ct_ctx;
+    bool saved_allow = s->allow_type_type;
+
+    CtEvalCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.fn = fn;
+    ctx.depth = cur_depth + 1u;
+    ctx.active_cache_idx = cache_idx;
+    ctx.has_active_cache = true;
+
+    s->cur_pkg_id = fn->pkg_id;
+    s->cur_file_id = fn->file_id;
+    s->ct_ctx = &ctx;
+    s->allow_type_type = false;
+
+    bool ok = ct_push_scope(s, &ctx);
+    for (size_t i = 0u; ok && i < arg_count; i++) {
+        ok = ct_declare_var(s, &ctx, fn->params[i].name, true, eval_args[i], fn->params[i].span);
+    }
+    if (ok && fn->body != NULL) {
+        for (size_t i = 0u; i < fn->body->as.block.stmt_count; i++) {
+            if (!ct_eval_stmt(s, &ctx, fn->body->as.block.stmts[i])) {
+                ok = false;
+                break;
+            }
+            if (ctx.has_return) break;
+        }
+    }
+    ct_pop_scope(&ctx);
+
+    s->cur_pkg_id = saved_pkg;
+    s->cur_file_id = saved_file;
+    s->ct_ctx = saved_ctx;
+    s->allow_type_type = saved_allow;
+
+    if (!ok || ctx.failed) {
+        s->ct_cache[cache_idx].state = 3u;
+        return false;
+    }
+    if (!ctx.has_return) {
+        cev_diag_errorf(s->diags, fn->span,
+                        "comptime function '%.*s' exited without returning a value",
+                        (int)fn->name.len, fn->name.ptr);
+        s->ct_cache[cache_idx].state = 3u;
+        return false;
+    }
+
+    s->ct_cache[cache_idx].state = 3u; /* DONE */
+    s->ct_cache[cache_idx].result = ctx.ret_val;
+    fn->used_in_comptime = true;
+    *out_val = ctx.ret_val;
+    return true;
+}
+
+static bool eval_comptime_usize(Sema *s, const CevExpr *e, uint64_t *out_val) {
+    CtEvalCtx local_ctx;
+    memset(&local_ctx, 0, sizeof(local_ctx));
+    CtEvalCtx *ctx = (s->ct_ctx != NULL) ? s->ct_ctx : &local_ctx;
+    CtVal v;
+    if (!ct_eval_expr(s, ctx, e, s->ty_usize, &v)) return false;
+    if (!ct_coerce_val(s, &v, s->ty_usize, e->span)) return false;
+    *out_val = v.u64;
+    return true;
+}
+
+static CevComptimeVal *ct_val_to_comptime_val(Sema *s, const CtVal *v) {
+    CevComptimeVal *cv = cev_arena_alloc(s->arena, sizeof(CevComptimeVal), sizeof(void *));
+    if (cv == NULL) {
+        s->diags->oom = true;
+        return NULL;
+    }
+    memset(cv, 0, sizeof(*cv));
+    cv->type = v->ty;
+    if (v->kind == CTV_BOOL) {
+        uint8_t *b = cev_arena_alloc(s->arena, 1u, 1u);
+        if (b == NULL) { s->diags->oom = true; return NULL; }
+        b[0] = v->bval ? 1u : 0u;
+        cv->root.bytes = b;
+        cv->root.size = 1u;
+        cv->root.align = 1u;
+        return cv;
+    }
+    if (v->kind == CTV_INT) {
+        uint64_t nb = (uint64_t)(v->ty->as.int_ty.is_size ? 8u : (v->ty->as.int_ty.bits / 8u));
+        uint8_t *b = cev_arena_alloc(s->arena, (size_t)nb, 8u);
+        if (b == NULL) { s->diags->oom = true; return NULL; }
+        uint64_t raw = v->is_signed ? (uint64_t)v->i64 : v->u64;
+        for (uint64_t i = 0u; i < nb; i++) {
+            b[i] = (uint8_t)((raw >> (i * 8u)) & 0xFFu);
+        }
+        cv->root.bytes = b;
+        cv->root.size = nb;
+        cv->root.align = nb;
+        return cv;
+    }
+    if (v->kind == CTV_STR) {
+        uint8_t *rb = cev_arena_alloc(s->arena, 16u, 8u);
+        if (rb == NULL) { s->diags->oom = true; return NULL; }
+        memset(rb, 0, 16u);
+        uint64_t slen = (uint64_t)v->slen;
+        for (uint64_t i = 0u; i < 8u; i++) {
+            rb[8u + i] = (uint8_t)((slen >> (i * 8u)) & 0xFFu);
+        }
+        cv->root.bytes = rb;
+        cv->root.size = 16u;
+        cv->root.align = 8u;
+        if (v->slen > 0u) {
+            CevComptimeReloc *rel = cev_arena_alloc(s->arena, sizeof(CevComptimeReloc), sizeof(void *));
+            if (rel == NULL) { s->diags->oom = true; return NULL; }
+            memset(rel, 0, sizeof(*rel));
+            rel->offset = 0u;
+            rel->kind = CT_RELOC_CSTR;
+            rel->str_bytes = v->sbytes;
+            rel->str_len = v->slen;
+            cv->root.relocs = rel;
+            cv->root.reloc_count = 1u;
+        }
+        return cv;
+    }
+    return NULL;
+}
+
+static bool try_eval_comptime_type_call_expr(Sema *s, const CevExpr *e, SemaType **out_ty) {
+    if (e == NULL || e->kind != EXPR_CALL) return false;
+    const CevExpr *callee = e->as.call.callee;
+    CevFnDecl *fn = NULL;
+    if (callee->kind == EXPR_IDENT &&
+        lookup_var(s, callee->as.ident.name) == NULL &&
+        lookup_global(s, callee->as.ident.name) == NULL) {
+        fn = lookup_fn(s, callee->as.ident.name);
+    } else if (callee->kind == EXPR_POSTFIX_FIELD &&
+               callee->as.field.target->kind == EXPR_IDENT &&
+               lookup_var(s, callee->as.field.target->as.ident.name) == NULL &&
+               lookup_global(s, callee->as.field.target->as.ident.name) == NULL &&
+               lookup_fn(s, callee->as.field.target->as.ident.name) == NULL) {
+        uint32_t tpkg = 0u;
+        if (resolve_import_alias(s, callee->as.field.target->as.ident.name, &tpkg)) {
+            fn = lookup_fn_in_pkg(s, tpkg, callee->as.field.field);
+            if (fn != NULL && tpkg != s->cur_pkg_id && !fn->is_pub) {
+                CevStr pn = pkg_display_name(s, tpkg);
+                cev_diag_errorf(s->diags, callee->span,
+                                "cannot access private comptime function '%.*s' from package '%.*s'",
+                                (int)fn->name.len, fn->name.ptr, (int)pn.len, pn.ptr);
+                return false;
+            }
+        }
+    }
+    if (fn == NULL || !fn->is_comptime) return false;
+    if (fn->resolved_ret_type == NULL || fn->resolved_ret_type->kind != STY_TYPE) return false;
+    CtVal res;
+    if (!eval_comptime_fn_call(s, fn, e->as.call.args, e->as.call.arg_count, e->span, &res)) {
+        return false;
+    }
+    if (res.kind != CTV_TYPE || res.type_val == NULL) return false;
+    *out_ty = res.type_val;
+    return true;
 }
 
 static bool coerce_expr(Sema *s, CevExpr *e, SemaType *target);
@@ -2985,6 +5131,8 @@ static bool is_const_global_init(const CevExpr *e) {
             if (!is_const_global_init(e->as.struct_lit.fields[i].value)) return false;
         }
         return true;
+    case EXPR_CALL:
+        return e->comptime_val != NULL;
     default:
         return false;
     }
@@ -3143,6 +5291,12 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                                 (int)fn->name.len, fn->name.ptr);
                 return NULL;
             }
+            if (fn->is_comptime) {
+                cev_diag_errorf(s->diags, e->span,
+                                "cannot take 'comptime fn' '%.*s' as a function pointer value",
+                                (int)fn->name.len, fn->name.ptr);
+                return NULL;
+            }
             if (!fn->is_sync && !fn->is_extern) {
                 fn->lower_as_frame = true;
             }
@@ -3155,18 +5309,31 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                         (int)e->as.ident.name.len, e->as.ident.name.ptr);
         return NULL;
     }
+    case EXPR_TYPE_ARG:
+        cev_diag_errorf(s->diags, e->span, "type expression is only allowed in comptime context");
+        return NULL;
+    case EXPR_EMIT_STRUCT:
+        cev_diag_errorf(s->diags, e->span, "'@emit struct' is only allowed inside 'comptime fn'");
+        return NULL;
+    case EXPR_EMIT_ENUM:
+        cev_diag_errorf(s->diags, e->span, "'@emit enum' is only allowed inside 'comptime fn'");
+        return NULL;
     case EXPR_STRUCT_LIT: {
-        CevType tmp_named;
-        tmp_named.kind = TY_NAMED;
-        tmp_named.span = e->span;
-        tmp_named.as.named.pkg_alias = e->as.struct_lit.pkg_alias;
-        tmp_named.as.named.name = e->as.struct_lit.type_name;
-        SemaType *ty = resolve_type(s, &tmp_named);
+        SemaType *ty = NULL;
+        if (e->as.struct_lit.type_expr != NULL) {
+            ty = resolve_type(s, e->as.struct_lit.type_expr);
+        } else {
+            CevType tmp_named;
+            tmp_named.kind = TY_NAMED;
+            tmp_named.span = e->span;
+            tmp_named.as.named.pkg_alias = e->as.struct_lit.pkg_alias;
+            tmp_named.as.named.name = e->as.struct_lit.type_name;
+            ty = resolve_type(s, &tmp_named);
+        }
         if (ty == NULL) return NULL;
         if (ty->kind != STY_STRUCT) {
-            cev_diag_errorf(s->diags, e->span, "'%.*s' is not a struct type",
-                            (int)e->as.struct_lit.type_name.len,
-                            e->as.struct_lit.type_name.ptr);
+            cev_diag_errorf(s->diags, e->span, "'%s' is not a struct type",
+                            type_str(s, ty));
             return NULL;
         }
         CevStructDecl *sd = ty->as.strct.decl;
@@ -3731,6 +5898,12 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                                         (int)fn->name.len, fn->name.ptr);
                         return NULL;
                     }
+                    if (fn->is_comptime) {
+                        cev_diag_errorf(s->diags, e->span,
+                                        "cannot take 'comptime fn' '%.*s' as a function pointer value",
+                                        (int)fn->name.len, fn->name.ptr);
+                        return NULL;
+                    }
                     e->as.field.is_pkg_fn = true;
                     e->as.field.fn_decl = fn;
                     SemaType *ft = make_fn_decl_type(s, fn);
@@ -3768,6 +5941,43 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                 e->sema_type = ed->resolved_type;
                 return e->sema_type;
             }
+        }
+        if (target->kind == EXPR_CALL) {
+            size_t errs_before = s->diags->error_count;
+            SemaType *ct_ty = NULL;
+            if (try_eval_comptime_type_call_expr(s, target, &ct_ty)) {
+                if (ct_ty->kind != STY_ENUM) {
+                    cev_diag_errorf(s->diags, e->span,
+                                    "cannot access '.%.*s' on non-enum comptime type '%s'",
+                                    (int)e->as.field.field.len, e->as.field.field.ptr,
+                                    type_str(s, ct_ty));
+                    return NULL;
+                }
+                CevEnumDecl *ed = ct_ty->as.enm.decl;
+                size_t vidx = 0u;
+                if (!find_enum_variant(ed, e->as.field.field, &vidx)) {
+                    cev_diag_errorf(s->diags, e->span,
+                                    "enum '%.*s' has no variant '%.*s'",
+                                    (int)ed->name.len, ed->name.ptr,
+                                    (int)e->as.field.field.len, e->as.field.field.ptr);
+                    return NULL;
+                }
+                if (ed->variants[vidx].resolved_payload != NULL) {
+                    cev_diag_errorf(
+                        s->diags, e->span,
+                        "enum variant '%.*s.%.*s' requires a payload argument of type '%s'",
+                        (int)ed->name.len, ed->name.ptr,
+                        (int)e->as.field.field.len, e->as.field.field.ptr,
+                        type_str(s, ed->variants[vidx].resolved_payload));
+                    return NULL;
+                }
+                e->as.field.is_enum_val = true;
+                e->as.field.enum_decl = ed;
+                e->as.field.variant_idx = vidx;
+                e->sema_type = ed->resolved_type;
+                return e->sema_type;
+            }
+            if (s->diags->error_count > errs_before) return NULL;
         }
         SemaType *tt = check_expr(s, target);
         if (tt == NULL) return NULL;
@@ -4089,6 +6299,61 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
     }
     case EXPR_CALL: {
         CevExpr *callee = e->as.call.callee;
+        /* Synthesized comptime enum payload constructor: Either(i32, str).Left(42) */
+        if (callee->kind == EXPR_POSTFIX_FIELD &&
+            callee->as.field.target->kind == EXPR_CALL) {
+            size_t errs_before = s->diags->error_count;
+            SemaType *ct_ty = NULL;
+            if (try_eval_comptime_type_call_expr(s, callee->as.field.target, &ct_ty)) {
+                if (ct_ty->kind != STY_ENUM) {
+                    cev_diag_errorf(s->diags, callee->span,
+                                    "cannot construct variant '.%.*s' on non-enum comptime type '%s'",
+                                    (int)callee->as.field.field.len, callee->as.field.field.ptr,
+                                    type_str(s, ct_ty));
+                    return NULL;
+                }
+                CevEnumDecl *ed = ct_ty->as.enm.decl;
+                size_t vidx = 0u;
+                if (!find_enum_variant(ed, callee->as.field.field, &vidx)) {
+                    cev_diag_errorf(s->diags, callee->span,
+                                    "enum '%.*s' has no variant '%.*s'",
+                                    (int)ed->name.len, ed->name.ptr,
+                                    (int)callee->as.field.field.len,
+                                    callee->as.field.field.ptr);
+                    return NULL;
+                }
+                SemaType *pay = ed->variants[vidx].resolved_payload;
+                if (pay == NULL) {
+                    cev_diag_errorf(
+                        s->diags, e->span,
+                        "enum variant '%.*s.%.*s' takes no payload; omit '(...)'",
+                        (int)ed->name.len, ed->name.ptr,
+                        (int)callee->as.field.field.len, callee->as.field.field.ptr);
+                    return NULL;
+                }
+                if (e->as.call.arg_count != 1u) {
+                    cev_diag_errorf(
+                        s->diags, e->span,
+                        "enum variant '%.*s.%.*s' expects 1 payload argument, got %zu",
+                        (int)ed->name.len, ed->name.ptr,
+                        (int)callee->as.field.field.len, callee->as.field.field.ptr,
+                        e->as.call.arg_count);
+                    return NULL;
+                }
+                CevExpr *arg = e->as.call.args[0];
+                if (check_expr(s, arg) == NULL) return NULL;
+                if (!coerce_expr(s, arg, pay)) return NULL;
+                e->as.call.is_enum_init = true;
+                e->as.call.enum_decl = ed;
+                e->as.call.variant_idx = vidx;
+                if (pay->kind == STY_ARRAY && arg->kind != EXPR_ARRAY_LIT) {
+                    e->as.call.codegen_id = s->next_target_id++;
+                }
+                e->sema_type = ed->resolved_type;
+                return e->sema_type;
+            }
+            if (s->diags->error_count > errs_before) return NULL;
+        }
         /* Qualified enum payload constructor: pkg.Enum.Variant(arg) */
         if (callee->kind == EXPR_POSTFIX_FIELD &&
             callee->as.field.target->kind == EXPR_POSTFIX_FIELD &&
@@ -4224,6 +6489,23 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                                         (int)pn.len, pn.ptr);
                         return NULL;
                     }
+                    if (direct->is_comptime) {
+                        CtVal ct_res;
+                        if (!eval_comptime_fn_call(s, direct, e->as.call.args, e->as.call.arg_count,
+                                                   e->span, &ct_res)) {
+                            return NULL;
+                        }
+                        if (ct_res.kind == CTV_TYPE) {
+                            cev_diag_errorf(
+                                s->diags, e->span,
+                                "compile-time 'type' returned by '%.*s' cannot be used as a runtime value",
+                                (int)direct->name.len, direct->name.ptr);
+                            return NULL;
+                        }
+                        e->comptime_val = ct_val_to_comptime_val(s, &ct_res);
+                        e->sema_type = ct_res.ty;
+                        return e->sema_type;
+                    }
                     callee->as.field.is_pkg_fn = true;
                     callee->as.field.fn_decl = direct;
                     ct = make_fn_decl_type(s, direct);
@@ -4235,6 +6517,23 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         if (ct == NULL && callee->kind == EXPR_IDENT && lookup_var(s, callee->as.ident.name) == NULL) {
             CevFnDecl *direct = lookup_fn(s, callee->as.ident.name);
             if (direct != NULL) {
+                if (direct->is_comptime) {
+                    CtVal ct_res;
+                    if (!eval_comptime_fn_call(s, direct, e->as.call.args, e->as.call.arg_count,
+                                               e->span, &ct_res)) {
+                        return NULL;
+                    }
+                    if (ct_res.kind == CTV_TYPE) {
+                        cev_diag_errorf(
+                            s->diags, e->span,
+                            "compile-time 'type' returned by '%.*s' cannot be used as a runtime value",
+                            (int)direct->name.len, direct->name.ptr);
+                        return NULL;
+                    }
+                    e->comptime_val = ct_val_to_comptime_val(s, &ct_res);
+                    e->sema_type = ct_res.ty;
+                    return e->sema_type;
+                }
                 bool is_root_hook = (direct->pkg_id == 0u &&
                                      (cev_str_eq_cstr(direct->name, "main") ||
                                       cev_str_eq_cstr(direct->name, "on_exit")));
@@ -4329,6 +6628,18 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
     }
     case EXPR_BUILTIN_CALL: {
         CevStr name = e->as.builtin.name;
+        if (cev_str_eq_cstr(name, "@compile_error")) {
+            if (e->as.builtin.arg_count != 1u ||
+                e->as.builtin.args[0]->kind != EXPR_STR) {
+                cev_diag_errorf(s->diags, e->span,
+                                "builtin '@compile_error' expects 1 string literal argument");
+                return NULL;
+            }
+            cev_diag_errorf(s->diags, e->span, "compile error: %.*s",
+                            (int)e->as.builtin.args[0]->as.str_lit.byte_len,
+                            (const char *)e->as.builtin.args[0]->as.str_lit.bytes);
+            return NULL;
+        }
         if (cev_str_eq_cstr(name, "@print") || cev_str_eq_cstr(name, "@println")) {
             if (s->runtime_mode == CEV_RT_NONE) {
                 cev_diag_errorf(
@@ -5914,6 +8225,14 @@ bool cev_sema_check(CevProgram *prog,
             return false;
         }
     }
+    if (prog->global_count > 0u) {
+        s.global_ct_state = cev_arena_alloc(arena, prog->global_count * sizeof(uint8_t), 1u);
+        s.global_ct_vals = cev_arena_alloc(arena, prog->global_count * sizeof(CtVal), sizeof(void *));
+        if (s.global_ct_state == NULL || s.global_ct_vals == NULL) {
+            diags->oom = true;
+            return false;
+        }
+    }
 
     /* Pass 0a: register struct & enum placeholders and check duplicate type names */
     for (size_t i = 0u; i < prog->struct_count; i++) {
@@ -5966,6 +8285,60 @@ bool cev_sema_check(CevProgram *prog,
         ed->resolved_type = et;
     }
 
+    /* Pass 0a-comptime: validate & resolve 'comptime fn' signatures before typedefs/fields */
+    for (size_t i = 0u; i < prog->fn_count; i++) {
+        CevFnDecl *fn = prog->fns[i];
+        if (!fn->is_comptime) continue;
+        s.cur_pkg_id = fn->pkg_id;
+        s.cur_file_id = fn->file_id;
+        if (is_builtin_type_name(fn->name)) {
+            cev_diag_errorf(diags, fn->span,
+                            "comptime function cannot shadow builtin type '%.*s'",
+                            (int)fn->name.len, fn->name.ptr);
+        }
+        if (cev_str_eq_cstr(fn->name, "main") ||
+            cev_str_eq_cstr(fn->name, "on_exit") ||
+            is_pkg_lifecycle_name(fn->name)) {
+            cev_diag_errorf(diags, fn->span,
+                            "entry/lifecycle function '%.*s' cannot be declared 'comptime'",
+                            (int)fn->name.len, fn->name.ptr);
+        }
+        for (size_t k = 0u; k < fn->param_count; k++) {
+            s.allow_type_type = true;
+            fn->params[k].resolved_type = resolve_type(&s, fn->params[k].type);
+            s.allow_type_type = false;
+            if (fn->params[k].resolved_type != NULL &&
+                !ct_type_is_supported_val(fn->params[k].resolved_type)) {
+                cev_diag_errorf(
+                    diags, fn->params[k].span,
+                    "comptime function parameter '%.*s' has unsupported type '%s' (allowed: type, integer, bool, str)",
+                    (int)fn->params[k].name.len, fn->params[k].name.ptr,
+                    type_str(&s, fn->params[k].resolved_type));
+            }
+        }
+        if (fn->return_type == NULL) {
+            cev_diag_errorf(diags, fn->span,
+                            "comptime function '%.*s' must declare a return type (e.g. 'type' or 'usize')",
+                            (int)fn->name.len, fn->name.ptr);
+            fn->resolved_ret_type = NULL;
+        } else {
+            s.allow_type_type = true;
+            fn->resolved_ret_type = resolve_type(&s, fn->return_type);
+            s.allow_type_type = false;
+            if (fn->resolved_ret_type != NULL &&
+                !ct_type_is_supported_val(fn->resolved_ret_type)) {
+                cev_diag_errorf(
+                    diags, fn->return_type->span,
+                    "comptime function '%.*s' has unsupported return type '%s' (allowed: type, integer, bool, str)",
+                    (int)fn->name.len, fn->name.ptr,
+                    type_str(&s, fn->resolved_ret_type));
+            }
+        }
+    }
+
+    size_t orig_struct_count = prog->struct_count;
+    size_t orig_enum_count = prog->enum_count;
+
     /* Pass 0b: check duplicate typedef names & resolve typedefs */
     for (size_t i = 0u; i < prog->typedef_count; i++) {
         CevTypedefDecl *td = prog->typedefs[i];
@@ -6001,8 +8374,8 @@ bool cev_sema_check(CevProgram *prog,
         resolve_typedef_idx(&s, i);
     }
 
-    /* Pass 0c: resolve struct fields & enum variants */
-    for (size_t i = 0u; i < prog->struct_count; i++) {
+    /* Pass 0c: resolve source-declared struct fields & enum variants */
+    for (size_t i = 0u; i < orig_struct_count; i++) {
         CevStructDecl *sd = prog->structs[i];
         s.cur_pkg_id = sd->pkg_id;
         s.cur_file_id = sd->file_id;
@@ -6023,7 +8396,7 @@ bool cev_sema_check(CevProgram *prog,
             sd->fields[j].resolved_type = ft;
         }
     }
-    for (size_t i = 0u; i < prog->enum_count; i++) {
+    for (size_t i = 0u; i < orig_enum_count; i++) {
         CevEnumDecl *ed = prog->enums[i];
         if (ed->is_result) continue;
         s.cur_pkg_id = ed->pkg_id;
@@ -6346,6 +8719,9 @@ bool cev_sema_check(CevProgram *prog,
                                      (int)fn->name.len, fn->name.ptr);
             }
         }
+        if (fn->is_comptime) {
+            continue;
+        }
         if (fn->is_reentrant) {
             fn->resolved_qe_type = (fn->qe_type != NULL) ? resolve_type(&s, fn->qe_type) : s.ty_void;
             fn->resolved_reply_type = (fn->reply_type != NULL) ? resolve_type(&s, fn->reply_type) : s.ty_void;
@@ -6660,7 +9036,8 @@ bool cev_sema_check(CevProgram *prog,
     bool any_body_type_err = (diags->error_count != 0u);
     for (size_t i = 0u; i < prog->fn_count; i++) {
         CevFnDecl *fn = prog->fns[i];
-        if (fn->resolved_ret_type == NULL || ((fn->is_extern || fn->is_handler) && fn->body == NULL)) continue;
+        if (fn->is_comptime || fn->resolved_ret_type == NULL ||
+            ((fn->is_extern || fn->is_handler) && fn->body == NULL)) continue;
         s.cur_pkg_id = fn->pkg_id;
         s.cur_file_id = fn->file_id;
         s.cur_fn = fn;
@@ -6714,7 +9091,41 @@ bool cev_sema_check(CevProgram *prog,
         return false;
     }
 
-    /* Final safety check: ensure every synthesized enum/result has a validated layout before MIR/codegen. */
+    /* Final safety check: ensure every synthesized struct/enum/result has a validated layout before MIR/codegen. */
+    for (size_t i = 0u; i < prog->struct_count && !diags->oom; i++) {
+        CevStructDecl *sd = prog->structs[i];
+        if (sd->layout_state == 2u) continue;
+        SemaType tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        tmp.kind = STY_STRUCT;
+        tmp.as.strct.decl = sd;
+        CevTypeLayout lo = { 0u, 1u };
+        CevLayoutStatus st = cev_type_layout(&tmp, &arena->allocator, &lo);
+        if (st == CEV_LAYOUT_ERR_OOM) {
+            diags->oom = true;
+            break;
+        }
+        if (st == CEV_LAYOUT_ERR_CYCLE) {
+            for (size_t j = 0u; j < sd->field_count && !diags->oom; j++) {
+                bool oom = false;
+                if (cev_type_contains_by_value(sd->fields[j].resolved_type, STY_STRUCT, sd,
+                                               &arena->allocator, &oom)) {
+                    cev_diag_errorf(diags, sd->fields[j].span,
+                                    "recursive struct '%.*s' by value is not allowed (use '.*')",
+                                    (int)sd->name.len, sd->name.ptr);
+                }
+                if (oom) diags->oom = true;
+            }
+        } else if (st != CEV_LAYOUT_OK) {
+            cev_diag_errorf(diags, sd->span,
+                            "struct '%.*s' layout failed (%s)",
+                            (int)sd->name.len, sd->name.ptr,
+                            cev_layout_status_name(st));
+        }
+        for (size_t j = 0u; j < sd->field_count && !diags->oom; j++) {
+            (void)validate_type_opt_enums_depth(&s, sd->fields[j].resolved_type, sd->fields[j].span, 0);
+        }
+    }
     for (size_t i = 0u; i < prog->enum_count && !diags->oom; i++) {
         CevEnumDecl *ed = prog->enums[i];
         if (ed->layout_state == 2u) continue;
@@ -6728,12 +9139,27 @@ bool cev_sema_check(CevProgram *prog,
             diags->oom = true;
             break;
         }
-        if (st != CEV_LAYOUT_OK) {
+        if (st == CEV_LAYOUT_ERR_CYCLE) {
+            for (size_t j = 0u; j < ed->variant_count && !diags->oom; j++) {
+                if (ed->variants[j].resolved_payload == NULL) continue;
+                bool oom = false;
+                if (cev_type_contains_by_value(ed->variants[j].resolved_payload, STY_ENUM, ed,
+                                               &arena->allocator, &oom)) {
+                    cev_diag_errorf(diags, ed->variants[j].span,
+                                    "recursive enum '%.*s' by value is not allowed (use '.*')",
+                                    (int)ed->name.len, ed->name.ptr);
+                }
+                if (oom) diags->oom = true;
+            }
+        } else if (st != CEV_LAYOUT_OK) {
             cev_diag_errorf(diags, ed->span,
                             "%s '%.*s' layout failed (%s)",
                             ed->is_result ? "result type" : "enum",
                             (int)ed->name.len, ed->name.ptr,
                             cev_layout_status_name(st));
+        }
+        for (size_t j = 0u; j < ed->variant_count && !diags->oom; j++) {
+            (void)validate_type_opt_enums_depth(&s, ed->variants[j].resolved_payload, ed->variants[j].span, 0);
         }
     }
     if (diags->error_count != 0u || diags->oom) {

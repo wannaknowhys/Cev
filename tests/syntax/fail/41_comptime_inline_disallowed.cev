@@ -1,0 +1,4 @@
+// EXPECT-ERROR: 'comptime fn' cannot be combined with
+comptime inline fn Bad(T: type) type {
+    return T;
+}

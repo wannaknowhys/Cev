@@ -188,6 +188,11 @@ bool cev_sema_check_c_abi_type(CevArena *arena,
             "cannot pass Cev reentrant frame handle '%s' across C ABI 'extern' boundary",
             cev_sema_type_str(arena, diags, t));
         return false;
+    case STY_TYPE:
+        cev_diag_errorf(
+            diags, span,
+            "compile-time 'type' cannot cross C ABI 'extern' boundary");
+        return false;
     default:
         return false;
     }

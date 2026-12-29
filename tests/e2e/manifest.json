@@ -1036,6 +1036,28 @@
       ],
       "expect_rc": 0,
       "expect_stdout": "for_loop_ok\n"
+    },
+    {
+      "name": "87_comptime_fn_and_emit",
+      "file": "tests/e2e/lang/87_comptime_fn_and_emit.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "comptime_emit_ok\n"
+    },
+    {
+      "name": "88_comptime_cross_pkg",
+      "file": "tests/e2e/pkg/comptime_cross_pkg",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "cross_pkg_comptime_ok\n"
     }
   ],
   "ir_checks": [
@@ -1066,6 +1088,38 @@
         "@cev_rt_",
         "@cev_os_",
         "@cev_fn_build_tag"
+      ]
+    },
+    {
+      "name": "Comptime fn zero runtime symbols: Vec/RingBuf/next_pow2/Either never emitted to LLVM IR",
+      "file": "tests/e2e/lang/87_comptime_fn_and_emit.cev",
+      "contains": [
+        "%cev_s___cev_ct_"
+      ],
+      "not_contains": [
+        "@cev_fn_Vec",
+        "@cev_fn_RingBuf",
+        "@cev_fn_next_pow2",
+        "@cev_fn_Either",
+        "@cev_fn_Node"
+      ]
+    },
+    {
+      "name": "Freestanding comptime fn & @emit struct/@emit enum: zero runtime symbols",
+      "file": "tests/e2e/compiler/88_freestanding_comptime_fn.cev",
+      "extra_args": [
+        "--freestanding"
+      ],
+      "contains": [
+        "define i32 @cev_fs_ring_sum",
+        "define i32 @cev_fs_maybe_val"
+      ],
+      "not_contains": [
+        "@cev_rt_",
+        "@cev_os_",
+        "@cev_fn_StaticRing",
+        "@cev_fn_align_up",
+        "@cev_fn_Maybe"
       ]
     },
     {

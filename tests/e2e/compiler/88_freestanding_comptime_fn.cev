@@ -1,0 +1,41 @@
+// Freestanding compile-only test: comptime fn + @emit struct/@emit enum + [N] T with --freestanding
+
+global const SLOTS: usize = 4;
+
+comptime fn align_up(n: usize, a: usize) usize {
+    return ((n + a - 1) / a) * a;
+}
+
+comptime fn StaticRing(T: type, cap: usize) type {
+    if (cap == 0) {
+        @compile_error("StaticRing cap must be > 0");
+    }
+    return @emit struct {
+        buf: [cap] T,
+        head: usize,
+        tail: usize,
+    };
+}
+
+comptime fn Maybe(T: type) type {
+    return @emit enum : u8 {
+        None,
+        Some: T,
+    };
+}
+
+pub extern sync fn cev_fs_ring_sum(r: .* const StaticRing(u32, SLOTS)) u32 {
+    var acc: u32 = 0;
+    for (x in r.*.buf) {
+        acc +%= x;
+    }
+    return acc;
+}
+
+pub extern sync fn cev_fs_maybe_val(flag: bool, x: i32) i32 {
+    const m: Maybe(i32) = if (flag) Maybe(i32).Some(x) else Maybe(i32).None;
+    switch (m) {
+        case .None: { return align_up(13, 8).@cast(i32); }
+        case .Some(v): { return v; }
+    }
+}

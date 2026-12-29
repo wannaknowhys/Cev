@@ -22,6 +22,23 @@ static void dump_type(const CevType *t, CevBuf *out) {
         }
         cev_buf_put_str(out, t->as.named.name);
         break;
+    case TY_CALL:
+        if (t->as.call.pkg_alias.len > 0u) {
+            cev_buf_put_str(out, t->as.call.pkg_alias);
+            cev_buf_putc(out, '.');
+        }
+        cev_buf_put_str(out, t->as.call.name);
+        cev_buf_putc(out, '(');
+        for (size_t i = 0u; i < t->as.call.arg_count; i++) {
+            if (i > 0u) cev_buf_puts(out, ", ");
+            if (t->as.call.args[i]->kind == EXPR_TYPE_ARG) {
+                dump_type(t->as.call.args[i]->as.type_query.type, out);
+            } else {
+                dump_expr(t->as.call.args[i], out, 0);
+            }
+        }
+        cev_buf_putc(out, ')');
+        break;
     case TY_PTR:
         cev_buf_puts(out, ".*");
         if (t->as.ptr.inner != NULL) {
@@ -330,7 +347,15 @@ static void dump_expr(const CevExpr *e, CevBuf *out, int depth) {
         break;
     case EXPR_STRUCT_LIT:
         cev_buf_puts(out, "(struct-lit ");
-        cev_buf_put_str(out, e->as.struct_lit.type_name);
+        if (e->as.struct_lit.type_expr != NULL) {
+            dump_type(e->as.struct_lit.type_expr, out);
+        } else {
+            if (e->as.struct_lit.pkg_alias.len > 0u) {
+                cev_buf_put_str(out, e->as.struct_lit.pkg_alias);
+                cev_buf_putc(out, '.');
+            }
+            cev_buf_put_str(out, e->as.struct_lit.type_name);
+        }
         for (size_t i = 0u; i < e->as.struct_lit.field_count; i++) {
             cev_buf_putc(out, '\n');
             indent(out, depth + 1);
@@ -611,6 +636,39 @@ static void dump_expr(const CevExpr *e, CevBuf *out, int depth) {
         indent(out, depth);
         cev_buf_putc(out, ')');
         break;
+    case EXPR_TYPE_ARG:
+        cev_buf_puts(out, "(type-arg ");
+        dump_type(e->as.type_query.type, out);
+        cev_buf_putc(out, ')');
+        break;
+    case EXPR_EMIT_STRUCT:
+        cev_buf_puts(out, "(emit-struct");
+        for (size_t i = 0u; i < e->as.emit_struct.field_count; i++) {
+            cev_buf_puts(out, " (");
+            cev_buf_put_str(out, e->as.emit_struct.fields[i].name);
+            cev_buf_puts(out, ": ");
+            dump_type(e->as.emit_struct.fields[i].type, out);
+            cev_buf_putc(out, ')');
+        }
+        cev_buf_putc(out, ')');
+        break;
+    case EXPR_EMIT_ENUM:
+        cev_buf_puts(out, "(emit-enum");
+        if (e->as.emit_enum.tag_type != NULL) {
+            cev_buf_puts(out, " : ");
+            dump_type(e->as.emit_enum.tag_type, out);
+        }
+        for (size_t i = 0u; i < e->as.emit_enum.variant_count; i++) {
+            cev_buf_puts(out, " (");
+            cev_buf_put_str(out, e->as.emit_enum.variants[i].name);
+            if (e->as.emit_enum.variants[i].payload_type != NULL) {
+                cev_buf_puts(out, ": ");
+                dump_type(e->as.emit_enum.variants[i].payload_type, out);
+            }
+            cev_buf_putc(out, ')');
+        }
+        cev_buf_putc(out, ')');
+        break;
     case EXPR_RECEIVE:
         cev_buf_puts(out, "(receive)");
         break;
@@ -718,6 +776,8 @@ void cev_ast_dump_buf(const CevProgram *prog, CevBuf *out) {
             cev_buf_puts(out, "(reentrant-fn ");
         } else if (fn->is_inline) {
             cev_buf_puts(out, "(inline-fn ");
+        } else if (fn->is_comptime) {
+            cev_buf_puts(out, "(comptime-fn ");
         } else {
             cev_buf_puts(out, fn->is_sync ? "(sync-fn " : "(fn ");
         }

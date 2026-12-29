@@ -121,6 +121,9 @@ static bool try_eval_immediate(const SemaType *t,
         return true;
     }
     switch (t->kind) {
+    case STY_TYPE:
+        *out_status = CEV_LAYOUT_ERR_INVALID;
+        return true;
     case STY_VOID:
         out->size = 0u;
         out->align = 1u;

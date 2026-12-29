@@ -1,0 +1,17 @@
+// Cross-package nominal identity & package-hygiene E2E test:
+// Notice 'main' does NOT import "std/mem", yet containers.Vec(u32) resolves mem.Allocator
+// hygienically in package 'containers', and main's containers.Vec(u32) is identical to
+// helper's c.Vec(u32) (same cache key: defining comptime fn ID + canonical args).
+const containers = import "containers";
+const helper = import "helper";
+
+fn main() i32 {
+    const v: containers.Vec(u32) = containers.make_empty_u32_vec();
+    const score = helper.sum_meta(v);
+    if (score != 28) { return 1; }
+    const t1 = @type(containers.Vec(u32));
+    const t2 = @type_of(v);
+    if (t1 != t2) { return 2; }
+    @println("cross_pkg_comptime_ok");
+    return 0;
+}

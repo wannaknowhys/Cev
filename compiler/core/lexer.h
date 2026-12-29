@@ -22,6 +22,7 @@ typedef enum {
     TOK_KW_FN,
     TOK_KW_SYNC,
     TOK_KW_INLINE,
+    TOK_KW_COMPTIME,
     TOK_KW_REENTRANT,
     TOK_KW_RECEIVE,
     TOK_KW_REPLY,

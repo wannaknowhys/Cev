@@ -1,0 +1,12 @@
+// EXPECT-ERROR: recursive struct 'BadNode(u32)' by value is not allowed
+comptime fn BadNode(T: type) type {
+    return @emit struct {
+        val: T,
+        next: BadNode(T),
+    };
+}
+
+fn bad() void {
+    var n: BadNode(u32);
+    _ = n;
+}

@@ -1,0 +1,4 @@
+// EXPECT-ERROR: expected 'struct' or 'enum' after '@emit'
+comptime fn Bad(T: type) type {
+    return @emit fn() void;
+}

@@ -1,0 +1,183 @@
+// E2E test: Step 3C-2 comptime fn, @emit struct, @emit enum, [N] T const lengths,
+// recursive Node(T), Map(K, V) auxiliary Slot, typedef + inline construction, reflect identity.
+const mem = import "std/mem";
+const reflect = import "std/reflect";
+const str = import "std/str";
+
+global const BASE_CAP: usize = 6;
+global const POW_CAP: usize = next_pow2(BASE_CAP + 3); // 16
+
+comptime fn next_pow2(n: usize) usize {
+    if (n == 0) {
+        @compile_error("capacity must be > 0");
+    }
+    var p: usize = 1;
+    while (p < n) {
+        p *= 2;
+    }
+    return p;
+}
+
+comptime fn sum_to(n: u32) u32 {
+    var acc: u32 = 0;
+    for (x in 1..=n) {
+        acc += x;
+    }
+    return acc;
+}
+
+comptime fn Vec(T: type) type {
+    return @emit struct {
+        ptr: ?.* T,
+        len: usize,
+        cap: usize,
+        alloc: mem.Allocator,
+    };
+}
+
+comptime fn RingBuf(T: type, cap: usize) type {
+    if (cap == 0) {
+        @compile_error("RingBuf capacity must be > 0");
+    }
+    const real_cap = next_pow2(cap);
+    return @emit struct {
+        data: [real_cap] T,
+        head: usize,
+        len: usize,
+    };
+}
+
+comptime fn Map(K: type, V: type) type {
+    const Slot = @emit struct {
+        key: K,
+        val: V,
+        occupied: bool,
+    };
+    return @emit struct {
+        slots: ?.* Slot,
+        len: usize,
+    };
+}
+
+comptime fn Node(T: type) type {
+    return @emit struct {
+        val: T,
+        next: ?.* Node(T),
+    };
+}
+
+comptime fn SmallOrPtr(T: type) type {
+    if (@size(T) <= 8) {
+        return @emit struct {
+            inline_val: T,
+            is_inline: bool,
+        };
+    } else {
+        return @emit struct {
+            ptr: ?.* T,
+            is_inline: bool,
+        };
+    }
+}
+
+comptime fn Either(L: type, R: type) type {
+    return @emit enum : u8 {
+        None = 0,
+        Left: L,
+        Right: R,
+    };
+}
+
+typedef U32Vec = Vec(u32);
+typedef MyEither = Either(i32, str);
+typedef U64Node = Node(u64);
+
+sync fn take_vec(v: Vec(u32)) usize {
+    return v.len + v.cap;
+}
+
+sync fn either_score(e: Either(i32, str)) i32 {
+    switch (e) {
+        case .None: { return 0; }
+        case .Left(v): { return v; }
+        case .Right(s): { return s.len.@cast(i32); }
+    }
+}
+
+fn main() i32 {
+    // 1. Vec(u32): typedef and direct inline literal share identical nominal type
+    const alloc = mem.general_purpose_allocator();
+    const v1: U32Vec = U32Vec{ ptr: null, len: 3, cap: 8, alloc: alloc };
+    const v2: Vec(u32) = Vec(u32){ ptr: null, len: 5, cap: 16, alloc: alloc };
+    if (take_vec(v1) != 11) { return 1; }
+    if (take_vec(v2) != 21) { return 2; }
+
+    // 2. RingBuf(T, cap): next_pow2(5) == 8, global const arithmetic array lengths
+    var rb: RingBuf(u8, 5) = RingBuf(u8, 5){
+        data: [1, 2, 3, 4, 5, 6, 7, 8],
+        head: 0,
+        len: 8,
+    };
+    if (rb.data.len != 8) { return 3; }
+    var rb_sum: u32 = 0;
+    for (b in rb.data) {
+        rb_sum += b.@cast(u32);
+    }
+    if (rb_sum != 36) { return 4; }
+
+    var arr1: [BASE_CAP + 2] u8 = [0, 0, 0, 0, 0, 0, 0, 0];
+    var arr2: [POW_CAP] u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    if (arr1.len != 8 || arr2.len != 16) { return 5; }
+    if (next_pow2(17) != 32) { return 6; }
+    if (sum_to(10) != 55) { return 7; }
+    const ct_sum: u32 = @comptime(sum_to(10) + 5);
+    if (ct_sum != 60) { return 8; }
+
+    // 3. Map(K, V) with internal auxiliary @emit struct Slot
+    const m: Map(u32, i64) = Map(u32, i64){ slots: null, len: 0 };
+    if (m.len != 0 || m.slots != null) { return 9; }
+
+    // 4. Recursive self-referential Node(T) linked list
+    var n3 = U64Node{ val: 30, next: null };
+    var n2 = Node(u64){ val: 20, next: n3.& };
+    var n1 = Node(u64){ val: 10, next: n2.& };
+    var cur: ?.* Node(u64) = n1.&;
+    var total: u64 = 0;
+    while (cur != null) {
+        const p = cur.?;
+        total += p.*.val;
+        cur = p.*.next;
+    }
+    if (total != 60) { return 10; }
+
+    // 5. Conditional @emit struct based on @size(T)
+    const sm = SmallOrPtr(u32){ inline_val: 77, is_inline: true };
+    const lg = SmallOrPtr([32] u8){ ptr: null, is_inline: false };
+    if (@not(sm.is_inline) || sm.inline_val != 77 || lg.is_inline) { return 11; }
+
+    // 6. @emit enum: typedef + direct inline variant construction
+    const e0: MyEither = MyEither.None;
+    const e1 = Either(i32, str).None;
+    const e2 = Either(i32, str).Left(42);
+    const e3: Either(i32, str) = MyEither.Right("hello");
+    if (either_score(e0) != 0 || either_score(e1) != 0) { return 12; }
+    if (either_score(e2) != 42 || either_score(e3) != 5) { return 13; }
+    if (e0.@tag != 0 || e2.@tag != 1 || e3.@tag != 2) { return 14; }
+
+    // 7. Reflection identity: @type(Vec(u32)) == @type(U32Vec) and canonical name
+    const t_vec = @type(Vec(u32));
+    const t_alias = @type(U32Vec);
+    if (t_vec != t_alias) { return 15; }
+    switch (t_vec.*) {
+        case .Struct(st): {
+            if (@not(str.eql(st.name, "Vec(u32)"))) { return 16; }
+            if (st.fields.len != 4) { return 17; }
+            if (@not(str.eql(st.fields[0].name, "ptr"))) { return 18; }
+            if (@not(str.eql(st.fields[3].name, "alloc"))) { return 19; }
+        }
+        else: { return 20; }
+    }
+
+    @println("comptime_emit_ok");
+    return 0;
+}

@@ -101,6 +101,9 @@ bool cev_ast_walk_expr(CevAstWalkCtx *ctx,
         case EXPR_TYPE_SIZE:
         case EXPR_TYPE_ALIGN:
         case EXPR_TYPE_INFO:
+        case EXPR_TYPE_ARG:
+        case EXPR_EMIT_STRUCT:
+        case EXPR_EMIT_ENUM:
             break;
 
         case EXPR_DOT_VARIANT:
