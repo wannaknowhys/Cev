@@ -793,23 +793,16 @@ pub reentrant fn buffered_filter(alloc: mem.Allocator, cap: usize) (Cmd) Reply !
                             case .Ok: {
                                 const r: Reply ! io.IoError = up.?(.Pull(pull_buf.data[0..eff_cap]));
                                 switch (r) {
-                                    case .Ok(rep): {
-                                        switch (rep) {
-                                            case .Bytes(n): {
-                                                pull_buf.len = n;
-                                                if (n == 0) {
-                                                    reply .Ok(.Bytes(0));
-                                                } else {
-                                                    var take: usize = n;
-                                                    if (take > dst.len) { take = dst.len; }
-                                                    _ = mem.copy(dst[0..take], pull_buf.data[0..take]);
-                                                    pull_pos = take;
-                                                    reply .Ok(.Bytes(take));
-                                                }
-                                            }
-                                            else: { reply .Ok(.Bytes(0)); }
-                                        }
+                                    case .Ok(.Bytes(0)): { reply .Ok(.Bytes(0)); }
+                                    case .Ok(.Bytes(n)): {
+                                        pull_buf.len = n;
+                                        var take: usize = n;
+                                        if (take > dst.len) { take = dst.len; }
+                                        _ = mem.copy(dst[0..take], pull_buf.data[0..take]);
+                                        pull_pos = take;
+                                        reply .Ok(.Bytes(take));
                                     }
+                                    case .Ok(_): { reply .Ok(.Bytes(0)); }
                                     else: { reply r; }
                                 }
                             }
@@ -910,15 +903,11 @@ pub reentrant fn limit_filter(max_bytes: u64) (Cmd) Reply ! io.IoError {
                     }
                     const r: Reply ! io.IoError = up.?(.Pull(dst[0..cap_len]));
                     switch (r) {
-                        case .Ok(rep): {
-                            switch (rep) {
-                                case .Bytes(n): {
-                                    rem -= n.@cast(u64);
-                                    reply .Ok(.Bytes(n));
-                                }
-                                else: { reply .Ok(rep); }
-                            }
+                        case .Ok(.Bytes(n)): {
+                            rem -= n.@cast(u64);
+                            reply .Ok(.Bytes(n));
                         }
+                        case .Ok(rep): { reply .Ok(rep); }
                         else: { reply r; }
                     }
                 }
@@ -976,14 +965,10 @@ pub reentrant fn tee_drain(a: Node, b: Node) (Cmd) Reply ! io.IoError {
                 switch (ra) {
                     case .Ok(ack_a): {
                         const rb: Reply ! io.IoError = b(.OnChunk(bytes));
-                        switch (rb) {
-                            case .Ok(ack_b): {
-                                switch (ack_a) {
-                                    case .Stop: { reply .Ok(.Stop); }
-                                    case .Pause: { reply .Ok(.Pause); }
-                                    else: { reply .Ok(ack_b); }
-                                }
-                            }
+                        switch ((ack_a, rb)) {
+                            case (.Stop, .Ok(_)): { reply .Ok(.Stop); }
+                            case (.Pause, .Ok(_)): { reply .Ok(.Pause); }
+                            case (_, .Ok(ack_b)): { reply .Ok(ack_b); }
                             else: { reply rb; }
                         }
                     }

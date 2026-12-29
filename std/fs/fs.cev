@@ -742,8 +742,7 @@ pub fn copy_file(src: str, dst: str) u64 ! IoError {
     const dio_res: u64 ! IoError = await copy_file_dio(src, dst, io_buf);
     switch (dio_res) {
         case .Ok(total): { return .Ok(total); }
-        case .Invalid(_): { return await copy_file_buffered(src, dst, io_buf); }
-        case .Misaligned(_): { return await copy_file_buffered(src, dst, io_buf); }
+        case .Invalid(_), .Misaligned(_): { return await copy_file_buffered(src, dst, io_buf); }
         else: { return dio_res; }
     }
 }

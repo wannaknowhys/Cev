@@ -233,15 +233,8 @@ reentrant fn rx_port(owner: PeerHandle) (pipe.Cmd) pipe.Reply ! io.IoError {
                     var up_paused: bool = false;
                     if (up != null) {
                         switch (up.?(.Pull(tmp[..]))) {
-                            case .Ok(rep): {
-                                switch (rep) {
-                                    case .Bytes(n): {
-                                        wire_n = n;
-                                        if (n == 0) { up_paused = true; }
-                                    }
-                                    else: { up_paused = true; }
-                                }
-                            }
+                            case .Ok(.Bytes(0)): { up_paused = true; }
+                            case .Ok(.Bytes(n)): { wire_n = n; }
                             else: { up_paused = true; }
                         }
                     } else {
@@ -306,19 +299,11 @@ reentrant fn duplex_drain(out: .* buf.Buf) (pipe.Cmd) pipe.Reply ! io.IoError {
                     while (true) {
                         var done: bool = false;
                         switch (up.?(.Pull(scratch[..]))) {
-                            case .Ok(rep): {
-                                switch (rep) {
-                                    case .Bytes(n): {
-                                        if (n == 0) {
-                                            res = .Continue;
-                                            done = true;
-                                        } else {
-                                            buf.push(out, scratch[0..n]).@unwrap();
-                                        }
-                                    }
-                                    else: { done = true; }
-                                }
+                            case .Ok(.Bytes(0)): {
+                                res = .Continue;
+                                done = true;
                             }
+                            case .Ok(.Bytes(n)): { buf.push(out, scratch[0..n]).@unwrap(); }
                             else: { done = true; }
                         }
                         if (done) { break; }
@@ -358,12 +343,7 @@ fn drive_round(dir: u8,
     }
     var pipe_done: bool = false;
     switch (tail(.Start)) {
-        case .Ok(rep): {
-            switch (rep) {
-                case .Continue: { pipe_done = true; }
-                else: {}
-            }
-        }
+        case .Ok(.Continue): { pipe_done = true; }
         else: {}
     }
     const made_progress: bool = (out_buf.*.len != before_len) || first;
