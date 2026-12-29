@@ -134,6 +134,7 @@ bool cev_unit_emit_ll(CevUnit *unit, CevStr *out);
 bool cev_unit_has_entry_main(const CevUnit *unit);
 
 size_t cev_unit_diag_count(const CevUnit *unit);
+size_t cev_unit_diag_omitted(const CevUnit *unit);
 const CevDiag *cev_unit_diag_get(const CevUnit *unit, size_t index);
 bool cev_unit_oom(const CevUnit *unit);
 

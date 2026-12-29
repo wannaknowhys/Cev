@@ -12,6 +12,7 @@ void cev_diag_init(CevDiagList *list, CevArena *arena) {
     list->items = NULL;
     list->count = 0u;
     list->error_count = 0u;
+    list->omitted_count = 0u;
     list->cap = 0u;
     list->oom = false;
 }
@@ -87,6 +88,11 @@ void cev_diag_errorf(CevDiagList *list, CevSpan span, const char *fmt, ...) {
     if (list == NULL || fmt == NULL) {
         return;
     }
+    if (list->count >= CEV_DIAG_MAX_STORED) {
+        list->error_count++;
+        list->omitted_count++;
+        return;
+    }
     va_list args;
     va_start(args, fmt);
     const char *msg = copy_fmt(list, fmt, args);
@@ -98,6 +104,10 @@ void cev_diag_errorf(CevDiagList *list, CevSpan span, const char *fmt, ...) {
 
 void cev_diag_warningf(CevDiagList *list, CevSpan span, const char *fmt, ...) {
     if (list == NULL || fmt == NULL) {
+        return;
+    }
+    if (list->count >= CEV_DIAG_MAX_STORED) {
+        list->omitted_count++;
         return;
     }
     va_list args;
@@ -116,6 +126,11 @@ void cev_diag_errorf_note(CevDiagList *list,
                           const char *fmt,
                           ...) {
     if (list == NULL || fmt == NULL) {
+        return;
+    }
+    if (list->count >= CEV_DIAG_MAX_STORED) {
+        list->error_count++;
+        list->omitted_count++;
         return;
     }
     va_list args;

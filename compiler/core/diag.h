@@ -3,11 +3,14 @@
 
 #include "arena.h"
 
+#define CEV_DIAG_MAX_STORED 64u
+
 typedef struct {
     CevArena *arena;
     CevDiag *items;
     size_t count;
     size_t error_count;
+    size_t omitted_count;
     size_t cap;
     bool oom;
 } CevDiagList;

@@ -494,12 +494,14 @@ static CevExpr **parse_comptime_arg_list(Parser *p, size_t *out_count, CevSpan *
         size_t saved_pos = p->pos;
         size_t saved_diags = p->diags->count;
         size_t saved_errs = p->diags->error_count;
+        size_t saved_omitted = p->diags->omitted_count;
         bool saved_reflect = p->uses_reflect;
         bool saved_fatal = p->fatal;
 
         CevType *ty = parse_type(p);
         if (ty != NULL &&
             p->diags->count == saved_diags &&
+            p->diags->error_count == saved_errs &&
             !p->fatal &&
             (cur(p)->kind == TOK_COMMA || cur(p)->kind == TOK_RPAREN)) {
             arg = alloc_node(p, sizeof(CevExpr));
@@ -512,6 +514,7 @@ static CevExpr **parse_comptime_arg_list(Parser *p, size_t *out_count, CevSpan *
             p->pos = saved_pos;
             p->diags->count = saved_diags;
             p->diags->error_count = saved_errs;
+            p->diags->omitted_count = saved_omitted;
             p->uses_reflect = saved_reflect;
             p->fatal = saved_fatal;
             arg = parse_expr(p);

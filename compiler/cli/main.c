@@ -72,6 +72,8 @@ static bool write_entire_file(const char *path, CevStr data) {
     return cev_proc_write_file_utf8(path, data.ptr, data.len);
 }
 
+#define CEV_SNIPPET_MAX_COLS 200u
+
 static void render_snippet(const char *src,
                            size_t src_len,
                            CevSpan span,
@@ -90,20 +92,56 @@ static void render_snippet(const char *src,
     }
 
     size_t line_len = line_end - line_start;
-    fprintf(out, " %4u | %.*s\n", span.line, (int)line_len, src + line_start);
-    fputs("      | ", out);
-
     size_t caret_start = (size_t)span.offset - line_start;
     if (caret_start > line_len) {
         caret_start = line_len;
     }
-    for (size_t i = 0u; i < caret_start; i++) {
-        fputc(src[line_start + i] == '\t' ? '\t' : ' ', out);
+
+    size_t win_start = 0u;
+    size_t win_end = line_len;
+    if (line_len > CEV_SNIPPET_MAX_COLS) {
+        win_start = (caret_start > 80u) ? (caret_start - 80u) : 0u;
+        win_end = win_start + CEV_SNIPPET_MAX_COLS;
+        if (win_end > line_len) {
+            win_end = line_len;
+            win_start = (win_end > CEV_SNIPPET_MAX_COLS) ? (win_end - CEV_SNIPPET_MAX_COLS) : 0u;
+        }
+        /* Avoid slicing inside a multi-byte UTF-8 sequence. */
+        while (win_start > 0u && win_start < caret_start &&
+               (((unsigned char)src[line_start + win_start]) & 0xC0u) == 0x80u) {
+            win_start++;
+        }
+        while (win_end < line_len && win_end > caret_start &&
+               (((unsigned char)src[line_start + win_end]) & 0xC0u) == 0x80u) {
+            win_end--;
+        }
+    }
+
+    bool trunc_left = (win_start > 0u);
+    bool trunc_right = (win_end < line_len);
+    size_t win_len = win_end - win_start;
+
+    fprintf(out, " %4u | %s%.*s%s\n",
+            span.line,
+            trunc_left ? "..." : "",
+            (int)win_len, src + line_start + win_start,
+            trunc_right ? "..." : "");
+    fputs("      | ", out);
+    if (trunc_left) {
+        fputs("   ", out);
+    }
+
+    size_t caret_rel = (caret_start > win_start) ? (caret_start - win_start) : 0u;
+    if (caret_rel > win_len) {
+        caret_rel = win_len;
+    }
+    for (size_t i = 0u; i < caret_rel; i++) {
+        fputc(src[line_start + win_start + i] == '\t' ? '\t' : ' ', out);
     }
 
     size_t underline_len = span.len > 0u ? (size_t)span.len : 1u;
-    if (caret_start + underline_len > line_len) {
-        underline_len = line_len > caret_start ? (line_len - caret_start) : 1u;
+    if (caret_rel + underline_len > win_len) {
+        underline_len = win_len > caret_rel ? (win_len - caret_rel) : 1u;
     }
     if (underline_len == 0u) {
         underline_len = 1u;
@@ -139,6 +177,11 @@ static void print_diagnostics(const CevUnit *unit,
                     n_file, d->note_span.line, d->note_span.col, d->note_msg);
             render_snippet(n_src, n_len, d->note_span, '~', out);
         }
+    }
+    size_t omitted = cev_unit_diag_omitted(unit);
+    if (omitted > 0u) {
+        fprintf(out, "%s:0:0: note: %zu additional diagnostic(s) omitted (limit %zu)\n",
+                filename, omitted, n);
     }
     if (cev_unit_oom(unit)) {
         fprintf(out, "%s:0:0: error: out of memory\n", filename);

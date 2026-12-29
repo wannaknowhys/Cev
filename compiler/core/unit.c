@@ -882,6 +882,13 @@ size_t cev_unit_diag_count(const CevUnit *unit) {
     return unit->diags.count;
 }
 
+size_t cev_unit_diag_omitted(const CevUnit *unit) {
+    if (unit == NULL) {
+        return 0u;
+    }
+    return unit->diags.omitted_count;
+}
+
 const CevDiag *cev_unit_diag_get(const CevUnit *unit, size_t index) {
     if (unit == NULL || index >= unit->diags.count) {
         return NULL;

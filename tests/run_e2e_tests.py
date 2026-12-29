@@ -767,9 +767,10 @@ def main() -> int:
     n7, f7 = run_dead_code_checks(cevc_path, cc_path, repo_root, out_dir)
     n8, f8 = run_build_script_guard_checks(repo_root, out_dir)
     n9, f9 = run_pkg_discovery_checks(cevc_path, cc_path, out_dir, exe_ext)
+    n10, f10 = run_diag_flood_checks(cevc_path, out_dir)
 
-    total = n1 + n2 + n3 + n4 + n5 + n6 + n7 + n8 + n9
-    failures = f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8 + f9
+    total = n1 + n2 + n3 + n4 + n5 + n6 + n7 + n8 + n9 + n10
+    failures = f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8 + f9 + f10
     skipped_count = len(skipped_items)
     print(f"\nSummary: {total - failures}/{total} e2e tests passed ({failures} failed, {skipped_count} skipped)")
     if skipped_items:
@@ -2045,6 +2046,38 @@ def run_pkg_discovery_checks(
         shutil.rmtree(disc_root, ignore_errors=True)
 
     return total, failures
+
+
+def run_diag_flood_checks(cevc_path: Path, out_dir: Path) -> tuple[int, int]:
+    """Verify diagnostic snippet truncation and error cap on huge single-line malformed inputs."""
+    total = 0
+    failures = 0
+    flood_src = out_dir / "diag_flood_100k.cev"
+    try:
+        # 100 KB single line of malformed tokens -> previously emitted >10 MB stderr and hung.
+        flood_src.write_text("fn main() i32 { " + ("@bad + ; " * 11000) + "}\n", encoding="utf-8")
+        total += 1
+        r = run_cmd([str(cevc_path), "--dump-ast", str(flood_src)], timeout_sec=5.0)
+        stderr_bytes = len(r.stderr.encode("utf-8", errors="replace"))
+        if (
+            not r.timed_out
+            and r.returncode == 1
+            and stderr_bytes < 40000
+            and "..." in r.stderr
+            and "additional diagnostic(s) omitted" in r.stderr
+        ):
+            print(f"[PASS] diag_flood_bounded_single_line ({stderr_bytes}B in {r.elapsed_s * 1000.0:.1f}ms)")
+        else:
+            print(
+                f"[FAIL] diag_flood_bounded_single_line "
+                f"(timed_out={r.timed_out}, rc={r.returncode}, bytes={stderr_bytes}, "
+                f"tail={r.stderr[-300:]!r})"
+            )
+            failures += 1
+    finally:
+        flood_src.unlink(missing_ok=True)
+    return total, failures
+
 
 if __name__ == "__main__":
     raise SystemExit(main())

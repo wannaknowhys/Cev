@@ -4105,10 +4105,12 @@ static bool ct_try_unroll_for(Sema *s, CevStmt *st, bool *out_ok) {
     if (iter_probe == NULL) { *out_ok = false; return true; }
     size_t saved_dc = s->diags->count;
     size_t saved_ec = s->diags->error_count;
+    size_t saved_oc = s->diags->omitted_count;
     SemaType *probe_ty = check_expr(s, iter_probe);
     if (probe_ty == NULL || (probe_ty->kind != STY_TUPLE && probe_ty->kind != STY_VOID)) {
         s->diags->count = saved_dc;
         s->diags->error_count = saved_ec;
+        s->diags->omitted_count = saved_oc;
         return false;
     }
     /* Now actually check the real iter expression once. */
