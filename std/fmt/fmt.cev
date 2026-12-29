@@ -1,14 +1,23 @@
-// std/fmt: Explicit typed formatting primitives appending into std/buf.Buf.
-// Pure sync and 100% freestanding-compatible (zero printf template parser, zero libc).
+// std/fmt: Explicit typed formatting primitives and compile-time checked
+// variadic formatting appending into std/buf.Buf.
+// Pure sync/inline and 100% freestanding-compatible (zero runtime template parser, zero libc).
 
 const mem = import "std/mem";
 const buf = import "std/buf";
+const reflect = import "std/reflect";
 
 inline fn hex_nibble(v: u8) u8 {
     if (v < 10) {
         return ('0' + v);
     }
     return ('a' + (v - 10));
+}
+
+inline fn hex_nibble_upper(v: u8) u8 {
+    if (v < 10) {
+        return ('0' + v);
+    }
+    return ('A' + (v - 10));
 }
 
 pub inline fn append_str(b: .* buf.Buf, s: str) void ! mem.AllocError {
@@ -172,4 +181,427 @@ sync fn append_fixed_positive(b: .* buf.Buf, x: f64, max_frac: u32) void ! mem.A
         buf.push(b, digits[0..end])!;
     }
     return .Ok;
+}
+
+pub sync fn append_hex_u64_padded(b: .* buf.Buf, v: u64, min_width: usize, uppercase: bool) void ! mem.AllocError {
+    var tmp: [16] u8;
+    var n: usize = 0;
+    if (v == 0) {
+        tmp[0] = '0';
+        n = 1;
+    } else {
+        var cur: u64 = v;
+        while (cur > 0) {
+            const nib: u8 = (cur & 15).@cast(u8);
+            if (uppercase) {
+                tmp[n] = hex_nibble_upper(nib);
+            } else {
+                tmp[n] = hex_nibble(nib);
+            }
+            n += 1;
+            cur = cur >> 4;
+        }
+    }
+    var pad: usize = 0;
+    if (min_width > n) {
+        pad = min_width - n;
+    }
+    buf.reserve(b, pad + n)!;
+    for (_ in 0..pad) {
+        buf.push_byte(b, '0')!;
+    }
+    var i: usize = n;
+    while (i > 0) {
+        i -= 1;
+        buf.push_byte(b, tmp[i])!;
+    }
+    return .Ok;
+}
+
+pub sync fn append_f64_fixed(b: .* buf.Buf, v: f64, frac_digits: u32) void ! mem.AllocError {
+    if (v != v) {
+        return buf.push(b, "nan");
+    }
+    var x: f64 = v;
+    if (x < 0.0) {
+        buf.push_byte(b, '-')!;
+        x = 0.0 - x;
+    } else if (x == 0.0) {
+        if ((1.0 / x) < 0.0) {
+            buf.push_byte(b, '-')!;
+        }
+        buf.push_byte(b, '0')!;
+        if (frac_digits > 0) {
+            buf.push_byte(b, '.')!;
+            for (_ in 0..frac_digits) {
+                buf.push_byte(b, '0')!;
+            }
+        }
+        return .Ok;
+    }
+    const diff: f64 = x - x;
+    if (diff != 0.0) {
+        return buf.push(b, "inf");
+    }
+    var prec: u32 = frac_digits;
+    if (prec > 9) {
+        prec = 9;
+    }
+    var scale: u64 = 1;
+    for (_ in 0..prec) {
+        scale = scale * 10;
+    }
+    const scaled: u64 = ((x * scale.@cast(f64)) + 0.5).@cast(u64);
+    const int_part: u64 = scaled / scale;
+    const frac_part: u64 = scaled % scale;
+    append_u64(b, int_part)!;
+    if (prec == 0) {
+        return .Ok;
+    }
+    var digits: [16] u8;
+    var rem: u64 = frac_part;
+    var idx: usize = prec.@cast(usize);
+    while (idx > 0) {
+        idx -= 1;
+        digits[idx] = ('0' + (rem % 10).@cast(u8));
+        rem = rem / 10;
+    }
+    buf.push_byte(b, '.')!;
+    return buf.push(b, digits[0..(prec.@cast(usize))]);
+}
+
+// =========================================================================
+// Pure-Cev compile-time checked variadic formatting (zero @fmt builtin)
+// =========================================================================
+// Op row layout [kind, a, b]:
+//   kind == 0: literal slice tmpl[a..b]
+//   kind == 1: single '{'
+//   kind == 2: single '}'
+//   kind == 3: arg[a] default ({})
+//   kind == 4: arg[a] hex lower (min_width = b)
+//   kind == 5: arg[a] hex upper (min_width = b)
+//   kind == 6: arg[a] float fixed (precision = b)
+
+comptime fn fmt_args_len(args_tn: .* const reflect.TypeNode) usize {
+    switch (args_tn.*) {
+        case .Void: { return 0; }
+        case .Tuple(tt): { return tt.elems.len; }
+        else: {
+            @compile_error("fmt internal error: expected argument tuple");
+            return 0;
+        }
+    }
+}
+
+comptime fn fmt_arg_type(args_tn: .* const reflect.TypeNode, idx: usize) .* const reflect.TypeNode {
+    switch (args_tn.*) {
+        case .Tuple(tt): {
+            return tt.elems[idx].elem_type;
+        }
+        else: {
+            @compile_error("fmt internal error: missing argument tuple");
+            return @type_node(void);
+        }
+    }
+}
+
+comptime fn fmt_check_arg_kind(tn: .* const reflect.TypeNode, op_kind: usize, param: usize) bool {
+    if (op_kind == 3) {
+        switch (tn.*) {
+            case .Bool, .Int, .Float, .Str: { return true; }
+            else: {
+                @compile_error("fmt '{}' only supports bool, integer, float, or str arguments");
+                return false;
+            }
+        }
+    } else if ((op_kind == 4) || (op_kind == 5)) {
+        switch (tn.*) {
+            case .Int(it): {
+                if (it.signed) {
+                    @compile_error("fmt hex specifier ({:x}/{:X}) requires an unsigned integer or byte slice");
+                    return false;
+                }
+                return true;
+            }
+            case .Slice(sl): {
+                if ((op_kind == 4) && (param == 0) && (sl.elem == @type_node(u8))) {
+                    return true;
+                }
+                @compile_error("fmt hex specifier on slice only supports '{:x}' with [] u8 / [] const u8");
+                return false;
+            }
+            else: {
+                @compile_error("fmt hex specifier ({:x}/{:X}) requires an unsigned integer or byte slice");
+                return false;
+            }
+        }
+    } else if (op_kind == 6) {
+        switch (tn.*) {
+            case .Float(_): { return true; }
+            else: {
+                @compile_error("fmt fixed-precision specifier ({:.Nf}) requires f32 or f64");
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+comptime fn fmt_count_ops(tmpl: str) usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    var lit_start: usize = 0;
+    while (i < tmpl.len) {
+        const c: u8 = tmpl[i];
+        if (c == '{') {
+            if (i > lit_start) {
+                count += 1;
+            }
+            if (((i + 1) < tmpl.len) && (tmpl[i + 1] == '{')) {
+                count += 1;
+                i += 2;
+                lit_start = i;
+            } else {
+                var j: usize = i + 1;
+                while ((j < tmpl.len) && (tmpl[j] != '}')) {
+                    if (tmpl[j] == '{') {
+                        @compile_error("fmt: unescaped '{' inside format placeholder");
+                    }
+                    j += 1;
+                }
+                if (j >= tmpl.len) {
+                    @compile_error("fmt: unclosed '{' in format template");
+                }
+                count += 1;
+                i = j + 1;
+                lit_start = i;
+            }
+        } else if (c == '}') {
+            if (i > lit_start) {
+                count += 1;
+            }
+            if (((i + 1) < tmpl.len) && (tmpl[i + 1] == '}')) {
+                count += 1;
+                i += 2;
+                lit_start = i;
+            } else {
+                @compile_error("fmt: unmatched '}' in format template (use '}}' to escape)");
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if (i > lit_start) {
+        count += 1;
+    }
+    return count;
+}
+
+comptime fn fmt_validate_empty(args_tn: .* const reflect.TypeNode) usize {
+    const argc: usize = fmt_args_len(args_tn);
+    if (argc != 0) {
+        @compile_error("fmt: format template has 0 placeholders but arguments were provided");
+    }
+    return 0;
+}
+
+comptime fn fmt_compile(n_ops: usize, tmpl: str, args_tn: .* const reflect.TypeNode) [n_ops][3] usize {
+    var ops: [n_ops][3] usize;
+    const argc: usize = fmt_args_len(args_tn);
+    var out_idx: usize = 0;
+    var arg_idx: usize = 0;
+    var i: usize = 0;
+    var lit_start: usize = 0;
+
+    while (i < tmpl.len) {
+        const c: u8 = tmpl[i];
+        if (c == '{') {
+            if (i > lit_start) {
+                ops[out_idx][0] = 0;
+                ops[out_idx][1] = lit_start;
+                ops[out_idx][2] = i;
+                out_idx += 1;
+            }
+            if (((i + 1) < tmpl.len) && (tmpl[i + 1] == '{')) {
+                ops[out_idx][0] = 1;
+                out_idx += 1;
+                i += 2;
+                lit_start = i;
+            } else {
+                var j: usize = i + 1;
+                while ((j < tmpl.len) && (tmpl[j] != '}')) {
+                    j += 1;
+                }
+                if (arg_idx >= argc) {
+                    @compile_error("fmt: more '{}' placeholders than arguments");
+                }
+                const spec: str = tmpl[(i + 1)..j];
+                var kind: usize = 3;
+                var param: usize = 0;
+                if (spec.len == 0) {
+                    kind = 3;
+                } else {
+                    if (spec[0] != ':') {
+                        @compile_error("fmt: positional/named arguments are not supported; format specifiers must start with ':'");
+                    }
+                    const body: str = spec[1..];
+                    if (body.len == 0) {
+                        @compile_error("fmt: empty format specifier after ':'");
+                    } else if ((body.len == 1) && (body[0] == 'x')) {
+                        kind = 4;
+                        param = 0;
+                    } else if ((body.len == 1) && (body[0] == 'X')) {
+                        kind = 5;
+                        param = 0;
+                    } else if ((body[0] == '0') && (body.len >= 3) &&
+                               ((body[body.len - 1] == 'x') || (body[body.len - 1] == 'X'))) {
+                        var w: usize = 0;
+                        for (k in 1..(body.len - 1)) {
+                            const d: u8 = body[k];
+                            if ((d < '0') || (d > '9')) {
+                                @compile_error("fmt: invalid width digit in hex format specifier");
+                            }
+                            w = w * 10 + (d - '0').@cast(usize);
+                        }
+                        if ((w == 0) || (w > 64)) {
+                            @compile_error("fmt: hex zero-pad width must be between 1 and 64");
+                        }
+                        if (body[body.len - 1] == 'X') {
+                            kind = 5;
+                        } else {
+                            kind = 4;
+                        }
+                        param = w;
+                    } else if ((body.len == 3) && (body[0] == '.') && (body[2] == 'f')) {
+                        const d: u8 = body[1];
+                        if ((d < '0') || (d > '9')) {
+                            @compile_error("fmt: float precision in '{:.Nf}' must be a single digit 0..9");
+                        }
+                        kind = 6;
+                        param = (d - '0').@cast(usize);
+                    } else {
+                        @compile_error("fmt: unsupported format specifier (supported: {}, {:x}, {:X}, {:0Wx}, {:0WX}, {:.Nf})");
+                    }
+                }
+                const atn: .* const reflect.TypeNode = fmt_arg_type(args_tn, arg_idx);
+                _ = fmt_check_arg_kind(atn, kind, param);
+                ops[out_idx][0] = kind;
+                ops[out_idx][1] = arg_idx;
+                ops[out_idx][2] = param;
+                out_idx += 1;
+                arg_idx += 1;
+                i = j + 1;
+                lit_start = i;
+            }
+        } else if (c == '}') {
+            if (i > lit_start) {
+                ops[out_idx][0] = 0;
+                ops[out_idx][1] = lit_start;
+                ops[out_idx][2] = i;
+                out_idx += 1;
+            }
+            ops[out_idx][0] = 2;
+            out_idx += 1;
+            i += 2;
+            lit_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if (i > lit_start) {
+        ops[out_idx][0] = 0;
+        ops[out_idx][1] = lit_start;
+        ops[out_idx][2] = i;
+        out_idx += 1;
+    }
+    if (arg_idx != argc) {
+        @compile_error("fmt: more arguments provided than '{}' placeholders");
+    }
+    return ops;
+}
+
+inline fn append_default_val(b: .* buf.Buf, val) void ! mem.AllocError {
+    switch (val.@type_node.*) {
+        case .Bool: { return append_bool(b, val); }
+        case .Str: { return append_str(b, val); }
+        case .Float(_): { return append_f64(b, val.@cast(f64)); }
+        case .Int(it): {
+            if (it.signed) {
+                return append_i64(b, val.@cast(i64));
+            } else {
+                return append_u64(b, val.@cast(u64));
+            }
+        }
+        else: {
+            @compile_error("fmt '{}' only supports bool, integer, float, or str arguments");
+            return .Ok;
+        }
+    }
+}
+
+inline fn append_hex_val(b: .* buf.Buf, val, comptime min_width: usize, comptime uppercase: bool) void ! mem.AllocError {
+    switch (val.@type_node.*) {
+        case .Int(_): {
+            if ((min_width == 0) && @not(uppercase)) {
+                return append_hex_u64(b, val.@cast(u64));
+            } else {
+                return append_hex_u64_padded(b, val.@cast(u64), min_width, uppercase);
+            }
+        }
+        case .Slice(_): {
+            return append_hex(b, val);
+        }
+        else: {
+            @compile_error("fmt hex specifier requires an unsigned integer or byte slice");
+            return .Ok;
+        }
+    }
+}
+
+inline fn append_format_range(b: .* buf.Buf, comptime tmpl: str, comptime n_ops: usize,
+                              comptime ops: [n_ops][3] usize, comptime lo: usize,
+                              comptime hi: usize, args) void ! mem.AllocError {
+    if ((lo + 1) == hi) {
+        const kind: usize = ops[lo][0];
+        if (kind == 0) {
+            return buf.push(b, tmpl[ops[lo][1]..ops[lo][2]]);
+        } else if (kind == 1) {
+            return buf.push_byte(b, '{');
+        } else if (kind == 2) {
+            return buf.push_byte(b, '}');
+        } else if (kind == 3) {
+            return append_default_val(b, args[ops[lo][1]]);
+        } else if (kind == 4) {
+            return append_hex_val(b, args[ops[lo][1]], ops[lo][2], false);
+        } else if (kind == 5) {
+            return append_hex_val(b, args[ops[lo][1]], ops[lo][2], true);
+        } else {
+            return append_f64_fixed(b, args[ops[lo][1]].@cast(f64), ops[lo][2].@cast(u32));
+        }
+    } else {
+        const mid: usize = lo + ((hi - lo) / 2);
+        append_format_range(b, tmpl, n_ops, ops, lo, mid, args)!;
+        return append_format_range(b, tmpl, n_ops, ops, mid, hi, args);
+    }
+}
+
+inline fn append_format_tuple(b: .* buf.Buf, comptime tmpl: str, args) void ! mem.AllocError {
+    const n_ops: usize = fmt_count_ops(tmpl);
+    if (n_ops == 0) {
+        _ = fmt_validate_empty(args.@type_node);
+        return .Ok;
+    } else {
+        return append_format_range(b, tmpl, n_ops, fmt_compile(n_ops, tmpl, args.@type_node), 0, n_ops, args);
+    }
+}
+
+pub inline fn append_format(b: .* buf.Buf, comptime tmpl: str, args...) void ! mem.AllocError {
+    return append_format_tuple(b, tmpl, args);
+}
+
+pub inline fn format(alloc: mem.Allocator, comptime tmpl: str, args...) buf.Buf ! mem.AllocError {
+    var b: buf.Buf = buf.new(alloc);
+    errdefer buf.deinit(b.&);
+    append_format_tuple(b.&, tmpl, args)!;
+    return .Ok(b);
 }

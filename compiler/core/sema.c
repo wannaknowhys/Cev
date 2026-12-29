@@ -4689,6 +4689,8 @@ static SemaType *specialize_poly_inline_call(Sema *s, CevExpr *e, CevFnDecl *tmp
     /* Save caller Sema state and type-check specialized body in defining package scope. */
     uint32_t saved_pkg = s->cur_pkg_id;
     uint32_t saved_file = s->cur_file_id;
+    uint32_t saved_poly_caller_pkg = s->poly_caller_pkg_id;
+    bool saved_has_poly_caller = s->has_poly_caller_pkg;
     CevFnDecl *saved_fn = s->cur_fn;
     SemaType *saved_ret = s->cur_ret_type;
     size_t saved_receive_count = s->cur_receive_count;
@@ -4705,6 +4707,10 @@ static SemaType *specialize_poly_inline_call(Sema *s, CevExpr *e, CevFnDecl *tmp
     s->poly_spec_depth++;
     s->cur_pkg_id = tmpl->pkg_id;
     s->cur_file_id = tmpl->file_id;
+    if (!saved_has_poly_caller) {
+        s->poly_caller_pkg_id = saved_pkg;
+        s->has_poly_caller_pkg = true;
+    }
     s->cur_fn = spec;
     s->cur_receive_count = 0u;
     s->scope = NULL;
@@ -4814,6 +4820,8 @@ static SemaType *specialize_poly_inline_call(Sema *s, CevExpr *e, CevFnDecl *tmp
     s->poly_spec_depth--;
     s->cur_pkg_id = saved_pkg;
     s->cur_file_id = saved_file;
+    s->poly_caller_pkg_id = saved_poly_caller_pkg;
+    s->has_poly_caller_pkg = saved_has_poly_caller;
     s->cur_fn = saved_fn;
     s->cur_ret_type = saved_ret;
     s->cur_receive_count = saved_receive_count;
@@ -5608,7 +5616,8 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         }
         CevStr fname = cev_str_from((const char *)nv.sbytes, nv.slen);
         const CevStructDecl *sd = tt->as.strct.decl;
-        if (sd->pkg_id != s->cur_pkg_id && !sd->is_pub) {
+        if (sd->pkg_id != s->cur_pkg_id && !sd->is_pub &&
+            !(s->has_poly_caller_pkg && sd->pkg_id == s->poly_caller_pkg_id)) {
             CevStr pn = pkg_display_name(s, sd->pkg_id);
             cev_diag_errorf(s->diags, e->span,
                             "cannot access field '%.*s' of private struct '%.*s' from package '%.*s'",

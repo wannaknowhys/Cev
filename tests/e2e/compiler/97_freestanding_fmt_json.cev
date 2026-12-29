@@ -1,0 +1,26 @@
+// Step 3D-2 freestanding test: std/fmt.format + std/json static & dynamic + @comptime JSON
+// with zero @cev_rt_/@cev_os_/@cev_tn_ symbols.
+const mem = import "std/mem";
+const buf = import "std/buf";
+const fmt = import "std/fmt";
+const json = import "std/json";
+
+struct Packet {
+    seq: u32,
+    ok: bool,
+    tag: str,
+}
+
+sync fn parse_boot_pkt(alloc: mem.Allocator) Packet {
+    return json.parse_strict(Packet, alloc, "{\"seq\":7,\"ok\":true,\"tag\":\"boot\"}").@unwrap();
+}
+
+global const BOOT_PKT: Packet = @comptime(parse_boot_pkt(mem.comptime_alloc));
+
+pub extern sync fn kmain(backing_ptr: .* u8, backing_len: usize) usize {
+    var fba: mem.FixedBufferAllocator = mem.fixed_buffer_init(backing_ptr[0..backing_len]);
+    const a: mem.Allocator = mem.fixed_buffer_allocator(fba.&);
+    var b: buf.Buf = fmt.format(a, "seq={} ok={} tag={}", BOOT_PKT.seq, BOOT_PKT.ok, BOOT_PKT.tag).@unwrap();
+    json.write(b.&, BOOT_PKT).@unwrap();
+    return b.len;
+}

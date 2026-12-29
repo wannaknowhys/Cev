@@ -1,0 +1,211 @@
+// Step 3D-2 E2E: std/reflect.Node + std/fmt.format + std/json (static zero-DOM,
+// dynamic Node, strict/lenient options, UTF-8/surrogate validation, @comptime JSON).
+const mem = import "std/mem";
+const str_mod = import "std/str";
+const buf = import "std/buf";
+const fmt = import "std/fmt";
+const reflect = import "std/reflect";
+const json = import "std/json";
+
+enum Mode {
+    Fast,
+    Safe,
+}
+
+struct Endpoint {
+    host: str,
+    port: u16,
+    tls: bool,
+}
+
+struct Config {
+    name: str,
+    mode: Mode,
+    backup: ?Mode,
+    retries: [3] i32,
+    scores: [] i32,
+    pair: (i32, bool),
+    ratio: f64,
+    ep: Endpoint,
+}
+
+struct CtCfg {
+    service: str,
+    port: u16,
+    mode: Mode,
+    nums: [3] i32,
+}
+
+sync fn parse_ct_cfg(alloc: mem.Allocator) CtCfg {
+    const raw: str = "{\"service\":\"cev-api\",\"port\":8080,\"mode\":\"Fast\",\"nums\":[7,8,9]}";
+    return json.parse_strict(CtCfg, alloc, raw).@unwrap();
+}
+
+global const CT_CFG: CtCfg = @comptime(parse_ct_cfg(mem.comptime_alloc));
+
+fn serialize_cfg_zero_dom(alloc: mem.Allocator, c: .* const Config) buf.Buf ! json.JsonError {
+    return json.stringify(alloc, c.*);
+}
+
+fn format_summary_zero_dom(alloc: mem.Allocator, name: str, port: u16, code: u32, ratio: f64) buf.Buf ! mem.AllocError {
+    return fmt.format(alloc, "svc={} port={} hex={:04x} HEX={:04X} r={:.2f} {{ok}}", name, port, code, code, ratio);
+}
+
+fn main() i32 {
+    const gpa: mem.Allocator = mem.mi_allocator();
+
+    // 1. @comptime JSON parsed directly into .rodata
+    if (@not(str_mod.eql(CT_CFG.service, "cev-api"))) { return 1; }
+    if (CT_CFG.port != 8080 || CT_CFG.mode != Mode.Fast) { return 2; }
+    if (CT_CFG.nums[0] != 7 || CT_CFG.nums[1] != 8 || CT_CFG.nums[2] != 9) { return 3; }
+
+    // 2. std/fmt.format & append_format (zero runtime template parser)
+    var fb: buf.Buf = format_summary_zero_dom(gpa, "cev", 443, 0x2a, 3.14159).@unwrap();
+    defer buf.deinit(fb.&);
+    if (@not(str_mod.eql(buf.as_str(fb.&), "svc=cev port=443 hex=002a HEX=002A r=3.14 {ok}"))) {
+        return 10;
+    }
+    var fb2: buf.Buf = buf.new(gpa);
+    defer buf.deinit(fb2.&);
+    const raw_bytes: [3] u8 = [0xde, 0xad, 0x05];
+    const neg_val: i32 = -42;
+    fmt.append_format(fb2.&, "b={} n={} h={:x} f0={:.0f} plain", true, neg_val, raw_bytes[0..3], 9.6).@unwrap();
+    if (@not(str_mod.eql(buf.as_str(fb2.&), "b=true n=-42 h=dead05 f0=10 plain"))) {
+        return 11;
+    }
+    var fb0: buf.Buf = fmt.format(gpa, "no_args_{{}}").@unwrap();
+    defer buf.deinit(fb0.&);
+    if (@not(str_mod.eql(buf.as_str(fb0.&), "no_args_{}"))) {
+        return 12;
+    }
+
+    // 3. std/json static zero-DOM stringify + strict parse round-trip
+    var scores_arr: [2] i32 = [10, 20];
+    const orig = Config {
+        name: "node\n\"1\"",
+        mode: Mode.Safe,
+        backup: null,
+        retries: [1, 2, 3],
+        scores: scores_arr[0..2],
+        pair: (-5, true),
+        ratio: 1.5,
+        ep: Endpoint {
+            host: "127.0.0.1",
+            port: 9000,
+            tls: true,
+        },
+    };
+    var jb: buf.Buf = serialize_cfg_zero_dom(gpa, orig.&).@unwrap();
+    defer buf.deinit(jb.&);
+    const expected_json: str = "{\"name\":\"node\\n\\\"1\\\"\",\"mode\":\"Safe\",\"backup\":null,\"retries\":[1,2,3],\"scores\":[10,20],\"pair\":[-5,true],\"ratio\":1.5,\"ep\":{\"host\":\"127.0.0.1\",\"port\":9000,\"tls\":true}}";
+    if (@not(str_mod.eql(buf.as_str(jb.&), expected_json))) {
+        return 20;
+    }
+
+    // Parse back using an ArenaAllocator for one-shot bulk cleanup
+    var arena: mem.ArenaAllocator = mem.arena_init(gpa);
+    defer mem.arena_deinit(arena.&);
+    const aa: mem.Allocator = mem.arena_allocator(arena.&);
+
+    const decoded: Config = json.parse_strict(Config, aa, buf.as_str(jb.&)).@unwrap();
+    if (@not(str_mod.eql(decoded.name, "node\n\"1\""))) { return 21; }
+    if (decoded.mode != Mode.Safe || decoded.backup != null) { return 22; }
+    if (decoded.retries[0] != 1 || decoded.retries[2] != 3) { return 23; }
+    if (decoded.scores.len != 2 || decoded.scores[0] != 10 || decoded.scores[1] != 20) { return 24; }
+    if (decoded.pair.0 != -5 || @not(decoded.pair.1)) { return 25; }
+    if (decoded.ratio != 1.5) { return 26; }
+    if (@not(str_mod.eql(decoded.ep.host, "127.0.0.1")) || decoded.ep.port != 9000 || @not(decoded.ep.tls)) { return 27; }
+
+    // 4. Optional field omission + STRICT vs LENIENT unknown field handling
+    const with_extra: str = "{\"name\":\"x\",\"mode\":\"Fast\",\"retries\":[1,2,3],\"scores\":[],\"pair\":[0,false],\"ratio\":2,\"ep\":{\"host\":\"h\",\"port\":80,\"tls\":false},\"extra\":{\"nested\":[1,true,null]}}";
+    switch (json.parse(Config, aa, with_extra, json.STRICT)) {
+        case .UnknownField(_): {}
+        else: { return 30; }
+    }
+    const lenient_dec: Config = json.parse(Config, aa, with_extra, json.LENIENT).@unwrap();
+    if (lenient_dec.backup != null || lenient_dec.mode != Mode.Fast || lenient_dec.scores.len != 0) {
+        return 31;
+    }
+
+    // 5. Dynamic std/reflect.Node parse + inspect + mutate + stringify + deinit_node
+    const dyn_src: str = "{\"id\":18446744073709551615,\"neg\":-99,\"emoji\":\"\\uD83D\\uDE00\",\"items\":[null,true,2.25]}";
+    var node: reflect.Node = json.parse_node(gpa, dyn_src, json.STRICT).@unwrap();
+    defer reflect.deinit_node(gpa, node.&);
+
+    const id_p: ?.* const reflect.Node = reflect.node_get(node.&, "id");
+    if (id_p == null) { return 40; }
+    switch (id_p.?.*) {
+        case .Uint(u): { if (u != 18446744073709551615) { return 41; } }
+        else: { return 42; }
+    }
+    const emoji_p: ?.* const reflect.Node = reflect.node_get(node.&, "emoji");
+    if (emoji_p == null) { return 43; }
+    switch (emoji_p.?.*) {
+        case .Str(s): {
+            // U+1F600 in UTF-8 is F0 9F 98 80
+            if (s.len != 4 || s[0] != 0xF0 || s[1] != 0x9F || s[2] != 0x98 || s[3] != 0x80) {
+                return 44;
+            }
+        }
+        else: { return 45; }
+    }
+    // Mutate via node_get_mut and re-serialize through generic json.stringify
+    const neg_m: ?.* reflect.Node = reflect.node_get_mut(node.&, "neg");
+    if (neg_m == null) { return 46; }
+    neg_m.?.* = .Int(-123);
+    var dyn_out: buf.Buf = json.stringify(gpa, node.&).@unwrap();
+    defer buf.deinit(dyn_out.&);
+    if (@not(str_mod.starts_with(buf.as_str(dyn_out.&), "{\"id\":18446744073709551615,\"neg\":-123,"))) {
+        return 47;
+    }
+
+    // 6. Strict error checks: NonFiniteFloat, MissingField, ArrayLengthMismatch,
+    //    IntegerOverflow, InvalidNumber (leading zero), lone surrogates, TrailingData, MaxDepth.
+    const zero_f: f64 = 0.0;
+    const nan_f: f64 = zero_f / zero_f;
+    const inf_f: f64 = 1.0 / zero_f;
+    switch (json.stringify(gpa, nan_f)) {
+        case .NonFiniteFloat: {}
+        else: { return 50; }
+    }
+    switch (json.stringify(gpa, inf_f)) {
+        case .NonFiniteFloat: {}
+        else: { return 51; }
+    }
+    switch (json.parse_strict(Endpoint, aa, "{\"host\":\"a\",\"port\":80}")) {
+        case .MissingField(_): {}
+        else: { return 52; }
+    }
+    switch (json.parse_strict([3] i32, aa, "[1,2]")) {
+        case .ArrayLengthMismatch(_): {}
+        else: { return 53; }
+    }
+    switch (json.parse_strict(u8, aa, "256")) {
+        case .IntegerOverflow(_): {}
+        else: { return 54; }
+    }
+    switch (json.parse_node(gpa, "01", json.STRICT)) {
+        case .InvalidNumber(_): {}
+        else: { return 55; }
+    }
+    switch (json.parse_node(gpa, "\"\\uD800\"", json.STRICT)) {
+        case .InvalidEscape(_): {}
+        else: { return 56; }
+    }
+    switch (json.parse_node(gpa, "\"\\uDC00\"", json.STRICT)) {
+        case .InvalidEscape(_): {}
+        else: { return 57; }
+    }
+    switch (json.parse_strict(i32, aa, "42 extra")) {
+        case .TrailingData(_): {}
+        else: { return 58; }
+    }
+    const shallow = json.ParseOptions { ignore_unknown_fields: false, max_depth: 2 };
+    switch (json.parse_node(gpa, "[[[1]]]", shallow)) {
+        case .MaxDepthExceeded(_): {}
+        else: { return 59; }
+    }
+
+    @println("slice_3d2_ok");
+    return 0;
+}

@@ -1,0 +1,11 @@
+// EXPECT-ERROR: requires f32 or f64
+const mem = import "std/mem";
+const fmt = import "std/fmt";
+const buf = import "std/buf";
+
+fn main() i32 {
+    const x: u32 = 42;
+    var b: buf.Buf = fmt.format(mem.mi_allocator(), "{:.2f}", x).@unwrap();
+    buf.deinit(b.&);
+    return 0;
+}

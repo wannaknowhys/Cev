@@ -1124,6 +1124,18 @@
       "expect_stdout": "slice_3d1_ok\n"
     },
     {
+      "name": "96_fmt_format_and_json",
+      "file": "tests/e2e/lang/96_fmt_format_and_json.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "slice_3d2_ok\n"
+    },
+    {
       "name": "example_duplex_actor",
       "file": "examples/duplex_actor.cev",
       "opt_modes": [
@@ -1137,6 +1149,43 @@
     }
   ],
   "ir_checks": [
+    {
+      "name": "Slice 3D-2 zero-DOM fmt.format & std/json + @comptime JSON: zero @cev_tn_, zero format/json template symbols",
+      "file": "tests/e2e/lang/96_fmt_format_and_json.cev",
+      "contains": [
+        "@cev_g_CT_CFG",
+        "@cev_fn_serialize_cfg_zero_dom_step(",
+        "@cev_fn_format_summary_zero_dom("
+      ],
+      "not_contains": [
+        "@cev_tn_",
+        "fmt_compile",
+        "fmt_count_ops",
+        "append_format",
+        "write_impl",
+        "parse_into"
+      ]
+    },
+    {
+      "name": "Freestanding Slice 3D-2 fmt.format & std/json: zero @cev_rt_/@cev_os_/@cev_tn_",
+      "file": "tests/e2e/compiler/97_freestanding_fmt_json.cev",
+      "extra_args": [
+        "--freestanding"
+      ],
+      "contains": [
+        "define i64 @kmain(",
+        "@cev_g_BOOT_PKT"
+      ],
+      "not_contains": [
+        "@cev_rt_",
+        "@cev_os_",
+        "@cev_tn_",
+        "fmt_compile",
+        "append_format",
+        "write_impl",
+        "parse_into"
+      ]
+    },
     {
       "name": "Slice 3D-1 comptime str slice & FFI C variadic: variadic declare/call & zero comptime fn symbols",
       "file": "tests/e2e/lang/95_comptime_str_and_c_variadic.cev",

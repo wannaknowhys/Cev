@@ -147,6 +147,8 @@ typedef struct {
     size_t next_target_id;
     uint32_t cur_pkg_id;
     uint32_t cur_file_id;
+    uint32_t poly_caller_pkg_id;
+    bool has_poly_caller_pkg;
     CevFnDecl *cur_fn;
     SemaType *cur_ret_type;
     bool inferring_ret_type;

@@ -1,0 +1,10 @@
+// EXPECT-ERROR: more arguments provided than '{}' placeholders
+const mem = import "std/mem";
+const fmt = import "std/fmt";
+const buf = import "std/buf";
+
+fn main() i32 {
+    var b: buf.Buf = fmt.format(mem.mi_allocator(), "{}", 1, 2).@unwrap();
+    buf.deinit(b.&);
+    return 0;
+}

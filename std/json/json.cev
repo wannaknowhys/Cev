@@ -1,0 +1,1373 @@
+// std/json: Zero-DOM static and dynamic (std/reflect.Node) JSON serializer & parser.
+// Pure sync/inline and 100% freestanding + @comptime compatible.
+//
+// Design:
+//   - Reuses std/fmt.append_* for numeric/bool formatting, std/str for strict parsing/UTF-8,
+//     std/buf.Buf for growable output, and std/reflect.Node as the dynamic value tree.
+//   - Static types expand at compile time via polymorphic inline fn (zero @cev_tn_).
+//   - Deserialized strings, arrays, and objects are owned copies in the caller's Allocator
+//     (free in bulk via ArenaAllocator or individually via reflect.deinit_node).
+
+const mem = import "std/mem";
+const str_mod = import "std/str";
+const buf = import "std/buf";
+const fmt = import "std/fmt";
+const vec = import "std/vec";
+const reflect = import "std/reflect";
+
+pub enum JsonError {
+    OutOfMemory,
+    NonFiniteFloat,
+    UnexpectedEof: usize,
+    UnexpectedToken: usize,
+    InvalidNumber: usize,
+    InvalidString: usize,
+    InvalidEscape: usize,
+    InvalidUtf8: usize,
+    TrailingData: usize,
+    MaxDepthExceeded: usize,
+    TypeMismatch: usize,
+    MissingField: usize,
+    UnknownField: usize,
+    ArrayLengthMismatch: usize,
+    IntegerOverflow: usize,
+}
+
+handler (e: mem.AllocError) JsonError {
+    _ = e;
+    return .OutOfMemory;
+}
+
+pub struct ParseOptions {
+    ignore_unknown_fields: bool,
+    max_depth: usize,
+}
+
+pub global const STRICT: ParseOptions = ParseOptions {
+    ignore_unknown_fields: false,
+    max_depth: 128,
+};
+
+pub global const LENIENT: ParseOptions = ParseOptions {
+    ignore_unknown_fields: true,
+    max_depth: 128,
+};
+
+// =========================================================================
+// Non-generic serialization kernels
+// =========================================================================
+
+inline fn hex_digit_lower(v: u8) u8 {
+    if (v < 10) {
+        return ('0' + v);
+    }
+    return ('a' + (v - 10));
+}
+
+pub sync fn write_escaped_str(b: .* buf.Buf, s: str) void ! JsonError {
+    if (@not(str_mod.is_valid_utf8(s))) {
+        return .InvalidUtf8(0);
+    }
+    buf.reserve(b, s.len + 2)!;
+    buf.push_byte(b, '"')!;
+    var chunk_start: usize = 0;
+    for (i, ch in s) {
+        const needs_escape: bool = (ch == '"') || (ch == '\\') || (ch < 32);
+        if (needs_escape) {
+            if (i > chunk_start) {
+                buf.push(b, s[chunk_start..i])!;
+            }
+            if (ch == '"') {
+                buf.push(b, "\\\"")!;
+            } else if (ch == '\\') {
+                buf.push(b, "\\\\")!;
+            } else if (ch == 8) {
+                buf.push(b, "\\b")!;
+            } else if (ch == 12) {
+                buf.push(b, "\\f")!;
+            } else if (ch == '\n') {
+                buf.push(b, "\\n")!;
+            } else if (ch == '\r') {
+                buf.push(b, "\\r")!;
+            } else if (ch == '\t') {
+                buf.push(b, "\\t")!;
+            } else {
+                var esc: [6] u8 = ['\\', 'u', '0', '0', hex_digit_lower((ch >> 4) & 15), hex_digit_lower(ch & 15)];
+                buf.push(b, esc[0..6])!;
+            }
+            chunk_start = i + 1;
+        }
+    }
+    if (s.len > chunk_start) {
+        buf.push(b, s[chunk_start..s.len])!;
+    }
+    buf.push_byte(b, '"')!;
+    return .Ok;
+}
+
+pub sync fn write_f64(b: .* buf.Buf, v: f64) void ! JsonError {
+    if (v != v) {
+        return .NonFiniteFloat;
+    }
+    const diff: f64 = v - v;
+    if (diff != 0.0) {
+        return .NonFiniteFloat;
+    }
+    fmt.append_f64(b, v)!;
+    return .Ok;
+}
+
+sync fn write_indent(b: .* buf.Buf, spaces: usize) void ! JsonError {
+    if (spaces == 0) {
+        return .Ok;
+    }
+    buf.reserve(b, spaces)!;
+    for (_ in 0..spaces) {
+        buf.push_byte(b, ' ')!;
+    }
+    return .Ok;
+}
+
+sync fn write_node_depth(b: .* buf.Buf, n: .* const reflect.Node, indent: usize, depth: usize) void ! JsonError {
+    switch (n) {
+        case .Null: {
+            buf.push(b, "null")!;
+            return .Ok;
+        }
+        case .Bool(v): {
+            fmt.append_bool(b, v.*)!;
+            return .Ok;
+        }
+        case .Int(v): {
+            fmt.append_i64(b, v.*)!;
+            return .Ok;
+        }
+        case .Uint(v): {
+            fmt.append_u64(b, v.*)!;
+            return .Ok;
+        }
+        case .Float(v): {
+            return write_f64(b, v.*);
+        }
+        case .Str(s): {
+            return write_escaped_str(b, s.*);
+        }
+        case .Bytes(bs): {
+            buf.push_byte(b, '[')!;
+            for (i, byte_v in bs.*) {
+                if (i > 0) {
+                    buf.push_byte(b, ',')!;
+                }
+                fmt.append_u64(b, byte_v.@cast(u64))!;
+            }
+            buf.push_byte(b, ']')!;
+            return .Ok;
+        }
+        case .Array(arr): {
+            if (arr.*.len == 0) {
+                buf.push(b, "[]")!;
+                return .Ok;
+            }
+            buf.push_byte(b, '[')!;
+            for (i, elem.& in arr.*) {
+                if (i > 0) {
+                    buf.push_byte(b, ',')!;
+                }
+                if (indent > 0) {
+                    buf.push_byte(b, '\n')!;
+                    write_indent(b, (depth + 1) * indent)!;
+                }
+                write_node_depth(b, elem, indent, depth + 1)!;
+            }
+            if (indent > 0) {
+                buf.push_byte(b, '\n')!;
+                write_indent(b, depth * indent)!;
+            }
+            buf.push_byte(b, ']')!;
+            return .Ok;
+        }
+        case .Object(fields): {
+            if (fields.*.len == 0) {
+                buf.push(b, "{}")!;
+                return .Ok;
+            }
+            buf.push_byte(b, '{')!;
+            for (i, f.& in fields.*) {
+                if (i > 0) {
+                    buf.push_byte(b, ',')!;
+                }
+                if (indent > 0) {
+                    buf.push_byte(b, '\n')!;
+                    write_indent(b, (depth + 1) * indent)!;
+                }
+                write_escaped_str(b, f.*.key)!;
+                if (indent > 0) {
+                    buf.push(b, ": ")!;
+                } else {
+                    buf.push_byte(b, ':')!;
+                }
+                write_node_depth(b, f.*.val.&, indent, depth + 1)!;
+            }
+            if (indent > 0) {
+                buf.push_byte(b, '\n')!;
+                write_indent(b, depth * indent)!;
+            }
+            buf.push_byte(b, '}')!;
+            return .Ok;
+        }
+    }
+}
+
+pub sync fn write_node(b: .* buf.Buf, n: .* const reflect.Node) void ! JsonError {
+    return write_node_depth(b, n, 0, 0);
+}
+
+pub sync fn write_node_pretty(b: .* buf.Buf, n: .* const reflect.Node, indent: usize) void ! JsonError {
+    return write_node_depth(b, n, indent, 0);
+}
+
+// =========================================================================
+// Zero-DOM compile-time polymorphic serialization
+// =========================================================================
+
+inline fn write_impl(b: .* buf.Buf, val, indent: usize, depth: usize) void ! JsonError {
+    if (val.@type_node == @type_node(reflect.Node)) {
+        return write_node_depth(b, val.&, indent, depth);
+    } else if ((val.@type_node == @type_node(.* const reflect.Node)) ||
+               (val.@type_node == @type_node(.* reflect.Node))) {
+        return write_node_depth(b, val, indent, depth);
+    } else {
+        switch (val.@type_node.*) {
+            case .Void: {
+                buf.push(b, "null")!;
+                return .Ok;
+            }
+            case .Bool: {
+                fmt.append_bool(b, val)!;
+                return .Ok;
+            }
+            case .Int(it): {
+                if (it.signed) {
+                    fmt.append_i64(b, val.@cast(i64))!;
+                } else {
+                    fmt.append_u64(b, val.@cast(u64))!;
+                }
+                return .Ok;
+            }
+            case .Float(_): {
+                return write_f64(b, val.@cast(f64));
+            }
+            case .Str: {
+                return write_escaped_str(b, val);
+            }
+            case .Optional(_): {
+                if (val == null) {
+                    buf.push(b, "null")!;
+                    return .Ok;
+                }
+                return write_impl(b, val.?, indent, depth);
+            }
+            case .Pointer(_): {
+                return write_impl(b, val.*, indent, depth);
+            }
+            case .Array(_): {
+                buf.push_byte(b, '[')!;
+                for (i, elem in val) {
+                    if (i > 0) {
+                        buf.push_byte(b, ',')!;
+                    }
+                    if (indent > 0) {
+                        buf.push_byte(b, '\n')!;
+                        write_indent(b, (depth + 1) * indent)!;
+                    }
+                    write_impl(b, elem, indent, depth + 1)!;
+                }
+                if (indent > 0) {
+                    buf.push_byte(b, '\n')!;
+                    write_indent(b, depth * indent)!;
+                }
+                buf.push_byte(b, ']')!;
+                return .Ok;
+            }
+            case .Slice(_): {
+                if (val.len == 0) {
+                    buf.push(b, "[]")!;
+                    return .Ok;
+                }
+                buf.push_byte(b, '[')!;
+                for (i, elem in val) {
+                    if (i > 0) {
+                        buf.push_byte(b, ',')!;
+                    }
+                    if (indent > 0) {
+                        buf.push_byte(b, '\n')!;
+                        write_indent(b, (depth + 1) * indent)!;
+                    }
+                    write_impl(b, elem, indent, depth + 1)!;
+                }
+                if (indent > 0) {
+                    buf.push_byte(b, '\n')!;
+                    write_indent(b, depth * indent)!;
+                }
+                buf.push_byte(b, ']')!;
+                return .Ok;
+            }
+            case .Tuple(_): {
+                buf.push_byte(b, '[')!;
+                for (i, elem in val) {
+                    if (i > 0) {
+                        buf.push_byte(b, ',')!;
+                    }
+                    if (indent > 0) {
+                        buf.push_byte(b, '\n')!;
+                        write_indent(b, (depth + 1) * indent)!;
+                    }
+                    write_impl(b, elem, indent, depth + 1)!;
+                }
+                if (indent > 0) {
+                    buf.push_byte(b, '\n')!;
+                    write_indent(b, depth * indent)!;
+                }
+                buf.push_byte(b, ']')!;
+                return .Ok;
+            }
+            case .Struct(st): {
+                if (st.fields.len == 0) {
+                    buf.push(b, "{}")!;
+                    return .Ok;
+                }
+                buf.push_byte(b, '{')!;
+                for (i, f in st.fields) {
+                    if (i > 0) {
+                        buf.push_byte(b, ',')!;
+                    }
+                    if (indent > 0) {
+                        buf.push_byte(b, '\n')!;
+                        write_indent(b, (depth + 1) * indent)!;
+                    }
+                    write_escaped_str(b, f.name)!;
+                    if (indent > 0) {
+                        buf.push(b, ": ")!;
+                    } else {
+                        buf.push_byte(b, ':')!;
+                    }
+                    write_impl(b, val.@field(f.name), indent, depth + 1)!;
+                }
+                if (indent > 0) {
+                    buf.push_byte(b, '\n')!;
+                    write_indent(b, depth * indent)!;
+                }
+                buf.push_byte(b, '}')!;
+                return .Ok;
+            }
+            case .Enum(en): {
+                const tv: i64 = val.@tag.@cast(i64);
+                var matched: bool = false;
+                for (v in en.variants) {
+                    if (v.payload != null) {
+                        @compile_error("json.write does not serialize tagged unions with payload (use reflect.Node or custom serialization)");
+                    }
+                    if (tv == v.tag_value) {
+                        write_escaped_str(b, v.name)!;
+                        matched = true;
+                    }
+                }
+                if (@not(matched)) {
+                    return .TypeMismatch(0);
+                }
+                return .Ok;
+            }
+            else: {
+                @compile_error("json.write: unsupported type for JSON serialization");
+                return .Ok;
+            }
+        }
+    }
+}
+
+pub inline fn write(b: .* buf.Buf, val) void ! JsonError {
+    return write_impl(b, val, 0, 0);
+}
+
+pub inline fn write_pretty(b: .* buf.Buf, val, indent: usize) void ! JsonError {
+    return write_impl(b, val, indent, 0);
+}
+
+pub inline fn stringify(alloc: mem.Allocator, val) buf.Buf ! JsonError {
+    var b: buf.Buf = buf.new(alloc);
+    errdefer buf.deinit(b.&);
+    write(b.&, val)!;
+    return .Ok(b);
+}
+
+pub inline fn stringify_pretty(alloc: mem.Allocator, val, indent: usize) buf.Buf ! JsonError {
+    var b: buf.Buf = buf.new(alloc);
+    errdefer buf.deinit(b.&);
+    write_pretty(b.&, val, indent)!;
+    return .Ok(b);
+}
+
+// =========================================================================
+// Strict RFC 8259 scanner & dynamic reflect.Node parser
+// =========================================================================
+
+struct Parser {
+    src: str,
+    pos: usize,
+    depth: usize,
+    max_depth: usize,
+    ignore_unknown: bool,
+}
+
+sync fn parser_init(input: str, opts: ParseOptions) Parser ! JsonError {
+    if (@not(str_mod.is_valid_utf8(input))) {
+        return .InvalidUtf8(0);
+    }
+    var md: usize = opts.max_depth;
+    if (md == 0) {
+        md = 128;
+    }
+    return .Ok(Parser {
+        src: input,
+        pos: 0,
+        depth: 0,
+        max_depth: md,
+        ignore_unknown: opts.ignore_unknown_fields,
+    });
+}
+
+sync fn skip_ws(p: .* Parser) {
+    while (p.*.pos < p.*.src.len) {
+        const c: u8 = p.*.src[p.*.pos];
+        if ((c == ' ') || (c == '\t') || (c == '\n') || (c == '\r')) {
+            p.*.pos += 1;
+        } else {
+            break;
+        }
+    }
+}
+
+sync fn peek_byte(p: .* const Parser) u8 ! JsonError {
+    if (p.*.pos >= p.*.src.len) {
+        return .UnexpectedEof(p.*.pos);
+    }
+    return .Ok(p.*.src[p.*.pos]);
+}
+
+sync fn expect_byte(p: .* Parser, want: u8) void ! JsonError {
+    if (p.*.pos >= p.*.src.len) {
+        return .UnexpectedEof(p.*.pos);
+    }
+    if (p.*.src[p.*.pos] != want) {
+        return .UnexpectedToken(p.*.pos);
+    }
+    p.*.pos += 1;
+    return .Ok;
+}
+
+sync fn expect_literal(p: .* Parser, lit: str) void ! JsonError {
+    const start: usize = p.*.pos;
+    if ((p.*.pos + lit.len) > p.*.src.len) {
+        return .UnexpectedEof(start);
+    }
+    for (i, ch in lit) {
+        if (p.*.src[p.*.pos + i] != ch) {
+            return .UnexpectedToken(start);
+        }
+    }
+    p.*.pos += lit.len;
+    return .Ok;
+}
+
+sync fn parse_hex4(p: .* Parser) u32 ! JsonError {
+    const start: usize = p.*.pos;
+    if ((p.*.pos + 4) > p.*.src.len) {
+        return .InvalidEscape(start);
+    }
+    var val: u32 = 0;
+    const end_u: usize = 4;
+    for (i in 0..end_u) {
+        const c: u8 = p.*.src[p.*.pos + i];
+        var d: u32 = 0;
+        if ((c >= '0') && (c <= '9')) {
+            d = (c - '0').@cast(u32);
+        } else if ((c >= 'a') && (c <= 'f')) {
+            d = (c - 'a' + 10).@cast(u32);
+        } else if ((c >= 'A') && (c <= 'F')) {
+            d = (c - 'A' + 10).@cast(u32);
+        } else {
+            return .InvalidEscape(p.*.pos + i);
+        }
+        val = (val << 4) | d;
+    }
+    p.*.pos += 4;
+    return .Ok(val);
+}
+
+sync fn push_utf8_cp(b: .* buf.Buf, cp: u32) void ! JsonError {
+    if (cp <= 0x7F) {
+        buf.push_byte(b, cp.@cast(u8))!;
+    } else if (cp <= 0x7FF) {
+        buf.push_byte(b, (0xC0 | ((cp >> 6) & 0x1F)).@cast(u8))!;
+        buf.push_byte(b, (0x80 | (cp & 0x3F)).@cast(u8))!;
+    } else if (cp <= 0xFFFF) {
+        buf.push_byte(b, (0xE0 | ((cp >> 12) & 0x0F)).@cast(u8))!;
+        buf.push_byte(b, (0x80 | ((cp >> 6) & 0x3F)).@cast(u8))!;
+        buf.push_byte(b, (0x80 | (cp & 0x3F)).@cast(u8))!;
+    } else {
+        buf.push_byte(b, (0xF0 | ((cp >> 18) & 0x07)).@cast(u8))!;
+        buf.push_byte(b, (0x80 | ((cp >> 12) & 0x3F)).@cast(u8))!;
+        buf.push_byte(b, (0x80 | ((cp >> 6) & 0x3F)).@cast(u8))!;
+        buf.push_byte(b, (0x80 | (cp & 0x3F)).@cast(u8))!;
+    }
+    return .Ok;
+}
+
+// Parses a JSON string literal into an existing Buf (clearing it first).
+sync fn parse_string_to_buf(p: .* Parser, out: .* buf.Buf) void ! JsonError {
+    skip_ws(p);
+    buf.clear(out);
+    if (p.*.pos >= p.*.src.len) {
+        return .UnexpectedEof(p.*.pos);
+    }
+    if (p.*.src[p.*.pos] != '"') {
+        return .TypeMismatch(p.*.pos);
+    }
+    p.*.pos += 1;
+
+    while (p.*.pos < p.*.src.len) {
+        const c: u8 = p.*.src[p.*.pos];
+        if (c == '"') {
+            p.*.pos += 1;
+            return .Ok;
+        }
+        if (c < 32) {
+            return .InvalidString(p.*.pos);
+        }
+        if (c == '\\') {
+            const esc_pos: usize = p.*.pos;
+            p.*.pos += 1;
+            if (p.*.pos >= p.*.src.len) {
+                return .InvalidEscape(esc_pos);
+            }
+            const e: u8 = p.*.src[p.*.pos];
+            p.*.pos += 1;
+            if (e == '"') {
+                buf.push_byte(out, '"')!;
+            } else if (e == '\\') {
+                buf.push_byte(out, '\\')!;
+            } else if (e == '/') {
+                buf.push_byte(out, '/')!;
+            } else if (e == 'b') {
+                buf.push_byte(out, 8)!;
+            } else if (e == 'f') {
+                buf.push_byte(out, 12)!;
+            } else if (e == 'n') {
+                buf.push_byte(out, '\n')!;
+            } else if (e == 'r') {
+                buf.push_byte(out, '\r')!;
+            } else if (e == 't') {
+                buf.push_byte(out, '\t')!;
+            } else if (e == 'u') {
+                const hi: u32 = parse_hex4(p)!;
+                if ((hi >= 0xD800) && (hi <= 0xDBFF)) {
+                    // High surrogate must be immediately followed by \uXXXX low surrogate.
+                    if (((p.*.pos + 2) > p.*.src.len) ||
+                        (p.*.src[p.*.pos] != '\\') || (p.*.src[p.*.pos + 1] != 'u')) {
+                        return .InvalidEscape(esc_pos);
+                    }
+                    p.*.pos += 2;
+                    const lo: u32 = parse_hex4(p)!;
+                    if ((lo < 0xDC00) || (lo > 0xDFFF)) {
+                        return .InvalidEscape(esc_pos);
+                    }
+                    const cp: u32 = 0x10000 + (((hi - 0xD800) << 10) | (lo - 0xDC00));
+                    push_utf8_cp(out, cp)!;
+                } else if ((hi >= 0xDC00) && (hi <= 0xDFFF)) {
+                    // Unpaired low surrogate is rejected.
+                    return .InvalidEscape(esc_pos);
+                } else {
+                    push_utf8_cp(out, hi)!;
+                }
+            } else {
+                return .InvalidEscape(esc_pos);
+            }
+        } else {
+            buf.push_byte(out, c)!;
+            p.*.pos += 1;
+        }
+    }
+    return .UnexpectedEof(p.*.pos);
+}
+
+// Parses a JSON string and returns an exact-sized owned copy in `alloc`.
+sync fn parse_owned_string(p: .* Parser, alloc: mem.Allocator) str ! JsonError {
+    var tmp: buf.Buf = buf.new(alloc);
+    defer buf.deinit(tmp.&);
+    parse_string_to_buf(p, tmp.&)!;
+    if (tmp.len == 0) {
+        return .Ok("");
+    }
+    const raw: [] u8 = mem.alloc(alloc, tmp.len, 1)!;
+    _ = mem.copy(raw, buf.as_slice(tmp.&));
+    return .Ok(raw.@cast(str));
+}
+
+struct NumToken {
+    text: str,
+    start: usize,
+    is_neg: bool,
+    is_float: bool,
+}
+
+sync fn scan_number(p: .* Parser) NumToken ! JsonError {
+    skip_ws(p);
+    const start: usize = p.*.pos;
+    if (p.*.pos >= p.*.src.len) {
+        return .UnexpectedEof(start);
+    }
+    var is_neg: bool = false;
+    var is_float: bool = false;
+    if (p.*.src[p.*.pos] == '-') {
+        is_neg = true;
+        p.*.pos += 1;
+        if (p.*.pos >= p.*.src.len) {
+            return .InvalidNumber(start);
+        }
+    }
+    const d0: u8 = p.*.src[p.*.pos];
+    if (d0 == '0') {
+        p.*.pos += 1;
+        // RFC 8259 forbids leading zeros like 01 or -01.
+        if ((p.*.pos < p.*.src.len) && (p.*.src[p.*.pos] >= '0') && (p.*.src[p.*.pos] <= '9')) {
+            return .InvalidNumber(start);
+        }
+    } else if ((d0 >= '1') && (d0 <= '9')) {
+        p.*.pos += 1;
+        while ((p.*.pos < p.*.src.len) && (p.*.src[p.*.pos] >= '0') && (p.*.src[p.*.pos] <= '9')) {
+            p.*.pos += 1;
+        }
+    } else {
+        return .TypeMismatch(start);
+    }
+
+    if ((p.*.pos < p.*.src.len) && (p.*.src[p.*.pos] == '.')) {
+        is_float = true;
+        p.*.pos += 1;
+        if ((p.*.pos >= p.*.src.len) || (p.*.src[p.*.pos] < '0') || (p.*.src[p.*.pos] > '9')) {
+            return .InvalidNumber(start);
+        }
+        while ((p.*.pos < p.*.src.len) && (p.*.src[p.*.pos] >= '0') && (p.*.src[p.*.pos] <= '9')) {
+            p.*.pos += 1;
+        }
+    }
+
+    if ((p.*.pos < p.*.src.len) && ((p.*.src[p.*.pos] == 'e') || (p.*.src[p.*.pos] == 'E'))) {
+        is_float = true;
+        p.*.pos += 1;
+        if ((p.*.pos < p.*.src.len) && ((p.*.src[p.*.pos] == '+') || (p.*.src[p.*.pos] == '-'))) {
+            p.*.pos += 1;
+        }
+        if ((p.*.pos >= p.*.src.len) || (p.*.src[p.*.pos] < '0') || (p.*.src[p.*.pos] > '9')) {
+            return .InvalidNumber(start);
+        }
+        while ((p.*.pos < p.*.src.len) && (p.*.src[p.*.pos] >= '0') && (p.*.src[p.*.pos] <= '9')) {
+            p.*.pos += 1;
+        }
+    }
+
+    return .Ok(NumToken {
+        text: p.*.src[start..p.*.pos],
+        start: start,
+        is_neg: is_neg,
+        is_float: is_float,
+    });
+}
+
+sync fn parse_bool_val(p: .* Parser) bool ! JsonError {
+    skip_ws(p);
+    const c: u8 = peek_byte(p)!;
+    if (c == 't') {
+        expect_literal(p, "true")!;
+        return .Ok(true);
+    }
+    if (c == 'f') {
+        expect_literal(p, "false")!;
+        return .Ok(false);
+    }
+    return .TypeMismatch(p.*.pos);
+}
+
+sync fn parse_i64_val(p: .* Parser) i64 ! JsonError {
+    const tok: NumToken = scan_number(p)!;
+    if (tok.is_float) {
+        return .TypeMismatch(tok.start);
+    }
+    switch (str_mod.parse_i64(tok.text)) {
+        case .Ok(v): { return .Ok(v); }
+        case .Overflow: { return .IntegerOverflow(tok.start); }
+        else: { return .InvalidNumber(tok.start); }
+    }
+}
+
+sync fn parse_u64_val(p: .* Parser) u64 ! JsonError {
+    const tok: NumToken = scan_number(p)!;
+    if (tok.is_float) {
+        return .TypeMismatch(tok.start);
+    }
+    if (tok.is_neg) {
+        return .IntegerOverflow(tok.start);
+    }
+    switch (str_mod.parse_u64(tok.text)) {
+        case .Ok(v): { return .Ok(v); }
+        case .Overflow: { return .IntegerOverflow(tok.start); }
+        else: { return .InvalidNumber(tok.start); }
+    }
+}
+
+sync fn parse_f64_val(p: .* Parser) f64 ! JsonError {
+    const tok: NumToken = scan_number(p)!;
+    switch (str_mod.parse_f64(tok.text)) {
+        case .Ok(v): {
+            if ((v != v) || ((v - v) != 0.0)) {
+                return .InvalidNumber(tok.start);
+            }
+            return .Ok(v);
+        }
+        else: { return .InvalidNumber(tok.start); }
+    }
+}
+
+sync fn skip_string(p: .* Parser) void ! JsonError {
+    skip_ws(p);
+    expect_byte(p, '"')!;
+    while (p.*.pos < p.*.src.len) {
+        const c: u8 = p.*.src[p.*.pos];
+        if (c == '"') {
+            p.*.pos += 1;
+            return .Ok;
+        }
+        if (c < 32) {
+            return .InvalidString(p.*.pos);
+        }
+        if (c == '\\') {
+            const esc_pos: usize = p.*.pos;
+            p.*.pos += 1;
+            if (p.*.pos >= p.*.src.len) {
+                return .InvalidEscape(esc_pos);
+            }
+            const e: u8 = p.*.src[p.*.pos];
+            p.*.pos += 1;
+            if ((e == '"') || (e == '\\') || (e == '/') || (e == 'b') ||
+                (e == 'f') || (e == 'n') || (e == 'r') || (e == 't')) {
+            } else if (e == 'u') {
+                const hi: u32 = parse_hex4(p)!;
+                if ((hi >= 0xD800) && (hi <= 0xDBFF)) {
+                    if (((p.*.pos + 2) > p.*.src.len) ||
+                        (p.*.src[p.*.pos] != '\\') || (p.*.src[p.*.pos + 1] != 'u')) {
+                        return .InvalidEscape(esc_pos);
+                    }
+                    p.*.pos += 2;
+                    const lo: u32 = parse_hex4(p)!;
+                    if ((lo < 0xDC00) || (lo > 0xDFFF)) {
+                        return .InvalidEscape(esc_pos);
+                    }
+                } else if ((hi >= 0xDC00) && (hi <= 0xDFFF)) {
+                    return .InvalidEscape(esc_pos);
+                }
+            } else {
+                return .InvalidEscape(esc_pos);
+            }
+        } else {
+            p.*.pos += 1;
+        }
+    }
+    return .UnexpectedEof(p.*.pos);
+}
+
+sync fn skip_value(p: .* Parser) void ! JsonError {
+    skip_ws(p);
+    const c: u8 = peek_byte(p)!;
+    if (c == 'n') {
+        return expect_literal(p, "null");
+    }
+    if (c == 't') {
+        return expect_literal(p, "true");
+    }
+    if (c == 'f') {
+        return expect_literal(p, "false");
+    }
+    if (c == '"') {
+        return skip_string(p);
+    }
+    if ((c == '-') || ((c >= '0') && (c <= '9'))) {
+        _ = scan_number(p)!;
+        return .Ok;
+    }
+    if (c == '[') {
+        p.*.depth += 1;
+        if (p.*.depth > p.*.max_depth) {
+            return .MaxDepthExceeded(p.*.pos);
+        }
+        defer p.*.depth -= 1;
+        p.*.pos += 1;
+        skip_ws(p);
+        if ((p.*.pos < p.*.src.len) && (p.*.src[p.*.pos] == ']')) {
+            p.*.pos += 1;
+            return .Ok;
+        }
+        while (true) {
+            skip_value(p)!;
+            skip_ws(p);
+            const nc: u8 = peek_byte(p)!;
+            if (nc == ',') {
+                p.*.pos += 1;
+            } else if (nc == ']') {
+                p.*.pos += 1;
+                return .Ok;
+            } else {
+                return .UnexpectedToken(p.*.pos);
+            }
+        }
+    }
+    if (c == '{') {
+        p.*.depth += 1;
+        if (p.*.depth > p.*.max_depth) {
+            return .MaxDepthExceeded(p.*.pos);
+        }
+        defer p.*.depth -= 1;
+        p.*.pos += 1;
+        skip_ws(p);
+        if ((p.*.pos < p.*.src.len) && (p.*.src[p.*.pos] == '}')) {
+            p.*.pos += 1;
+            return .Ok;
+        }
+        while (true) {
+            skip_string(p)!;
+            skip_ws(p);
+            expect_byte(p, ':')!;
+            skip_value(p)!;
+            skip_ws(p);
+            const nc: u8 = peek_byte(p)!;
+            if (nc == ',') {
+                p.*.pos += 1;
+            } else if (nc == '}') {
+                p.*.pos += 1;
+                return .Ok;
+            } else {
+                return .UnexpectedToken(p.*.pos);
+            }
+        }
+    }
+    return .UnexpectedToken(p.*.pos);
+}
+
+sync fn parse_node_value(p: .* Parser, alloc: mem.Allocator) reflect.Node ! JsonError {
+    skip_ws(p);
+    const c: u8 = peek_byte(p)!;
+    if (c == 'n') {
+        expect_literal(p, "null")!;
+        return .Ok(.Null);
+    }
+    if (c == 't') {
+        expect_literal(p, "true")!;
+        return .Ok(.Bool(true));
+    }
+    if (c == 'f') {
+        expect_literal(p, "false")!;
+        return .Ok(.Bool(false));
+    }
+    if (c == '"') {
+        const s: str = parse_owned_string(p, alloc)!;
+        return .Ok(.Str(s));
+    }
+    if ((c == '-') || ((c >= '0') && (c <= '9'))) {
+        const tok: NumToken = scan_number(p)!;
+        if (@not(tok.is_float)) {
+            if (tok.is_neg) {
+                switch (str_mod.parse_i64(tok.text)) {
+                    case .Ok(iv): { return .Ok(.Int(iv)); }
+                    else: {}
+                }
+            } else {
+                switch (str_mod.parse_i64(tok.text)) {
+                    case .Ok(iv): { return .Ok(.Int(iv)); }
+                    else: {}
+                }
+                switch (str_mod.parse_u64(tok.text)) {
+                    case .Ok(uv): { return .Ok(.Uint(uv)); }
+                    else: {}
+                }
+            }
+        }
+        switch (str_mod.parse_f64(tok.text)) {
+            case .Ok(fv): {
+                if ((fv != fv) || ((fv - fv) != 0.0)) {
+                    return .InvalidNumber(tok.start);
+                }
+                return .Ok(.Float(fv));
+            }
+            else: { return .InvalidNumber(tok.start); }
+        }
+    }
+    if (c == '[') {
+        p.*.depth += 1;
+        if (p.*.depth > p.*.max_depth) {
+            return .MaxDepthExceeded(p.*.pos);
+        }
+        defer p.*.depth -= 1;
+        p.*.pos += 1;
+        skip_ws(p);
+        if ((p.*.pos < p.*.src.len) && (p.*.src[p.*.pos] == ']')) {
+            p.*.pos += 1;
+            const empty_arr: [] reflect.Node = [];
+            return .Ok(.Array(empty_arr));
+        }
+        var items = vec.new(reflect.Node, alloc);
+        errdefer {
+            for (elem.& in vec.as_slice(items.&)) {
+                reflect.deinit_node(alloc, elem);
+            }
+            vec.deinit(items.&);
+        }
+        while (true) {
+            const elem: reflect.Node = parse_node_value(p, alloc)!;
+            vec.push(items.&, elem)!;
+            skip_ws(p);
+            const nc: u8 = peek_byte(p)!;
+            if (nc == ',') {
+                p.*.pos += 1;
+            } else if (nc == ']') {
+                p.*.pos += 1;
+                break;
+            } else {
+                return .UnexpectedToken(p.*.pos);
+            }
+        }
+        const n: usize = vec.len(items.&);
+        const raw: [] u8 = mem.alloc(alloc, n * @size(reflect.Node), @align(reflect.Node))!;
+        const dst: [] reflect.Node = (raw.ptr.@cast(.* reflect.Node))[0..n];
+        for (i, elem in vec.as_slice(items.&)) {
+            dst[i] = elem;
+        }
+        vec.deinit(items.&);
+        return .Ok(.Array(dst));
+    }
+    if (c == '{') {
+        p.*.depth += 1;
+        if (p.*.depth > p.*.max_depth) {
+            return .MaxDepthExceeded(p.*.pos);
+        }
+        defer p.*.depth -= 1;
+        p.*.pos += 1;
+        skip_ws(p);
+        if ((p.*.pos < p.*.src.len) && (p.*.src[p.*.pos] == '}')) {
+            p.*.pos += 1;
+            const empty_obj: [] reflect.NodeField = [];
+            return .Ok(.Object(empty_obj));
+        }
+        var fields = vec.new(reflect.NodeField, alloc);
+        errdefer {
+            for (f.& in vec.as_slice(fields.&)) {
+                if (f.*.key.len > 0) {
+                    const kr: .* u8 = f.*.key.ptr.@cast(.* u8);
+                    mem.free(alloc, kr[0..f.*.key.len], 1);
+                }
+                reflect.deinit_node(alloc, f.*.val.&);
+            }
+            vec.deinit(fields.&);
+        }
+        while (true) {
+            const key: str = parse_owned_string(p, alloc)!;
+            errdefer {
+                if (key.len > 0) {
+                    const kr: .* u8 = key.ptr.@cast(.* u8);
+                    mem.free(alloc, kr[0..key.len], 1);
+                }
+            }
+            skip_ws(p);
+            expect_byte(p, ':')!;
+            const val: reflect.Node = parse_node_value(p, alloc)!;
+            vec.push(fields.&, reflect.NodeField { key: key, val: val })!;
+            skip_ws(p);
+            const nc: u8 = peek_byte(p)!;
+            if (nc == ',') {
+                p.*.pos += 1;
+            } else if (nc == '}') {
+                p.*.pos += 1;
+                break;
+            } else {
+                return .UnexpectedToken(p.*.pos);
+            }
+        }
+        const n: usize = vec.len(fields.&);
+        const raw: [] u8 = mem.alloc(alloc, n * @size(reflect.NodeField), @align(reflect.NodeField))!;
+        const dst: [] reflect.NodeField = (raw.ptr.@cast(.* reflect.NodeField))[0..n];
+        for (i, f in vec.as_slice(fields.&)) {
+            dst[i] = f;
+        }
+        vec.deinit(fields.&);
+        return .Ok(.Object(dst));
+    }
+    return .UnexpectedToken(p.*.pos);
+}
+
+pub sync fn parse_node(alloc: mem.Allocator, input: str, opts: ParseOptions) reflect.Node ! JsonError {
+    var p: Parser = parser_init(input, opts)!;
+    var root: reflect.Node = parse_node_value(p.&, alloc)!;
+    errdefer reflect.deinit_node(alloc, root.&);
+    skip_ws(p.&);
+    if (p.pos != p.src.len) {
+        return .TrailingData(p.pos);
+    }
+    return .Ok(root);
+}
+
+// =========================================================================
+// Zero-DOM compile-time polymorphic streaming static parser
+// =========================================================================
+
+sync fn check_signed_range(v: i64, bits: u16, pos: usize) void ! JsonError {
+    if (bits == 8) {
+        if ((v < -128) || (v > 127)) { return .IntegerOverflow(pos); }
+    } else if (bits == 16) {
+        if ((v < -32768) || (v > 32767)) { return .IntegerOverflow(pos); }
+    } else if (bits == 32) {
+        if ((v < -2147483648) || (v > 2147483647)) { return .IntegerOverflow(pos); }
+    }
+    return .Ok;
+}
+
+sync fn check_unsigned_range(v: u64, bits: u16, pos: usize) void ! JsonError {
+    if (bits == 8) {
+        if (v > 255) { return .IntegerOverflow(pos); }
+    } else if (bits == 16) {
+        if (v > 65535) { return .IntegerOverflow(pos); }
+    } else if (bits == 32) {
+        if (v > 4294967295) { return .IntegerOverflow(pos); }
+    }
+    return .Ok;
+}
+
+comptime fn is_optional_tn(tn: .* const reflect.TypeNode) bool {
+    switch (tn.*) {
+        case .Optional(_): { return true; }
+        else: { return false; }
+    }
+}
+
+inline fn parse_into(p: .* Parser, alloc: mem.Allocator, out) void ! JsonError {
+    const T: type = out.*.@type;
+    if (@type_node(T) == @type_node(reflect.Node)) {
+        out.* = parse_node_value(p, alloc)!;
+        return .Ok;
+    } else {
+        switch (@type_node(T).*) {
+            case .Void: {
+                skip_ws(p);
+                expect_literal(p, "null")!;
+                return .Ok;
+            }
+            case .Bool: {
+                out.* = parse_bool_val(p)!;
+                return .Ok;
+            }
+            case .Int(it): {
+                const start: usize = p.*.pos;
+                if (it.signed) {
+                    const iv: i64 = parse_i64_val(p)!;
+                    check_signed_range(iv, it.bits, start)!;
+                    out.* = iv.@cast(T);
+                } else {
+                    const uv: u64 = parse_u64_val(p)!;
+                    check_unsigned_range(uv, it.bits, start)!;
+                    out.* = uv.@cast(T);
+                }
+                return .Ok;
+            }
+            case .Float(_): {
+                const fv: f64 = parse_f64_val(p)!;
+                out.* = fv.@cast(T);
+                return .Ok;
+            }
+            case .Str: {
+                out.* = parse_owned_string(p, alloc)!;
+                return .Ok;
+            }
+            case .Optional(_): {
+                skip_ws(p);
+                const c: u8 = peek_byte(p)!;
+                if (c == 'n') {
+                    expect_literal(p, "null")!;
+                    out.* = null;
+                    return .Ok;
+                }
+                const Inner: type = out.*.?.@type;
+                switch (@type_node(Inner).*) {
+                    case .Pointer(_): {
+                        const Pointee: type = out.*.?.*.@type;
+                        const raw: [] u8 = mem.alloc(alloc, @size(Pointee), @align(Pointee))!;
+                        errdefer mem.free(alloc, raw, @align(Pointee));
+                        const p_mut: .* Pointee = raw.ptr.@cast(.* Pointee);
+                        parse_into(p, alloc, p_mut)!;
+                        out.* = p_mut;
+                        return .Ok;
+                    }
+                    else: {
+                        var iv: Inner;
+                        parse_into(p, alloc, iv.&)!;
+                        out.* = iv;
+                        return .Ok;
+                    }
+                }
+            }
+            case .Array(_): {
+                skip_ws(p);
+                const start: usize = p.*.pos;
+                expect_byte(p, '[')!;
+                p.*.depth += 1;
+                if (p.*.depth > p.*.max_depth) {
+                    return .MaxDepthExceeded(start);
+                }
+                defer p.*.depth -= 1;
+                const want_len: usize = out.*.len;
+                for (i in 0..want_len) {
+                    if (i > 0) {
+                        skip_ws(p);
+                        const nc: u8 = peek_byte(p)!;
+                        if (nc == ']') {
+                            return .ArrayLengthMismatch(p.*.pos);
+                        }
+                        expect_byte(p, ',')!;
+                    }
+                    parse_into(p, alloc, out.*[i].&)!;
+                }
+                skip_ws(p);
+                const ec: u8 = peek_byte(p)!;
+                if (ec == ',') {
+                    return .ArrayLengthMismatch(p.*.pos);
+                }
+                expect_byte(p, ']')!;
+                return .Ok;
+            }
+            case .Slice(_): {
+                const Elem: type = out.*[0].@type;
+                skip_ws(p);
+                const start: usize = p.*.pos;
+                expect_byte(p, '[')!;
+                p.*.depth += 1;
+                if (p.*.depth > p.*.max_depth) {
+                    return .MaxDepthExceeded(start);
+                }
+                defer p.*.depth -= 1;
+                skip_ws(p);
+                if ((p.*.pos < p.*.src.len) && (p.*.src[p.*.pos] == ']')) {
+                    p.*.pos += 1;
+                    out.* = [];
+                    return .Ok;
+                }
+                var items = vec.new(Elem, alloc);
+                defer vec.deinit(items.&);
+                while (true) {
+                    var elem: Elem;
+                    parse_into(p, alloc, elem.&)!;
+                    vec.push(items.&, elem)!;
+                    skip_ws(p);
+                    const nc: u8 = peek_byte(p)!;
+                    if (nc == ',') {
+                        p.*.pos += 1;
+                    } else if (nc == ']') {
+                        p.*.pos += 1;
+                        break;
+                    } else {
+                        return .UnexpectedToken(p.*.pos);
+                    }
+                }
+                const n: usize = vec.len(items.&);
+                const raw: [] u8 = mem.alloc(alloc, n * @size(Elem), @align(Elem))!;
+                const dst: [] Elem = (raw.ptr.@cast(.* Elem))[0..n];
+                for (i, elem in vec.as_slice(items.&)) {
+                    dst[i] = elem;
+                }
+                out.* = dst;
+                return .Ok;
+            }
+            case .Tuple(_): {
+                skip_ws(p);
+                const start: usize = p.*.pos;
+                expect_byte(p, '[')!;
+                p.*.depth += 1;
+                if (p.*.depth > p.*.max_depth) {
+                    return .MaxDepthExceeded(start);
+                }
+                defer p.*.depth -= 1;
+                for (i, elem.& in out.*) {
+                    if (i > 0) {
+                        skip_ws(p);
+                        const nc: u8 = peek_byte(p)!;
+                        if (nc == ']') {
+                            return .ArrayLengthMismatch(p.*.pos);
+                        }
+                        expect_byte(p, ',')!;
+                    }
+                    parse_into(p, alloc, elem)!;
+                }
+                skip_ws(p);
+                const ec: u8 = peek_byte(p)!;
+                if (ec == ',') {
+                    return .ArrayLengthMismatch(p.*.pos);
+                }
+                expect_byte(p, ']')!;
+                return .Ok;
+            }
+            case .Struct(st): {
+                skip_ws(p);
+                const start: usize = p.*.pos;
+                expect_byte(p, '{')!;
+                p.*.depth += 1;
+                if (p.*.depth > p.*.max_depth) {
+                    return .MaxDepthExceeded(start);
+                }
+                defer p.*.depth -= 1;
+
+                if (st.fields.len == 0) {
+                    var key_buf_empty: buf.Buf = buf.new(alloc);
+                    defer buf.deinit(key_buf_empty.&);
+                    skip_ws(p);
+                    if ((p.*.pos < p.*.src.len) && (p.*.src[p.*.pos] == '}')) {
+                        p.*.pos += 1;
+                    } else {
+                        while (true) {
+                            skip_ws(p);
+                            const key_pos: usize = p.*.pos;
+                            parse_string_to_buf(p, key_buf_empty.&)!;
+                            skip_ws(p);
+                            expect_byte(p, ':')!;
+                            if (p.*.ignore_unknown) {
+                                skip_value(p)!;
+                            } else {
+                                return .UnknownField(key_pos);
+                            }
+                            skip_ws(p);
+                            const nc: u8 = peek_byte(p)!;
+                            if (nc == ',') {
+                                p.*.pos += 1;
+                            } else if (nc == '}') {
+                                p.*.pos += 1;
+                                break;
+                            } else {
+                                return .UnexpectedToken(p.*.pos);
+                            }
+                        }
+                    }
+                    return .Ok;
+                }
+
+                var seen: [st.fields.len] bool;
+                for (i in 0..st.fields.len) {
+                    seen[i] = false;
+                }
+
+                var key_buf: buf.Buf = buf.new(alloc);
+                defer buf.deinit(key_buf.&);
+
+                skip_ws(p);
+                if ((p.*.pos < p.*.src.len) && (p.*.src[p.*.pos] == '}')) {
+                    p.*.pos += 1;
+                } else {
+                    while (true) {
+                        skip_ws(p);
+                        const key_pos: usize = p.*.pos;
+                        parse_string_to_buf(p, key_buf.&)!;
+                        const kstr: str = buf.as_str(key_buf.&);
+                        skip_ws(p);
+                        expect_byte(p, ':')!;
+
+                        var matched: bool = false;
+                        for (i, f in st.fields) {
+                            if (@not(matched) && str_mod.eql(kstr, f.name)) {
+                                parse_into(p, alloc, out.*.@field(f.name).&)!;
+                                seen[i] = true;
+                                matched = true;
+                            }
+                        }
+                        if (@not(matched)) {
+                            if (p.*.ignore_unknown) {
+                                skip_value(p)!;
+                            } else {
+                                return .UnknownField(key_pos);
+                            }
+                        }
+                        skip_ws(p);
+                        const nc: u8 = peek_byte(p)!;
+                        if (nc == ',') {
+                            p.*.pos += 1;
+                        } else if (nc == '}') {
+                            p.*.pos += 1;
+                            break;
+                        } else {
+                            return .UnexpectedToken(p.*.pos);
+                        }
+                    }
+                }
+
+                const end_pos: usize = p.*.pos;
+                for (i, f in st.fields) {
+                    if (@not(seen[i])) {
+                        if (is_optional_tn(f.field_type)) {
+                            out.*.@field(f.name) = null;
+                        } else {
+                            return .MissingField(end_pos);
+                        }
+                    }
+                }
+                return .Ok;
+            }
+            case .Enum(en): {
+                skip_ws(p);
+                const start: usize = p.*.pos;
+                var vbuf: buf.Buf = buf.new(alloc);
+                defer buf.deinit(vbuf.&);
+                parse_string_to_buf(p, vbuf.&)!;
+                const vstr: str = buf.as_str(vbuf.&);
+                var matched: bool = false;
+                for (v in en.variants) {
+                    if (v.payload != null) {
+                        @compile_error("json.parse does not deserialize tagged unions with payload (use reflect.Node)");
+                    }
+                    if (@not(matched) && str_mod.eql(vstr, v.name)) {
+                        out.* = v.tag_value.@cast(T);
+                        matched = true;
+                    }
+                }
+                if (@not(matched)) {
+                    return .TypeMismatch(start);
+                }
+                return .Ok;
+            }
+            else: {
+                @compile_error("json.parse: unsupported target type");
+                return .Ok;
+            }
+        }
+    }
+}
+
+pub inline fn parse(comptime T: type, alloc: mem.Allocator, input: str, opts: ParseOptions) T ! JsonError {
+    if (@type_node(T) == @type_node(reflect.Node)) {
+        return parse_node(alloc, input, opts);
+    } else {
+        var p: Parser = parser_init(input, opts)!;
+        var out: T;
+        parse_into(p.&, alloc, out.&)!;
+        skip_ws(p.&);
+        if (p.pos != p.src.len) {
+            return .TrailingData(p.pos);
+        }
+        return .Ok(out);
+    }
+}
+
+pub inline fn parse_strict(comptime T: type, alloc: mem.Allocator, input: str) T ! JsonError {
+    return parse(T, alloc, input, STRICT);
+}

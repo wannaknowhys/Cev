@@ -1,0 +1,10 @@
+// EXPECT-ERROR: unclosed '{' in format template
+const mem = import "std/mem";
+const fmt = import "std/fmt";
+const buf = import "std/buf";
+
+fn main() i32 {
+    var b: buf.Buf = fmt.format(mem.mi_allocator(), "hi {").@unwrap();
+    buf.deinit(b.&);
+    return 0;
+}

@@ -9,7 +9,7 @@ Cev is a statically typed systems programming language with an explicit `sync`/`
 - `compiler/include/`, `compiler/core/` — `cev_core` static library (lexer, parser, AST, sema, frontend `comptime fn` evaluator in `sema_comptime.c`, escape/callgraph analysis, MIR `@comptime` / `TypeNode` evaluator in `comptime.c`, CFG-MIR lowering, `frame_plan`, LLVM IR codegen). Zero file I/O, zero global mutable state, pure ISO C11, zero third-party dependencies.
 - `compiler/cli/` — `cevc` CLI driver, package discovery (`pkg_loader`), compiler/linker invocation, content-addressed object cache.
 - `runtime/` — Freestanding C11 runtime core (`cev_rt.c`, `cev_rt.h`), allocator (`cev_alloc.c`), Windows `-nostdlib` primitives (`cev_win_nostdlib.c`), and `runtime/os/` platform adapters (Win32 IOCP, Linux raw-syscall `io_uring`, POSIX offload, signals, timers).
-- `std/` — Standard library packages (`mem`, `reflect`, `vec`, `str`, `buf`, `fmt`, `path`, `io`, `pipe`, `stdio`, `os`, `fs`, `log`, `time`, `cpu`), each with a `cev.pkg` manifest and platform-suffixed implementation files where needed.
+- `std/` — Standard library packages (`mem`, `reflect`, `vec`, `str`, `buf`, `fmt`, `json`, `path`, `io`, `pipe`, `stdio`, `os`, `fs`, `log`, `time`, `cpu`), each with a `cev.pkg` manifest and platform-suffixed implementation files where needed.
 - `tests/` — Automated verification suites: `check_rt_abi.py`, `run_syntax_tests.py`, `run_sema_tests.py`, `run_ir_lint.py`, `run_runtime_tests.py`, `run_e2e_tests.py`.
 - `tools/` — Unified local/CI differential runner (`ci.py`, schema template `ci.example.json`).
 - `docs/` — Modular language design chapters (`docs/design/`) and open-question research memos (`docs/decisions/`).

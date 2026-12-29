@@ -6,6 +6,13 @@
 //   may be inspected identically at @comptime and at runtime via the same sync fn.
 //   Canonical typedefs are transparent (TypeNode reflects the underlying type).
 //   All struct fields are listed honestly (Cev has no field-level private modifier).
+//
+// Dynamic value tree:
+//   Node represents runtime dynamic structured data (shared by std/json and future
+//   formats) with explicit ownership via std/mem.Allocator.
+
+const mem = import "std/mem";
+const str_mod = import "std/str";
 
 pub struct IntType {
     bits: u16,
@@ -108,4 +115,100 @@ pub enum TypeNode {
     Reentrant: ReentrantType,
     Optional: .* const TypeNode,
     Tuple: TupleType,
+}
+
+// =========================================================================
+// Dynamic value tree (std/reflect.Node)
+// =========================================================================
+
+pub struct NodeField {
+    key: str,
+    val: Node,
+}
+
+pub enum Node {
+    Null,
+    Bool: bool,
+    Int: i64,
+    Uint: u64,
+    Float: f64,
+    Str: str,
+    Bytes: [] const u8,
+    Array: [] Node,
+    Object: [] NodeField,
+}
+
+pub inline fn node_get(n, key: str) ?.* const Node {
+    const p: .* const Node = n;
+    switch (p) {
+        case .Object(fields): {
+            for (f.& in fields.*) {
+                if (str_mod.eql(f.*.key, key)) {
+                    return f.*.val.&;
+                }
+            }
+            return null;
+        }
+        else: {
+            return null;
+        }
+    }
+}
+
+pub inline fn node_get_mut(n, key: str) ?.* Node {
+    const p: .* Node = n;
+    switch (p) {
+        case .Object(fields): {
+            for (f.& in fields.*) {
+                if (str_mod.eql(f.*.key, key)) {
+                    return f.*.val.&;
+                }
+            }
+            return null;
+        }
+        else: {
+            return null;
+        }
+    }
+}
+
+pub sync fn deinit_node(alloc: mem.Allocator, n: .* Node) {
+    switch (n) {
+        case .Str(s): {
+            if (s.*.len > 0) {
+                const raw: .* u8 = s.*.ptr.@cast(.* u8);
+                mem.free(alloc, raw[0..s.*.len], 1);
+            }
+        }
+        case .Bytes(bs): {
+            if (bs.*.len > 0) {
+                const raw: .* u8 = bs.*.ptr.@cast(.* u8);
+                mem.free(alloc, raw[0..bs.*.len], 1);
+            }
+        }
+        case .Array(arr): {
+            if (arr.*.len > 0) {
+                for (elem.& in arr.*) {
+                    deinit_node(alloc, elem);
+                }
+                const raw: .* u8 = arr.*.ptr.@cast(.* u8);
+                mem.free(alloc, raw[0..(arr.*.len * @size(Node))], @align(Node));
+            }
+        }
+        case .Object(fields): {
+            if (fields.*.len > 0) {
+                for (f.& in fields.*) {
+                    if (f.*.key.len > 0) {
+                        const kraw: .* u8 = f.*.key.ptr.@cast(.* u8);
+                        mem.free(alloc, kraw[0..f.*.key.len], 1);
+                    }
+                    deinit_node(alloc, f.*.val.&);
+                }
+                const raw: .* u8 = fields.*.ptr.@cast(.* u8);
+                mem.free(alloc, raw[0..(fields.*.len * @size(NodeField))], @align(NodeField));
+            }
+        }
+        else: {}
+    }
+    n.* = .Null;
 }

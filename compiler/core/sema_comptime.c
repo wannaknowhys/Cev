@@ -2883,6 +2883,17 @@ static bool ct_eval_stmt(Sema *s, CtEvalCtx *ctx, const CevStmt *st) {
         return ct_declare_var(s, ctx, st->as.var_decl.name, st->as.var_decl.is_const, val, st->span);
     }
     case STMT_ASSIGN: {
+        if (st->as.assign.op == TOK_ASSIGN &&
+            st->as.assign.lhs->kind == EXPR_IDENT &&
+            st->as.assign.lhs->as.ident.name.len == 1u &&
+            st->as.assign.lhs->as.ident.name.ptr[0] == '_') {
+            CtVal dummy;
+            if (!ct_eval_expr(s, ctx, st->as.assign.rhs, NULL, &dummy)) {
+                ctx->failed = true;
+                return false;
+            }
+            return true;
+        }
         /* Resolve root mutable variable or nested array element slot (a, a[i], dp[i][j]). */
         CtVal *slot = NULL;
         const CevExpr *cur_lhs = st->as.assign.lhs;
