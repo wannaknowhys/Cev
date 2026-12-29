@@ -137,7 +137,11 @@ typedef enum {
 typedef enum {
     SPAT_ENUM_VARIANT = 0,
     SPAT_EXPR,
-    SPAT_NULL
+    SPAT_NULL,
+    SPAT_WILDCARD,
+    SPAT_BIND,
+    SPAT_TUPLE,
+    SPAT_RANGE
 } CevSwitchPatKind;
 
 typedef enum {
@@ -147,7 +151,8 @@ typedef enum {
     SBIND_PTR
 } CevSwitchBindKind;
 
-typedef struct {
+typedef struct CevSwitchPat CevSwitchPat;
+struct CevSwitchPat {
     CevSwitchPatKind kind;
     CevSpan span;
     bool has_type_name;
@@ -163,7 +168,34 @@ typedef struct {
     CevExpr *lit_expr;
     int64_t resolved_i64;
     uint64_t resolved_u64;
-} CevSwitchPat;
+    bool resolved_bool;
+    /* Recursive sub-pattern for SPAT_ENUM_VARIANT (NULL if no parens) */
+    CevSwitchPat *payload_pat;
+    /* Tuple elements for SPAT_TUPLE */
+    CevSwitchPat *elems;
+    size_t elem_count;
+    /* Integer/char range endpoints for SPAT_RANGE */
+    CevExpr *range_lo; /* NULL for open lower bound ..hi / ..=hi */
+    CevExpr *range_hi; /* NULL for open upper bound lo.. */
+    bool range_inclusive;
+    bool range_is_signed;
+    int64_t range_lo_s;
+    int64_t range_hi_s;
+    uint64_t range_lo_u;
+    uint64_t range_hi_u;
+    uint64_t range_lo_key;
+    uint64_t range_hi_key;
+    /* Non-NULL when SPAT_EXPR or SPAT_RANGE resolved from a compile-time const */
+    bool is_const_resolved;
+};
+
+typedef struct {
+    CevStr name;
+    CevSpan span;
+    bool is_ptr;
+    SemaType *type;
+    size_t local_id;
+} CevSwitchArmBind;
 
 typedef struct {
     bool is_else;
@@ -174,6 +206,8 @@ typedef struct {
     SemaType *else_bind_type;
     CevSwitchPat *pats;
     size_t pat_count;
+    CevSwitchArmBind *arm_binds;
+    size_t arm_bind_count;
     CevExpr *body;
     bool body_is_noreturn;
     CevSpan span;
@@ -313,6 +347,7 @@ struct CevExpr {
             size_t arm_count;
             bool is_value_switch;
             bool cond_is_ptr;
+            bool use_pattern_matrix;
             size_t codegen_id;
         } switch_expr;
         struct {

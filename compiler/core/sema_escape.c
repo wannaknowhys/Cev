@@ -707,22 +707,24 @@ static CevAstWalkAction sum_expr_post(const CevAstWalkCtx *wctx, CevExpr *e, voi
                     sc->changed = true;
                 }
             }
-        } else if (!arm->is_else && arm->pat_count == 1u) {
-            const CevSwitchPat *pat = &arm->pats[0];
-            if (pat->bind_kind == SBIND_VAL) {
-                if (mark_local_flow_changed(sc, pat->local_id, cond_fl)) sc->changed = true;
-                for (size_t ai = 0u; ai < cond_aliases.count && !sc->diags->oom; ai++) {
-                    if (add_alias_to_table(sc->arena, sc->diags, &sc->local_aliases, &sc->local_aliases_cap,
-                                           pat->local_id, cond_aliases.items[ai])) {
+        } else if (!arm->is_else && arm->arm_bind_count > 0u) {
+            for (size_t bi = 0u; bi < arm->arm_bind_count && !sc->diags->oom; bi++) {
+                const CevSwitchArmBind *ab = &arm->arm_binds[bi];
+                if (!ab->is_ptr) {
+                    if (mark_local_flow_changed(sc, ab->local_id, cond_fl)) sc->changed = true;
+                    for (size_t ai = 0u; ai < cond_aliases.count && !sc->diags->oom; ai++) {
+                        if (add_alias_to_table(sc->arena, sc->diags, &sc->local_aliases, &sc->local_aliases_cap,
+                                               ab->local_id, cond_aliases.items[ai])) {
+                            sc->changed = true;
+                        }
+                    }
+                } else {
+                    if (mark_local_flow_changed(sc, ab->local_id, cond_addr_fl)) sc->changed = true;
+                    if (cond_has_root &&
+                        add_alias_to_table(sc->arena, sc->diags, &sc->local_aliases, &sc->local_aliases_cap,
+                                           ab->local_id, cond_root)) {
                         sc->changed = true;
                     }
-                }
-            } else if (pat->bind_kind == SBIND_PTR) {
-                if (mark_local_flow_changed(sc, pat->local_id, cond_addr_fl)) sc->changed = true;
-                if (cond_has_root &&
-                    add_alias_to_table(sc->arena, sc->diags, &sc->local_aliases, &sc->local_aliases_cap,
-                                       pat->local_id, cond_root)) {
-                    sc->changed = true;
                 }
             }
         }
@@ -1145,26 +1147,28 @@ static CevAstWalkAction propagate_expr_post(const CevAstWalkCtx *wctx, CevExpr *
                     ec->changed = true;
                 }
             }
-        } else if (!arm->is_else && arm->pat_count == 1u) {
-            const CevSwitchPat *pat = &arm->pats[0];
-            if (pat->bind_kind == SBIND_VAL) {
-                if (mark_local_ptr_taint_changed(ec, pat->local_id, cond_taint)) {
-                    ec->changed = true;
-                }
-                for (size_t ai = 0u; ai < cond_aliases.count && !ec->diags->oom; ai++) {
-                    if (add_alias_to_table(ec->arena, ec->diags, &ec->local_aliases, &ec->local_aliases_cap,
-                                           pat->local_id, cond_aliases.items[ai])) {
+        } else if (!arm->is_else && arm->arm_bind_count > 0u) {
+            for (size_t bi = 0u; bi < arm->arm_bind_count && !ec->diags->oom; bi++) {
+                const CevSwitchArmBind *ab = &arm->arm_binds[bi];
+                if (!ab->is_ptr) {
+                    if (mark_local_ptr_taint_changed(ec, ab->local_id, cond_taint)) {
                         ec->changed = true;
                     }
-                }
-            } else if (pat->bind_kind == SBIND_PTR) {
-                if (mark_local_ptr_taint_changed(ec, pat->local_id, cond_addr_taint)) {
-                    ec->changed = true;
-                }
-                if (cond_has_root &&
-                    add_alias_to_table(ec->arena, ec->diags, &ec->local_aliases, &ec->local_aliases_cap,
-                                       pat->local_id, cond_root)) {
-                    ec->changed = true;
+                    for (size_t ai = 0u; ai < cond_aliases.count && !ec->diags->oom; ai++) {
+                        if (add_alias_to_table(ec->arena, ec->diags, &ec->local_aliases, &ec->local_aliases_cap,
+                                               ab->local_id, cond_aliases.items[ai])) {
+                            ec->changed = true;
+                        }
+                    }
+                } else {
+                    if (mark_local_ptr_taint_changed(ec, ab->local_id, cond_addr_taint)) {
+                        ec->changed = true;
+                    }
+                    if (cond_has_root &&
+                        add_alias_to_table(ec->arena, ec->diags, &ec->local_aliases, &ec->local_aliases_cap,
+                                           ab->local_id, cond_root)) {
+                        ec->changed = true;
+                    }
                 }
             }
         }

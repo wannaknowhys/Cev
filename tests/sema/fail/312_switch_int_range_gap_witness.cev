@@ -1,0 +1,7 @@
+// EXPECT-ERROR: missing '100'
+sync fn bad(x: u8) i32 {
+    return switch (x) {
+        case 0..100: 1,
+        case 101..=255: 2,
+    };
+}

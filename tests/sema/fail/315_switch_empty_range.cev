@@ -1,0 +1,7 @@
+// EXPECT-ERROR: empty range
+sync fn bad(x: i32) i32 {
+    return switch (x) {
+        case 10..10: 1,
+        else: 0,
+    };
+}

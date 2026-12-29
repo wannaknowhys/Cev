@@ -1,0 +1,7 @@
+// EXPECT-ERROR: floating-point literals are not allowed
+sync fn bad(x: i32) i32 {
+    return switch (x) {
+        case 1.0..2.0: 1,
+        else: 0,
+    };
+}

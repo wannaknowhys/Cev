@@ -1,0 +1,35 @@
+enum Inner {
+    Bytes: usize,
+    Eof,
+}
+
+enum Err {
+    Io,
+    Closed,
+}
+
+global const LO: i32 = 10;
+global const HI: i32 = 20;
+
+sync fn test_syntax(r: Inner ! Err, x: i32, b: bool) i32 {
+    const a: i32 = switch (r) {
+        case .Ok(.Bytes(n)): n.@cast(i32),
+        case .Ok(.Eof): 0,
+        else (e): switch (e) {
+            case .Io: -1,
+            case .Closed: -2,
+        },
+    };
+    const c: i32 = switch (x) {
+        case ..0: -1,
+        case 0..10: 1,
+        case LO..=HI: 2,
+        case 100..: 3,
+        else: 4,
+    };
+    const d: i32 = switch ((b, x)) {
+        case (true, 0..=5), (false, 6..10): 1,
+        case (_, _): 0,
+    };
+    return a + c + d;
+}

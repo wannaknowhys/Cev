@@ -924,7 +924,504 @@ static MirOperand lower_block(MirBuilder *b, const CevExpr *blk, bool is_fn_body
     return has_val ? make_local_op(b, res_local) : empty;
 }
 
+static MirOperand make_mir_const_int(const SemaType *int_ty, int64_t sv, uint64_t uv) {
+    MirOperand op;
+    memset(&op, 0, sizeof(op));
+    op.type = int_ty;
+    if (int_ty->as.int_ty.is_signed) {
+        op.kind = MIR_OP_CONST_INT;
+        op.as.i64_val = sv;
+    } else {
+        op.kind = MIR_OP_CONST_UINT;
+        op.as.u64_val = uv;
+    }
+    return op;
+}
+
+static void lower_pat_match(MirBuilder *b,
+                            MirPlace place,
+                            const SemaType *val_ty,
+                            bool place_is_ptr,
+                            const CevSwitchPat *pat,
+                            MirBlockId match_bb,
+                            MirBlockId fail_bb) {
+    if (b->oom || is_terminated(b)) return;
+
+    SemaType *bool_ty = mir_alloc(b, sizeof(SemaType), sizeof(void *));
+    if (bool_ty == NULL) return;
+    memset(bool_ty, 0, sizeof(*bool_ty));
+    bool_ty->kind = STY_BOOL;
+
+    switch (pat->kind) {
+    case SPAT_WILDCARD:
+        emit_br(b, match_bb, pat->span);
+        return;
+
+    case SPAT_BIND:
+        if (pat->bind_kind == SBIND_PTR || place_is_ptr) {
+            if (!place_has_deref(&place) && place.base < b->fn->local_count) {
+                b->fn->locals[place.base].flags |= MIR_LOCAL_FLAG_ADDR_TAKEN;
+            }
+            MirInst ao;
+            memset(&ao, 0, sizeof(ao));
+            ao.kind = MIR_INST_ADDR_OF;
+            ao.span = pat->bind_span;
+            ao.as.addr_of.dst = map_local(b, pat->local_id);
+            ao.as.addr_of.src = place;
+            emit_inst(b, ao);
+        } else if (!cev_type_is_zst(val_ty)) {
+            MirInst ld;
+            memset(&ld, 0, sizeof(ld));
+            ld.kind = MIR_INST_LOAD;
+            ld.span = pat->bind_span;
+            ld.as.load.dst = map_local(b, pat->local_id);
+            ld.as.load.src = place;
+            emit_inst(b, ld);
+        }
+        emit_br(b, match_bb, pat->span);
+        return;
+
+    case SPAT_NULL: {
+        MirLocalId opt_loc = new_temp(b, val_ty);
+        MirInst ld;
+        memset(&ld, 0, sizeof(ld));
+        ld.kind = MIR_INST_LOAD;
+        ld.span = pat->span;
+        ld.as.load.dst = opt_loc;
+        ld.as.load.src = place;
+        emit_inst(b, ld);
+
+        MirLocalId is_null = new_temp(b, bool_ty);
+        MirInst ni;
+        memset(&ni, 0, sizeof(ni));
+        ni.kind = MIR_INST_OPT_IS_NULL;
+        ni.span = pat->span;
+        ni.as.opt_op.dst = is_null;
+        ni.as.opt_op.src = make_local_op(b, opt_loc);
+        ni.as.opt_op.opt_type = val_ty;
+        emit_inst(b, ni);
+
+        MirTerm br;
+        memset(&br, 0, sizeof(br));
+        br.kind = MIR_TERM_COND_BR;
+        br.span = pat->span;
+        br.as.cond_br.cond = make_local_op(b, is_null);
+        br.as.cond_br.true_bb = match_bb;
+        br.as.cond_br.false_bb = fail_bb;
+        set_term(b, br);
+        return;
+    }
+
+    case SPAT_EXPR: {
+        MirLocalId vloc = new_temp(b, val_ty);
+        MirInst ld;
+        memset(&ld, 0, sizeof(ld));
+        ld.kind = MIR_INST_LOAD;
+        ld.span = pat->span;
+        ld.as.load.dst = vloc;
+        ld.as.load.src = place;
+        emit_inst(b, ld);
+
+        MirOperand rhs;
+        if (val_ty->kind == STY_BOOL) {
+            memset(&rhs, 0, sizeof(rhs));
+            rhs.kind = MIR_OP_CONST_BOOL;
+            rhs.type = bool_ty;
+            rhs.as.bool_val = pat->resolved_bool;
+        } else {
+            rhs = make_mir_const_int(val_ty, pat->resolved_i64, pat->resolved_u64);
+        }
+
+        MirLocalId eq = new_temp(b, bool_ty);
+        MirInst cmp;
+        memset(&cmp, 0, sizeof(cmp));
+        cmp.kind = MIR_INST_BINARY;
+        cmp.span = pat->span;
+        cmp.as.binary.dst = eq;
+        cmp.as.binary.op = TOK_EQ_EQ;
+        cmp.as.binary.lhs = make_local_op(b, vloc);
+        cmp.as.binary.rhs = rhs;
+        emit_inst(b, cmp);
+
+        MirTerm br;
+        memset(&br, 0, sizeof(br));
+        br.kind = MIR_TERM_COND_BR;
+        br.span = pat->span;
+        br.as.cond_br.cond = make_local_op(b, eq);
+        br.as.cond_br.true_bb = match_bb;
+        br.as.cond_br.false_bb = fail_bb;
+        set_term(b, br);
+        return;
+    }
+
+    case SPAT_RANGE: {
+        MirLocalId vloc = new_temp(b, val_ty);
+        MirInst ld;
+        memset(&ld, 0, sizeof(ld));
+        ld.kind = MIR_INST_LOAD;
+        ld.span = pat->span;
+        ld.as.load.dst = vloc;
+        ld.as.load.src = place;
+        emit_inst(b, ld);
+
+        MirLocalId ge = new_temp(b, bool_ty);
+        MirInst cmp_lo;
+        memset(&cmp_lo, 0, sizeof(cmp_lo));
+        cmp_lo.kind = MIR_INST_BINARY;
+        cmp_lo.span = pat->span;
+        cmp_lo.as.binary.dst = ge;
+        cmp_lo.as.binary.op = TOK_GE;
+        cmp_lo.as.binary.lhs = make_local_op(b, vloc);
+        cmp_lo.as.binary.rhs = make_mir_const_int(val_ty, pat->range_lo_s, pat->range_lo_u);
+        emit_inst(b, cmp_lo);
+
+        MirBlockId hi_bb = new_block(b);
+        MirTerm br1;
+        memset(&br1, 0, sizeof(br1));
+        br1.kind = MIR_TERM_COND_BR;
+        br1.span = pat->span;
+        br1.as.cond_br.cond = make_local_op(b, ge);
+        br1.as.cond_br.true_bb = hi_bb;
+        br1.as.cond_br.false_bb = fail_bb;
+        set_term(b, br1);
+
+        b->cur_bb = hi_bb;
+        MirLocalId le = new_temp(b, bool_ty);
+        MirInst cmp_hi;
+        memset(&cmp_hi, 0, sizeof(cmp_hi));
+        cmp_hi.kind = MIR_INST_BINARY;
+        cmp_hi.span = pat->span;
+        cmp_hi.as.binary.dst = le;
+        cmp_hi.as.binary.op = TOK_LE;
+        cmp_hi.as.binary.lhs = make_local_op(b, vloc);
+        cmp_hi.as.binary.rhs = make_mir_const_int(val_ty, pat->range_hi_s, pat->range_hi_u);
+        emit_inst(b, cmp_hi);
+
+        MirTerm br2;
+        memset(&br2, 0, sizeof(br2));
+        br2.kind = MIR_TERM_COND_BR;
+        br2.span = pat->span;
+        br2.as.cond_br.cond = make_local_op(b, le);
+        br2.as.cond_br.true_bb = match_bb;
+        br2.as.cond_br.false_bb = fail_bb;
+        set_term(b, br2);
+        return;
+    }
+
+    case SPAT_TUPLE: {
+        if (pat->elem_count == 0u || val_ty->kind == STY_VOID) {
+            emit_br(b, match_bb, pat->span);
+            return;
+        }
+        bool tup_zst = cev_type_is_zst(val_ty);
+        for (size_t i = 0u; i < pat->elem_count; i++) {
+            MirBlockId next_ok = (i + 1u < pat->elem_count) ? new_block(b) : match_bb;
+            const SemaType *et = val_ty->as.tuple.elems[i];
+            MirPlace elem_place = place;
+            if (!tup_zst && !cev_type_is_zst(et)) {
+                MirProj fp;
+                memset(&fp, 0, sizeof(fp));
+                fp.kind = MIR_PROJ_FIELD;
+                fp.as.field_idx = (uint32_t)i;
+                fp.result_type = et;
+                elem_place = place_append_proj(b, place, fp);
+            }
+            lower_pat_match(b, elem_place, et, place_is_ptr,
+                            &pat->elems[i], next_ok, fail_bb);
+            if (i + 1u < pat->elem_count) {
+                b->cur_bb = next_ok;
+            }
+        }
+        return;
+    }
+
+    case SPAT_ENUM_VARIANT: {
+        if (val_ty->kind == STY_OPT) {
+            MirLocalId opt_loc = new_temp(b, val_ty);
+            MirInst ld;
+            memset(&ld, 0, sizeof(ld));
+            ld.kind = MIR_INST_LOAD;
+            ld.span = pat->span;
+            ld.as.load.dst = opt_loc;
+            ld.as.load.src = place;
+            emit_inst(b, ld);
+
+            MirLocalId is_null = new_temp(b, bool_ty);
+            MirInst ni;
+            memset(&ni, 0, sizeof(ni));
+            ni.kind = MIR_INST_OPT_IS_NULL;
+            ni.span = pat->span;
+            ni.as.opt_op.dst = is_null;
+            ni.as.opt_op.src = make_local_op(b, opt_loc);
+            ni.as.opt_op.opt_type = val_ty;
+            emit_inst(b, ni);
+
+            MirBlockId some_bb = new_block(b);
+            MirTerm br;
+            memset(&br, 0, sizeof(br));
+            br.kind = MIR_TERM_COND_BR;
+            br.span = pat->span;
+            br.as.cond_br.cond = make_local_op(b, is_null);
+            br.as.cond_br.true_bb = fail_bb;
+            br.as.cond_br.false_bb = some_bb;
+            set_term(b, br);
+
+            b->cur_bb = some_bb;
+            const SemaType *inner_ty = val_ty->as.opt.inner;
+            if (pat->payload_pat == NULL || pat->payload_pat->kind == SPAT_WILDCARD) {
+                emit_br(b, match_bb, pat->span);
+                return;
+            }
+            if (place_is_ptr || pat->payload_pat->kind == SPAT_BIND) {
+                if (place_is_ptr || pat->payload_pat->bind_kind == SBIND_PTR) {
+                    /* Niche-layout optional shares exact in-memory address with inner T. */
+                    if (!place_has_deref(&place) && place.base < b->fn->local_count) {
+                        b->fn->locals[place.base].flags |= MIR_LOCAL_FLAG_ADDR_TAKEN;
+                    }
+                    SemaType *p_ty = mir_alloc(b, sizeof(SemaType), sizeof(void *));
+                    if (p_ty == NULL) return;
+                    memset(p_ty, 0, sizeof(*p_ty));
+                    p_ty->kind = STY_PTR;
+                    p_ty->as.ptr.inner = (SemaType *)inner_ty;
+                    MirLocalId ptr_loc = new_temp(b, p_ty);
+                    MirInst ao;
+                    memset(&ao, 0, sizeof(ao));
+                    ao.kind = MIR_INST_ADDR_OF;
+                    ao.span = pat->span;
+                    ao.as.addr_of.dst = ptr_loc;
+                    ao.as.addr_of.src = place;
+                    emit_inst(b, ao);
+                    MirPlace inner_place = make_local_place(b, ptr_loc);
+                    MirProj dp;
+                    memset(&dp, 0, sizeof(dp));
+                    dp.kind = MIR_PROJ_DEREF;
+                    dp.result_type = inner_ty;
+                    inner_place = place_append_proj(b, inner_place, dp);
+                    lower_pat_match(b, inner_place, inner_ty, place_is_ptr,
+                                    pat->payload_pat, match_bb, fail_bb);
+                    return;
+                }
+            }
+            /* Value unwrap ?T -> T into temp local for nested sub-pattern matching. */
+            MirLocalId inner_loc = new_temp(b, inner_ty);
+            MirInst ci;
+            memset(&ci, 0, sizeof(ci));
+            ci.kind = MIR_INST_CAST;
+            ci.span = pat->span;
+            ci.as.cast.dst = inner_loc;
+            ci.as.cast.from_type = val_ty;
+            ci.as.cast.to_type = inner_ty;
+            ci.as.cast.src = make_local_op(b, opt_loc);
+            emit_inst(b, ci);
+            lower_pat_match(b, make_local_place(b, inner_loc), inner_ty, false,
+                            pat->payload_pat, match_bb, fail_bb);
+            return;
+        }
+
+        const CevEnumDecl *ed = val_ty->as.enm.decl;
+        const CevEnumVariant *v = &ed->variants[pat->resolved_variant_idx];
+        const SemaType *tag_ty = ed->resolved_tag_type;
+
+        MirLocalId ev_loc = new_temp(b, val_ty);
+        MirInst ld;
+        memset(&ld, 0, sizeof(ld));
+        ld.kind = MIR_INST_LOAD;
+        ld.span = pat->span;
+        ld.as.load.dst = ev_loc;
+        ld.as.load.src = place;
+        emit_inst(b, ld);
+
+        MirOperand tag_op;
+        if (ed->has_payload) {
+            MirLocalId tag_loc = new_temp(b, tag_ty);
+            MirInst ti;
+            memset(&ti, 0, sizeof(ti));
+            ti.kind = MIR_INST_ENUM_TAG;
+            ti.span = pat->span;
+            ti.as.enum_tag.dst = tag_loc;
+            ti.as.enum_tag.decl = ed;
+            ti.as.enum_tag.src = make_local_op(b, ev_loc);
+            emit_inst(b, ti);
+            tag_op = make_local_op(b, tag_loc);
+        } else {
+            tag_op = make_local_op(b, ev_loc);
+        }
+
+        MirLocalId eq = new_temp(b, bool_ty);
+        MirInst cmp;
+        memset(&cmp, 0, sizeof(cmp));
+        cmp.kind = MIR_INST_BINARY;
+        cmp.span = pat->span;
+        cmp.as.binary.dst = eq;
+        cmp.as.binary.op = TOK_EQ_EQ;
+        cmp.as.binary.lhs = tag_op;
+        cmp.as.binary.rhs = make_mir_const_int(tag_ty, v->tag_signed, v->tag_unsigned);
+        emit_inst(b, cmp);
+
+        if (v->resolved_payload == NULL || pat->payload_pat == NULL ||
+            pat->payload_pat->kind == SPAT_WILDCARD) {
+            MirTerm br;
+            memset(&br, 0, sizeof(br));
+            br.kind = MIR_TERM_COND_BR;
+            br.span = pat->span;
+            br.as.cond_br.cond = make_local_op(b, eq);
+            br.as.cond_br.true_bb = match_bb;
+            br.as.cond_br.false_bb = fail_bb;
+            set_term(b, br);
+            return;
+        }
+
+        MirBlockId pay_bb = new_block(b);
+        MirTerm br;
+        memset(&br, 0, sizeof(br));
+        br.kind = MIR_TERM_COND_BR;
+        br.span = pat->span;
+        br.as.cond_br.cond = make_local_op(b, eq);
+        br.as.cond_br.true_bb = pay_bb;
+        br.as.cond_br.false_bb = fail_bb;
+        set_term(b, br);
+
+        b->cur_bb = pay_bb;
+        MirPlace pay_place = place;
+        if (!cev_type_is_zst(v->resolved_payload)) {
+            MirProj ppr;
+            memset(&ppr, 0, sizeof(ppr));
+            ppr.kind = MIR_PROJ_ENUM_PAYLOAD;
+            ppr.as.variant_idx = (uint32_t)pat->resolved_variant_idx;
+            ppr.result_type = v->resolved_payload;
+            pay_place = place_append_proj(b, place, ppr);
+        }
+        lower_pat_match(b, pay_place, v->resolved_payload, place_is_ptr,
+                        pat->payload_pat, match_bb, fail_bb);
+        return;
+    }
+    }
+}
+
+static MirOperand lower_switch_matrix(MirBuilder *b, const CevExpr *sw) {
+    MirOperand empty;
+    memset(&empty, 0, sizeof(empty));
+
+    const CevExpr *cond = sw->as.switch_expr.cond;
+    bool cond_is_ptr = sw->as.switch_expr.cond_is_ptr;
+    const SemaType *val_ty = cond_is_ptr ? cond->sema_type->as.ptr.inner : cond->sema_type;
+
+    MirPlace cond_place;
+    memset(&cond_place, 0, sizeof(cond_place));
+    if (cond_is_ptr) {
+        MirOperand cp = lower_expr(b, cond);
+        if (b->oom || is_terminated(b)) return empty;
+        MirLocalId ploc = operand_to_local(b, cp, cond->span, false);
+        cond_place = make_local_place(b, ploc);
+        MirProj dpr;
+        memset(&dpr, 0, sizeof(dpr));
+        dpr.kind = MIR_PROJ_DEREF;
+        dpr.result_type = val_ty;
+        cond_place = place_append_proj(b, cond_place, dpr);
+    } else if (cond->is_lvalue && !cev_type_is_zst(val_ty)) {
+        cond_place = lower_place(b, cond, false);
+        if (b->oom || is_terminated(b)) return empty;
+    } else {
+        MirOperand cv = lower_expr(b, cond);
+        if (b->oom || is_terminated(b)) return empty;
+        if (!cev_type_is_zst(val_ty)) {
+            MirLocalId cloc = operand_to_local(b, cv, cond->span, false);
+            cond_place = make_local_place(b, cloc);
+        }
+    }
+
+    size_t arm_count = sw->as.switch_expr.arm_count;
+    MirBlockId *arm_bbs = mir_alloc(b, arm_count * sizeof(MirBlockId), sizeof(void *));
+    if (arm_bbs == NULL) return empty;
+    size_t else_idx = arm_count;
+    for (size_t i = 0u; i < arm_count; i++) {
+        arm_bbs[i] = new_block(b);
+        if (sw->as.switch_expr.arms[i].is_else) {
+            else_idx = i;
+        }
+    }
+
+    MirBlockId fallthrough_bb = (else_idx < arm_count) ? arm_bbs[else_idx] : new_block(b);
+
+    /* Emit ordered first-match pattern dispatch chain across all case arms & or-alternatives. */
+    for (size_t i = 0u; i < arm_count; i++) {
+        const CevSwitchArm *arm = &sw->as.switch_expr.arms[i];
+        if (arm->is_else) continue;
+        for (size_t j = 0u; j < arm->pat_count; j++) {
+            MirBlockId next_try = new_block(b);
+            lower_pat_match(b, cond_place, val_ty, cond_is_ptr,
+                            &arm->pats[j], arm_bbs[i], next_try);
+            b->cur_bb = next_try;
+        }
+    }
+    emit_br(b, fallthrough_bb, sw->span);
+
+    if (else_idx == arm_count) {
+        b->cur_bb = fallthrough_bb;
+        MirTerm trap_t;
+        memset(&trap_t, 0, sizeof(trap_t));
+        trap_t.kind = MIR_TERM_TRAP;
+        trap_t.span = sw->span;
+        set_term(b, trap_t);
+    }
+
+    bool has_val = sw->as.switch_expr.is_value_switch &&
+                   sw->sema_type != NULL && sw->sema_type->kind != STY_VOID;
+    MirLocalId res_local = has_val ? new_temp(b, sw->sema_type) : MIR_LOCAL_NONE;
+    MirBlockId merge_bb = new_block(b);
+    bool any_reaches_merge = false;
+
+    for (size_t i = 0u; i < arm_count; i++) {
+        const CevSwitchArm *arm = &sw->as.switch_expr.arms[i];
+        b->cur_bb = arm_bbs[i];
+
+        if (arm->is_else && arm->else_has_bind &&
+            !(arm->else_bind_name.len == 1u && arm->else_bind_name.ptr[0] == '_')) {
+            MirLocalId ctmp = new_temp(b, val_ty);
+            MirInst cld;
+            memset(&cld, 0, sizeof(cld));
+            cld.kind = MIR_INST_LOAD;
+            cld.span = arm->else_bind_span;
+            cld.as.load.dst = ctmp;
+            cld.as.load.src = cond_place;
+            emit_inst(b, cld);
+
+            MirInst rc;
+            memset(&rc, 0, sizeof(rc));
+            rc.kind = MIR_INST_RESULT_CONV;
+            rc.span = arm->else_bind_span;
+            rc.as.result_conv.dst = map_local(b, arm->else_local_id);
+            rc.as.result_conv.src = make_local_op(b, ctmp);
+            rc.as.result_conv.src_type = val_ty;
+            rc.as.result_conv.dst_type = arm->else_bind_type;
+            emit_inst(b, rc);
+        }
+
+        MirOperand av = lower_expr(b, arm->body);
+        if (!b->oom && !is_terminated(b)) {
+            if (has_val && !arm->body_is_noreturn) {
+                emit_assign_local(b, res_local, av, arm->span);
+            }
+            emit_br(b, merge_bb, arm->span);
+            any_reaches_merge = true;
+        }
+    }
+
+    b->cur_bb = merge_bb;
+    if (!any_reaches_merge) {
+        MirTerm trap_t;
+        memset(&trap_t, 0, sizeof(trap_t));
+        trap_t.kind = MIR_TERM_TRAP;
+        trap_t.span = sw->span;
+        set_term(b, trap_t);
+    }
+    return has_val ? make_local_op(b, res_local) : empty;
+}
+
 static MirOperand lower_switch(MirBuilder *b, const CevExpr *sw) {
+    if (sw->as.switch_expr.use_pattern_matrix) {
+        return lower_switch_matrix(b, sw);
+    }
     MirOperand empty;
     memset(&empty, 0, sizeof(empty));
 

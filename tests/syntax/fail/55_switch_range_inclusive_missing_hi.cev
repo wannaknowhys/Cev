@@ -1,0 +1,7 @@
+// EXPECT-ERROR: inclusive range '..=' requires an upper bound
+sync fn bad(x: i32) i32 {
+    return switch (x) {
+        case 10..=: 1,
+        else: 0,
+    };
+}

@@ -739,88 +739,187 @@ static CevExpr *parse_if_expr(Parser *p) {
     return node;
 }
 
-static bool parse_switch_pat(Parser *p, CevSwitchPat *out) {
+static bool is_switch_bound_start(Parser *p) {
+    const CevToken *t = cur(p);
+    if (t->kind == TOK_INT_LIT || t->kind == TOK_CHAR_LIT || t->kind == TOK_IDENT) {
+        return true;
+    }
+    if (t->kind == TOK_MINUS && peek(p, 1u)->kind == TOK_INT_LIT && is_adjacent(t, peek(p, 1u))) {
+        return true;
+    }
+    if (t->kind == TOK_FLOAT_LIT || (t->kind == TOK_MINUS && peek(p, 1u)->kind == TOK_FLOAT_LIT)) {
+        return true;
+    }
+    if (t->kind == TOK_DOT) {
+        return true;
+    }
+    return false;
+}
+
+static CevExpr *parse_switch_bound_expr(Parser *p) {
+    const CevToken *t = cur(p);
+    if (t->kind == TOK_FLOAT_LIT ||
+        (t->kind == TOK_MINUS && peek(p, 1u)->kind == TOK_FLOAT_LIT)) {
+        cev_diag_errorf(p->diags, t->span,
+                        "floating-point literals are not allowed in switch case patterns");
+        return NULL;
+    }
+    if (t->kind == TOK_DOT) {
+        cev_diag_errorf(p->diags, t->span,
+                        "enum variant ranges are not allowed in switch case patterns");
+        return NULL;
+    }
+    if (t->kind == TOK_INT_LIT || t->kind == TOK_CHAR_LIT ||
+        (t->kind == TOK_MINUS && peek(p, 1u)->kind == TOK_INT_LIT && is_adjacent(t, peek(p, 1u)))) {
+        CevExpr *lit = parse_primary(p);
+        if (lit == NULL) return NULL;
+        if (lit->kind != EXPR_INT && lit->kind != EXPR_CHAR) {
+            cev_diag_errorf(p->diags, lit->span,
+                            "expected integer, character, or constant bound in switch range pattern");
+            return NULL;
+        }
+        return lit;
+    }
+    if (t->kind == TOK_IDENT) {
+        const CevToken *id = advance(p);
+        CevExpr *base = alloc_node(p, sizeof(CevExpr));
+        if (base == NULL) return NULL;
+        base->kind = EXPR_IDENT;
+        base->span = id->span;
+        base->as.ident.name = id->text;
+        if (cur(p)->kind == TOK_DOT && peek(p, 1u)->kind == TOK_IDENT) {
+            advance(p);
+            const CevToken *fld = advance(p);
+            CevExpr *fe = alloc_node(p, sizeof(CevExpr));
+            if (fe == NULL) return NULL;
+            fe->kind = EXPR_POSTFIX_FIELD;
+            fe->span = span_cover(id->span, fld->span);
+            fe->as.field.target = base;
+            fe->as.field.field = fld->text;
+            return fe;
+        }
+        return base;
+    }
+    cev_diag_errorf(p->diags, t->span,
+                    "expected integer, character, or constant bound in switch range pattern");
+    return NULL;
+}
+
+static bool parse_switch_pat_rec(Parser *p, CevSwitchPat *out, bool in_nested, size_t depth) {
     memset(out, 0, sizeof(*out));
+    if (depth > 64u) {
+        cev_diag_errorf(p->diags, cur(p)->span, "switch pattern nesting depth exceeded (64)");
+        return false;
+    }
     const CevToken *t = cur(p);
     CevSpan start_span = t->span;
     CevSpan end_span = t->span;
 
-    if (t->kind == TOK_DOT || t->kind == TOK_IDENT) {
-        if (t->kind == TOK_DOT) {
-            advance(p);
-            const CevToken *vtok = cur(p);
-            if (vtok->kind != TOK_IDENT || !is_adjacent(t, vtok)) {
-                cev_diag_errorf(p->diags, vtok->span,
-                                "expected variant identifier immediately after '.'");
-                return false;
-            }
-            advance(p);
-            out->kind = SPAT_ENUM_VARIANT;
-            out->has_type_name = false;
-            out->variant_name = vtok->text;
-            end_span = vtok->span;
-        } else {
-            advance(p);
-            if (!expect(p, TOK_DOT, "'.' after enum type name in switch case")) {
-                return false;
-            }
-            const CevToken *vtok = cur(p);
-            if (vtok->kind != TOK_IDENT) {
-                cev_diag_errorf(p->diags, vtok->span,
-                                "expected variant identifier after '.' in switch case");
-                return false;
-            }
-            advance(p);
-            out->kind = SPAT_ENUM_VARIANT;
-            out->has_type_name = true;
-            if (cur(p)->kind == TOK_DOT && peek(p, 1u)->kind == TOK_IDENT) {
-                advance(p); /* '.' */
-                const CevToken *vtok2 = advance(p);
-                out->pkg_alias = t->text;
-                out->type_name = vtok->text;
-                out->variant_name = vtok2->text;
-                end_span = vtok2->span;
-            } else {
-                out->type_name = t->text;
-                out->variant_name = vtok->text;
-                end_span = vtok->span;
-            }
+    /* Tuple or parenthesized pattern: (), (p0,), (p0, p1, ...), or (p0) */
+    if (t->kind == TOK_LPAREN) {
+        advance(p);
+        if (match(p, TOK_RPAREN)) {
+            out->kind = SPAT_TUPLE;
+            out->elems = NULL;
+            out->elem_count = 0u;
+            out->span = span_cover(start_span, prev_tok(p)->span);
+            return true;
         }
-
-        if (match(p, TOK_LPAREN)) {
-            const CevToken *btok = cur(p);
-            if (btok->kind != TOK_IDENT) {
-                cev_diag_errorf(p->diags, btok->span,
-                                "expected binding identifier or '_' in switch pattern");
+        size_t cap = 4u;
+        size_t count = 0u;
+        CevSwitchPat *elems = alloc_node(p, cap * sizeof(CevSwitchPat));
+        if (elems == NULL) return false;
+        bool saw_comma = false;
+        for (;;) {
+            if (count == cap) {
+                size_t ncap = cap * 2u;
+                CevSwitchPat *ne = alloc_node(p, ncap * sizeof(CevSwitchPat));
+                if (ne == NULL) return false;
+                memcpy(ne, elems, count * sizeof(CevSwitchPat));
+                elems = ne;
+                cap = ncap;
+            }
+            if (!parse_switch_pat_rec(p, &elems[count], true, depth + 1u)) {
                 return false;
             }
-            advance(p);
-            if (cev_str_eq_cstr(btok->text, "_")) {
-                if (cur(p)->kind == TOK_DOT_AMP) {
-                    cev_diag_errorf(p->diags, cur(p)->span,
-                                    "cannot take pointer binding '.&' on wildcard '_'");
-                    return false;
+            count++;
+            if (match(p, TOK_COMMA)) {
+                saw_comma = true;
+                if (cur(p)->kind == TOK_RPAREN) {
+                    break;
                 }
-                out->bind_kind = SBIND_DISCARD;
-            } else if (cur(p)->kind == TOK_DOT_AMP) {
-                if (!is_adjacent(btok, cur(p))) {
-                    cev_diag_errorf(p->diags, cur(p)->span,
-                                    "whitespace is not allowed before '.&' in switch binding");
-                    return false;
-                }
-                const CevToken *amp = advance(p);
-                out->bind_kind = SBIND_PTR;
-                out->bind_name = btok->text;
-                out->bind_span = span_cover(btok->span, amp->span);
-            } else {
-                out->bind_kind = SBIND_VAL;
-                out->bind_name = btok->text;
-                out->bind_span = btok->span;
+                continue;
             }
-            if (!expect(p, TOK_RPAREN, "')' after switch pattern binding")) {
+            break;
+        }
+        if (!expect(p, TOK_RPAREN, "')' after tuple pattern")) {
+            return false;
+        }
+        CevSpan close_span = prev_tok(p)->span;
+        if (count == 1u && !saw_comma) {
+            *out = elems[0];
+            out->span = span_cover(start_span, close_span);
+            return true;
+        }
+        out->kind = SPAT_TUPLE;
+        out->elems = elems;
+        out->elem_count = count;
+        out->span = span_cover(start_span, close_span);
+        return true;
+    }
+
+    /* Open-lower range pattern: ..hi or ..=hi */
+    if (t->kind == TOK_DOT_DOT || t->kind == TOK_DOT_DOT_EQ) {
+        bool inc = (t->kind == TOK_DOT_DOT_EQ);
+        advance(p);
+        CevExpr *hi = parse_switch_bound_expr(p);
+        if (hi == NULL) return false;
+        out->kind = SPAT_RANGE;
+        out->range_lo = NULL;
+        out->range_hi = hi;
+        out->range_inclusive = inc;
+        out->span = span_cover(start_span, hi->span);
+        return true;
+    }
+
+    /* Enum variant (.V or E.V or pkg.E.V), wildcard (_), binding (x / x.&), or const/range */
+    if (t->kind == TOK_DOT) {
+        advance(p);
+        const CevToken *vtok = cur(p);
+        if (vtok->kind != TOK_IDENT || !is_adjacent(t, vtok)) {
+            cev_diag_errorf(p->diags, vtok->span,
+                            "expected variant identifier immediately after '.'");
+            return false;
+        }
+        advance(p);
+        out->kind = SPAT_ENUM_VARIANT;
+        out->has_type_name = false;
+        out->variant_name = vtok->text;
+        end_span = vtok->span;
+        if (match(p, TOK_LPAREN)) {
+            CevSwitchPat *sub = alloc_node(p, sizeof(CevSwitchPat));
+            if (sub == NULL) return false;
+            if (!parse_switch_pat_rec(p, sub, true, depth + 1u)) {
+                return false;
+            }
+            if (!expect(p, TOK_RPAREN, "')' after switch pattern")) {
                 return false;
             }
             end_span = prev_tok(p)->span;
+            out->payload_pat = sub;
+            /* Mirror flat single-level bindings for legacy fast-path & diagnostics. */
+            if (sub->kind == SPAT_WILDCARD) {
+                out->bind_kind = SBIND_DISCARD;
+            } else if (sub->kind == SPAT_BIND) {
+                out->bind_kind = sub->bind_kind;
+                out->bind_name = sub->bind_name;
+                out->bind_span = sub->bind_span;
+            }
+        }
+        if (cur(p)->kind == TOK_DOT_DOT || cur(p)->kind == TOK_DOT_DOT_EQ) {
+            cev_diag_errorf(p->diags, cur(p)->span,
+                            "enum variant ranges are not allowed in switch case patterns");
+            return false;
         }
         out->span = span_cover(start_span, end_span);
         return true;
@@ -829,6 +928,19 @@ static bool parse_switch_pat(Parser *p, CevSwitchPat *out) {
     if (t->kind == TOK_KW_NULL) {
         advance(p);
         out->kind = SPAT_NULL;
+        out->span = t->span;
+        return true;
+    }
+
+    if (t->kind == TOK_KW_TRUE || t->kind == TOK_KW_FALSE) {
+        advance(p);
+        CevExpr *be = alloc_node(p, sizeof(CevExpr));
+        if (be == NULL) return NULL != NULL;
+        be->kind = EXPR_BOOL;
+        be->span = t->span;
+        be->as.bool_lit.value = (t->kind == TOK_KW_TRUE);
+        out->kind = SPAT_EXPR;
+        out->lit_expr = be;
         out->span = t->span;
         return true;
     }
@@ -850,15 +962,213 @@ static bool parse_switch_pat(Parser *p, CevSwitchPat *out) {
                             "expected integer or character literal in switch case");
             return false;
         }
+        if (cur(p)->kind == TOK_DOT_DOT || cur(p)->kind == TOK_DOT_DOT_EQ) {
+            const CevToken *rop = advance(p);
+            bool inc = (rop->kind == TOK_DOT_DOT_EQ);
+            CevExpr *hi = NULL;
+            if (is_switch_bound_start(p)) {
+                hi = parse_switch_bound_expr(p);
+                if (hi == NULL) return false;
+            } else if (inc) {
+                cev_diag_errorf(p->diags, rop->span,
+                                "inclusive range '..=' requires an upper bound");
+                return false;
+            }
+            out->kind = SPAT_RANGE;
+            out->range_lo = lit;
+            out->range_hi = hi;
+            out->range_inclusive = inc;
+            out->span = span_cover(start_span, hi != NULL ? hi->span : rop->span);
+            return true;
+        }
         out->kind = SPAT_EXPR;
         out->lit_expr = lit;
         out->span = lit->span;
         return true;
     }
 
+    if (t->kind == TOK_IDENT) {
+        if (cev_str_eq_cstr(t->text, "_")) {
+            advance(p);
+            if (cur(p)->kind == TOK_DOT_AMP) {
+                cev_diag_errorf(p->diags, cur(p)->span,
+                                "cannot take pointer binding '.&' on wildcard '_'");
+                return false;
+            }
+            out->kind = SPAT_WILDCARD;
+            out->span = t->span;
+            return true;
+        }
+
+        /* Pointer binding: x.& */
+        if (peek(p, 1u)->kind == TOK_DOT_AMP) {
+            const CevToken *btok = advance(p);
+            if (!is_adjacent(btok, cur(p))) {
+                cev_diag_errorf(p->diags, cur(p)->span,
+                                "whitespace is not allowed before '.&' in switch binding");
+                return false;
+            }
+            const CevToken *amp = advance(p);
+            out->kind = SPAT_BIND;
+            out->bind_kind = SBIND_PTR;
+            out->bind_name = btok->text;
+            out->bind_span = span_cover(btok->span, amp->span);
+            out->span = out->bind_span;
+            return true;
+        }
+
+        /* Qualified enum variant (E.V / pkg.E.V) or package-qualified const (pkg.CONST) / range */
+        if (peek(p, 1u)->kind == TOK_DOT) {
+            advance(p); /* first ident */
+            advance(p); /* '.' */
+            const CevToken *vtok = cur(p);
+            if (vtok->kind != TOK_IDENT) {
+                cev_diag_errorf(p->diags, vtok->span,
+                                "expected variant or constant identifier after '.' in switch case");
+                return false;
+            }
+            advance(p);
+            if (cur(p)->kind == TOK_DOT && peek(p, 1u)->kind == TOK_IDENT) {
+                /* 3-segment: pkg.Enum.Variant[(sub_pat)] */
+                advance(p);
+                const CevToken *vtok2 = advance(p);
+                out->kind = SPAT_ENUM_VARIANT;
+                out->has_type_name = true;
+                out->pkg_alias = t->text;
+                out->type_name = vtok->text;
+                out->variant_name = vtok2->text;
+                end_span = vtok2->span;
+                if (match(p, TOK_LPAREN)) {
+                    CevSwitchPat *sub = alloc_node(p, sizeof(CevSwitchPat));
+                    if (sub == NULL) return false;
+                    if (!parse_switch_pat_rec(p, sub, true, depth + 1u)) return false;
+                    if (!expect(p, TOK_RPAREN, "')' after switch pattern")) return false;
+                    end_span = prev_tok(p)->span;
+                    out->payload_pat = sub;
+                    if (sub->kind == SPAT_WILDCARD) out->bind_kind = SBIND_DISCARD;
+                    else if (sub->kind == SPAT_BIND) {
+                        out->bind_kind = sub->bind_kind;
+                        out->bind_name = sub->bind_name;
+                        out->bind_span = sub->bind_span;
+                    }
+                }
+                if (cur(p)->kind == TOK_DOT_DOT || cur(p)->kind == TOK_DOT_DOT_EQ) {
+                    cev_diag_errorf(p->diags, cur(p)->span,
+                                    "enum variant ranges are not allowed in switch case patterns");
+                    return false;
+                }
+                out->span = span_cover(start_span, end_span);
+                return true;
+            }
+            /* 2-segment a.b followed by .. / ..= -> pkg.CONST range */
+            if (cur(p)->kind == TOK_DOT_DOT || cur(p)->kind == TOK_DOT_DOT_EQ) {
+                CevExpr *base = alloc_node(p, sizeof(CevExpr));
+                CevExpr *lo = alloc_node(p, sizeof(CevExpr));
+                if (base == NULL || lo == NULL) return false;
+                base->kind = EXPR_IDENT;
+                base->span = t->span;
+                base->as.ident.name = t->text;
+                lo->kind = EXPR_POSTFIX_FIELD;
+                lo->span = span_cover(t->span, vtok->span);
+                lo->as.field.target = base;
+                lo->as.field.field = vtok->text;
+                const CevToken *rop = advance(p);
+                bool inc = (rop->kind == TOK_DOT_DOT_EQ);
+                CevExpr *hi = NULL;
+                if (is_switch_bound_start(p)) {
+                    hi = parse_switch_bound_expr(p);
+                    if (hi == NULL) return false;
+                } else if (inc) {
+                    cev_diag_errorf(p->diags, rop->span,
+                                    "inclusive range '..=' requires an upper bound");
+                    return false;
+                }
+                out->kind = SPAT_RANGE;
+                out->range_lo = lo;
+                out->range_hi = hi;
+                out->range_inclusive = inc;
+                out->span = span_cover(start_span, hi != NULL ? hi->span : rop->span);
+                return true;
+            }
+            /* 2-segment a.b[(sub_pat)]: Enum.Variant or pkg.CONST (disambiguated in sema) */
+            out->kind = SPAT_ENUM_VARIANT;
+            out->has_type_name = true;
+            out->type_name = t->text;
+            out->variant_name = vtok->text;
+            end_span = vtok->span;
+            if (match(p, TOK_LPAREN)) {
+                CevSwitchPat *sub = alloc_node(p, sizeof(CevSwitchPat));
+                if (sub == NULL) return false;
+                if (!parse_switch_pat_rec(p, sub, true, depth + 1u)) return false;
+                if (!expect(p, TOK_RPAREN, "')' after switch pattern")) return false;
+                end_span = prev_tok(p)->span;
+                out->payload_pat = sub;
+                if (sub->kind == SPAT_WILDCARD) out->bind_kind = SBIND_DISCARD;
+                else if (sub->kind == SPAT_BIND) {
+                    out->bind_kind = sub->bind_kind;
+                    out->bind_name = sub->bind_name;
+                    out->bind_span = sub->bind_span;
+                }
+            }
+            out->span = span_cover(start_span, end_span);
+            return true;
+        }
+
+        /* Bare IDENT followed by .. / ..= -> const range lower bound */
+        if (peek(p, 1u)->kind == TOK_DOT_DOT || peek(p, 1u)->kind == TOK_DOT_DOT_EQ) {
+            const CevToken *id = advance(p);
+            CevExpr *lo = alloc_node(p, sizeof(CevExpr));
+            if (lo == NULL) return false;
+            lo->kind = EXPR_IDENT;
+            lo->span = id->span;
+            lo->as.ident.name = id->text;
+            const CevToken *rop = advance(p);
+            bool inc = (rop->kind == TOK_DOT_DOT_EQ);
+            CevExpr *hi = NULL;
+            if (is_switch_bound_start(p)) {
+                hi = parse_switch_bound_expr(p);
+                if (hi == NULL) return false;
+            } else if (inc) {
+                cev_diag_errorf(p->diags, rop->span,
+                                "inclusive range '..=' requires an upper bound");
+                return false;
+            }
+            out->kind = SPAT_RANGE;
+            out->range_lo = lo;
+            out->range_hi = hi;
+            out->range_inclusive = inc;
+            out->span = span_cover(start_span, hi != NULL ? hi->span : rop->span);
+            return true;
+        }
+
+        /* Plain bare IDENT: binding inside nested patterns; compile-time const at top-level. */
+        const CevToken *id = advance(p);
+        if (in_nested) {
+            out->kind = SPAT_BIND;
+            out->bind_kind = SBIND_VAL;
+            out->bind_name = id->text;
+            out->bind_span = id->span;
+            out->span = id->span;
+            return true;
+        }
+        CevExpr *ie = alloc_node(p, sizeof(CevExpr));
+        if (ie == NULL) return false;
+        ie->kind = EXPR_IDENT;
+        ie->span = id->span;
+        ie->as.ident.name = id->text;
+        out->kind = SPAT_EXPR;
+        out->lit_expr = ie;
+        out->span = id->span;
+        return true;
+    }
+
     cev_diag_errorf(p->diags, t->span,
-                    "expected enum variant, integer literal, or character literal in switch case");
+                    "expected switch pattern (enum variant, tuple, literal, range, constant, or '_')");
     return false;
+}
+
+static bool parse_switch_pat(Parser *p, CevSwitchPat *out) {
+    return parse_switch_pat_rec(p, out, false, 0u);
 }
 
 static CevExpr *parse_switch_expr(Parser *p) {

@@ -64,6 +64,27 @@ static void walk_pop_frame(CevAstWalkCtx *ctx) {
     }
 }
 
+static bool walk_switch_pat(CevAstWalkCtx *ctx, CevSwitchPat *pat, const CevAstWalkCallbacks *cb, void *user) {
+    if (pat == NULL || ctx->stopped) return true;
+    if (pat->kind == SPAT_EXPR && pat->lit_expr != NULL) {
+        return cev_ast_walk_expr(ctx, pat->lit_expr, cb, user);
+    }
+    if (pat->kind == SPAT_RANGE) {
+        if (pat->range_lo != NULL && !cev_ast_walk_expr(ctx, pat->range_lo, cb, user)) return false;
+        if (pat->range_hi != NULL && !cev_ast_walk_expr(ctx, pat->range_hi, cb, user)) return false;
+        return true;
+    }
+    if (pat->kind == SPAT_ENUM_VARIANT && pat->payload_pat != NULL) {
+        return walk_switch_pat(ctx, pat->payload_pat, cb, user);
+    }
+    if (pat->kind == SPAT_TUPLE) {
+        for (size_t i = 0u; i < pat->elem_count && !ctx->stopped; i++) {
+            if (!walk_switch_pat(ctx, &pat->elems[i], cb, user)) return false;
+        }
+    }
+    return true;
+}
+
 bool cev_ast_walk_expr(CevAstWalkCtx *ctx,
                        CevExpr *e,
                        const CevAstWalkCallbacks *cb,
@@ -261,11 +282,9 @@ bool cev_ast_walk_expr(CevAstWalkCtx *ctx,
             for (size_t i = 0u; i < e->as.switch_expr.arm_count && !ctx->stopped; i++) {
                 CevSwitchArm *arm = &e->as.switch_expr.arms[i];
                 for (size_t p = 0u; p < arm->pat_count && !ctx->stopped; p++) {
-                    if (arm->pats[p].kind == SPAT_EXPR && arm->pats[p].lit_expr != NULL) {
-                        if (!cev_ast_walk_expr(ctx, arm->pats[p].lit_expr, cb, user)) {
-                            walk_pop_frame(ctx);
-                            return false;
-                        }
+                    if (!walk_switch_pat(ctx, &arm->pats[p], cb, user)) {
+                        walk_pop_frame(ctx);
+                        return false;
                     }
                 }
                 if (!cev_ast_walk_expr(ctx, arm->body, cb, user)) {

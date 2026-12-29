@@ -1,0 +1,11 @@
+// EXPECT-ERROR: or-pattern
+enum Shape {
+    Circle: i32,
+    Square: i32,
+}
+
+sync fn bad(s: Shape) i32 {
+    return switch (s) {
+        case .Circle(x), .Square(_): x,
+    };
+}

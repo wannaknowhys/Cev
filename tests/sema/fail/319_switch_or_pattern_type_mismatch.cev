@@ -1,0 +1,11 @@
+// EXPECT-ERROR: conflicting type
+enum Shape {
+    Circle: i32,
+    Square: u32,
+}
+
+sync fn bad(s: Shape) i32 {
+    return switch (s) {
+        case .Circle(x), .Square(x): x,
+    };
+}

@@ -56,6 +56,7 @@ add_library(cev_core STATIC
     ${CEV_COMPILER_DIR}/core/type_layout.c
     ${CEV_COMPILER_DIR}/core/sema_c_abi.c
     ${CEV_COMPILER_DIR}/core/sema_escape.c
+    ${CEV_COMPILER_DIR}/core/sema_pattern.c
     ${CEV_COMPILER_DIR}/core/sema_callgraph.c
     ${CEV_COMPILER_DIR}/core/comptime.c
     ${CEV_COMPILER_DIR}/core/sema_comptime.c

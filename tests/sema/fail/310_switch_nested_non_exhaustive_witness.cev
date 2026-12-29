@@ -1,0 +1,16 @@
+// EXPECT-ERROR: .Ok(.Closed)
+enum Event {
+    Bytes: usize,
+    Closed,
+}
+
+enum Err {
+    Io,
+}
+
+sync fn bad(r: Event ! Err) i32 {
+    return switch (r) {
+        case .Ok(.Bytes(_)): 1,
+        case .Io: 2,
+    };
+}

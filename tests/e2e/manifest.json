@@ -1210,6 +1210,18 @@
       "expect_stdout": "slice_3d2_ok\n"
     },
     {
+      "name": "97_nested_patterns_or_ranges",
+      "file": "tests/e2e/lang/97_nested_patterns_or_ranges.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "nested_patterns_ok\n"
+    },
+    {
       "name": "example_duplex_actor",
       "file": "examples/duplex_actor.cev",
       "opt_modes": [

@@ -2,6 +2,7 @@
 #include "sema_internal.h"
 #include "sema_c_abi.h"
 #include "sema_escape.h"
+#include "sema_pattern.h"
 #include "sema_callgraph.h"
 #include "comptime.h"
 #include "num_lit.h"
@@ -2452,6 +2453,464 @@ static bool extract_int_pat_value(CevExpr *lit,
     return true;
 }
 
+typedef struct {
+    CevSwitchPat **leaf_pats;
+    size_t count;
+    size_t cap;
+} PatBindList;
+
+static bool pat_bind_list_push(Sema *s, PatBindList *list, CevSwitchPat *leaf) {
+    for (size_t i = 0u; i < list->count; i++) {
+        if (cev_str_eq(list->leaf_pats[i]->bind_name, leaf->bind_name)) {
+            cev_diag_errorf_note(s->diags, leaf->bind_span, list->leaf_pats[i]->bind_span,
+                                 "previous binding here",
+                                 "duplicate binding '%.*s' in switch pattern",
+                                 (int)leaf->bind_name.len, leaf->bind_name.ptr);
+            return false;
+        }
+    }
+    if (list->count == list->cap) {
+        size_t ncap = list->cap == 0u ? 4u : list->cap * 2u;
+        CevSwitchPat **nl = cev_arena_alloc(s->arena, ncap * sizeof(CevSwitchPat *), sizeof(void *));
+        if (nl == NULL) {
+            s->diags->oom = true;
+            return false;
+        }
+        if (list->count > 0u) memcpy(nl, list->leaf_pats, list->count * sizeof(CevSwitchPat *));
+        list->leaf_pats = nl;
+        list->cap = ncap;
+    }
+    list->leaf_pats[list->count++] = leaf;
+    return true;
+}
+
+static bool resolve_switch_const_int(Sema *s,
+                                     CevExpr *expr,
+                                     SemaType *int_ty,
+                                     int64_t *out_s,
+                                     uint64_t *out_u) {
+    if (expr == NULL) return false;
+    if (expr->kind == EXPR_INT || expr->kind == EXPR_CHAR) {
+        if (check_expr(s, expr) == NULL) return false;
+        if (!coerce_expr(s, expr, int_ty)) return false;
+        if (!extract_int_pat_value(expr, int_ty, out_s, out_u)) {
+            cev_diag_errorf(s->diags, expr->span, "invalid integer constant in switch case");
+            return false;
+        }
+        return true;
+    }
+    /* Compile-time const identifier or pkg.CONST */
+    CtVal cv;
+    if (!cev_sema_ct_try_eval_expr(s, expr, &cv) || cv.kind != CTV_INT) {
+        /* Reject enum variant ranges or runtime variables with a clear message. */
+        if (expr->kind == EXPR_POSTFIX_FIELD && expr->as.field.target != NULL &&
+            expr->as.field.target->kind == EXPR_IDENT) {
+            CevEnumDecl *ed = resolve_enum_name(s, expr->as.field.target->as.ident.name);
+            if (ed != NULL) {
+                cev_diag_errorf(s->diags, expr->span,
+                                "enum variant ranges are not allowed in switch case patterns");
+                return false;
+            }
+        }
+        cev_diag_errorf(s->diags, expr->span,
+                        "switch case must be a compile-time integer or character constant");
+        return false;
+    }
+    if (cv.ty != NULL && cv.ty->kind == STY_INT && !same_base_type(cv.ty, int_ty, false)) {
+        cev_diag_errorf(s->diags, expr->span,
+                        "switch case constant type '%s' does not match target type '%s'",
+                        type_str(s, cv.ty), type_str(s, int_ty));
+        return false;
+    }
+    int64_t min_s = 0;
+    int64_t max_s = 0;
+    uint64_t max_u = 0u;
+    int_type_bounds(int_ty, &min_s, &max_s, &max_u);
+    if (int_ty->as.int_ty.is_signed) {
+        int64_t sv = cv.is_signed ? cv.i64 : (int64_t)cv.u64;
+        if ((!cv.is_signed && cv.u64 > (uint64_t)max_s) || sv < min_s || sv > max_s) {
+            cev_diag_errorf(s->diags, expr->span,
+                            "switch case constant out of range for '%s'", type_str(s, int_ty));
+            return false;
+        }
+        *out_s = sv;
+        *out_u = (uint64_t)sv;
+    } else {
+        if (cv.is_signed && cv.i64 < 0) {
+            cev_diag_errorf(s->diags, expr->span,
+                            "negative switch case constant out of range for unsigned '%s'",
+                            type_str(s, int_ty));
+            return false;
+        }
+        uint64_t uv = cv.is_signed ? (uint64_t)cv.i64 : cv.u64;
+        if (uv > max_u) {
+            cev_diag_errorf(s->diags, expr->span,
+                            "switch case constant out of range for '%s'", type_str(s, int_ty));
+            return false;
+        }
+        *out_s = (int64_t)uv;
+        *out_u = uv;
+    }
+    return true;
+}
+
+static bool resolve_switch_const_bool(Sema *s, CevExpr *expr, bool *out_b) {
+    if (expr == NULL) return false;
+    if (expr->kind == EXPR_BOOL) {
+        *out_b = expr->as.bool_lit.value;
+        return true;
+    }
+    CtVal cv;
+    if (!cev_sema_ct_try_eval_expr(s, expr, &cv) || cv.kind != CTV_BOOL) {
+        cev_diag_errorf(s->diags, expr->span,
+                        "switch case on 'bool' must be 'true', 'false', or a compile-time 'bool' constant");
+        return false;
+    }
+    *out_b = cv.bval;
+    return true;
+}
+
+static bool check_switch_pat_rec(Sema *s,
+                                 CevSwitchPat *pat,
+                                 SemaType *target_ty,
+                                 CevExpr *root_cond,
+                                 bool target_is_ptr,
+                                 bool can_take_ptr,
+                                 bool root_is_mut,
+                                 bool is_top_level,
+                                 PatBindList *binds,
+                                 bool *out_needs_matrix) {
+    if (pat == NULL || target_ty == NULL) return false;
+
+    /* Disambiguate 2-segment a.b on int/bool target as package-qualified compile-time const. */
+    if (pat->kind == SPAT_ENUM_VARIANT && pat->has_type_name &&
+        pat->pkg_alias.len == 0u && pat->payload_pat == NULL &&
+        (target_ty->kind == STY_INT || target_ty->kind == STY_BOOL)) {
+        CevExpr *base = cev_arena_alloc(s->arena, sizeof(CevExpr), sizeof(void *));
+        CevExpr *fe = cev_arena_alloc(s->arena, sizeof(CevExpr), sizeof(void *));
+        if (base == NULL || fe == NULL) { s->diags->oom = true; return false; }
+        memset(base, 0, sizeof(*base));
+        memset(fe, 0, sizeof(*fe));
+        base->kind = EXPR_IDENT;
+        base->span = pat->span;
+        base->as.ident.name = pat->type_name;
+        fe->kind = EXPR_POSTFIX_FIELD;
+        fe->span = pat->span;
+        fe->as.field.target = base;
+        fe->as.field.field = pat->variant_name;
+        pat->kind = SPAT_EXPR;
+        pat->lit_expr = fe;
+    }
+
+    /* Disambiguate bare IDENT inside nested pattern matching a same-pkg global const on int/bool. */
+    if (pat->kind == SPAT_BIND && pat->bind_kind == SBIND_VAL &&
+        (target_ty->kind == STY_INT || target_ty->kind == STY_BOOL)) {
+        CevGlobalDecl *gd = lookup_global(s, pat->bind_name);
+        if (gd != NULL && gd->is_const) {
+            CevExpr *ie = cev_arena_alloc(s->arena, sizeof(CevExpr), sizeof(void *));
+            if (ie == NULL) { s->diags->oom = true; return false; }
+            memset(ie, 0, sizeof(*ie));
+            ie->kind = EXPR_IDENT;
+            ie->span = pat->span;
+            ie->as.ident.name = pat->bind_name;
+            pat->kind = SPAT_EXPR;
+            pat->lit_expr = ie;
+            pat->bind_kind = SBIND_NONE;
+        }
+    }
+
+    if (pat->kind == SPAT_WILDCARD) {
+        if (is_top_level) *out_needs_matrix = true;
+        return true;
+    }
+
+    if (pat->kind == SPAT_BIND) {
+        if (is_top_level) *out_needs_matrix = true;
+        if (pat->bind_kind == SBIND_PTR && target_is_ptr) {
+            cev_diag_errorf(s->diags, pat->bind_span,
+                            "switch target is already a pointer; write '%.*s' without '.&'",
+                            (int)pat->bind_name.len, pat->bind_name.ptr);
+            return false;
+        }
+        if (pat->bind_kind == SBIND_PTR) {
+            if (!can_take_ptr) {
+                cev_diag_errorf(s->diags, pat->bind_span,
+                                "cannot take pointer binding '.&' on non-lvalue switch target");
+                return false;
+            }
+            mark_lvalue_root_addr_taken(s, root_cond);
+            bool mut = root_is_mut && !target_ty->is_const;
+            SemaType *ptr_ty = make_type(s, STY_PTR);
+            if (ptr_ty == NULL) return false;
+            ptr_ty->as.ptr.inner = mut ? target_ty : with_const(s, target_ty);
+            if (ptr_ty->as.ptr.inner == NULL) return false;
+            pat->resolved_bind_type = ptr_ty;
+        } else if (target_is_ptr) {
+            bool mut = root_is_mut && !target_ty->is_const;
+            SemaType *ptr_ty = make_type(s, STY_PTR);
+            if (ptr_ty == NULL) return false;
+            ptr_ty->as.ptr.inner = mut ? target_ty : with_const(s, target_ty);
+            if (ptr_ty->as.ptr.inner == NULL) return false;
+            pat->resolved_bind_type = ptr_ty;
+        } else {
+            pat->resolved_bind_type = with_const(s, target_ty);
+            if (pat->resolved_bind_type == NULL) return false;
+        }
+        return pat_bind_list_push(s, binds, pat);
+    }
+
+    if (pat->kind == SPAT_TUPLE) {
+        *out_needs_matrix = true;
+        if (target_ty->kind == STY_VOID) {
+            if (pat->elem_count != 0u) {
+                cev_diag_errorf(s->diags, pat->span,
+                                "expected empty tuple pattern '()' for 'void'/'()' target");
+                return false;
+            }
+            return true;
+        }
+        if (target_ty->kind != STY_TUPLE) {
+            cev_diag_errorf(s->diags, pat->span,
+                            "tuple pattern cannot match non-tuple type '%s'",
+                            type_str(s, target_ty));
+            return false;
+        }
+        if (pat->elem_count != target_ty->as.tuple.elem_count) {
+            cev_diag_errorf(s->diags, pat->span,
+                            "tuple pattern length (%zu) does not match target tuple length (%zu)",
+                            pat->elem_count, target_ty->as.tuple.elem_count);
+            return false;
+        }
+        for (size_t i = 0u; i < pat->elem_count; i++) {
+            bool elem_mut = root_is_mut && !target_ty->is_const;
+            if (!check_switch_pat_rec(s, &pat->elems[i], target_ty->as.tuple.elems[i],
+                                      root_cond, target_is_ptr, can_take_ptr, elem_mut,
+                                      false, binds, out_needs_matrix)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    if (pat->kind == SPAT_NULL) {
+        if (target_ty->kind != STY_OPT) {
+            cev_diag_errorf(s->diags, pat->span,
+                            "'null' pattern is only valid when matching an optional '?T', got '%s'",
+                            type_str(s, target_ty));
+            return false;
+        }
+        return true;
+    }
+
+    if (pat->kind == SPAT_RANGE) {
+        *out_needs_matrix = true;
+        if (target_ty->kind == STY_ENUM) {
+            cev_diag_errorf(s->diags, pat->span,
+                            "enum variant ranges are not allowed in switch case patterns");
+            return false;
+        }
+        if (target_ty->kind != STY_INT) {
+            cev_diag_errorf(s->diags, pat->span,
+                            "range pattern is only allowed on integer types, got '%s'",
+                            type_str(s, target_ty));
+            return false;
+        }
+        uint64_t dom_lo = 0u;
+        uint64_t dom_hi = 0u;
+        cev_pat_int_domain_keys(target_ty, &dom_lo, &dom_hi);
+        bool is_s = target_ty->as.int_ty.is_signed;
+
+        uint64_t lo_key = dom_lo;
+        uint64_t hi_key = dom_hi;
+        if (pat->range_lo != NULL) {
+            int64_t ls = 0;
+            uint64_t lu = 0u;
+            if (!resolve_switch_const_int(s, pat->range_lo, target_ty, &ls, &lu)) return false;
+            lo_key = is_s ? cev_pat_int_key_signed(ls) : cev_pat_int_key_unsigned(lu);
+        }
+        if (pat->range_hi != NULL) {
+            int64_t hs = 0;
+            uint64_t hu = 0u;
+            if (!resolve_switch_const_int(s, pat->range_hi, target_ty, &hs, &hu)) return false;
+            uint64_t raw_hi = is_s ? cev_pat_int_key_signed(hs) : cev_pat_int_key_unsigned(hu);
+            if (!pat->range_inclusive) {
+                if (raw_hi <= dom_lo) {
+                    cev_diag_errorf(s->diags, pat->span,
+                                    "empty range in switch case pattern");
+                    return false;
+                }
+                hi_key = raw_hi - 1u;
+            } else {
+                hi_key = raw_hi;
+            }
+        }
+        if (lo_key > hi_key) {
+            cev_diag_errorf(s->diags, pat->span,
+                            "empty range in switch case pattern (lower bound exceeds upper bound)");
+            return false;
+        }
+        pat->range_is_signed = is_s;
+        pat->range_lo_key = lo_key;
+        pat->range_hi_key = hi_key;
+        if (is_s) {
+            pat->range_lo_s = (int64_t)(lo_key ^ 0x8000000000000000ULL);
+            pat->range_hi_s = (int64_t)(hi_key ^ 0x8000000000000000ULL);
+            pat->range_lo_u = (uint64_t)pat->range_lo_s;
+            pat->range_hi_u = (uint64_t)pat->range_hi_s;
+        } else {
+            pat->range_lo_u = lo_key;
+            pat->range_hi_u = hi_key;
+            pat->range_lo_s = (int64_t)lo_key;
+            pat->range_hi_s = (int64_t)hi_key;
+        }
+        pat->is_const_resolved = true;
+        return true;
+    }
+
+    if (pat->kind == SPAT_EXPR) {
+        if (target_ty->kind == STY_BOOL) {
+            *out_needs_matrix = true;
+            if (!resolve_switch_const_bool(s, pat->lit_expr, &pat->resolved_bool)) return false;
+            pat->is_const_resolved = true;
+            return true;
+        }
+        if (target_ty->kind != STY_INT) {
+            cev_diag_errorf(s->diags, pat->span,
+                            "expected pattern matching '%s', got constant expression",
+                            type_str(s, target_ty));
+            return false;
+        }
+        if (pat->lit_expr != NULL && pat->lit_expr->kind != EXPR_INT && pat->lit_expr->kind != EXPR_CHAR) {
+            *out_needs_matrix = true;
+        }
+        if (!resolve_switch_const_int(s, pat->lit_expr, target_ty,
+                                      &pat->resolved_i64, &pat->resolved_u64)) {
+            return false;
+        }
+        pat->is_const_resolved = true;
+        return true;
+    }
+
+    /* SPAT_ENUM_VARIANT: matches optional .Some(...) or enum/Result variant */
+    if (target_ty->kind == STY_OPT) {
+        if (pat->has_type_name || !cev_str_eq_cstr(pat->variant_name, "Some")) {
+            cev_diag_errorf(s->diags, pat->span,
+                            "expected 'null' or '.Some(...)' pattern in switch on optional '%s'",
+                            type_str(s, target_ty));
+            return false;
+        }
+        if (pat->payload_pat == NULL) {
+            cev_diag_errorf(s->diags, pat->span,
+                            "optional '.Some' pattern requires a sub-pattern '.Some(v)' or '.Some(_)'");
+            return false;
+        }
+        if (pat->payload_pat->kind != SPAT_WILDCARD && pat->payload_pat->kind != SPAT_BIND) {
+            *out_needs_matrix = true;
+        }
+        bool inner_mut = root_is_mut && !target_ty->is_const;
+        if (!check_switch_pat_rec(s, pat->payload_pat, target_ty->as.opt.inner,
+                                  root_cond, target_is_ptr, can_take_ptr, inner_mut,
+                                  false, binds, out_needs_matrix)) {
+            return false;
+        }
+        if (pat->payload_pat->kind == SPAT_BIND) {
+            pat->bind_kind = pat->payload_pat->bind_kind;
+            pat->bind_name = pat->payload_pat->bind_name;
+            pat->bind_span = pat->payload_pat->bind_span;
+            pat->resolved_bind_type = pat->payload_pat->resolved_bind_type;
+        } else if (pat->payload_pat->kind == SPAT_WILDCARD) {
+            pat->bind_kind = SBIND_DISCARD;
+        } else {
+            pat->bind_kind = SBIND_NONE;
+        }
+        return true;
+    }
+
+    if (target_ty->kind != STY_ENUM || target_ty->as.enm.decl == NULL) {
+        cev_diag_errorf(s->diags, pat->span,
+                        "enum variant pattern cannot match target type '%s'",
+                        type_str(s, target_ty));
+        return false;
+    }
+
+    CevEnumDecl *ed = target_ty->as.enm.decl;
+    if (pat->has_type_name) {
+        CevEnumDecl *pd = NULL;
+        if (pat->pkg_alias.len > 0u) {
+            uint32_t target_pkg = 0u;
+            if (!resolve_import_alias(s, pat->pkg_alias, &target_pkg)) {
+                cev_diag_errorf(s->diags, pat->span, "unknown package alias '%.*s'",
+                                (int)pat->pkg_alias.len, pat->pkg_alias.ptr);
+                return false;
+            }
+            bool priv_err = false;
+            pd = resolve_enum_name_in_pkg(s, target_pkg, pat->type_name, true,
+                                          pat->span, &priv_err);
+            if (priv_err) return false;
+        } else {
+            pd = resolve_enum_name(s, pat->type_name);
+        }
+        if (pd != ed) {
+            cev_diag_errorf(s->diags, pat->span,
+                            "pattern type '%.*s' does not match switch target enum '%.*s'",
+                            (int)pat->type_name.len, pat->type_name.ptr,
+                            (int)ed->name.len, ed->name.ptr);
+            return false;
+        }
+    }
+
+    size_t vidx = 0u;
+    if (!find_enum_variant(ed, pat->variant_name, &vidx)) {
+        cev_diag_errorf(s->diags, pat->span,
+                        "enum '%.*s' has no variant '%.*s'",
+                        (int)ed->name.len, ed->name.ptr,
+                        (int)pat->variant_name.len, pat->variant_name.ptr);
+        return false;
+    }
+    pat->resolved_variant_idx = vidx;
+
+    SemaType *pay = ed->variants[vidx].resolved_payload;
+    if (pay == NULL) {
+        if (pat->payload_pat != NULL) {
+            cev_diag_errorf(s->diags, pat->span,
+                            "variant '%.*s.%.*s' has no payload to bind",
+                            (int)ed->name.len, ed->name.ptr,
+                            (int)pat->variant_name.len, pat->variant_name.ptr);
+            return false;
+        }
+        pat->bind_kind = SBIND_NONE;
+        return true;
+    }
+
+    if (pat->payload_pat == NULL) {
+        cev_diag_errorf(s->diags, pat->span,
+                        "payload variant '%.*s.%.*s' requires a binding or '(_)'",
+                        (int)ed->name.len, ed->name.ptr,
+                        (int)pat->variant_name.len, pat->variant_name.ptr);
+        return false;
+    }
+    if (pat->payload_pat->kind != SPAT_WILDCARD && pat->payload_pat->kind != SPAT_BIND) {
+        *out_needs_matrix = true;
+    }
+    bool pay_mut = root_is_mut && !target_ty->is_const;
+    if (!check_switch_pat_rec(s, pat->payload_pat, pay, root_cond,
+                              target_is_ptr, can_take_ptr, pay_mut,
+                              false, binds, out_needs_matrix)) {
+        return false;
+    }
+    if (pat->payload_pat->kind == SPAT_BIND) {
+        pat->bind_kind = pat->payload_pat->bind_kind;
+        pat->bind_name = pat->payload_pat->bind_name;
+        pat->bind_span = pat->payload_pat->bind_span;
+        pat->resolved_bind_type = pat->payload_pat->resolved_bind_type;
+    } else if (pat->payload_pat->kind == SPAT_WILDCARD) {
+        pat->bind_kind = SBIND_DISCARD;
+    } else {
+        pat->bind_kind = SBIND_NONE;
+    }
+    return true;
+}
+
 static SemaType *check_switch_expr(Sema *s, CevExpr *e) {
     e->as.switch_expr.codegen_id = s->next_target_id++;
     CevExpr *cond = e->as.switch_expr.cond;
@@ -2460,69 +2919,45 @@ static SemaType *check_switch_expr(Sema *s, CevExpr *e) {
     if (!finalize_default_type(s, cond)) return NULL;
     ct = cond->sema_type;
 
-    bool is_enum_switch = false;
-    bool is_opt_switch = false;
     bool cond_is_ptr = false;
-    CevEnumDecl *ed = NULL;
-    const SemaType *enum_ty = NULL;
-    SemaType *opt_inner = NULL;
-    const SemaType *opt_ty = NULL;
-
-    if (ct->kind == STY_ENUM) {
-        is_enum_switch = true;
-        ed = ct->as.enm.decl;
-        enum_ty = ct;
-    } else if (ct->kind == STY_PTR && ct->as.ptr.inner->kind == STY_ENUM) {
-        is_enum_switch = true;
+    SemaType *val_ty = ct;
+    if (ct->kind == STY_PTR &&
+        (ct->as.ptr.inner->kind == STY_ENUM ||
+         ct->as.ptr.inner->kind == STY_OPT ||
+         ct->as.ptr.inner->kind == STY_TUPLE)) {
         cond_is_ptr = true;
-        enum_ty = ct->as.ptr.inner;
-        ed = enum_ty->as.enm.decl;
-    } else if (ct->kind == STY_OPT) {
-        is_opt_switch = true;
-        opt_ty = ct;
-        opt_inner = ct->as.opt.inner;
-    } else if (ct->kind == STY_PTR && ct->as.ptr.inner->kind == STY_OPT) {
-        is_opt_switch = true;
-        cond_is_ptr = true;
-        opt_ty = ct->as.ptr.inner;
-        opt_inner = opt_ty->as.opt.inner;
-    } else if (ct->kind != STY_INT) {
+        val_ty = ct->as.ptr.inner;
+    } else if (ct->kind != STY_ENUM && ct->kind != STY_OPT &&
+               ct->kind != STY_INT && ct->kind != STY_BOOL &&
+               ct->kind != STY_TUPLE && ct->kind != STY_VOID) {
         cev_diag_errorf(s->diags, cond->span,
-                        "switch target must be an enum, optional '?T', pointer to enum/optional, or integer type, got '%s'",
+                        "switch target must be an enum, optional '?T', tuple, bool, integer, or pointer to enum/optional/tuple, got '%s'",
                         type_str(s, ct));
         return NULL;
     }
     e->as.switch_expr.cond_is_ptr = cond_is_ptr;
 
-    bool *covered = NULL;
-    bool opt_covered_null = false;
-    bool opt_covered_some = false;
-    if (is_enum_switch && ed->variant_count > 0u) {
-        covered = cev_arena_alloc(s->arena, ed->variant_count * sizeof(bool), 1u);
-        if (covered == NULL) {
-            s->diags->oom = true;
-            return NULL;
-        }
-    }
+    bool needs_matrix = (val_ty->kind == STY_TUPLE || val_ty->kind == STY_BOOL || val_ty->kind == STY_VOID);
+    CevPatMatrix *mat = cev_pat_matrix_create(s->arena, s->diags, val_ty);
+    if (mat == NULL) return NULL;
 
-    size_t int_cap = 0u;
-    size_t int_count = 0u;
-    int64_t *seen_s = NULL;
-    uint64_t *seen_u = NULL;
-    CevSpan *seen_spans = NULL;
     bool seen_else = false;
     CevSpan else_span = e->span;
+    bool has_else_bind = false;
+    CevSwitchArm *else_bind_arm = NULL;
+    bool root_is_mut = cond_is_ptr ? !val_ty->is_const : (cond->is_mutable && !val_ty->is_const);
 
     bool ok = true;
     SemaType *res_ty = NULL;
     bool has_value_arm = false;
     bool has_void_arm = false;
-    bool has_else_bind = false;
-    CevSwitchArm *else_bind_arm = NULL;
 
     for (size_t i = 0u; i < e->as.switch_expr.arm_count; i++) {
         CevSwitchArm *arm = &e->as.switch_expr.arms[i];
         arm->body_is_noreturn = false;
+        arm->arm_binds = NULL;
+        arm->arm_bind_count = 0u;
+        SemaType *bt = NULL;
 
         if (arm->is_else) {
             if (seen_else) {
@@ -2534,269 +2969,140 @@ static SemaType *check_switch_expr(Sema *s, CevExpr *e) {
             seen_else = true;
             else_span = arm->span;
             if (arm->else_has_bind) {
-                if (!is_enum_switch || ed == NULL || !ed->is_result) {
+                if (val_ty->kind != STY_ENUM || val_ty->as.enm.decl == NULL || !val_ty->as.enm.decl->is_result) {
                     cev_diag_errorf(s->diags, arm->else_bind_span,
                                     "binding 'else (%.*s)' is only allowed when switching on a result type 'T ! E'",
                                     (int)arm->else_bind_name.len, arm->else_bind_name.ptr);
                     return NULL;
                 }
-                arm->else_bind_type = with_const(s, ed->result_err_type);
+                arm->else_bind_type = with_const(s, val_ty->as.enm.decl->result_err_type);
                 if (arm->else_bind_type == NULL) return NULL;
                 has_else_bind = true;
                 else_bind_arm = arm;
             }
-        } else if (is_opt_switch) {
-            for (size_t j = 0u; j < arm->pat_count; j++) {
-                CevSwitchPat *pat = &arm->pats[j];
-                if (pat->kind == SPAT_NULL) {
-                    if (opt_covered_null) {
-                        cev_diag_errorf(s->diags, pat->span,
-                                        "duplicate switch case for 'null'");
+            if (!push_scope(s)) return NULL;
+            if (arm->else_has_bind) {
+                if (!(arm->else_bind_name.len == 1u && arm->else_bind_name.ptr[0] == '_')) {
+                    if (!declare_var(s, arm->else_bind_name, arm->else_bind_type, true,
+                                     arm->else_bind_span, &arm->else_local_id)) {
+                        pop_scope(s);
                         return NULL;
-                    }
-                    opt_covered_null = true;
-                } else if (pat->kind == SPAT_ENUM_VARIANT && !pat->has_type_name &&
-                           cev_str_eq_cstr(pat->variant_name, "Some")) {
-                    if (arm->pat_count > 1u &&
-                        (pat->bind_kind == SBIND_VAL || pat->bind_kind == SBIND_PTR)) {
-                        cev_diag_errorf(s->diags, pat->bind_span,
-                                        "cannot bind payload variable in multi-pattern case; use '_' or split into separate cases");
-                        return NULL;
-                    }
-                    if (opt_covered_some) {
-                        cev_diag_errorf(s->diags, pat->span,
-                                        "duplicate switch case for '.Some'");
-                        return NULL;
-                    }
-                    if (pat->bind_kind == SBIND_NONE) {
-                        cev_diag_errorf(s->diags, pat->span,
-                                        "optional '.Some' pattern requires a binding '.Some(v)' or '.Some(_)'");
-                        return NULL;
-                    }
-                    if (pat->bind_kind == SBIND_PTR && cond_is_ptr) {
-                        cev_diag_errorf(s->diags, pat->bind_span,
-                                        "switch target is already a pointer; write '.Some(%.*s)' without '.&'",
-                                        (int)pat->bind_name.len, pat->bind_name.ptr);
-                        return NULL;
-                    }
-                    opt_covered_some = true;
-                    if (pat->bind_kind == SBIND_VAL) {
-                        if (cond_is_ptr) {
-                            bool mut = !opt_ty->is_const && !opt_inner->is_const;
-                            SemaType *ptr_ty = make_type(s, STY_PTR);
-                            if (ptr_ty == NULL) return NULL;
-                            ptr_ty->as.ptr.inner = mut ? opt_inner : with_const(s, opt_inner);
-                            if (ptr_ty->as.ptr.inner == NULL) return NULL;
-                            pat->resolved_bind_type = ptr_ty;
-                        } else {
-                            pat->resolved_bind_type = with_const(s, opt_inner);
-                            if (pat->resolved_bind_type == NULL) return NULL;
-                        }
-                    } else if (pat->bind_kind == SBIND_PTR) {
-                        if (!cond->is_lvalue) {
-                            cev_diag_errorf(s->diags, pat->bind_span,
-                                            "cannot take pointer binding '.&' on non-lvalue switch target");
-                            return NULL;
-                        }
-                        mark_lvalue_root_addr_taken(s, cond);
-                        bool mut = cond->is_mutable && !opt_ty->is_const && !opt_inner->is_const;
-                        SemaType *ptr_ty = make_type(s, STY_PTR);
-                        if (ptr_ty == NULL) return NULL;
-                        ptr_ty->as.ptr.inner = mut ? opt_inner : with_const(s, opt_inner);
-                        if (ptr_ty->as.ptr.inner == NULL) return NULL;
-                        pat->resolved_bind_type = ptr_ty;
-                    }
-                } else {
-                    cev_diag_errorf(s->diags, pat->span,
-                                    "expected 'null' or '.Some(v)' pattern in switch on optional '%s'",
-                                    type_str(s, opt_ty));
-                    return NULL;
-                }
-            }
-        } else if (is_enum_switch) {
-            for (size_t j = 0u; j < arm->pat_count; j++) {
-                CevSwitchPat *pat = &arm->pats[j];
-                if (pat->kind != SPAT_ENUM_VARIANT) {
-                    cev_diag_errorf(s->diags, pat->span,
-                                    "expected enum variant pattern for '%.*s'",
-                                    (int)ed->name.len, ed->name.ptr);
-                    return NULL;
-                }
-                if (arm->pat_count > 1u &&
-                    (pat->bind_kind == SBIND_VAL || pat->bind_kind == SBIND_PTR)) {
-                    cev_diag_errorf(s->diags, pat->bind_span,
-                                    "cannot bind payload variable in multi-pattern case; use '_' or split into separate cases");
-                    return NULL;
-                }
-                if (pat->has_type_name) {
-                    CevEnumDecl *pd = NULL;
-                    if (pat->pkg_alias.len > 0u) {
-                        uint32_t target_pkg = 0u;
-                        if (!resolve_import_alias(s, pat->pkg_alias, &target_pkg)) {
-                            cev_diag_errorf(s->diags, pat->span, "unknown package alias '%.*s'",
-                                            (int)pat->pkg_alias.len, pat->pkg_alias.ptr);
-                            return NULL;
-                        }
-                        bool priv_err = false;
-                        pd = resolve_enum_name_in_pkg(s, target_pkg, pat->type_name, true,
-                                                      pat->span, &priv_err);
-                        if (priv_err) return NULL;
-                    } else {
-                        pd = resolve_enum_name(s, pat->type_name);
-                    }
-                    if (pd != ed) {
-                        cev_diag_errorf(s->diags, pat->span,
-                                        "pattern type '%.*s' does not match switch target enum '%.*s'",
-                                        (int)pat->type_name.len, pat->type_name.ptr,
-                                        (int)ed->name.len, ed->name.ptr);
-                        return NULL;
-                    }
-                }
-                size_t vidx = 0u;
-                if (!find_enum_variant(ed, pat->variant_name, &vidx)) {
-                    cev_diag_errorf(s->diags, pat->span,
-                                    "enum '%.*s' has no variant '%.*s'",
-                                    (int)ed->name.len, ed->name.ptr,
-                                    (int)pat->variant_name.len, pat->variant_name.ptr);
-                    return NULL;
-                }
-                if (covered[vidx]) {
-                    cev_diag_errorf(s->diags, pat->span,
-                                    "duplicate switch case for variant '%.*s.%.*s'",
-                                    (int)ed->name.len, ed->name.ptr,
-                                    (int)pat->variant_name.len, pat->variant_name.ptr);
-                    return NULL;
-                }
-                covered[vidx] = true;
-                pat->resolved_variant_idx = vidx;
-
-                SemaType *pay = ed->variants[vidx].resolved_payload;
-                if (pay == NULL) {
-                    if (pat->bind_kind != SBIND_NONE) {
-                        cev_diag_errorf(s->diags, pat->span,
-                                        "variant '%.*s.%.*s' has no payload to bind",
-                                        (int)ed->name.len, ed->name.ptr,
-                                        (int)pat->variant_name.len, pat->variant_name.ptr);
-                        return NULL;
-                    }
-                } else {
-                    if (pat->bind_kind == SBIND_NONE) {
-                        cev_diag_errorf(s->diags, pat->span,
-                                        "payload variant '%.*s.%.*s' requires a binding or '(_)'",
-                                        (int)ed->name.len, ed->name.ptr,
-                                        (int)pat->variant_name.len, pat->variant_name.ptr);
-                        return NULL;
-                    }
-                    if (pat->bind_kind == SBIND_PTR && cond_is_ptr) {
-                        cev_diag_errorf(s->diags, pat->bind_span,
-                                        "switch target is already a pointer; write '.%.*s(%.*s)' without '.&'",
-                                        (int)pat->variant_name.len, pat->variant_name.ptr,
-                                        (int)pat->bind_name.len, pat->bind_name.ptr);
-                        return NULL;
-                    }
-                    if (pat->bind_kind == SBIND_VAL) {
-                        if (cond_is_ptr) {
-                            bool mut = !enum_ty->is_const && !pay->is_const;
-                            SemaType *ptr_ty = make_type(s, STY_PTR);
-                            if (ptr_ty == NULL) return NULL;
-                            ptr_ty->as.ptr.inner = mut ? pay : with_const(s, pay);
-                            if (ptr_ty->as.ptr.inner == NULL) return NULL;
-                            pat->resolved_bind_type = ptr_ty;
-                        } else {
-                            pat->resolved_bind_type = with_const(s, pay);
-                            if (pat->resolved_bind_type == NULL) return NULL;
-                        }
-                    } else if (pat->bind_kind == SBIND_PTR) {
-                        if (!cond->is_lvalue) {
-                            cev_diag_errorf(s->diags, pat->bind_span,
-                                            "cannot take pointer binding '.&' on non-lvalue switch target");
-                            return NULL;
-                        }
-                        mark_lvalue_root_addr_taken(s, cond);
-                        bool mut = cond->is_mutable && !enum_ty->is_const && !pay->is_const;
-                        SemaType *ptr_ty = make_type(s, STY_PTR);
-                        if (ptr_ty == NULL) return NULL;
-                        ptr_ty->as.ptr.inner = mut ? pay : with_const(s, pay);
-                        if (ptr_ty->as.ptr.inner == NULL) return NULL;
-                        pat->resolved_bind_type = ptr_ty;
                     }
                 }
             }
+            bt = check_expr(s, arm->body);
+            pop_scope(s);
+            if (bt == NULL) return NULL;
         } else {
+            PatBindList *alt_binds = cev_arena_alloc(
+                s->arena, arm->pat_count * sizeof(PatBindList), sizeof(void *));
+            if (alt_binds == NULL) { s->diags->oom = true; return NULL; }
+            memset(alt_binds, 0, arm->pat_count * sizeof(PatBindList));
+
             for (size_t j = 0u; j < arm->pat_count; j++) {
                 CevSwitchPat *pat = &arm->pats[j];
-                if (pat->kind != SPAT_EXPR) {
+                if (!check_switch_pat_rec(s, pat, val_ty, cond, cond_is_ptr,
+                                          cond->is_lvalue, root_is_mut, true,
+                                          &alt_binds[j], &needs_matrix)) {
+                    return NULL;
+                }
+                /* Pattern-level redundancy / duplicate check via Maranget usefulness. */
+                if (!cev_pat_matrix_is_useful(mat, pat)) {
                     cev_diag_errorf(s->diags, pat->span,
-                                    "expected integer or character constant in switch on '%s'",
-                                    type_str(s, ct));
+                                    "duplicate or unreachable switch case pattern (already covered by previous cases)");
                     return NULL;
                 }
-                if (check_expr(s, pat->lit_expr) == NULL) return NULL;
-                if (!coerce_expr(s, pat->lit_expr, ct)) return NULL;
-                if (!extract_int_pat_value(pat->lit_expr, ct,
-                                           &pat->resolved_i64, &pat->resolved_u64)) {
-                    cev_diag_errorf(s->diags, pat->span, "invalid integer constant in switch case");
-                    return NULL;
-                }
-                for (size_t k = 0u; k < int_count; k++) {
-                    bool dup = ct->as.int_ty.is_signed
-                                   ? (seen_s[k] == pat->resolved_i64)
-                                   : (seen_u[k] == pat->resolved_u64);
-                    if (dup) {
-                        cev_diag_errorf_note(s->diags, pat->span, seen_spans[k],
-                                             "previous case here",
-                                             "duplicate switch case constant");
-                        return NULL;
-                    }
-                }
-                if (int_count == int_cap) {
-                    size_t new_cap = int_cap == 0u ? 8u : int_cap * 2u;
-                    int64_t *ns = cev_arena_alloc(s->arena, new_cap * sizeof(int64_t), sizeof(int64_t));
-                    uint64_t *nu = cev_arena_alloc(s->arena, new_cap * sizeof(uint64_t), sizeof(uint64_t));
-                    CevSpan *nsp = cev_arena_alloc(s->arena, new_cap * sizeof(CevSpan), sizeof(void *));
-                    if (ns == NULL || nu == NULL || nsp == NULL) {
-                        s->diags->oom = true;
-                        return NULL;
-                    }
-                    if (int_count > 0u) {
-                        memcpy(ns, seen_s, int_count * sizeof(int64_t));
-                        memcpy(nu, seen_u, int_count * sizeof(uint64_t));
-                        memcpy(nsp, seen_spans, int_count * sizeof(CevSpan));
-                    }
-                    seen_s = ns;
-                    seen_u = nu;
-                    seen_spans = nsp;
-                    int_cap = new_cap;
-                }
-                seen_s[int_count] = pat->resolved_i64;
-                seen_u[int_count] = pat->resolved_u64;
-                seen_spans[int_count] = pat->span;
-                int_count++;
+                if (!cev_pat_matrix_push(mat, pat)) return NULL;
             }
-        }
 
-        if (!push_scope(s)) return NULL;
-        if (arm->is_else && arm->else_has_bind) {
-            if (!(arm->else_bind_name.len == 1u && arm->else_bind_name.ptr[0] == '_')) {
-                if (!declare_var(s, arm->else_bind_name, arm->else_bind_type, true,
-                                 arm->else_bind_span, &arm->else_local_id)) {
+            if (arm->pat_count > 1u && alt_binds[0].count > 0u) {
+                needs_matrix = true;
+            }
+
+            /* Verify or-pattern binding consistency across all alternatives j = 0..pat_count-1. */
+            const PatBindList *b0 = &alt_binds[0];
+            for (size_t j = 1u; j < arm->pat_count; j++) {
+                const PatBindList *bj = &alt_binds[j];
+                if (bj->count != b0->count) {
+                    cev_diag_errorf(s->diags, arm->pats[j].span,
+                                    "or-pattern alternatives must bind the exact same set of variables");
+                    return NULL;
+                }
+                for (size_t k = 0u; k < b0->count; k++) {
+                    const CevSwitchPat *p0 = b0->leaf_pats[k];
+                    const CevSwitchPat *found = NULL;
+                    for (size_t m = 0u; m < bj->count; m++) {
+                        if (cev_str_eq(bj->leaf_pats[m]->bind_name, p0->bind_name)) {
+                            found = bj->leaf_pats[m];
+                            break;
+                        }
+                    }
+                    if (found == NULL) {
+                        cev_diag_errorf(s->diags, arm->pats[j].span,
+                                        "or-pattern alternative is missing binding '%.*s'",
+                                        (int)p0->bind_name.len, p0->bind_name.ptr);
+                        return NULL;
+                    }
+                    if (found->bind_kind != p0->bind_kind) {
+                        cev_diag_errorf(s->diags, found->bind_span,
+                                        "or-pattern binding '%.*s' must use consistent value vs '.&' pointer mode across alternatives",
+                                        (int)p0->bind_name.len, p0->bind_name.ptr);
+                        return NULL;
+                    }
+                    if (!same_base_type(found->resolved_bind_type, p0->resolved_bind_type, true)) {
+                        cev_diag_errorf(s->diags, found->bind_span,
+                                        "or-pattern binding '%.*s' has conflicting type '%s' (expected '%s')",
+                                        (int)p0->bind_name.len, p0->bind_name.ptr,
+                                        type_str(s, found->resolved_bind_type),
+                                        type_str(s, p0->resolved_bind_type));
+                        return NULL;
+                    }
+                }
+            }
+
+            if (b0->count > 0u) {
+                arm->arm_binds = cev_arena_alloc(
+                    s->arena, b0->count * sizeof(CevSwitchArmBind), sizeof(void *));
+                if (arm->arm_binds == NULL) { s->diags->oom = true; return NULL; }
+                arm->arm_bind_count = b0->count;
+                for (size_t k = 0u; k < b0->count; k++) {
+                    CevSwitchPat *p0 = b0->leaf_pats[k];
+                    arm->arm_binds[k].name = p0->bind_name;
+                    arm->arm_binds[k].span = p0->bind_span;
+                    arm->arm_binds[k].is_ptr = (p0->bind_kind == SBIND_PTR);
+                    arm->arm_binds[k].type = p0->resolved_bind_type;
+                    arm->arm_binds[k].local_id = 0u;
+                }
+            }
+
+            if (!push_scope(s)) return NULL;
+            for (size_t k = 0u; k < arm->arm_bind_count; k++) {
+                if (!declare_var(s, arm->arm_binds[k].name, arm->arm_binds[k].type, true,
+                                 arm->arm_binds[k].span, &arm->arm_binds[k].local_id)) {
                     pop_scope(s);
                     return NULL;
                 }
-            }
-        } else if (!arm->is_else && (is_enum_switch || is_opt_switch) && arm->pat_count == 1u) {
-            CevSwitchPat *pat = &arm->pats[0];
-            if (pat->bind_kind == SBIND_VAL || pat->bind_kind == SBIND_PTR) {
-                if (!declare_var(s, pat->bind_name, pat->resolved_bind_type, true,
-                                 pat->bind_span, &pat->local_id)) {
-                    pop_scope(s);
-                    return NULL;
+                /* Assign unified local_id to every SPAT_BIND leaf across all or-alternatives. */
+                for (size_t j = 0u; j < arm->pat_count; j++) {
+                    for (size_t m = 0u; m < alt_binds[j].count; m++) {
+                        CevSwitchPat *lf = alt_binds[j].leaf_pats[m];
+                        if (cev_str_eq(lf->bind_name, arm->arm_binds[k].name)) {
+                            lf->local_id = arm->arm_binds[k].local_id;
+                        }
+                    }
+                    /* Mirror flat local_id on top-level SPAT_ENUM_VARIANT for fast-path MIR. */
+                    if (arm->pats[j].kind == SPAT_ENUM_VARIANT &&
+                        arm->pats[j].payload_pat != NULL &&
+                        arm->pats[j].payload_pat->kind == SPAT_BIND &&
+                        cev_str_eq(arm->pats[j].payload_pat->bind_name, arm->arm_binds[k].name)) {
+                        arm->pats[j].local_id = arm->arm_binds[k].local_id;
+                    }
                 }
             }
+            bt = check_expr(s, arm->body);
+            pop_scope(s);
+            if (bt == NULL) return NULL;
         }
-        SemaType *bt = check_expr(s, arm->body);
-        pop_scope(s);
-        if (bt == NULL) return NULL;
 
         if (expr_diverges_from_arm(arm->body)) {
             arm->body_is_noreturn = true;
@@ -2888,58 +3194,37 @@ static SemaType *check_switch_expr(Sema *s, CevExpr *e) {
         return NULL;
     }
 
-    if (is_opt_switch) {
-        bool all_covered = opt_covered_null && opt_covered_some;
-        if (all_covered && seen_else) {
-            cev_diag_errorf(s->diags, else_span,
-                            "redundant 'else' branch in exhaustive switch over '%s'",
-                            type_str(s, opt_ty));
-            ok = false;
-        } else if (!all_covered && !seen_else) {
+    if (has_else_bind && !cev_pat_matrix_variant_fully_covered(mat, 0u)) {
+        cev_diag_errorf(s->diags, else_bind_arm->else_bind_span,
+                        "binding 'else (%.*s)' requires '.Ok' to be handled explicitly in a 'case' arm",
+                        (int)else_bind_arm->else_bind_name.len,
+                        else_bind_arm->else_bind_name.ptr);
+        return NULL;
+    }
+
+    char witness[256];
+    witness[0] = '\0';
+    bool all_covered = cev_pat_matrix_check_exhaustive(mat, witness, sizeof(witness));
+    if (all_covered && seen_else) {
+        cev_diag_errorf(s->diags, else_span,
+                        "redundant 'else' branch in exhaustive switch over '%s'",
+                        type_str(s, val_ty));
+        ok = false;
+    } else if (!all_covered && !seen_else) {
+        if (val_ty->kind == STY_INT) {
+            cev_diag_errorf(s->diags, e->span,
+                            "non-exhaustive switch on integer type '%s': missing '%s' (requires an 'else:' branch or full range coverage)",
+                            type_str(s, val_ty), witness);
+        } else {
             cev_diag_errorf(s->diags, e->span,
                             "non-exhaustive switch over '%s': missing '%s' (or add 'else:')",
-                            type_str(s, opt_ty),
-                            !opt_covered_null ? "null" : ".Some(v)");
-            ok = false;
+                            type_str(s, val_ty), witness);
         }
-    } else if (is_enum_switch) {
-        if (has_else_bind && !covered[0]) {
-            cev_diag_errorf(s->diags, else_bind_arm->else_bind_span,
-                            "binding 'else (%.*s)' requires '.Ok' to be handled explicitly in a 'case' arm",
-                            (int)else_bind_arm->else_bind_name.len,
-                            else_bind_arm->else_bind_name.ptr);
-            return NULL;
-        }
-        bool all_covered = true;
-        size_t missing_idx = 0u;
-        for (size_t i = 0u; i < ed->variant_count; i++) {
-            if (!covered[i]) {
-                all_covered = false;
-                missing_idx = i;
-                break;
-            }
-        }
-        if (all_covered && seen_else) {
-            cev_diag_errorf(s->diags, else_span,
-                            "redundant 'else' branch in exhaustive switch over '%.*s'",
-                            (int)ed->name.len, ed->name.ptr);
-            ok = false;
-        } else if (!all_covered && !seen_else) {
-            cev_diag_errorf(s->diags, e->span,
-                            "non-exhaustive switch over '%.*s': missing variant '%.*s' (or add 'else:')",
-                            (int)ed->name.len, ed->name.ptr,
-                            (int)ed->variants[missing_idx].name.len,
-                            ed->variants[missing_idx].name.ptr);
-            ok = false;
-        }
-    } else if (!seen_else) {
-        cev_diag_errorf(s->diags, e->span,
-                        "switch on integer type '%s' requires an 'else:' branch",
-                        type_str(s, ct));
         ok = false;
     }
 
     if (!ok) return NULL;
+    e->as.switch_expr.use_pattern_matrix = needs_matrix;
     if (has_value_arm) {
         e->as.switch_expr.is_value_switch = true;
         e->sema_type = res_ty;

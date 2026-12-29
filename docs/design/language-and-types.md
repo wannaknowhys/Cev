@@ -248,6 +248,10 @@ native boundary → explicit conversion → dynamic value
     - `switch` 模式内同时支持简写 `.Circle(r)` 与全写 `Shape.Circle(r)`，支持 `.Circle(_)` 丢弃载荷与逗号合并多模式（如 `case .Red, .Green:`、`case 'a', 'e', 'i', 'o', 'u':`）。
     - **双入口指针/值解构（严守 `const` 穿透，零隐式引用）**：`switch (s)` 下 `.Circle(r)` 默认绑定只读值 `r`（禁止对 `r` 赋值），单分支写 `.Circle(r.&)` 则要求 `s` 为左值并将 `r` 绑定为指针 `.* T`（若 `s` 不可变则为 `.* const T`）；对枚举指针 `switch (ptr)` / `switch (s.&)` 时，所有带载荷分支 `.Circle(r)` 的 `r` 统一绑定为指针 `.* T`（或 `.* const T`），原地修改统一写 `r.* = ...`。
     - **穷尽检查与整数/字符 `switch`**：对 `enum` 未列全变体时强制要求 `else:`，**已穷尽全部变体时禁止写冗余 `else:`**（编译报错，防止后续新增变体被静默吞掉）；同时支持整数与字符 `switch`（强制 `else:`，检查重复常量）。具名 `switch` 的 `continue :label val` 留待后续统一完善块控制流时落地。
+    - **Maranget 模式矩阵、嵌套/多匹配/常量/区间扩展（2026-12-29 Step 2 落地）**：
+      - **支持模式**：支持任意层嵌套的 `enum` / `T ! E` / `?T` / 元组 `(p0, p1, ...)` / `bool` / `()` 模式（如 `case .Ok(.Bytes(0)):`、`case .Ok(.Bytes(n.&)):`、`case (true, .Some(.Bytes(n)), 0..10):`）；支持带载荷 or-pattern（如 `case .Circle(r), .Square(r):` 与 `.&` 指针模式，要求各备选绑定的变量名集合、类型与值/指针模式完全一致，同一模式内严禁重名绑定如 `case (x, x):`）；支持编译期已知整数/布尔 `const`（含 `global const`、`pkg.CONST` 与编译期局部 `const`）作为 `case` 值与区间端点；支持整数/字符区间模式（半开 `lo..hi`、闭区间 `lo..=hi`、开放区间 `..hi` / `..=hi` / `lo..`），拒绝空区间、浮点区间与枚举变体区间。
+      - **明确红线**：**禁止运行期变量作为 `case` 常量**（须编译期可知），**不做 `guard`（`if cond`）条件守卫**，**永不放宽穷尽性要求**（语句形 `switch` 同样严格要求穷尽；整数区间恰好覆盖全值域时视为穷尽并禁止写冗余 `else:`，与 `enum`/`bool` 完全一致）。
+      - **重叠与诊断**：采 **first-match 顺序语义 + 模式级冗余报错**（部分重叠如 `case 25:` 后 `case 20..=30:` 合法，完全被先前模式覆盖的单模式报错）；`sema_pattern.c` 实现 Maranget usefulness 矩阵与 $O(\text{模式数})$ 整数区间端点切分，漏分支时直接给出具体反例见证（如 `.Ok(.Closed)`、`(false, null)`、`missing '100'`）；`else (e):` 仅在 `.Ok` 已全覆盖时合法；所有嵌套与 or-pattern 的 `.&` 指针绑定全量接入 Route A 逃逸检查。
 - **默认异步 `fn` 与显式硬契约 `sync fn`（2026-12-20 拍板，收口史料 A2 分叉）**：
   - **默认异步与显式 `sync`**：普通 `fn` 默认异步，函数指针类型同样默认异步（`fn(...)`）；强制连续执行的同步函数与同步函数指针显式标记为 `sync fn ...` 与 `sync fn(...)`。
   - **防“踏空”静态调用传染规则**：`sync fn` 是硬语义契约（承诺强制连续执行、绝不挂起、绝不被 Runtime 时间片切走，用于悲观锁临界区、内核中断/回调与极致热循环），**编译期严禁调用任何未标 `sync` 的普通 `fn` 或默认异步函数指针**（`sync` 要求向所有 callee 静态强制传染）；反之普通 `fn` 可自由调用普通 `fn` 与 `sync fn`。

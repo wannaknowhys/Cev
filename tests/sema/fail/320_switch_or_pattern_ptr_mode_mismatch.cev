@@ -1,0 +1,12 @@
+// EXPECT-ERROR: value vs '.&' pointer mode
+enum Shape {
+    Circle: i32,
+    Square: i32,
+}
+
+sync fn bad(s: Shape) i32 {
+    var local = s;
+    return switch (local) {
+        case .Circle(x), .Square(x.&): 1,
+    };
+}

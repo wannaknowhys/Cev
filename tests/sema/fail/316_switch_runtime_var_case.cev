@@ -1,0 +1,8 @@
+// EXPECT-ERROR: compile-time integer
+sync fn bad(x: i32) i32 {
+    var k: i32 = 5;
+    return switch (x) {
+        case k: 1,
+        else: 0,
+    };
+}

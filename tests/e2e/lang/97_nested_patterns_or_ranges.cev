@@ -1,0 +1,198 @@
+// Language guarantee: Maranget pattern matrix supports nested enum/Result/?T/tuple
+// patterns, payload or-patterns with unified bindings, compile-time const cases,
+// integer/char ranges (half-open/inclusive/open-ended) with full-domain exhaustiveness,
+// and exact value vs '.&' pointer bindings.
+
+enum IoErr {
+    BrokenPipe,
+    TimedOut,
+}
+
+enum Event {
+    Bytes: i32,
+    Eof,
+}
+
+enum Shape {
+    Circle: i32,
+    Square: i32,
+    Dot,
+}
+
+global const MAGIC_NEG: i32 = -42;
+global const RANGE_LO: i32 = 20;
+global const RANGE_HI: i32 = 30;
+
+sync fn classify_result(r: Event ! IoErr) i32 {
+    return switch (r) {
+        case .Ok(.Bytes(0)): 100,
+        case .Ok(.Bytes(n)): n,
+        case .Ok(.Eof): -1,
+        else (e): switch (e) {
+            case .BrokenPipe: -10,
+            case .TimedOut: -20,
+        },
+    };
+}
+
+sync fn classify_u8_exhaustive(x: u8) i32 {
+    return switch (x) {
+        case 0: 0,
+        case 1..10: 1,
+        case 10..=99: 2,
+        case 100..: 3,
+    };
+}
+
+sync fn classify_i8_exhaustive(x: i8) i32 {
+    return switch (x) {
+        case ..0: -1,
+        case 0: 0,
+        case 1..=127: 1,
+    };
+}
+
+sync fn classify_char(ch: u8) i32 {
+    return switch (ch) {
+        case '0'..='9': 1,
+        case 'a'..='z', 'A'..='Z': 2,
+        else: 0,
+    };
+}
+
+sync fn classify_const_and_overlap(x: i32) i32 {
+    const LOCAL_K: i32 = 77;
+    return switch (x) {
+        case MAGIC_NEG: 1,
+        case LOCAL_K: 2,
+        case 25: 3,
+        case RANGE_LO..=RANGE_HI: 4,
+        case ..0: 5,
+        else: 6,
+    };
+}
+
+sync fn shape_metric(s: Shape) i32 {
+    return switch (s) {
+        case .Circle(r), .Square(r): r * 2,
+        case .Dot: 0,
+    };
+}
+
+sync fn bump_shape_ptr(s: .* Shape) void {
+    switch (s) {
+        case .Circle(r), .Square(r): {
+            r.* += 5;
+        }
+        case .Dot: {}
+    }
+}
+
+sync fn bool_exhaustive(a: bool, b: bool) i32 {
+    return switch ((a, b)) {
+        case (true, true): 3,
+        case (true, false): 2,
+        case (false, true): 1,
+        case (false, false): 0,
+    };
+}
+
+sync fn nested_tuple_opt(flag: bool, ev: ?Event, code: i32) i32 {
+    return switch ((flag, ev, code)) {
+        case (true, .Some(.Bytes(n)), 0..10): n + code,
+        case (true, .Some(.Eof), _): 500,
+        case (true, null, _): 600,
+        case (false, _, _): -99,
+        else: 700,
+    };
+}
+
+sync fn ok_ev(e: Event) Event ! IoErr {
+    return .Ok(e);
+}
+
+sync fn err_ev(e: IoErr) Event ! IoErr {
+    return e;
+}
+
+fn main() i32 {
+    // 1. Nested Result + payload enum
+    const r0: Event ! IoErr = ok_ev(Event.Bytes(0));
+    const r1: Event ! IoErr = ok_ev(Event.Bytes(17));
+    const r2: Event ! IoErr = ok_ev(Event.Eof);
+    const r3: Event ! IoErr = err_ev(IoErr.TimedOut);
+    if (classify_result(r0) != 100) { return 1; }
+    if (classify_result(r1) != 17) { return 2; }
+    if (classify_result(r2) != -1) { return 3; }
+    if (classify_result(r3) != -20) { return 4; }
+
+    // 2. Full-domain exhaustive u8 / i8 ranges without else
+    if (classify_u8_exhaustive(0) != 0) { return 5; }
+    if (classify_u8_exhaustive(9) != 1) { return 6; }
+    if (classify_u8_exhaustive(10) != 2) { return 7; }
+    if (classify_u8_exhaustive(99) != 2) { return 8; }
+    if (classify_u8_exhaustive(255) != 3) { return 9; }
+    if (classify_i8_exhaustive(-128) != -1) { return 10; }
+    if (classify_i8_exhaustive(0) != 0) { return 11; }
+    if (classify_i8_exhaustive(127) != 1) { return 12; }
+
+    // 3. Char ranges & multi-range or-pattern
+    if (classify_char('5') != 1) { return 13; }
+    if (classify_char('q') != 2) { return 14; }
+    if (classify_char('Z') != 2) { return 15; }
+    if (classify_char('!') != 0) { return 16; }
+
+    // 4. Compile-time const & overlapping first-match priority
+    if (classify_const_and_overlap(-42) != 1) { return 17; }
+    if (classify_const_and_overlap(77) != 2) { return 18; }
+    if (classify_const_and_overlap(25) != 3) { return 19; }
+    if (classify_const_and_overlap(20) != 4) { return 20; }
+    if (classify_const_and_overlap(30) != 4) { return 21; }
+    if (classify_const_and_overlap(-1) != 5) { return 22; }
+    if (classify_const_and_overlap(999) != 6) { return 23; }
+
+    // 5. Payload or-pattern value + pointer mutation (both switch(ptr) and .&)
+    var sh1: Shape = Shape.Circle(10);
+    var sh2: Shape = Shape.Square(20);
+    if (shape_metric(sh1) != 20) { return 24; }
+    if (shape_metric(sh2) != 40) { return 25; }
+    bump_shape_ptr(sh1.&);
+    bump_shape_ptr(sh2.&);
+    if (shape_metric(sh1) != 30) { return 26; }
+    if (shape_metric(sh2) != 50) { return 27; }
+
+    var ev_res: Event ! IoErr = ok_ev(Event.Bytes(40));
+    switch (ev_res) {
+        case .Ok(.Bytes(p.&)): {
+            p.* += 2;
+        }
+        case .Ok(.Eof): {}
+        else: {}
+    }
+    if (classify_result(ev_res) != 42) { return 28; }
+
+    // 6. Exhaustive bool tuple + deeply nested tuple/?T/enum
+    if (bool_exhaustive(true, false) != 2) { return 29; }
+    if (bool_exhaustive(false, false) != 0) { return 30; }
+    const oe: ?Event = Event.Bytes(30);
+    if (nested_tuple_opt(true, oe, 5) != 35) { return 31; }
+    if (nested_tuple_opt(true, oe, 10) != 700) { return 32; }
+    if (nested_tuple_opt(true, Event.Eof, 1) != 500) { return 33; }
+    if (nested_tuple_opt(true, null, 1) != 600) { return 34; }
+    if (nested_tuple_opt(false, null, 99) != -99) { return 35; }
+
+    // 7. Unit () and ZST tuple (void, i32) switch
+    const unit_v: () = ();
+    const u_out: i32 = switch (unit_v) {
+        case (): 7,
+    };
+    if (u_out != 7) { return 36; }
+    const ztup: (void, i32) = ((), 11);
+    const z_out: i32 = switch (ztup) {
+        case ((), v): v * 3,
+    };
+    if (z_out != 33) { return 37; }
+
+    @println("nested_patterns_ok");
+    return 0;
+}

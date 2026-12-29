@@ -1,0 +1,8 @@
+// EXPECT-ERROR: enum variant ranges are not allowed
+enum Color { Red, Green, Blue }
+
+sync fn bad(c: Color) i32 {
+    return switch (c) {
+        case .Red..=.Blue: 1,
+    };
+}

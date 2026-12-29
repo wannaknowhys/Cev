@@ -1,0 +1,29 @@
+// EXPECT-ERROR: cannot pass pointer to local variable into 'spawn'
+enum Event {
+    Bytes: i32,
+    Eof,
+}
+
+enum Err {
+    Io,
+}
+
+fn sink(p: .* const i32) void {
+    _ = p.*;
+}
+
+sync fn make_res(n: i32) Event ! Err {
+    return .Ok(Event.Bytes(n));
+}
+
+fn main() i32 {
+    var r: Event ! Err = make_res(42);
+    switch (r) {
+        case .Ok(.Bytes(p.&)): {
+            spawn sink(p);
+        }
+        case .Ok(.Eof): {}
+        else: {}
+    }
+    return 0;
+}

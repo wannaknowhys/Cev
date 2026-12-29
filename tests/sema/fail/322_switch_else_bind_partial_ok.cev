@@ -1,0 +1,16 @@
+// EXPECT-ERROR: requires '.Ok' to be handled explicitly
+enum Event {
+    Bytes: i32,
+    Eof,
+}
+
+enum Err {
+    Io,
+}
+
+sync fn bad(r: Event ! Err) i32 {
+    return switch (r) {
+        case .Ok(.Bytes(n)): n,
+        else (_): -1,
+    };
+}

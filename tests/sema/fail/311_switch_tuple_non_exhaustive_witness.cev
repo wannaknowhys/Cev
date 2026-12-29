@@ -1,0 +1,9 @@
+// EXPECT-ERROR: (false, null)
+enum Color { Red, Blue }
+
+sync fn bad(b: bool, c: ?Color) i32 {
+    return switch ((b, c)) {
+        case (true, _): 1,
+        case (false, .Some(_)): 2,
+    };
+}

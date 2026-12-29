@@ -1,0 +1,8 @@
+// EXPECT-ERROR: redundant 'else'
+sync fn bad(b: bool) i32 {
+    return switch (b) {
+        case true: 1,
+        case false: 0,
+        else: 2,
+    };
+}

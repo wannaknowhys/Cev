@@ -111,3 +111,7 @@
 - [x] **两阶段错误处理 Phase 1：动态 handler 搜索 / fixer（延后至 `std` 真实 IO 稳定后）**（`DESIGN.md` §10 / §18 Q8）
   - 扁平 `T ! E` + `CevCqe` 直通、`expr!`、`errdefer` 与 must-use 已全部落地归档；待 `std` 真实 IO 跑通后，再评估增量挂入动态 handler 搜索（并配合静态空 handler 链零开销消除）。
   - *结案日期与结果（2026-12-28）*：经拍板采纳终局 A 正式取代动态调用链搜索与隐式远程 Retry——落地包局部静态错误 `handler`（`handler (e: E_in) E_out { ... }` 静态单跳转换与 `handler (E_in) trap;` / `handler (e: E_in) trap { ... }` 四档硬出口，严格本包私有、强制 `sync` 且 infallible、0 运行时开销且支持 `--freestanding`），重试/补救与 caller 策略配置归显式策略对象（如 `Allocator` 包装器 / `reentrant` 服务）。
+- [x] **嵌套枚举/Result 模式匹配（如 `case .Ok(.Bytes(n)):`）**（2026-12-29 登记，对应 `pattern-tuple` Step 2）
+  - 现状：`switch` 当前仅支持单层变体解构；遇到 `T ! E` 嵌套带载荷枚举时，被迫手写双层 `switch` 并重复 `else` 分支。
+  - 已积累真实调用方痛点（≥3 处）：`std/pipe/pipe.cev`（多处 `Reply ! io.IoError` 分发）、`examples/duplex_actor.cev`（`rx_port`、`duplex_drain`）、`std/fs`（内部结果分发）；后续评估 `pattern-tuple` Step 2 时一并立项。
+  - *完成日期（2026-12-29）*：已落地 `compiler/core/sema_pattern.{h,c}` Maranget 模式矩阵与全链路 `parser`/`sema`/`sema_escape`/`mir_lower` 支持，一次补齐嵌套枚举/`Result`/`?T`/元组/`bool`/`()` 模式、带载荷一致绑定 or-pattern、编译期 `const` `case`、整数/字符区间（`..`/`..=`/开放区间）全值域穷尽与具体反例见证诊断（禁运行期变量 `case`、禁 `guard`、不放宽穷尽性）。

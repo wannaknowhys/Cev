@@ -7,6 +7,70 @@ static void indent(CevBuf *out, int depth) {
 }
 
 static void dump_expr(const CevExpr *e, CevBuf *out, int depth);
+
+static void dump_switch_pat(const CevSwitchPat *pat, CevBuf *out) {
+    if (pat == NULL) return;
+    switch (pat->kind) {
+    case SPAT_NULL:
+        cev_buf_puts(out, "null");
+        break;
+    case SPAT_WILDCARD:
+        cev_buf_putc(out, '_');
+        break;
+    case SPAT_BIND:
+        cev_buf_put_str(out, pat->bind_name);
+        if (pat->bind_kind == SBIND_PTR) {
+            cev_buf_puts(out, ".&");
+        }
+        break;
+    case SPAT_TUPLE:
+        cev_buf_putc(out, '(');
+        for (size_t i = 0u; i < pat->elem_count; i++) {
+            if (i > 0u) cev_buf_puts(out, ", ");
+            dump_switch_pat(&pat->elems[i], out);
+        }
+        if (pat->elem_count == 1u) cev_buf_putc(out, ',');
+        cev_buf_putc(out, ')');
+        break;
+    case SPAT_RANGE:
+        if (pat->range_lo != NULL) dump_expr(pat->range_lo, out, 0);
+        cev_buf_puts(out, pat->range_inclusive ? "..=" : "..");
+        if (pat->range_hi != NULL) dump_expr(pat->range_hi, out, 0);
+        break;
+    case SPAT_ENUM_VARIANT:
+        if (pat->has_type_name) {
+            if (pat->pkg_alias.len > 0u) {
+                cev_buf_put_str(out, pat->pkg_alias);
+                cev_buf_putc(out, '.');
+            }
+            cev_buf_put_str(out, pat->type_name);
+        }
+        cev_buf_putc(out, '.');
+        cev_buf_put_str(out, pat->variant_name);
+        if (pat->payload_pat != NULL) {
+            cev_buf_putc(out, '(');
+            dump_switch_pat(pat->payload_pat, out);
+            cev_buf_putc(out, ')');
+        } else if (pat->bind_kind == SBIND_DISCARD) {
+            cev_buf_puts(out, "(_)");
+        } else if (pat->bind_kind == SBIND_VAL) {
+            cev_buf_putc(out, '(');
+            cev_buf_put_str(out, pat->bind_name);
+            cev_buf_putc(out, ')');
+        } else if (pat->bind_kind == SBIND_PTR) {
+            cev_buf_putc(out, '(');
+            cev_buf_put_str(out, pat->bind_name);
+            cev_buf_puts(out, ".&)");
+        }
+        break;
+    case SPAT_EXPR:
+        if (pat->lit_expr != NULL) {
+            dump_expr(pat->lit_expr, out, 0);
+        }
+        break;
+    }
+}
+
 static void dump_stmt(const CevStmt *s, CevBuf *out, int depth);
 
 static void dump_type(const CevType *t, CevBuf *out) {
@@ -599,30 +663,8 @@ static void dump_expr(const CevExpr *e, CevBuf *out, int depth) {
             } else {
                 cev_buf_puts(out, "(case");
                 for (size_t j = 0u; j < arm->pat_count; j++) {
-                    const CevSwitchPat *pat = &arm->pats[j];
                     cev_buf_putc(out, ' ');
-                    if (pat->kind == SPAT_NULL) {
-                        cev_buf_puts(out, "null");
-                    } else if (pat->kind == SPAT_ENUM_VARIANT) {
-                        if (pat->has_type_name) {
-                            cev_buf_put_str(out, pat->type_name);
-                        }
-                        cev_buf_putc(out, '.');
-                        cev_buf_put_str(out, pat->variant_name);
-                        if (pat->bind_kind == SBIND_DISCARD) {
-                            cev_buf_puts(out, "(_)");
-                        } else if (pat->bind_kind == SBIND_VAL) {
-                            cev_buf_putc(out, '(');
-                            cev_buf_put_str(out, pat->bind_name);
-                            cev_buf_putc(out, ')');
-                        } else if (pat->bind_kind == SBIND_PTR) {
-                            cev_buf_putc(out, '(');
-                            cev_buf_put_str(out, pat->bind_name);
-                            cev_buf_puts(out, ".&)");
-                        }
-                    } else if (pat->lit_expr != NULL) {
-                        dump_expr(pat->lit_expr, out, 0);
-                    }
+                    dump_switch_pat(&arm->pats[j], out);
                 }
                 cev_buf_putc(out, '\n');
             }
@@ -944,6 +986,31 @@ static bool clone_destruct_pat(const CevDestructPat *src,
     return true;
 }
 
+static bool clone_switch_pat(const CevSwitchPat *src, CevSwitchPat *dst,
+                             CevArena *arena, CevDiagList *diags) {
+    *dst = *src;
+    dst->resolved_variant_idx = 0u;
+    dst->resolved_bind_type = NULL;
+    dst->local_id = 0u;
+    dst->is_const_resolved = false;
+    dst->lit_expr = cev_ast_clone_expr(src->lit_expr, arena, diags);
+    dst->range_lo = cev_ast_clone_expr(src->range_lo, arena, diags);
+    dst->range_hi = cev_ast_clone_expr(src->range_hi, arena, diags);
+    if (src->payload_pat != NULL) {
+        dst->payload_pat = ast_clone_alloc(arena, diags, sizeof(CevSwitchPat));
+        if (dst->payload_pat == NULL) return false;
+        if (!clone_switch_pat(src->payload_pat, dst->payload_pat, arena, diags)) return false;
+    }
+    if (src->elem_count > 0u) {
+        dst->elems = ast_clone_alloc(arena, diags, src->elem_count * sizeof(CevSwitchPat));
+        if (dst->elems == NULL) return false;
+        for (size_t i = 0u; i < src->elem_count; i++) {
+            if (!clone_switch_pat(&src->elems[i], &dst->elems[i], arena, diags)) return false;
+        }
+    }
+    return true;
+}
+
 CevExpr *cev_ast_clone_expr(const CevExpr *e, CevArena *arena, CevDiagList *diags) {
     if (e == NULL) return NULL;
     CevExpr *c = ast_clone_alloc(arena, diags, sizeof(CevExpr));
@@ -1131,6 +1198,7 @@ CevExpr *cev_ast_clone_expr(const CevExpr *e, CevArena *arena, CevDiagList *diag
         c->as.switch_expr.cond = cev_ast_clone_expr(e->as.switch_expr.cond, arena, diags);
         c->as.switch_expr.is_value_switch = false;
         c->as.switch_expr.cond_is_ptr = false;
+        c->as.switch_expr.use_pattern_matrix = false;
         c->as.switch_expr.codegen_id = 0u;
         if (e->as.switch_expr.arm_count > 0u) {
             c->as.switch_expr.arms = ast_clone_alloc(
@@ -1142,16 +1210,14 @@ CevExpr *cev_ast_clone_expr(const CevExpr *e, CevArena *arena, CevDiagList *diag
                 *da = *sa;
                 da->else_local_id = 0u;
                 da->else_bind_type = NULL;
+                da->arm_binds = NULL;
+                da->arm_bind_count = 0u;
                 da->body_is_noreturn = false;
                 if (sa->pat_count > 0u) {
                     da->pats = ast_clone_alloc(arena, diags, sa->pat_count * sizeof(CevSwitchPat));
                     if (da->pats == NULL) return NULL;
                     for (size_t j = 0u; j < sa->pat_count; j++) {
-                        da->pats[j] = sa->pats[j];
-                        da->pats[j].resolved_variant_idx = 0u;
-                        da->pats[j].resolved_bind_type = NULL;
-                        da->pats[j].local_id = 0u;
-                        da->pats[j].lit_expr = cev_ast_clone_expr(sa->pats[j].lit_expr, arena, diags);
+                        if (!clone_switch_pat(&sa->pats[j], &da->pats[j], arena, diags)) return NULL;
                     }
                 }
                 da->body = cev_ast_clone_expr(sa->body, arena, diags);
