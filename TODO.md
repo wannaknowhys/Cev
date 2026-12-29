@@ -50,9 +50,9 @@
 - [ ] **同步世界反向阻塞桥 `rt.block_on(...)`**（`DESIGN.md` §11.2）
   - 在非核心 Worker OS 线程上投递 SQE 并阻塞等 CQE（带核心异步 Worker TLS 自锁检测 panic）。
 
-- [ ] **Pipe / Stream 后续演进：编译期 `inline` 反向依赖壳子与 `stream.stop()`**（`DESIGN.md` §5.2 / §9 / §13.6）
-  - 现状：基于可重入 frame 的统一两阶段 Push/Pull 管线 `std/pipe`（`pipe.Node`）已落地；但手写裸 `reentrant fn (pipe.Cmd)` 需重复编写 10 分支协议样板。
-  - 待办：待 Step 3C-3（多态 `inline fn` / `comptime` 特化）落地后，为 `std/pipe` 补充编译期特化的 `source` / `tap` / `transform` / `drain` 反向依赖壳子（用户写强类型 `inline fn` 回调，异步挂起点直接融进宿主 `reentrant` Frame，零间接调用、零额外堆 Frame、自动补齐 Push/Pull 与全量控制消息，复杂 N:M 节点保留裸 `reentrant fn` 逃生口）；并坚持无 task cancellation 原则，按需补齐向 source 注入 EOF completion 的 `stream.stop()`。
+- [ ] **Pipe / Stream 后续演进：膨胀型 MITM 流式编解码模板与 `stream.stop()`**（`DESIGN.md` §5.2 / §9 / §13.10）
+  - 现状：统一两阶段 Push/Pull 管线 `std/pipe`（`pipe.Node`）与四个单节点编译期模板壳子（`source` / `tap` / `transform` / `drain` + `noop_flush`）及全双工范式示例 `examples/duplex_actor.cev` 已落地；其中 `transform` 刻意限定为无残余缓冲的 1:1/收缩型变换。
+  - 待办：① 待 `std/base64` / 压缩等出现 2–3 个真实单向膨胀/跨块分帧/带 EOF 尾块编解码需求后，按需评估新增零分配帧内持久化双缓冲 MITM 模板（如 `pipe.codec`，采用 `(src, dst, is_eof) -> (consumed, produced) ! io.IoError` 契约，不污染轻量 `pipe.transform`）；② 坚持无 task cancellation 原则，按需补齐向 source 注入 EOF completion 的 `stream.stop()`。
 
 - [ ] **控制流与块清理收尾**（`DESIGN.md` §18 Q25）
   - 具名 `switch` 的 `continue :label val`（Milestone 4 延后项）。

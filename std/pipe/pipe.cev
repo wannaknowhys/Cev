@@ -211,6 +211,9 @@ inline fn source_push_loop(comptime read_fn,
     var out_reply: Reply = .Continue;
     while (@not(paused.*)) {
         const n: usize = call_ctx1(read_fn, ctx, scratch[..])!;
+        if (n > buf_size) {
+            return .Invalid(0);
+        }
         if (n == 0) {
             _ = down(.Eof)!;
             return .Ok(.Continue);
@@ -233,6 +236,9 @@ inline fn source_push_loop(comptime read_fn,
 
 inline fn source_pull_one(comptime read_fn, ctx, dst: [] u8) Reply ! io.IoError {
     const n: usize = call_ctx1(read_fn, ctx, dst)!;
+    if (n > dst.len) {
+        return .Invalid(0);
+    }
     return .Ok(.Bytes(n));
 }
 
@@ -305,6 +311,9 @@ inline fn drain_pull_loop(comptime write_fn,
         const rep: Reply = up(.Pull(scratch[..]))!;
         switch (rep) {
             case .Bytes(n): {
+                if (n > scratch.len) {
+                    return .Invalid(0);
+                }
                 if (n == 0) {
                     break;
                 }
@@ -382,6 +391,9 @@ inline fn tap_pull(comptime observe_fn, ctx, up: Node, dst: [] u8) Reply ! io.Io
     const rep: Reply = up(.Pull(dst))!;
     switch (rep) {
         case .Bytes(n): {
+            if (n > dst.len) {
+                return .Invalid(0);
+            }
             if (n > 0) {
                 tap_observe(observe_fn, ctx, dst[0..n])!;
             }
@@ -468,6 +480,9 @@ inline fn transform_on_chunk(comptime xform_fn,
             end = bytes.len;
         }
         const n: usize = call_ctx2(xform_fn, ctx, bytes[pos..end], out_buf[..])!;
+        if (n > buf_size) {
+            return .Invalid(0);
+        }
         pos = end;
         if (n > 0) {
             const ack: Reply = down(.OnChunk(out_buf[0..n]))!;
@@ -498,10 +513,16 @@ inline fn transform_pull(comptime xform_fn,
         const rep: Reply = up(.Pull(in_buf[0..cap]))!;
         switch (rep) {
             case .Bytes(got): {
+                if (got > cap) {
+                    return .Invalid(0);
+                }
                 if (got == 0) {
                     return .Ok(.Bytes(0));
                 }
                 const out_n: usize = call_ctx2(xform_fn, ctx, in_buf[0..got], dst)!;
+                if (out_n > dst.len) {
+                    return .Invalid(0);
+                }
                 if (out_n > 0) {
                     return .Ok(.Bytes(out_n));
                 }

@@ -117,6 +117,15 @@ inline fn flush_buf_flush(st: .* FlushBufState) void ! io.IoError {
     return .Ok;
 }
 
+inline fn lying_read_cb(dst: [] u8) usize ! io.IoError {
+    return .Ok(dst.len + 1);
+}
+
+inline fn lying_xform_cb(src: [] const u8, dst: [] u8) usize ! io.IoError {
+    _ = src;
+    return .Ok(dst.len + 1);
+}
+
 sync fn run_sort_checks() i32 {
     var arr: [5] i32 = [42, 7, 19, -3, 10];
     sort_with(arr[..], cmp_asc);
@@ -191,6 +200,43 @@ fn main() i32 {
                 if (code != 42) { return 14; }
             }
             else: { return 15; }
+        }
+    }
+
+    // Test D: Fail-closed bounds guards reject lying callback return lengths (`n > dst.len`).
+    {
+        const nodes: [2] pipe.Node = [
+            pipe.source(lying_read_cb, (), 0),
+            pipe.null_drain(),
+        ];
+        var p: pipe.Pipe = pipe.build(nodes[..]).@unwrap();
+        switch (pipe.run(p.&)) {
+            case .Invalid(_): {}
+            else: { return 16; }
+        }
+    }
+    {
+        const nodes: [3] pipe.Node = [
+            pipe.slice_source("abc", 4),
+            pipe.transform(lying_xform_cb, (), 4),
+            pipe.null_drain(),
+        ];
+        var p: pipe.Pipe = pipe.build(nodes[..]).@unwrap();
+        switch (pipe.run(p.&)) {
+            case .Invalid(_): {}
+            else: { return 17; }
+        }
+    }
+    {
+        const nodes: [3] pipe.Node = [
+            pipe.slice_source("abc", 0),
+            pipe.transform(lying_xform_cb, (), 4),
+            pipe.null_drain(),
+        ];
+        var p: pipe.Pipe = pipe.build(nodes[..]).@unwrap();
+        switch (pipe.run(p.&)) {
+            case .Invalid(_): {}
+            else: { return 18; }
         }
     }
 
