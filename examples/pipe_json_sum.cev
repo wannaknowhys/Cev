@@ -1,0 +1,259 @@
+// Example: JSON array sum pipeline with two stdout taps, length-guard transform,
+// file drain, and verified zero-leak cleanup across both error-CQE and .Error(err) paths.
+//
+// Pipeline topology:
+//   slice_source(json_str)
+//     -> pipe.tap(stdout_tap, "[before] ")
+//     -> pipe.transform(sum_json_array, alloc, 256)
+//     -> pipe.tap(stdout_tap, "[after]  ")
+//     -> fs.file_node(out_file.&, 4096)
+
+const mem = import "std/mem";
+const str_mod = import "std/str";
+const buf = import "std/buf";
+const fmt = import "std/fmt";
+const reflect = import "std/reflect";
+const json = import "std/json";
+const io = import "std/io";
+const pipe = import "std/pipe";
+const stdio = import "std/stdio";
+const fs = import "std/fs";
+
+handler (e: json.JsonError) io.IoError {
+    _ = e;
+    return .Invalid(0);
+}
+
+handler (e: mem.AllocError) io.IoError {
+    _ = e;
+    return .OutOfMemory;
+}
+
+// =========================================================================
+// Counting allocator wrapper: proves zero buf/Arena/Node leaks across every
+// happy and error path.
+// =========================================================================
+
+struct LeakTracker {
+    inner: mem.Allocator,
+    live_allocs: i64,
+}
+
+sync fn track_alloc(ctx: ?.* void, len: usize, align: usize) [] u8 ! mem.AllocError {
+    const t: .* LeakTracker = ctx.?.@cast(.* LeakTracker);
+    const s: [] u8 = mem.alloc(t.*.inner, len, align)!;
+    if (len > 0) {
+        t.*.live_allocs += 1;
+    }
+    return .Ok(s);
+}
+
+sync fn track_resize(ctx: ?.* void, mem_buf: [] u8, align: usize, new_len: usize) bool {
+    const t: .* LeakTracker = ctx.?.@cast(.* LeakTracker);
+    return mem.resize(t.*.inner, mem_buf, align, new_len);
+}
+
+sync fn track_free(ctx: ?.* void, mem_buf: [] u8, align: usize) {
+    const t: .* LeakTracker = ctx.?.@cast(.* LeakTracker);
+    if (mem_buf.len > 0) {
+        t.*.live_allocs -= 1;
+    }
+    mem.free(t.*.inner, mem_buf, align);
+}
+
+global const TRACK_VTABLE: mem.AllocatorVTable = mem.AllocatorVTable {
+    alloc: track_alloc,
+    resize: track_resize,
+    free: track_free,
+};
+
+sync fn tracked_allocator(t: .* LeakTracker) mem.Allocator {
+    return mem.Allocator {
+        ctx: t.@cast(.* void),
+        vtable: TRACK_VTABLE.&,
+    };
+}
+
+// =========================================================================
+// Pipeline node callbacks (zero raw reentrant fn boilerplate)
+// =========================================================================
+
+struct TapCfg {
+    label: str,
+    alloc: mem.Allocator,
+    hits: .* u32,
+}
+
+fn stdout_tap(cfg: .* TapCfg, bytes: [] const u8) void ! io.IoError {
+    cfg.*.hits.* += 1;
+    var line: buf.Buf = fmt.format(cfg.*.alloc, "{}{}\n", cfg.*.label, bytes.@cast(str))!;
+    defer buf.deinit(line.&);
+    stdio.stdout_write(buf.as_str(line.&))!;
+    return .Ok;
+}
+
+// Parses a JSON array of numbers, sums them, serializes the sum back to JSON,
+// and rejects any output longer than the input chunk (or dst.len).
+sync fn sum_json_array(parent_alloc: .* mem.Allocator, src: [] const u8, dst: [] u8) usize ! io.IoError {
+    var arena: mem.ArenaAllocator = mem.arena_init(parent_alloc.*);
+    defer mem.arena_deinit(arena.&);
+    const aa: mem.Allocator = mem.arena_allocator(arena.&);
+
+    const root: reflect.Node = json.parse_node(aa, src.@cast(str), json.STRICT)!;
+    var total: f64 = 0.0;
+    var all_int: bool = true;
+    var total_i64: i64 = 0;
+
+    switch (root) {
+        case .Array(elems): {
+            for (elem in elems) {
+                switch (elem) {
+                    case .Int(iv): {
+                        total_i64 += iv;
+                        total = total + iv.@cast(f64);
+                    }
+                    case .Uint(uv): {
+                        total_i64 += uv.@cast(i64);
+                        total = total + uv.@cast(f64);
+                    }
+                    case .Float(fv): {
+                        all_int = false;
+                        total = total + fv;
+                    }
+                    else: {
+                        return .Invalid(0);
+                    }
+                }
+            }
+        }
+        else: {
+            return .Invalid(0);
+        }
+    }
+
+    var out_buf: buf.Buf = buf.new(aa);
+    if (all_int) {
+        json.write(out_buf.&, total_i64)!;
+    } else {
+        json.write(out_buf.&, total)!;
+    }
+
+    // Enforce non-expanding contract: reject if output is longer than input (or dst).
+    if ((out_buf.len > src.len) || (out_buf.len > dst.len)) {
+        return .Invalid(0);
+    }
+    _ = mem.copy(dst[0..out_buf.len], buf.as_slice(out_buf.&));
+    return .Ok(out_buf.len);
+}
+
+// =========================================================================
+// Helper to run one JSON string through the 5-node pipeline into a temp file
+// =========================================================================
+
+fn run_json_pipe(alloc: mem.Allocator,
+                 input: str,
+                 out_path: str,
+                 before_hits: .* u32,
+                 after_hits: .* u32) void ! io.IoError {
+    var f: fs.File = fs.open_mode(out_path, fs.OpenMode.WriteCreateTrunc)!;
+    defer {
+        _ = fs.close(f.&);
+    }
+
+    var nodes: [5] pipe.Node = [
+        pipe.slice_source(input, input.len),
+        pipe.tap(stdout_tap, TapCfg { label: "[before] ", alloc: alloc, hits: before_hits }),
+        pipe.transform(sum_json_array, alloc, 256),
+        pipe.tap(stdout_tap, TapCfg { label: "[after]  ", alloc: alloc, hits: after_hits }),
+        fs.file_node(f.&, 4096),
+    ];
+    var p: pipe.Pipe = pipe.build(nodes[..])!;
+    // pipe.run always runs defer pipe.close(p.&) on both Ok and Err returns.
+    pipe.run(p.&)!;
+    return .Ok;
+}
+
+// Demonstrates downstream `.Error(err)` command QE propagation across tap -> transform -> tap -> file_node.
+fn run_error_qe_broadcast(alloc: mem.Allocator, out_path: str) bool ! io.IoError {
+    var f: fs.File = fs.open_mode(out_path, fs.OpenMode.WriteCreateTrunc)!;
+    defer {
+        _ = fs.close(f.&);
+    }
+    var b_hits: u32 = 0;
+    var a_hits: u32 = 0;
+    var nodes: [5] pipe.Node = [
+        pipe.slice_source("[1,2]", 5),
+        pipe.tap(stdout_tap, TapCfg { label: "[before] ", alloc: alloc, hits: b_hits.& }),
+        pipe.transform(sum_json_array, alloc, 256),
+        pipe.tap(stdout_tap, TapCfg { label: "[after]  ", alloc: alloc, hits: a_hits.& }),
+        fs.file_node(f.&, 4096),
+    ];
+    var p: pipe.Pipe = pipe.build(nodes[..])!;
+    defer pipe.close(p.&);
+
+    // Inject `.Error` into the upstream tap; tap -> transform -> tap forward it to file_node -> .Stop.
+    const ack: pipe.Reply = nodes[1](.Error(.Invalid(0)))!;
+    switch (ack) {
+        case .Stop: { return .Ok((b_hits == 0) && (a_hits == 0)); }
+        else: { return .Ok(false); }
+    }
+}
+
+fn main() i32 {
+    var tracker = LeakTracker {
+        inner: mem.mi_allocator(),
+        live_allocs: 0,
+    };
+    const alloc: mem.Allocator = tracked_allocator(tracker.&);
+    const out_path: str = "pipe_json_sum_out.tmp";
+
+    // Case 1: Happy path "[10, 20, 30, 40]" (16B) -> "100" (3B <= 16B)
+    var b1: u32 = 0;
+    var a1: u32 = 0;
+    switch (run_json_pipe(alloc, "[10, 20, 30, 40]", out_path, b1.&, a1.&)) {
+        case .Ok: {}
+        else: { return 1; }
+    }
+    if ((b1 != 1) || (a1 != 1)) { return 2; }
+    var file_data: buf.Buf = fs.read_file(alloc, out_path).@unwrap();
+    const ok_content: bool = str_mod.eql(buf.as_str(file_data.&), "100");
+    buf.deinit(file_data.&);
+    if (@not(ok_content)) { return 3; }
+    if (tracker.live_allocs != 0) { return 4; }
+
+    // Case 2: Length-expansion error CQE ("[1e6]" 5B -> "1000000" 7B > 5B)
+    var b2: u32 = 0;
+    var a2: u32 = 0;
+    switch (run_json_pipe(alloc, "[1e6]", out_path, b2.&, a2.&)) {
+        case .Invalid(_): {}
+        else: { return 10; }
+    }
+    if ((b2 != 1) || (a2 != 0)) { return 11; }
+    var empty2: buf.Buf = fs.read_file(alloc, out_path).@unwrap();
+    const empty2_ok: bool = (empty2.len == 0);
+    buf.deinit(empty2.&);
+    if (@not(empty2_ok)) { return 12; }
+    if (tracker.live_allocs != 0) { return 13; }
+
+    // Case 3: Malformed JSON error CQE ("[10, bad]" -> JsonError -> handler -> IoError.Invalid)
+    var b3: u32 = 0;
+    var a3: u32 = 0;
+    switch (run_json_pipe(alloc, "[10, bad]", out_path, b3.&, a3.&)) {
+        case .Invalid(_): {}
+        else: { return 20; }
+    }
+    if ((b3 != 1) || (a3 != 0)) { return 21; }
+    var empty3: buf.Buf = fs.read_file(alloc, out_path).@unwrap();
+    const empty3_ok: bool = (empty3.len == 0);
+    buf.deinit(empty3.&);
+    if (@not(empty3_ok)) { return 22; }
+    if (tracker.live_allocs != 0) { return 23; }
+
+    // Case 4: Downstream `.Error(err)` command QE broadcast -> .Stop + zero leaks
+    const err_qe_ok: bool = run_error_qe_broadcast(alloc, out_path).@unwrap();
+    if (@not(err_qe_ok)) { return 30; }
+    if (tracker.live_allocs != 0) { return 31; }
+
+    _ = fs.remove_file(out_path);
+    return 0;
+}

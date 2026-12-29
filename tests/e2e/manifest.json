@@ -1146,6 +1146,21 @@
       ],
       "expect_rc": 0,
       "expect_stdout": "duplex_actor_ok\n"
+    },
+    {
+      "name": "example_pipe_json_sum",
+      "file": "examples/pipe_json_sum.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "[before] [10, 20, 30, 40]\n[after]  100\n[before] [1e6]\n[before] [10, bad]\n",
+      "cleanup_files": [
+        "pipe_json_sum_out.tmp"
+      ]
     }
   ],
   "ir_checks": [

@@ -69,3 +69,7 @@
 
 - [ ] **同型可变参数切片糖 `args: ...T`**（2026-12-29 Step 3D 拍板暂缓）
   - 现状：普通 `fn` / `sync fn` 统一使用显式切片 `[] const T`，多态 `inline fn` 已有异构元组包 `args...`；当前全仓零刚需，暂不引入 `args: ...T` 与 `xs...` 展开糖。
+
+- [ ] **嵌套枚举/Result 模式匹配（如 `case .Ok(.Bytes(n)):`）**（2026-12-29 登记，对应 `pattern-tuple` Step 2）
+  - 现状：`switch` 当前仅支持单层变体解构；遇到 `T ! E` 嵌套带载荷枚举时，被迫手写双层 `switch` 并重复 `else` 分支。
+  - 已积累真实调用方痛点（≥3 处）：`std/pipe/pipe.cev`（多处 `Reply ! io.IoError` 分发）、`examples/duplex_actor.cev`（`rx_port`、`duplex_drain`）、`std/fs`（内部结果分发）；后续评估 `pattern-tuple` Step 2 时一并立项。
