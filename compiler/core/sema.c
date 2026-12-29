@@ -3218,6 +3218,19 @@ static CevExpr *ct_make_const_expr_from_val(Sema *s, const CtVal *v, CevSpan spa
         }
         return ct_make_type_info_expr(s, v->type_val, span);
     }
+    if (v->kind == CTV_ARRAY) {
+        CevComptimeVal *cv = cev_sema_ct_val_to_comptime_val(s, v);
+        if (cv == NULL) return NULL;
+        CevExpr *e = cev_arena_alloc(s->arena, sizeof(CevExpr), sizeof(void *));
+        if (e == NULL) { s->diags->oom = true; return NULL; }
+        memset(e, 0, sizeof(*e));
+        e->kind = EXPR_BUILTIN_CALL;
+        e->span = span;
+        e->as.builtin.name = cev_str_from("@comptime", 9u);
+        e->comptime_val = cv;
+        e->sema_type = v->ty;
+        return e;
+    }
     return NULL;
 }
 
@@ -3231,7 +3244,7 @@ static CevExpr *ct_make_empty_block(Sema *s, CevSpan span) {
     return blk;
 }
 
-static const char *ct_type_node_variant_name(const SemaType *t) {
+const char *cev_sema_type_node_variant_name(const SemaType *t) {
     if (t == NULL) return NULL;
     switch (t->kind) {
     case STY_VOID:      return "Void";
@@ -3452,7 +3465,7 @@ static bool ct_try_prune_switch(Sema *s, CevExpr *e, SemaType **out_ty) {
         if (cev_sema_ct_try_eval_expr(s, cond->as.unary.target, &cv) &&
             cv.kind == CTV_TYPE_NODE && cv.type_val != NULL) {
             SemaType *target_ty = cv.type_val;
-            const char *vname = ct_type_node_variant_name(target_ty);
+            const char *vname = cev_sema_type_node_variant_name(target_ty);
             if (vname == NULL) return false;
 
             const CevSwitchArm *matched_arm = NULL;
@@ -4474,7 +4487,7 @@ static SemaType *specialize_poly_inline_call(Sema *s, CevExpr *e, CevFnDecl *tmp
                 s->sema_ct_scope = ssct;
                 s->allow_type_type = sallow;
                 if (pty == NULL) return NULL;
-                if (!cev_sema_ct_type_is_supported_val(pty)) {
+                if (!cev_sema_ct_type_is_supported_val(s, pty)) {
                     cev_diag_errorf(s->diags, p->span,
                                     "unsupported 'comptime' parameter type '%s'", type_str(s, pty));
                     return NULL;
@@ -4902,10 +4915,15 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                 }
                 if (lookup_var(s, e->as.ident.name) == NULL &&
                     (ctv->val.kind == CTV_INT || ctv->val.kind == CTV_BOOL ||
-                     ctv->val.kind == CTV_STR || ctv->val.kind == CTV_TYPE_NODE)) {
+                     ctv->val.kind == CTV_STR || ctv->val.kind == CTV_TYPE_NODE ||
+                     ctv->val.kind == CTV_ARRAY)) {
                     CevExpr *ce = ct_make_const_expr_from_val(s, &ctv->val, e->span);
                     if (ce == NULL) return NULL;
                     *e = *ce;
+                    if (ctv->val.kind == CTV_ARRAY ||
+                        (ctv->val.kind == CTV_TYPE_NODE && ctv->val.bval)) {
+                        return e->sema_type;
+                    }
                     SemaType *rt = check_expr(s, e);
                     if (rt != NULL && ctv->val.kind == CTV_INT &&
                         ctv->val.ty != NULL && ctv->val.ty->kind == STY_INT) {
@@ -5324,18 +5342,72 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
     case EXPR_POSTFIX_INDEX: {
         if (s->sema_ct_scope != NULL) {
             CtVal icv;
-            if (cev_sema_ct_try_eval_expr(s, e, &icv) && icv.kind == CTV_TYPE_NODE) {
+            if (cev_sema_ct_try_eval_expr(s, e, &icv) &&
+                (icv.kind == CTV_INT || icv.kind == CTV_BOOL || icv.kind == CTV_STR ||
+                 icv.kind == CTV_TYPE_NODE || icv.kind == CTV_ARRAY)) {
                 CevExpr *ce = ct_make_const_expr_from_val(s, &icv, e->span);
                 if (ce == NULL) return NULL;
                 *e = *ce;
-                return check_expr(s, e);
+                if (icv.kind == CTV_ARRAY || (icv.kind == CTV_TYPE_NODE && icv.bval)) {
+                    return e->sema_type;
+                }
+                SemaType *rt = check_expr(s, e);
+                if (rt != NULL && icv.kind == CTV_INT &&
+                    icv.ty != NULL && icv.ty->kind == STY_INT) {
+                    if (!coerce_expr(s, e, icv.ty)) return NULL;
+                    rt = e->sema_type;
+                }
+                return rt;
             }
         }
         CevExpr *target = e->as.index.target;
         CevExpr *idx = e->as.index.index;
         SemaType *tt = check_expr(s, target);
+        if (tt == NULL) return NULL;
+        if (tt->kind == STY_VOID) {
+            cev_diag_errorf(s->diags, e->span, "cannot index empty tuple '()'");
+            return NULL;
+        }
+        if (tt->kind == STY_TUPLE) {
+            if (!finalize_default_type(s, target)) return NULL;
+            tt = target->sema_type;
+            CtVal icv;
+            if (!cev_sema_ct_try_eval_expr(s, idx, &icv)) {
+                size_t errs_before = s->diags->error_count;
+                (void)check_expr(s, idx);
+                if (s->diags->error_count == errs_before) {
+                    cev_diag_errorf(s->diags, idx->span,
+                                    "tuple index must be a compile-time integer constant");
+                }
+                return NULL;
+            }
+            if (icv.kind != CTV_INT) {
+                cev_diag_errorf(s->diags, idx->span,
+                                "tuple index must be a compile-time integer constant");
+                return NULL;
+            }
+            if (icv.is_signed && icv.i64 < 0) {
+                cev_diag_errorf(s->diags, idx->span, "tuple index cannot be negative");
+                return NULL;
+            }
+            if (icv.u64 >= (uint64_t)tt->as.tuple.elem_count) {
+                cev_diag_errorf(s->diags, idx->span,
+                                "tuple index %llu out of bounds for tuple '%s' of length %zu",
+                                (unsigned long long)icv.u64, type_str(s, tt), tt->as.tuple.elem_count);
+                return NULL;
+            }
+            size_t ti = (size_t)icv.u64;
+            e->kind = EXPR_POSTFIX_TUPLE_INDEX;
+            e->as.tuple_index.target = target;
+            e->as.tuple_index.index = ti;
+            SemaType *et = tt->as.tuple.elems[ti];
+            e->sema_type = et;
+            e->is_lvalue = target->is_lvalue;
+            e->is_mutable = target->is_mutable && !et->is_const;
+            return et;
+        }
         SemaType *it = check_expr(s, idx);
-        if (tt == NULL || it == NULL) return NULL;
+        if (it == NULL) return NULL;
         if (tt->kind != STY_ARRAY && tt->kind != STY_SLICE && tt->kind != STY_STR) {
             cev_diag_errorf(s->diags, e->span, "cannot index non-indexable type '%s'",
                             type_str(s, tt));
@@ -5765,6 +5837,16 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                 s->diags, e->span,
                 "cannot access field '.%.*s' directly on enum '%s'; use 'switch' or '.@tag'",
                 (int)e->as.field.field.len, e->as.field.field.ptr, type_str(s, tt));
+            return NULL;
+        }
+        if (tt->kind == STY_TUPLE || tt->kind == STY_VOID) {
+            if (!finalize_default_type(s, target)) return NULL;
+            if (cev_str_eq_cstr(e->as.field.field, "len")) {
+                e->sema_type = s->ty_usize;
+                return e->sema_type;
+            }
+            cev_diag_errorf(s->diags, e->span, "tuple has no field '%.*s'",
+                            (int)e->as.field.field.len, e->as.field.field.ptr);
             return NULL;
         }
         if (tt->kind == STY_ARRAY) {
@@ -7432,7 +7514,8 @@ static bool check_stmt(Sema *s, CevStmt *st) {
                      same_base_type(ann, s->prog->reflect.type_node_ptr_ty, false)) ||
                     (ctv.kind == CTV_INT && ann->kind == STY_INT) ||
                     (ctv.kind == CTV_BOOL && ann->kind == STY_BOOL) ||
-                    (ctv.kind == CTV_STR && ann->kind == STY_STR);
+                    (ctv.kind == CTV_STR && ann->kind == STY_STR) ||
+                    (ctv.kind == CTV_ARRAY && ann->kind == STY_ARRAY);
                 if (kind_matches) {
                     if (ctv.kind == CTV_INT) {
                         ctv.ty = ann;
@@ -8135,6 +8218,89 @@ static bool int_type_bounds(const SemaType *ty,
     return true;
 }
 
+static bool ct_type_uses_param(const CevType *t, const CevParam *params, size_t count);
+
+static bool ct_expr_uses_param(const CevExpr *e, const CevParam *params, size_t count) {
+    if (e == NULL || count == 0u) return false;
+    switch (e->kind) {
+    case EXPR_IDENT:
+        for (size_t i = 0u; i < count; i++) {
+            if (cev_str_eq(e->as.ident.name, params[i].name)) return true;
+        }
+        return false;
+    case EXPR_BINARY:
+        return ct_expr_uses_param(e->as.binary.lhs, params, count) ||
+               ct_expr_uses_param(e->as.binary.rhs, params, count);
+    case EXPR_POSTFIX_FIELD:
+        return ct_expr_uses_param(e->as.field.target, params, count);
+    case EXPR_POSTFIX_INDEX:
+        return ct_expr_uses_param(e->as.index.target, params, count) ||
+               ct_expr_uses_param(e->as.index.index, params, count);
+    case EXPR_POSTFIX_CAST:
+        return ct_expr_uses_param(e->as.cast.target, params, count) ||
+               ct_type_uses_param(e->as.cast.type, params, count);
+    case EXPR_CALL:
+        if (ct_expr_uses_param(e->as.call.callee, params, count)) return true;
+        for (size_t i = 0u; i < e->as.call.arg_count; i++) {
+            if (ct_expr_uses_param(e->as.call.args[i], params, count)) return true;
+        }
+        return false;
+    case EXPR_BUILTIN_CALL:
+        for (size_t i = 0u; i < e->as.builtin.arg_count; i++) {
+            if (ct_expr_uses_param(e->as.builtin.args[i], params, count)) return true;
+        }
+        return false;
+    case EXPR_IF:
+        return ct_expr_uses_param(e->as.if_expr.cond, params, count) ||
+               ct_expr_uses_param(e->as.if_expr.then_branch, params, count) ||
+               ct_expr_uses_param(e->as.if_expr.else_branch, params, count);
+    case EXPR_TYPE_ARG:
+    case EXPR_TYPE_SIZE:
+    case EXPR_TYPE_ALIGN:
+    case EXPR_TYPE_INFO:
+        return ct_type_uses_param(e->as.type_query.type, params, count);
+    default:
+        return false;
+    }
+}
+
+static bool ct_type_uses_param(const CevType *t, const CevParam *params, size_t count) {
+    if (t == NULL || count == 0u) return false;
+    switch (t->kind) {
+    case TY_NAMED:
+        if (t->as.named.pkg_alias.len == 0u) {
+            for (size_t i = 0u; i < count; i++) {
+                if (cev_str_eq(t->as.named.name, params[i].name)) return true;
+            }
+        }
+        return false;
+    case TY_ARRAY:
+        return ct_expr_uses_param(t->as.array.len_expr, params, count) ||
+               ct_type_uses_param(t->as.array.elem, params, count);
+    case TY_PTR:
+        return ct_type_uses_param(t->as.ptr.inner, params, count);
+    case TY_OPT:
+        return ct_type_uses_param(t->as.opt.inner, params, count);
+    case TY_CONST:
+        return ct_type_uses_param(t->as.const_qual.inner, params, count);
+    case TY_RESULT:
+        return ct_type_uses_param(t->as.result.ok_type, params, count) ||
+               ct_type_uses_param(t->as.result.err_type, params, count);
+    case TY_TUPLE:
+        for (size_t i = 0u; i < t->as.tuple.elem_count; i++) {
+            if (ct_type_uses_param(t->as.tuple.elems[i], params, count)) return true;
+        }
+        return false;
+    case TY_CALL:
+        for (size_t i = 0u; i < t->as.call.arg_count; i++) {
+            if (ct_expr_uses_param(t->as.call.args[i], params, count)) return true;
+        }
+        return false;
+    default:
+        return false;
+    }
+}
+
 bool cev_sema_check(CevProgram *prog,
                     CevArena *arena,
                     CevDiagList *diags,
@@ -8221,6 +8387,11 @@ bool cev_sema_check(CevProgram *prog,
         ed->resolved_type = et;
     }
 
+    /* Resolve std/reflect TypeNode handle before Pass 0a-comptime so comptime fn can accept .* const reflect.TypeNode. */
+    if (!resolve_reflect_types(&s)) {
+        return false;
+    }
+
     /* Pass 0a-comptime: validate & resolve 'comptime fn' signatures before typedefs/fields */
     for (size_t i = 0u; i < prog->fn_count; i++) {
         CevFnDecl *fn = prog->fns[i];
@@ -8240,14 +8411,19 @@ bool cev_sema_check(CevProgram *prog,
                             (int)fn->name.len, fn->name.ptr);
         }
         for (size_t k = 0u; k < fn->param_count; k++) {
+            if (ct_type_uses_param(fn->params[k].type, fn->params, k)) {
+                fn->params[k].has_dependent_type = true;
+                fn->params[k].resolved_type = NULL;
+                continue;
+            }
             s.allow_type_type = true;
             fn->params[k].resolved_type = resolve_type(&s, fn->params[k].type);
             s.allow_type_type = false;
             if (fn->params[k].resolved_type != NULL &&
-                !cev_sema_ct_type_is_supported_val(fn->params[k].resolved_type)) {
+                !cev_sema_ct_type_is_supported_val(&s, fn->params[k].resolved_type)) {
                 cev_diag_errorf(
                     diags, fn->params[k].span,
-                    "comptime function parameter '%.*s' has unsupported type '%s' (allowed: type, integer, bool, str)",
+                    "comptime function parameter '%.*s' has unsupported type '%s' (allowed: type, integer, bool, str, .* const reflect.TypeNode, [N] T)",
                     (int)fn->params[k].name.len, fn->params[k].name.ptr,
                     type_str(&s, fn->params[k].resolved_type));
             }
@@ -8257,15 +8433,18 @@ bool cev_sema_check(CevProgram *prog,
                             "comptime function '%.*s' must declare a return type (e.g. 'type' or 'usize')",
                             (int)fn->name.len, fn->name.ptr);
             fn->resolved_ret_type = NULL;
+        } else if (ct_type_uses_param(fn->return_type, fn->params, fn->param_count)) {
+            fn->has_dependent_ct_ret = true;
+            fn->resolved_ret_type = NULL;
         } else {
             s.allow_type_type = true;
             fn->resolved_ret_type = resolve_type(&s, fn->return_type);
             s.allow_type_type = false;
             if (fn->resolved_ret_type != NULL &&
-                !cev_sema_ct_type_is_supported_val(fn->resolved_ret_type)) {
+                !cev_sema_ct_type_is_supported_val(&s, fn->resolved_ret_type)) {
                 cev_diag_errorf(
                     diags, fn->return_type->span,
-                    "comptime function '%.*s' has unsupported return type '%s' (allowed: type, integer, bool, str)",
+                    "comptime function '%.*s' has unsupported return type '%s' (allowed: type, integer, bool, str, .* const reflect.TypeNode, [N] T)",
                     (int)fn->name.len, fn->name.ptr,
                     type_str(&s, fn->resolved_ret_type));
             }
@@ -8545,9 +8724,6 @@ bool cev_sema_check(CevProgram *prog,
         (void)validate_type_opt_enums_depth(&s, td->resolved_type, td->span, 0);
     }
     s.decl_types_ready = true;
-    if (!resolve_reflect_types(&s)) {
-        return false;
-    }
 
     /* Pass 1: register all function signatures & check duplicate names */
     if (prog->pkg_count == 0u) {

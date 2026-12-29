@@ -1,0 +1,303 @@
+// Step 3C-4 benchmark: zero-macro comptime reflection, [N] T comptime arrays,
+// dependent comptime fn signatures, tuple .len / tup[ct_idx], and .rodata LUTs.
+//
+// Proves three flagship compile-time workloads with zero macros & zero @cev_tn_:
+//   1. Recursive struct Timestamp extraction (2-pass count_stamps + fill_stamps -> [3] Stamp)
+//   2. Native [M][N] f64 matrix chain O(k^3) compile-time DP parenthesization (both directions)
+//   3. Dependent-return [n] u32 LUT in .rodata + dependent-param comptime fn + tuple indexing.
+const reflect = import "std/reflect";
+
+struct Stamp {
+    ts: u64,
+    seq: u32,
+}
+
+struct Meta {
+    created: Stamp,
+    tag: str,
+    updated: Stamp,
+}
+
+struct Order {
+    id: u64,
+    meta: Meta,
+    shipped: Stamp,
+    active: bool,
+}
+
+global var g_mul_ops: usize = 0;
+global const SQUARES = build_squares(8);
+global const SUM_SQUARES: u32 = sum_arr(8, build_squares(8));
+
+comptime fn count_stamps(tn: .* const reflect.TypeNode) usize {
+    if (tn == @type_node(Stamp)) {
+        return 1;
+    }
+    var n: usize = 0;
+    switch (tn.*) {
+        case .Struct(st): {
+            for (f in st.fields) {
+                n += count_stamps(f.field_type);
+            }
+        }
+        else: {}
+    }
+    return n;
+}
+
+inline fn fill_stamps(val, dst: [] Stamp, idx: .* usize) {
+    if (val.@type_node == @type_node(Stamp)) {
+        dst[idx.*] = val;
+        idx.* += 1;
+    } else {
+        switch (val.@type_node.*) {
+            case .Struct(st): {
+                for (f in st.fields) {
+                    fill_stamps(val.@field(f.name), dst, idx);
+                }
+            }
+            else: {}
+        }
+    }
+}
+
+inline fn collect_stamps(val) {
+    const N: usize = count_stamps(val.@type_node);
+    var out: [N] Stamp;
+    var idx: usize = 0;
+    fill_stamps(val, out[0..], idx.&);
+    return out;
+}
+
+// =========================================================================
+// Benchmark 2: Native [M][N] f64 matrix chain multiplication with O(k^3)
+// compile-time DP optimal parenthesization.
+// =========================================================================
+
+comptime fn mat_rows(tn: .* const reflect.TypeNode) usize {
+    switch (tn.*) {
+        case .Array(outer): {
+            switch (outer.elem.*) {
+                case .Array(inner): {
+                    switch (inner.elem.*) {
+                        case .Float(bits): {
+                            if (bits != 64) {
+                                @compile_error("mat_chain requires [M][N] f64 matrices");
+                            }
+                            return outer.len;
+                        }
+                        else: {
+                            @compile_error("mat_chain requires [M][N] f64 matrices");
+                            return 0;
+                        }
+                    }
+                }
+                else: {
+                    @compile_error("mat_chain requires 2D [M][N] f64 matrices");
+                    return 0;
+                }
+            }
+        }
+        else: {
+            @compile_error("mat_chain requires 2D [M][N] f64 matrices");
+            return 0;
+        }
+    }
+}
+
+comptime fn mat_cols(tn: .* const reflect.TypeNode) usize {
+    switch (tn.*) {
+        case .Array(outer): {
+            switch (outer.elem.*) {
+                case .Array(inner): {
+                    return inner.len;
+                }
+                else: {
+                    @compile_error("mat_chain requires 2D [M][N] f64 matrices");
+                    return 0;
+                }
+            }
+        }
+        else: {
+            @compile_error("mat_chain requires 2D [M][N] f64 matrices");
+            return 0;
+        }
+    }
+}
+
+comptime fn solve_mat_chain(n: usize, tn: .* const reflect.TypeNode) [n][n] usize {
+    var rows: [n] usize;
+    var cols: [n] usize;
+    switch (tn.*) {
+        case .Tuple(tt): {
+            if (tt.elems.len != n) {
+                @compile_error("mat_chain arity mismatch");
+            }
+            for (i, elem in tt.elems) {
+                rows[i] = mat_rows(elem.elem_type);
+                cols[i] = mat_cols(elem.elem_type);
+            }
+        }
+        else: {
+            @compile_error("mat_chain expects tuple of matrices");
+        }
+    }
+    for (i in 0..(n - 1)) {
+        if (cols[i] != rows[i + 1]) {
+            @compile_error("mat_chain dimension mismatch between adjacent matrices");
+        }
+    }
+    var dp: [n][n] usize;
+    var split: [n][n] usize;
+    const INF: usize = 1000000000000;
+    for (len in 2..=n) {
+        for (i in 0..(n - len + 1)) {
+            const j: usize = i + len - 1;
+            dp[i][j] = INF;
+            for (k in i..j) {
+                const cost: usize = dp[i][k] + dp[k + 1][j] + rows[i] * cols[k] * cols[j];
+                if (cost < dp[i][j]) {
+                    dp[i][j] = cost;
+                    split[i][j] = k;
+                }
+            }
+        }
+    }
+    return split;
+}
+
+inline fn mat_mul(a, b) {
+    const M: usize = a.len;
+    const K: usize = a[0].len;
+    const N: usize = b[0].len;
+    var out: [M][N] f64;
+    for (i in 0..M) {
+        for (j in 0..N) {
+            var acc: f64 = 0.0;
+            for (k in 0..K) {
+                acc = acc + a[i][k] * b[k][j];
+            }
+            out[i][j] = acc;
+        }
+    }
+    g_mul_ops += M * K * N;
+    return out;
+}
+
+inline fn mat_chain_eval(comptime n: usize, comptime split: [n][n] usize, args, comptime lo: usize, comptime hi: usize) {
+    if (lo == hi) {
+        return args[lo];
+    } else {
+        const mid: usize = split[lo][hi];
+        return mat_mul(
+            mat_chain_eval(n, split, args, lo, mid),
+            mat_chain_eval(n, split, args, mid + 1, hi)
+        );
+    }
+}
+
+inline fn mat_chain(args...) {
+    const k: usize = args.len;
+    if (k == 0) {
+        @compile_error("mat_chain requires at least one matrix");
+    } else {
+        return mat_chain_eval(k, solve_mat_chain(k, args.@type_node), args, 0, k - 1);
+    }
+}
+
+// =========================================================================
+// Benchmark 3: Dependent-return [n] u32 LUT & dependent-param comptime fn
+// =========================================================================
+
+comptime fn build_squares(n: usize) [n] u32 {
+    var out: [n] u32;
+    for (i in 0..n) {
+        out[i] = (i * i).@cast(u32);
+    }
+    return out;
+}
+
+comptime fn sum_arr(n: usize, a: [n] u32) u32 {
+    var s: u32 = 0;
+    for (x in a) {
+        s += x;
+    }
+    return s;
+}
+
+fn main() i32 {
+    // 1. Recursive struct Timestamp extraction
+    const order = Order {
+        id: 777,
+        meta: Meta {
+            created: Stamp { ts: 100, seq: 1 },
+            tag: "alpha",
+            updated: Stamp { ts: 200, seq: 2 },
+        },
+        shipped: Stamp { ts: 300, seq: 3 },
+        active: true,
+    };
+    const stamps = collect_stamps(order);
+    if (stamps.len != 3) { return 1; }
+    if (stamps[0].ts != 100 || stamps[0].seq != 1) { return 2; }
+    if (stamps[1].ts != 200 || stamps[1].seq != 2) { return 3; }
+    if (stamps[2].ts != 300 || stamps[2].seq != 3) { return 4; }
+
+    // 2a. Right-heavy matrix chain: [10][2] * [2][10] * [10][2] * [2][1]
+    //     Left-to-right cost = 420; optimal right-to-left cost = 60.
+    var a: [10][2] f64;
+    var b: [2][10] f64;
+    var c: [10][2] f64;
+    var d: [2][1] f64;
+    for (i in 0..10) {
+        for (j in 0..2) {
+            a[i][j] = (i + j + 1).@cast(f64);
+            c[i][j] = 1.0;
+        }
+    }
+    for (i in 0..2) {
+        for (j in 0..10) {
+            b[i][j] = 1.0;
+        }
+        d[i][0] = (i + 1).@cast(f64);
+    }
+    g_mul_ops = 0;
+    const res_r = mat_chain(a, b, c, d);
+    if (res_r.len != 10 || res_r[0].len != 1) { return 10; }
+    if (g_mul_ops != 60) { return 11; }
+    // Reference check: C*D = [3; 3; ...], B*(C*D) = [30; 30], A*([30; 30]) at row i = 30*(2i + 3).
+    if (res_r[0][0] != 90.0) { return 12; }
+    if (res_r[9][0] != 630.0) { return 13; }
+
+    // 2b. Left-heavy mirror chain: [1][2] * [2][10] * [10][2] * [2][10]
+    //     Right-to-left cost = 420; optimal left-to-right cost = 60.
+    var p: [1][2] f64;
+    p[0][0] = 2.0;
+    p[0][1] = 3.0;
+    g_mul_ops = 0;
+    const res_l = mat_chain(p, b, c, b);
+    if (res_l.len != 1 || res_l[0].len != 10) { return 20; }
+    if (g_mul_ops != 60) { return 21; }
+    // P*B = [5,5,...], (P*B)*C = [50, 50], ((P*B)*C)*B = [100, 100, ...].
+    if (res_l[0][0] != 100.0 || res_l[0][9] != 100.0) { return 22; }
+
+    // 3. Dependent-return .rodata LUT + dependent-param comptime fn
+    if (SQUARES.len != 8) { return 30; }
+    if (SQUARES[0] != 0 || SQUARES[3] != 9 || SQUARES[7] != 49) { return 31; }
+    if (SUM_SQUARES != 140) { return 32; }
+
+    // 4. Tuple .len & tup[ct_idx] read + lvalue mutation + empty tuple .len
+    var tup: (i32, bool, u64) = (10, true, 99);
+    const i0: usize = 0;
+    const i1: usize = 1;
+    const i2: usize = 2;
+    if (tup.len != 3) { return 40; }
+    if (tup[i0] != 10 || @not(tup[i1]) || tup[i2] != 99) { return 41; }
+    tup[i0] = 42;
+    if (tup.0 != 42 || tup[0] != 42) { return 42; }
+    const empty: () = ();
+    if (empty.len != 0) { return 43; }
+
+    @println("comptime_3c4_ok");
+    return 0;
+}

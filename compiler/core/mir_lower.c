@@ -2204,6 +2204,16 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
             return make_local_op(b, dst);
         }
         const SemaType *tt = e->as.field.target->sema_type;
+        if (tt->kind == STY_TUPLE || tt->kind == STY_VOID) {
+            (void)lower_expr(b, e->as.field.target);
+            if (b->oom || is_terminated(b)) return empty;
+            MirOperand op;
+            memset(&op, 0, sizeof(op));
+            op.kind = MIR_OP_CONST_UINT;
+            op.type = e->sema_type;
+            op.as.u64_val = (tt->kind == STY_TUPLE) ? (uint64_t)tt->as.tuple.elem_count : 0u;
+            return op;
+        }
         if (tt->kind == STY_ARRAY) {
             if (cev_str_eq_cstr(e->as.field.field, "ptr")) {
                 MirPlace p = lower_place(b, e->as.field.target, false);

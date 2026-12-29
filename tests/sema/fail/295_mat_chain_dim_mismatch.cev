@@ -1,0 +1,72 @@
+// EXPECT-ERROR: mat_chain dimension mismatch between adjacent matrices
+// Negative test: mat_chain fires @compile_error on mismatched inner matrix dimensions.
+const reflect = import "std/reflect";
+
+comptime fn mat_rows(tn: .* const reflect.TypeNode) usize {
+    switch (tn.*) {
+        case .Array(outer): {
+            return outer.len;
+        }
+        else: {
+            @compile_error("expected 2D matrix");
+            return 0;
+        }
+    }
+}
+
+comptime fn mat_cols(tn: .* const reflect.TypeNode) usize {
+    switch (tn.*) {
+        case .Array(outer): {
+            switch (outer.elem.*) {
+                case .Array(inner): {
+                    return inner.len;
+                }
+                else: {
+                    @compile_error("expected 2D matrix");
+                    return 0;
+                }
+            }
+        }
+        else: {
+            @compile_error("expected 2D matrix");
+            return 0;
+        }
+    }
+}
+
+comptime fn check_chain(n: usize, tn: .* const reflect.TypeNode) [n] usize {
+    var rows: [n] usize;
+    var cols: [n] usize;
+    switch (tn.*) {
+        case .Tuple(tt): {
+            for (i, e in tt.elems) {
+                rows[i] = mat_rows(e.elem_type);
+                cols[i] = mat_cols(e.elem_type);
+            }
+        }
+        else: {
+            @compile_error("expected matrix tuple");
+        }
+    }
+    for (i in 0..(n - 1)) {
+        if (cols[i] != rows[i + 1]) {
+            @compile_error("mat_chain dimension mismatch between adjacent matrices");
+        }
+    }
+    return rows;
+}
+
+inline fn validate_chain(args...) usize {
+    const k: usize = args.len;
+    const r = check_chain(k, args.@type_node);
+    return r[0];
+}
+
+fn main() i32 {
+    var a: [2][3] f64;
+    var b: [4][2] f64;
+    a[0][0] = 1.0;
+    b[0][0] = 1.0;
+    const x = validate_chain(a, b);
+    return x.@cast(i32);
+}

@@ -53,6 +53,7 @@ typedef enum {
     CTV_INT,
     CTV_BOOL,
     CTV_STR,
+    CTV_ARRAY,
     CTV_TYPE_NODE,
     CTV_STRUCT_INFO,
     CTV_ENUM_INFO,
@@ -65,9 +66,10 @@ typedef enum {
     CTV_FN
 } CtValKind;
 
-typedef struct {
+typedef struct CtVal CtVal;
+struct CtVal {
     CtValKind kind;
-    SemaType *ty;          /* concrete SemaType (for CTV_INT/BOOL/STR; s->ty_type for CTV_TYPE) */
+    SemaType *ty;          /* concrete SemaType (for CTV_INT/BOOL/STR/ARRAY/TYPE_NODE; s->ty_type for CTV_TYPE) */
     SemaType *type_val;    /* target SemaType for CTV_TYPE / CTV_TYPE_NODE / reflection info kinds */
     CevFnDecl *fn_decl;    /* target CevFnDecl for CTV_FN */
     bool is_signed;
@@ -76,7 +78,9 @@ typedef struct {
     bool bval;
     const uint8_t *sbytes;
     size_t slen;
-} CtVal;
+    CtVal *arr_elems;      /* arena-allocated element array for CTV_ARRAY */
+    size_t arr_len;        /* element count for CTV_ARRAY */
+};
 
 typedef struct {
     CevStr name;
@@ -97,6 +101,7 @@ typedef struct CtEvalCtx CtEvalCtx;
 struct CtEvalCtx {
     CtScope *scope;
     const CevFnDecl *fn;
+    SemaType *cur_ret_type; /* resolved return type for active comptime fn invocation */
     size_t depth;
     bool has_return;
     CtVal ret_val;
@@ -214,9 +219,10 @@ CevFnDecl *cev_sema_lookup_fn(Sema *s, CevStr name);
 CevFnDecl *cev_sema_lookup_fn_in_pkg(const Sema *s, uint32_t pkg_id, CevStr name);
 CevGlobalDecl *cev_sema_lookup_global(const Sema *s, CevStr name);
 CevGlobalDecl *cev_sema_lookup_global_in_pkg(const Sema *s, uint32_t pkg_id, CevStr name);
+const char *cev_sema_type_node_variant_name(const SemaType *t);
 
 /* Frontend comptime evaluator entry points provided by sema_comptime.c */
-bool cev_sema_ct_type_is_supported_val(const SemaType *t);
+bool cev_sema_ct_type_is_supported_val(const Sema *s, const SemaType *t);
 CtLocal *cev_sema_ct_lookup_var(CtScope *sc, CevStr name);
 bool cev_sema_ct_push_scope_ptr(Sema *s, CtScope **head);
 void cev_sema_ct_pop_scope_ptr(CtScope **head);

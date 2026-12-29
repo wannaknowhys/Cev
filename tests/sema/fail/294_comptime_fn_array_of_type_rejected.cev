@@ -1,0 +1,11 @@
+// EXPECT-ERROR: 'type' is only allowed in comptime context
+// Negative test: '[N] type' is forbidden inside 'comptime fn'.
+comptime fn bad_type_arr() usize {
+    var a: [4] type = [i32, i32, i32, i32];
+    return a.len;
+}
+
+fn main() i32 {
+    const x = bad_type_arr();
+    return x.@cast(i32);
+}

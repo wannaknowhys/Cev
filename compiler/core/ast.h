@@ -466,6 +466,7 @@ typedef struct {
     size_t local_id;
     bool is_comptime;        /* 'comptime T: type' or 'comptime n: usize' on inline fn */
     bool is_variadic;        /* 'args...' heterogeneous tuple pack on inline fn */
+    bool has_dependent_type; /* true when comptime fn param type references an earlier param */
     CevSpan span;
 } CevParam;
 
@@ -486,6 +487,7 @@ struct CevFnDecl {
     bool is_poly_template;/* true for polymorphic 'inline fn' template (specialized at call sites) */
     bool has_inferred_ret;/* true when poly 'inline fn' omits explicit return type */
     bool is_comptime;     /* true for compile-time-only 'comptime fn' */
+    bool has_dependent_ct_ret; /* true when comptime fn return type references params */
     bool inline_is_async; /* populated by sema_callgraph: transitive async effect of inline fn */
     bool is_handler;      /* true for package-local 'handler (e: E_in) E_out / trap' */
     bool is_handler_trap; /* true when target is 'trap' */

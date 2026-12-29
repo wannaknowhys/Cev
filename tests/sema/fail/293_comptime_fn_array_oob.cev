@@ -1,0 +1,12 @@
+// EXPECT-ERROR: comptime array index 4 out of bounds for length 4
+// Negative test: out-of-bounds array index inside 'comptime fn'.
+comptime fn bad_idx(n: usize) usize {
+    var a: [n] usize;
+    a[n] = 1;
+    return a[0];
+}
+
+fn main() i32 {
+    const x = bad_idx(4);
+    return x.@cast(i32);
+}

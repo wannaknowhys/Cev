@@ -1,0 +1,41 @@
+// Step 3C-4 freestanding test: dependent-return comptime fn LUT + TypeNode comptime fn
+// + tuple .len / tup[ct_idx] with zero runtime/OS/TypeNode symbols.
+const reflect = import "std/reflect";
+
+struct RegBlock {
+    ctrl: u32,
+    status: u32,
+    data: u64,
+}
+
+global const REG_U32_COUNT: usize = count_u32_fields(@type_node(RegBlock));
+global const LUT = build_lut(4);
+
+comptime fn count_u32_fields(tn: .* const reflect.TypeNode) usize {
+    var n: usize = 0;
+    switch (tn.*) {
+        case .Struct(st): {
+            for (f in st.fields) {
+                if (f.field_type == @type_node(u32)) {
+                    n += 1;
+                }
+            }
+        }
+        else: {}
+    }
+    return n;
+}
+
+comptime fn build_lut(n: usize) [n] u32 {
+    var out: [n] u32;
+    for (i in 0..n) {
+        out[i] = ((i + 1) * 10).@cast(u32);
+    }
+    return out;
+}
+
+pub extern sync fn kmain() u32 {
+    const t: (u32, u32) = (LUT[0], LUT[3]);
+    const idx: usize = 1;
+    return t[0] + t[idx] + (t.len + REG_U32_COUNT).@cast(u32);
+}

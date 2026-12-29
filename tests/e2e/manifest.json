@@ -1096,6 +1096,18 @@
       "expect_stdout": "poly_reentrant_pipe_ok\n"
     },
     {
+      "name": "93_comptime_reflect_stamps_and_mat_chain",
+      "file": "tests/e2e/lang/93_comptime_reflect_stamps_and_mat_chain.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "comptime_3c4_ok\n"
+    },
+    {
       "name": "example_duplex_actor",
       "file": "examples/duplex_actor.cev",
       "opt_modes": [
@@ -1109,6 +1121,45 @@
     }
   ],
   "ir_checks": [
+    {
+      "name": "Step 3C-4 zero-macro stamps + mat_chain DP: zero @cev_tn_, zero comptime/poly template symbols",
+      "file": "tests/e2e/lang/93_comptime_reflect_stamps_and_mat_chain.cev",
+      "contains": [
+        "@cev_g_SQUARES"
+      ],
+      "not_contains": [
+        "@cev_tn_",
+        "@cev_fn_count_stamps",
+        "@cev_fn_solve_mat_chain",
+        "@cev_fn_mat_rows",
+        "@cev_fn_mat_cols",
+        "@cev_fn_build_squares",
+        "@cev_fn_sum_arr",
+        "@cev_fn_collect_stamps",
+        "@cev_fn_fill_stamps",
+        "@cev_fn_mat_chain",
+        "@cev_fn_mat_chain_eval",
+        "@cev_fn_mat_mul"
+      ]
+    },
+    {
+      "name": "Freestanding Step 3C-4 dependent-return LUT & TypeNode comptime fn: zero @cev_rt_/@cev_os_/@cev_tn_",
+      "file": "tests/e2e/compiler/94_freestanding_comptime_lut.cev",
+      "extra_args": [
+        "--freestanding"
+      ],
+      "contains": [
+        "define i32 @kmain()",
+        "@cev_g_LUT"
+      ],
+      "not_contains": [
+        "@cev_rt_",
+        "@cev_os_",
+        "@cev_tn_",
+        "@cev_fn_count_u32_fields",
+        "@cev_fn_build_lut"
+      ]
+    },
     {
       "name": "Poly reentrant pipe templates & higher-order inline fn: zero standalone inline callback symbols",
       "file": "tests/e2e/lang/92_poly_reentrant_and_pipe_templates.cev",

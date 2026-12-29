@@ -442,3 +442,19 @@ native boundary → explicit conversion → dynamic value
 - **真实参数化标准库 `std/vec`**：
   - 纯 `comptime fn` + 多态 `inline fn` 实现（零 OOP/零 `self`、100% 支持 `--freestanding` 与 `@comptime`）：提供 `VecError { Empty }`、`Vec(T)`（拒绝 0 字节 ZST 元素）、`new`、`with_capacity`、`deinit`、`clear`、`len`、`is_empty`、`capacity`、`reserve`、`push`、`pop -> T ! VecError`、`get`、`get_ptr -> ?.* T`、`as_slice`、`as_const_slice`。
   - **`std/pipe` 编译期单节点模板壳子**：基于 `comptime` 函数符号与 `reentrant fn` 单态化提供四个单节点模板——`source(read_fn, state, comptime buf_size)`（`buf_size == 0` 零 scratch 纯 Pull）、`tap(observe_fn, state)`、`transform(xform_fn, state, comptime buf_size)`（限定 1:1/收缩型无残余变换，四档均校验回调返回长度 `n <= dst.len`，越界 fail-closed 返回 `.Invalid(0)`）、`drain(write_fn, flush_fn, state)` + `noop_flush`，内部按编译期 `switch (st.@type_node.*)` 三态分派 `state`（`Void` 省略形参、`Pointer` 直传、其余值由帧内持有传 `st.&`）；复杂/零拷贝/四象限节点（`slice_source`、`buffered_filter`、`limit_filter`、`tee_drain`、`fs.file_node`）保留显式 `reentrant fn`；全双工双向流推荐采用单一 `reentrant` Owner Actor + 两条反向 `std/pipe` 范式（见 `examples/duplex_actor.cev`），不设泛用 `DuplexPipe` 框架样板。*[未来规划]* 膨胀型、跨块分帧或带 EOF 尾块的单向流式编解码（如 base64、gzip/zstd）待出现多个真实调用方后，再按需增设独立的零分配帧内双缓冲 MITM 模板（`pipe.codec`，回调契约 `(src, dst, is_eof) -> (consumed, produced) ! io.IoError`），不把额外缓冲与状态机复杂性塞进轻量的 `pipe.transform`。
+
+### 13.11 零宏编译期正交补齐：`comptime fn` 反射遍历、编译期数组 `[N] T` 与元组 `.len` / `tup[ct_idx]`（2026-12-29 拍板落地）
+
+- **设计立场**：不新增任何关键字、宏语法或 AST 准引用机制（`comptime (inst)` 与 `@emit` AST 片段暂缓、不写死排除，不引入 `[..] T` 编译期收集器），仅通过正交打通既有 `comptime fn`、`TypeNode`、`[N] T` 与元组下标能力，覆盖递归结构体抽取（两遍 `count` + `fill`）与原生 `[M][N] f64` 矩阵链 $O(k^3)$ 编译期 DP 等复杂元编程场景。
+- **`comptime fn` 接入 `std/reflect.TypeNode` 反射遍历**：
+  - `comptime fn` 形参、局部变量与返回值放行 `.* const reflect.TypeNode`（仍严守「类型不进运行时」——`TypeNode` 为只读类型描述，非 `type` 本身）；
+  - 体内支持 `switch (tn.*)` 全 15 变体分发（`Struct`/`Enum`/`Tuple`/`Fn`/`Array`/`Slice`/`Pointer`/`Int`/`Float`/`Result`/`Reentrant`/`Optional`/`Void`/`Bool`/`Str`）、`for (f in st.fields)` / `for (i, f in st.fields)`（含 `en.variants`/`tt.elems`/`ft.params`）、`st.name`/`arr.len`/`arr.elem`/`tn == @type_node(T)`，以及 `v.payload == null` / `.@unwrap()`；若 `comptime fn` 仅在前端求值期消费 `TypeNode`，绝不发射 `@cev_tn_` 运行期全局描述。
+- **编译期定长数组 `[N] T` 与依赖形参签名**：
+  - `comptime fn` 及多态 `inline fn` / `reentrant fn` 的 `comptime` 形参支持定长数组 `[N] T`（含任意嵌套 `[M][N] T`），元素类型支持整数、`bool`、`str`、`.* const reflect.TypeNode` 与嵌套 `[M] T`（继续严禁 `[N] type`）；元素总数设硬上限（65,536）防编译期 OOM；
+  - `comptime fn` 体内支持数组字面量 `[...]`、局部动态编译期长数组 `var dp: [k][k] usize;`（标量/嵌套数组默认零初始化；非空 `.* const TypeNode` 数组须显式初始化）、多维下标读写与复合赋值（`dp[i][j] = v;` / `+=`，越界立即编译报错）、`for (x in arr)` / `for (i, x in arr)`、`arr.len` 与按值深拷贝语义（赋值/传参/缓存读写隔离）；
+  - **`comptime fn` 依赖形参签名**：支持返回类型与后续形参类型引用前面形参作为数组长度（如 `comptime fn solve_mat_chain(n: usize, tn: .* const reflect.TypeNode) [n][n] usize` 与 `comptime fn sum_arr(n: usize, a: [n] u32) u32`），在调用点前序实参绑定后按需解析；
+  - **`.rodata` 物化**：`comptime fn` 返回的 `[N] T` 与 `.* const reflect.TypeNode` 支持直接物化为 `global const` 与运行期常量（含 `CT_RELOC_CSTR` / `CT_RELOC_TYPE_NODE` 重定位，全通 `--freestanding`），亦可在局部 `const` 绑定后继续参与编译期下标折叠（如 `split[lo][hi]`）。
+- **元组 `.len`、编译期下标 `tup[ct_idx]` 与定长数组 `.len` 折叠**：
+  - 所有元组支持 `.len`（编译期 `usize` 常量；空元组 `()` 为 `0`）；
+  - 元组支持方括号编译期下标 `tup[ct_idx]`（要求 `ct_idx` 为编译期非负整数常量且 `< tup.len`；拒绝运行期变量下标、越界下标与对 `()` 取下标），在 Sema 原地改写为 `EXPR_POSTFIX_TUPLE_INDEX`，完整保留左值可变性、`.&` 取址与 Route A 逃逸检查，零运行期开销；
+  - 纯地方表达式上的定长数组 `.len`（如 `a.len`、`a[0].len`）与元组 `.len`（如 `args.len`）在前端编译期求值器中折叠为 `usize` 常量，使 `inline fn mat_mul(a, b)` 可直接写出 `const M: usize = a.len; const K: usize = a[0].len; var out: [M][N] f64;`（带副作用的表达式如 `make_arr().len` 不跳过求值）。

@@ -1,0 +1,8 @@
+// EXPECT-ERROR: out of bounds for tuple
+// Negative test: tuple compile-time subscript out of bounds.
+fn main() i32 {
+    const t: (i32, u64) = (10, 20);
+    const idx: usize = 2;
+    const x = t[idx];
+    return x.@cast(i32);
+}

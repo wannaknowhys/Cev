@@ -1,0 +1,9 @@
+// EXPECT-ERROR: tuple index must be a compile-time integer constant
+// Negative test: tuple subscript requires a compile-time integer constant.
+fn main() i32 {
+    const t: (i32, u64) = (10, 20);
+    var i: usize = 0;
+    i += 1;
+    const x = t[i];
+    return x.@cast(i32);
+}
