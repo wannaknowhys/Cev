@@ -92,6 +92,7 @@ jobs:
           set -euo pipefail
           REL_VER="${TAG_NAME#v}"
           GIT_SHA="$(git rev-parse --short HEAD)"
+          RT_ABI="$(python3 -c 'import re, sys; m = re.search(r"^\s*#define\s+CEV_RT_ABI_VERSION\s+(\d+)u?\b", open("runtime/cev_rt.h", encoding="utf-8").read(), re.M); sys.exit("CEV_RT_ABI_VERSION not found in runtime/cev_rt.h") if not m else sys.stdout.write(m.group(1))')"
           PKG_DIR="cevc-${TAG_NAME}-${{ matrix.target }}"
           ARCHIVE="dist/${PKG_DIR}.tar.gz"
           mkdir -p dist stage
@@ -124,13 +125,13 @@ jobs:
           ls -lh "$ARCHIVE"
 
           # Verify unpacked release bundle out-of-repo in a spaced path via PATH inside fresh Alpine.
-          docker run --rm -e REL_VER="$REL_VER" -e GIT_SHA="$GIT_SHA" -e ARCHIVE="/src/${ARCHIVE}" \
+          docker run --rm -e REL_VER="$REL_VER" -e GIT_SHA="$GIT_SHA" -e RT_ABI="$RT_ABI" -e ARCHIVE="/src/${ARCHIVE}" \
             -v "$PWD:/src:ro" -w /tmp alpine:latest sh -eu -c '
             apk add --no-cache clang lld compiler-rt musl-dev python3 >/dev/null
             python3 /src/tests/verify_release_bundle.py "$ARCHIVE" \
               --expect-version "$REL_VER" \
               --expect-sha "$GIT_SHA" \
-              --expect-rt-abi 2
+              --expect-rt-abi "$RT_ABI"
           '
 
       - name: Build, test, package, and verify native bundle (Windows / macOS)
@@ -142,6 +143,7 @@ jobs:
           GIT_SHA="$(git rev-parse --short HEAD)"
           PY=python3
           command -v python3 >/dev/null 2>&1 || PY=python
+          RT_ABI="$("$PY" -c 'import re, sys; m = re.search(r"^\s*#define\s+CEV_RT_ABI_VERSION\s+(\d+)u?\b", open("runtime/cev_rt.h", encoding="utf-8").read(), re.M); sys.exit("CEV_RT_ABI_VERSION not found in runtime/cev_rt.h") if not m else sys.stdout.write(m.group(1))')"
 
           if [ "${{ matrix.os }}" = "windows-latest" ]; then
             clang --version
@@ -187,7 +189,7 @@ jobs:
           "$PY" tests/verify_release_bundle.py "$ARCHIVE" \
             --expect-version "$REL_VER" \
             --expect-sha "$GIT_SHA" \
-            --expect-rt-abi 2
+            --expect-rt-abi "$RT_ABI"
 
       - name: Stage verified release archive (1-day retention)
         uses: actions/upload-artifact@v7
