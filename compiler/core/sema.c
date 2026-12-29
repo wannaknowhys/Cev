@@ -87,7 +87,6 @@ struct CtEvalCtx {
     CtScope *scope;
     const CevFnDecl *fn;
     size_t depth;
-    size_t steps;
     bool has_return;
     CtVal ret_val;
     bool has_break;
@@ -105,7 +104,8 @@ typedef struct {
     const CevFnDecl *fn;
     CtVal *args;
     size_t arg_count;
-    uint8_t state; /* 1 = EVALUATING, 2 = SHELL_READY, 3 = DONE */
+    uint64_t hash;
+    uint8_t state; /* 1 = EVALUATING, 2 = SHELL_READY, 3 = DONE, 4 = FAILED */
     CtVal result;
 } CtFnCacheEntry;
 
@@ -127,11 +127,15 @@ typedef struct {
     size_t in_comptime_depth;
     bool allow_type_type;
     CtEvalCtx *ct_ctx;
+    size_t ct_steps;
+    bool ct_step_limit_hit;
     CtFnCacheEntry *ct_cache;
     size_t ct_cache_count;
     size_t ct_cache_cap;
+    size_t *ct_cache_buckets; /* 0 = empty, otherwise (cache_idx + 1) */
+    size_t ct_cache_bucket_cap;
     size_t next_ct_decl_id;
-    uint8_t *global_ct_state; /* 0 = unvisited, 1 = visiting, 2 = done */
+    uint8_t *global_ct_state; /* 0 = unvisited, 1 = visiting, 2 = done, 3 = failed */
     CtVal *global_ct_vals;
     uint8_t *typedef_state; /* 0 = unvisited, 1 = visiting, 2 = done */
     bool decl_types_ready;  /* true once Pass 0 has resolved all struct/enum/typedef decls */
@@ -1630,16 +1634,201 @@ static bool ct_declare_var(Sema *s, CtEvalCtx *ctx, CevStr name, bool is_const, 
 }
 
 static bool ct_step(Sema *s, CtEvalCtx *ctx, CevSpan span) {
-    if (ctx == NULL) return true;
-    if (++ctx->steps > CEV_CT_FN_MAX_STEPS) {
-        if (!ctx->failed) {
+    if (++s->ct_steps > CEV_CT_FN_MAX_STEPS) {
+        if (!s->ct_step_limit_hit) {
+            s->ct_step_limit_hit = true;
             cev_diag_errorf(s->diags, span,
                             "comptime evaluation exceeded maximum step budget (%u steps)",
                             (unsigned)CEV_CT_FN_MAX_STEPS);
-            ctx->failed = true;
         }
+        if (ctx != NULL) ctx->failed = true;
         return false;
     }
+    return true;
+}
+
+static uint64_t ct_hash_mix(uint64_t h, uint64_t v) {
+    h ^= v;
+    h *= 1099511628211ULL;
+    return h;
+}
+
+static uint64_t ct_hash_bytes(uint64_t h, const uint8_t *p, size_t len) {
+    h = ct_hash_mix(h, (uint64_t)len);
+    for (size_t i = 0u; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t ct_hash_type(uint64_t h, const SemaType *t, int depth) {
+    if (t == NULL || depth > 32) return ct_hash_mix(h, 0u);
+    h = ct_hash_mix(h, (uint64_t)t->kind);
+    h = ct_hash_mix(h, t->is_const ? 1u : 0u);
+    switch (t->kind) {
+    case STY_INT:
+        h = ct_hash_mix(h, (uint64_t)t->as.int_ty.bits);
+        h = ct_hash_mix(h, t->as.int_ty.is_signed ? 1u : 0u);
+        h = ct_hash_mix(h, t->as.int_ty.is_size ? 1u : 0u);
+        break;
+    case STY_FLOAT:
+        h = ct_hash_mix(h, (uint64_t)t->as.float_ty.bits);
+        break;
+    case STY_PTR:
+        h = ct_hash_type(h, t->as.ptr.inner, depth + 1);
+        break;
+    case STY_ARRAY:
+        h = ct_hash_mix(h, t->as.array.len);
+        h = ct_hash_type(h, t->as.array.elem, depth + 1);
+        break;
+    case STY_SLICE:
+        h = ct_hash_type(h, t->as.slice.elem, depth + 1);
+        break;
+    case STY_STRUCT:
+        if (t->as.strct.decl != NULL) {
+            h = ct_hash_mix(h, (uint64_t)t->as.strct.decl->pkg_id);
+            h = ct_hash_bytes(h, (const uint8_t *)t->as.strct.decl->name.ptr, t->as.strct.decl->name.len);
+            h = ct_hash_bytes(h, (const uint8_t *)t->as.strct.decl->link_name.ptr, t->as.strct.decl->link_name.len);
+        }
+        break;
+    case STY_ENUM:
+        if (t->as.enm.decl != NULL) {
+            h = ct_hash_mix(h, (uint64_t)t->as.enm.decl->pkg_id);
+            h = ct_hash_mix(h, t->as.enm.decl->is_result ? 1u : 0u);
+            h = ct_hash_bytes(h, (const uint8_t *)t->as.enm.decl->name.ptr, t->as.enm.decl->name.len);
+            h = ct_hash_bytes(h, (const uint8_t *)t->as.enm.decl->link_name.ptr, t->as.enm.decl->link_name.len);
+        }
+        break;
+    case STY_FN:
+        h = ct_hash_mix(h, t->as.fn.is_sync ? 1u : 0u);
+        h = ct_hash_mix(h, t->as.fn.is_extern ? 1u : 0u);
+        h = ct_hash_mix(h, (uint64_t)t->as.fn.param_count);
+        for (size_t i = 0u; i < t->as.fn.param_count; i++) {
+            h = ct_hash_type(h, t->as.fn.param_types[i], depth + 1);
+        }
+        h = ct_hash_type(h, t->as.fn.ret_type, depth + 1);
+        break;
+    case STY_REENTRANT:
+        h = ct_hash_type(h, t->as.reentrant.qe_type, depth + 1);
+        h = ct_hash_type(h, t->as.reentrant.reply_type, depth + 1);
+        break;
+    case STY_OPT:
+        h = ct_hash_type(h, t->as.opt.inner, depth + 1);
+        break;
+    case STY_TUPLE:
+        h = ct_hash_mix(h, (uint64_t)t->as.tuple.elem_count);
+        for (size_t i = 0u; i < t->as.tuple.elem_count; i++) {
+            h = ct_hash_type(h, t->as.tuple.elems[i], depth + 1);
+        }
+        break;
+    default:
+        break;
+    }
+    return h;
+}
+
+static uint64_t ct_hash_key(const CevFnDecl *fn, const CtVal *args, size_t arg_count) {
+    uint64_t h = 14695981039346656037ULL;
+    h = ct_hash_mix(h, (uint64_t)fn->pkg_id);
+    h = ct_hash_mix(h, (uint64_t)fn->file_id);
+    h = ct_hash_mix(h, (uint64_t)fn->span.offset);
+    h = ct_hash_bytes(h, (const uint8_t *)fn->name.ptr, fn->name.len);
+    h = ct_hash_mix(h, (uint64_t)arg_count);
+    for (size_t i = 0u; i < arg_count; i++) {
+        const CtVal *a = &args[i];
+        h = ct_hash_mix(h, (uint64_t)a->kind);
+        switch (a->kind) {
+        case CTV_TYPE:
+            h = ct_hash_type(h, a->type_val, 0);
+            break;
+        case CTV_INT:
+            h = ct_hash_type(h, a->ty, 0);
+            h = ct_hash_mix(h, a->is_signed ? (uint64_t)a->i64 : a->u64);
+            break;
+        case CTV_BOOL:
+            h = ct_hash_mix(h, a->bval ? 1u : 0u);
+            break;
+        case CTV_STR:
+            h = ct_hash_bytes(h, a->sbytes, a->slen);
+            break;
+        default:
+            break;
+        }
+    }
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return h;
+}
+
+static bool ct_cache_rehash(Sema *s, size_t new_cap) {
+    size_t *nb = cev_arena_alloc(s->arena, new_cap * sizeof(size_t), sizeof(size_t));
+    if (nb == NULL) {
+        s->diags->oom = true;
+        return false;
+    }
+    memset(nb, 0, new_cap * sizeof(size_t));
+    size_t mask = new_cap - 1u;
+    for (size_t i = 0u; i < s->ct_cache_count; i++) {
+        size_t slot = (size_t)(s->ct_cache[i].hash & (uint64_t)mask);
+        while (nb[slot] != 0u) {
+            slot = (slot + 1u) & mask;
+        }
+        nb[slot] = i + 1u;
+    }
+    s->ct_cache_buckets = nb;
+    s->ct_cache_bucket_cap = new_cap;
+    return true;
+}
+
+static bool ct_val_eq(const CtVal *a, const CtVal *b);
+
+static size_t ct_cache_find(const Sema *s,
+                            const CevFnDecl *fn,
+                            const CtVal *args,
+                            size_t arg_count,
+                            uint64_t hash) {
+    if (s->ct_cache_bucket_cap == 0u || s->ct_cache_buckets == NULL) {
+        return SIZE_MAX;
+    }
+    size_t mask = s->ct_cache_bucket_cap - 1u;
+    size_t slot = (size_t)(hash & (uint64_t)mask);
+    while (s->ct_cache_buckets[slot] != 0u) {
+        size_t idx = s->ct_cache_buckets[slot] - 1u;
+        const CtFnCacheEntry *ent = &s->ct_cache[idx];
+        if (ent->hash == hash && ent->fn == fn && ent->arg_count == arg_count) {
+            bool match = true;
+            for (size_t k = 0u; k < arg_count; k++) {
+                if (!ct_val_eq(&ent->args[k], &args[k])) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) return idx;
+        }
+        slot = (slot + 1u) & mask;
+    }
+    return SIZE_MAX;
+}
+
+static bool ct_cache_insert_bucket(Sema *s, size_t cache_idx, uint64_t hash) {
+    if (s->ct_cache_bucket_cap == 0u) {
+        return ct_cache_rehash(s, 64u);
+    }
+    if ((s->ct_cache_count + 1u) * 2u > s->ct_cache_bucket_cap) {
+        if (s->ct_cache_bucket_cap > (SIZE_MAX / 2u) / sizeof(size_t)) {
+            s->diags->oom = true;
+            return false;
+        }
+        return ct_cache_rehash(s, s->ct_cache_bucket_cap * 2u);
+    }
+    size_t mask = s->ct_cache_bucket_cap - 1u;
+    size_t slot = (size_t)(hash & (uint64_t)mask);
+    while (s->ct_cache_buckets[slot] != 0u) {
+        slot = (slot + 1u) & mask;
+    }
+    s->ct_cache_buckets[slot] = cache_idx + 1u;
     return true;
 }
 
@@ -1783,6 +1972,9 @@ static bool eval_global_const_ct(Sema *s, CevGlobalDecl *gd, CevSpan use_span, C
         *out = s->global_ct_vals[gidx];
         return true;
     }
+    if (s->global_ct_state[gidx] == 3u) {
+        return false;
+    }
     if (s->global_ct_state[gidx] == 1u) {
         cev_diag_errorf(s->diags, use_span,
                         "cyclic compile-time constant global '%.*s'",
@@ -1793,16 +1985,22 @@ static bool eval_global_const_ct(Sema *s, CevGlobalDecl *gd, CevSpan use_span, C
     uint32_t saved_pkg = s->cur_pkg_id;
     uint32_t saved_file = s->cur_file_id;
     CtEvalCtx *saved_ctx = s->ct_ctx;
+    if (saved_ctx == NULL) {
+        s->ct_steps = 0u;
+        s->ct_step_limit_hit = false;
+    }
     s->cur_pkg_id = gd->pkg_id;
     s->cur_file_id = gd->file_id;
-    s->ct_ctx = NULL;
+
+    CtEvalCtx tmp_ctx;
+    memset(&tmp_ctx, 0, sizeof(tmp_ctx));
+    tmp_ctx.depth = (saved_ctx != NULL) ? saved_ctx->depth : 0u;
+    s->ct_ctx = &tmp_ctx;
 
     SemaType *hint = gd->resolved_type;
     if (hint == NULL && gd->type != NULL) {
         hint = resolve_type(s, gd->type);
     }
-    CtEvalCtx tmp_ctx;
-    memset(&tmp_ctx, 0, sizeof(tmp_ctx));
     CtVal res;
     memset(&res, 0, sizeof(res));
     bool ok = ct_eval_expr(s, &tmp_ctx, gd->init, hint, &res);
@@ -1815,7 +2013,7 @@ static bool eval_global_const_ct(Sema *s, CevGlobalDecl *gd, CevSpan use_span, C
     s->cur_file_id = saved_file;
     s->ct_ctx = saved_ctx;
     if (!ok) {
-        s->global_ct_state[gidx] = 0u;
+        s->global_ct_state[gidx] = 3u;
         return false;
     }
     s->global_ct_vals[gidx] = res;
@@ -2344,6 +2542,8 @@ static bool ct_emit_struct(Sema *s, CtEvalCtx *ctx, const CevExpr *e, CtVal *out
                                      "duplicate field '%.*s' in struct '%.*s'",
                                      (int)sd->fields[j].name.len, sd->fields[j].name.ptr,
                                      (int)sd->name.len, sd->name.ptr);
+                sd->layout_state = 3u;
+                sd->layout_err = (uint8_t)CEV_LAYOUT_ERR_INVALID;
                 ctx->failed = true;
                 ctx->in_tail_return = saved_tail;
                 return false;
@@ -2351,12 +2551,16 @@ static bool ct_emit_struct(Sema *s, CtEvalCtx *ctx, const CevExpr *e, CtVal *out
         }
         SemaType *ft = resolve_type(s, sd->fields[j].type);
         if (ft == NULL) {
+            sd->layout_state = 3u;
+            sd->layout_err = (uint8_t)CEV_LAYOUT_ERR_INVALID;
             ctx->failed = true;
             ctx->in_tail_return = saved_tail;
             return false;
         }
         if (ft->kind == STY_VOID) {
             cev_diag_errorf(s->diags, sd->fields[j].span, "struct field cannot have type 'void'");
+            sd->layout_state = 3u;
+            sd->layout_err = (uint8_t)CEV_LAYOUT_ERR_INVALID;
             ctx->failed = true;
             ctx->in_tail_return = saved_tail;
             return false;
@@ -2438,6 +2642,8 @@ static bool ct_emit_enum(Sema *s, CtEvalCtx *ctx, const CevExpr *e, CtVal *out) 
         s->ct_cache[ctx->active_cache_idx].result = tv;
     }
 
+    ed->layout_state = 3u;
+    ed->layout_err = (uint8_t)CEV_LAYOUT_ERR_INVALID;
     bool saved_tail = ctx->in_tail_return;
     ctx->in_tail_return = false;
     if (ed->tag_type == NULL) {
@@ -2554,6 +2760,8 @@ static bool ct_emit_enum(Sema *s, CtEvalCtx *ctx, const CevExpr *e, CtVal *out) 
             }
         }
     }
+    ed->layout_state = 0u;
+    ed->layout_err = 0u;
     ctx->in_tail_return = saved_tail;
     *out = tv;
     return true;
@@ -3273,6 +3481,11 @@ static bool eval_comptime_fn_call(Sema *s,
                                   CevSpan call_span,
                                   CtVal *out_val) {
     if (fn == NULL || !fn->is_comptime) return false;
+    if (s->ct_ctx == NULL) {
+        s->ct_steps = 0u;
+        s->ct_step_limit_hit = false;
+    }
+    if (!ct_step(s, s->ct_ctx, call_span)) return false;
     if (arg_count != fn->param_count) {
         cev_diag_errorf(s->diags, call_span,
                         "comptime function '%.*s' expects %zu argument(s), got %zu",
@@ -3311,22 +3524,19 @@ static bool eval_comptime_fn_call(Sema *s,
         }
     }
 
-    /* Deduplication cache lookup by (defining fn_decl, canonical args). */
-    for (size_t ci = 0u; ci < s->ct_cache_count; ci++) {
-        const CtFnCacheEntry *ent = &s->ct_cache[ci];
-        if (ent->fn != fn || ent->arg_count != arg_count) continue;
-        bool match = true;
-        for (size_t k = 0u; k < arg_count; k++) {
-            if (!ct_val_eq(&ent->args[k], &eval_args[k])) {
-                match = false;
-                break;
-            }
-        }
-        if (!match) continue;
+    /* O(1) hash-indexed deduplication cache lookup by (defining fn_decl, canonical args). */
+    uint64_t key_hash = ct_hash_key(fn, eval_args, arg_count);
+    size_t hit_idx = ct_cache_find(s, fn, eval_args, arg_count, key_hash);
+    if (hit_idx != SIZE_MAX) {
+        const CtFnCacheEntry *ent = &s->ct_cache[hit_idx];
         if (ent->state == 1u) {
             cev_diag_errorf(s->diags, call_span,
                             "cyclic comptime function evaluation: '%.*s(...)'",
                             (int)fn->name.len, fn->name.ptr);
+            return false;
+        }
+        if (ent->state == 4u) {
+            /* Prior evaluation failed with a root-cause diagnostic; suppress bogus cascade. */
             return false;
         }
         *out_val = ent->result;
@@ -3350,8 +3560,12 @@ static bool eval_comptime_fn_call(Sema *s,
     s->ct_cache[cache_idx].fn = fn;
     s->ct_cache[cache_idx].args = eval_args;
     s->ct_cache[cache_idx].arg_count = arg_count;
+    s->ct_cache[cache_idx].hash = key_hash;
     s->ct_cache[cache_idx].state = 1u; /* EVALUATING */
     memset(&s->ct_cache[cache_idx].result, 0, sizeof(CtVal));
+    if (!ct_cache_insert_bucket(s, cache_idx, key_hash)) {
+        return false;
+    }
 
     /* Switch to defining package/file scope (hygienic evaluation). */
     uint32_t saved_pkg = s->cur_pkg_id;
@@ -3392,14 +3606,16 @@ static bool eval_comptime_fn_call(Sema *s,
     s->allow_type_type = saved_allow;
 
     if (!ok || ctx.failed) {
-        s->ct_cache[cache_idx].state = 3u;
+        s->ct_cache[cache_idx].state = 4u; /* FAILED */
+        memset(&s->ct_cache[cache_idx].result, 0, sizeof(CtVal));
         return false;
     }
     if (!ctx.has_return) {
         cev_diag_errorf(s->diags, fn->span,
                         "comptime function '%.*s' exited without returning a value",
                         (int)fn->name.len, fn->name.ptr);
-        s->ct_cache[cache_idx].state = 3u;
+        s->ct_cache[cache_idx].state = 4u; /* FAILED */
+        memset(&s->ct_cache[cache_idx].result, 0, sizeof(CtVal));
         return false;
     }
 
@@ -3413,10 +3629,18 @@ static bool eval_comptime_fn_call(Sema *s,
 static bool eval_comptime_usize(Sema *s, const CevExpr *e, uint64_t *out_val) {
     CtEvalCtx local_ctx;
     memset(&local_ctx, 0, sizeof(local_ctx));
-    CtEvalCtx *ctx = (s->ct_ctx != NULL) ? s->ct_ctx : &local_ctx;
+    CtEvalCtx *saved_ctx = s->ct_ctx;
+    if (saved_ctx == NULL) {
+        s->ct_steps = 0u;
+        s->ct_step_limit_hit = false;
+        s->ct_ctx = &local_ctx;
+    }
+    CtEvalCtx *ctx = s->ct_ctx;
     CtVal v;
-    if (!ct_eval_expr(s, ctx, e, s->ty_usize, &v)) return false;
-    if (!ct_coerce_val(s, &v, s->ty_usize, e->span)) return false;
+    bool ok = ct_eval_expr(s, ctx, e, s->ty_usize, &v);
+    if (ok) ok = ct_coerce_val(s, &v, s->ty_usize, e->span);
+    s->ct_ctx = saved_ctx;
+    if (!ok) return false;
     *out_val = v.u64;
     return true;
 }

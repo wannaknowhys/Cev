@@ -1,0 +1,9 @@
+// EXPECT-ERROR: comptime evaluation exceeded maximum step budget
+comptime fn Branch(n: u64, salt: u64) u64 {
+    if (n == 0) {
+        return salt;
+    }
+    return Branch(n - 1, salt * 2) +% Branch(n - 1, salt * 2 + 1);
+}
+
+global const X: u64 = Branch(18, 1);

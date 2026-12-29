@@ -1,0 +1,10 @@
+// EXPECT-ERROR: unknown type 'MissingType'
+comptime fn Broken(T: type) type {
+    return @emit struct {
+        ok: T,
+        bad: MissingType,
+    };
+}
+
+typedef A = Broken(u32);
+typedef B = Broken(u32);

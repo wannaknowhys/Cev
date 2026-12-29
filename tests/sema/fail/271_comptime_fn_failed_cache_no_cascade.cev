@@ -1,0 +1,10 @@
+// EXPECT-ERROR: compile error: Ring capacity must be > 0
+comptime fn Ring(cap: usize) type {
+    if (cap == 0) {
+        @compile_error("Ring capacity must be > 0");
+    }
+    return @emit struct { data: [cap] u8 };
+}
+
+typedef A = Ring(0);
+typedef B = Ring(0);
