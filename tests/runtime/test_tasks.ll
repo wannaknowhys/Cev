@@ -617,10 +617,6 @@ any_win:
   %ps_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 6
   %ps = load i16, ptr %ps_p, align 2
   store ptr null, ptr %par_p, align 8
-  %fl_p = getelementptr inbounds %CevFrameHdr, ptr %frame, i32 0, i32 5
-  %fl0 = load i8, ptr %fl_p, align 1
-  %fl1 = or i8 %fl0, 2
-  store i8 %fl1, ptr %fl_p, align 1
   call preserve_nonecc void @cev_deliver_cqe(ptr %w, ptr %par, i32 0, i16 %ps, i64 %val, i64 0)
   br label %after_mode
 
