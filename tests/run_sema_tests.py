@@ -28,6 +28,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Run semantic tests for cevc --emit-ll.")
     ap.add_argument("cevc", type=Path, help="Path to cevc executable")
     ap.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SEC, help="Per-case timeout in seconds")
+    ap.add_argument("-q", "--quiet", action="store_true", help="Suppress per-case [PASS] lines")
     ap.add_argument("--json-out", type=Path, default=None, help="Optional path to write JSON test report")
     args = ap.parse_args()
 
@@ -72,7 +73,8 @@ def main() -> int:
             failed += 1
             records.append({"name": rel, "kind": "pass", "status": "fail", "rc": proc.returncode})
         else:
-            print(f"[PASS] {rel}")
+            if not args.quiet:
+                print(f"[PASS] {rel}")
             passed += 1
             records.append({"name": rel, "kind": "pass", "status": "pass", "rc": proc.returncode})
 
@@ -107,7 +109,8 @@ def main() -> int:
             failed += 1
             records.append({"name": rel, "kind": "fail", "status": "fail", "rc": proc.returncode})
         else:
-            print(f"[PASS] {rel} (rejected as expected)")
+            if not args.quiet:
+                print(f"[PASS] {rel} (rejected as expected)")
             passed += 1
             records.append({"name": rel, "kind": "fail", "status": "pass", "rc": proc.returncode})
 

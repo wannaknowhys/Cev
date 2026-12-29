@@ -182,8 +182,8 @@ jobs:
             cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release
             cmake --build build
             python3 tests/check_rt_abi.py
-            python3 tests/run_syntax_tests.py build/cevc
-            python3 tests/run_sema_tests.py build/cevc
+            python3 tests/run_syntax_tests.py build/cevc -q
+            python3 tests/run_sema_tests.py build/cevc -q
             python3 tests/run_ir_lint.py build/cevc
           '
           file build/cevc
@@ -246,11 +246,11 @@ jobs:
             compiler/core/*.c compiler/cli/*.c \
             -o temp/asan/cevc
           python3 tests/check_rt_abi.py --cc /usr/lib/llvm-22/bin/clang
-          python3 tests/run_syntax_tests.py temp/asan/cevc
-          python3 tests/run_sema_tests.py temp/asan/cevc
+          python3 tests/run_syntax_tests.py temp/asan/cevc -q
+          python3 tests/run_sema_tests.py temp/asan/cevc -q
           python3 tests/run_ir_lint.py temp/asan/cevc --cc /usr/lib/llvm-22/bin/clang
-          python3 tests/run_runtime_tests.py /usr/lib/llvm-22/bin/clang --sanitize address,undefined
-          python3 tests/run_e2e_tests.py temp/asan/cevc /usr/lib/llvm-22/bin/clang --sanitize address,undefined
+          python3 tests/run_runtime_tests.py /usr/lib/llvm-22/bin/clang --sanitize address,undefined -q
+          python3 tests/run_e2e_tests.py temp/asan/cevc /usr/lib/llvm-22/bin/clang --sanitize address,undefined -q
 
   linux-tsan:
     name: Linux TSan (LLVM 22 runtime + e2e)
@@ -283,5 +283,5 @@ jobs:
             -Icompiler/include -Icompiler/core -Icompiler/cli \
             compiler/core/*.c compiler/cli/*.c \
             -o temp/tsan/cevc
-          python3 tests/run_runtime_tests.py /usr/lib/llvm-22/bin/clang --sanitize thread
-          python3 tests/run_e2e_tests.py temp/tsan/cevc /usr/lib/llvm-22/bin/clang --sanitize thread
+          python3 tests/run_runtime_tests.py /usr/lib/llvm-22/bin/clang --sanitize thread -q
+          python3 tests/run_e2e_tests.py temp/tsan/cevc /usr/lib/llvm-22/bin/clang --sanitize thread -q

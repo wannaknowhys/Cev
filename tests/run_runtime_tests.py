@@ -37,6 +37,7 @@ def main() -> int:
     ap.add_argument("clang", nargs="?", default=None, help="Optional path to clang")
     ap.add_argument("--sanitize", default=None, help="Comma-separated Clang sanitizers (e.g. address,undefined)")
     ap.add_argument("--require-io-uring", action="store_true", help="Fail instead of skip if Linux io_uring is unavailable")
+    ap.add_argument("-q", "--quiet", action="store_true", help="Suppress per-case [PASS] lines; print failures, skips, and summary")
     ap.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SEC, help="Per-case execution timeout in seconds")
     ap.add_argument("--json-out", type=Path, default=None, help="Optional path to write JSON test report")
     args = ap.parse_args()
@@ -172,10 +173,11 @@ def main() -> int:
             failed += 1
             records.append({"name": name, "status": "fail", "rc": res.returncode, "elapsed_s": round(res.elapsed_s, 3)})
         else:
-            if res.stdout:
-                print(res.stdout.rstrip())
-            else:
-                print(f"[PASS] {name}")
+            if not args.quiet:
+                if res.stdout:
+                    print(res.stdout.rstrip())
+                else:
+                    print(f"[PASS] {name}")
             passed += 1
             records.append({"name": name, "status": "pass", "rc": res.returncode, "elapsed_s": round(res.elapsed_s, 3)})
 
@@ -196,7 +198,8 @@ def main() -> int:
                 skipped += 1
                 records.append({"name": name, "status": "skip", "rc": res.returncode, "elapsed_s": round(res.elapsed_s, 3)})
         elif res.returncode != 0 and expect_sub in res.stderr:
-            print(f"[PASS] {name} (trapped as expected)")
+            if not args.quiet:
+                print(f"[PASS] {name} (trapped as expected)")
             passed += 1
             records.append({"name": name, "status": "pass", "rc": res.returncode, "elapsed_s": round(res.elapsed_s, 3)})
         else:

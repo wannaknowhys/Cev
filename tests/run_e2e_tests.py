@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import builtins
 import json
 import os
 import re
@@ -654,7 +655,17 @@ def run_emergency_signal_check(
     return len(signal_cases), failures
 
 
+_QUIET_PASS = False
+
+
+def print(*args: Any, **kwargs: Any) -> None:  # noqa: A001
+    if _QUIET_PASS and args and isinstance(args[0], str) and args[0].startswith("[PASS]"):
+        return
+    builtins.print(*args, **kwargs)
+
+
 def main() -> int:
+    global _QUIET_PASS
     if hasattr(sys.stdout, "reconfigure"):
         try:
             sys.stdout.reconfigure(line_buffering=True)
@@ -664,6 +675,7 @@ def main() -> int:
     args = sys.argv[1:]
     case_timeout_sec = DEFAULT_CASE_TIMEOUT_SEC
     require_io_uring = False
+    _QUIET_PASS = False
     sanitize: str | None = None
     json_out: Path | None = None
     positional: list[str] = []
@@ -671,7 +683,7 @@ def main() -> int:
     while i < len(args):
         if args[i] == "--timeout":
             if i + 1 >= len(args):
-                print("Usage: run_e2e_tests.py <path-to-cevc> [cc-path] [--timeout <sec>] [--require-io-uring] [--sanitize <list>] [--json-out <path>]", file=sys.stderr)
+                print("Usage: run_e2e_tests.py <path-to-cevc> [cc-path] [--timeout <sec>] [--require-io-uring] [--sanitize <list>] [--json-out <path>] [-q]", file=sys.stderr)
                 return 2
             try:
                 case_timeout_sec = float(args[i + 1])
@@ -684,6 +696,9 @@ def main() -> int:
             i += 2
         elif args[i] == "--require-io-uring":
             require_io_uring = True
+            i += 1
+        elif args[i] in ("-q", "--quiet"):
+            _QUIET_PASS = True
             i += 1
         elif args[i] == "--sanitize":
             if i + 1 >= len(args):

@@ -1,6 +1,15 @@
 /* Linux raw-syscall io_uring async IO backend (zero liburing dependency). */
 
 #if defined(__linux__)
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define CEV_TSAN_ENABLED 1
+#endif
+#endif
+#if !defined(CEV_TSAN_ENABLED) && defined(__SANITIZE_THREAD__)
+#define CEV_TSAN_ENABLED 1
+#endif
+
 #ifdef CEV_TEST_FAULT_INJECT
 typedef int (*CevIoUringEnterHookFn)(int ring_fd,
                                      uint32_t to_submit,
@@ -212,6 +221,15 @@ static void *cev_io_uring_poller_proc(void *arg) {
         uint32_t head = atomic_load_explicit((_Atomic uint32_t *)os->uring_cq_head, memory_order_relaxed);
         uint32_t tail = atomic_load_explicit((_Atomic uint32_t *)os->uring_cq_tail, memory_order_acquire);
         int stop = 0;
+
+#ifdef CEV_TSAN_ENABLED
+        if (head != tail) {
+            /* TSan cannot observe happens-before across the Linux kernel io_uring
+             * mmap ring (sq_tail -> kernel -> cq_tail). Pair with the seq_cst
+             * active_tasks fetch_add executed in cev_io_uring_submit before SQE publish. */
+            (void)atomic_load_explicit((_Atomic int64_t *)&rt->active_tasks, memory_order_acquire);
+        }
+#endif
 
         while (head != tail) {
             CevIoUringCqe cqe = os->uring_cqes[head & cq_mask];
