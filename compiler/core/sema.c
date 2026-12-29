@@ -5286,6 +5286,171 @@ static SemaType *specialize_poly_inline_call(Sema *s, CevExpr *e, CevFnDecl *tmp
     return e->sema_type;
 }
 
+/*
+ * Synthesize (or reuse) a single-frame async wrapper thunk for a concrete
+ * 'inline fn' so it can be launched directly via spawn / await.all / await.any
+ * or executed via @offload without exposing 'inline' as a caller-visible
+ * concurrency barrier. The thunk body simply invokes 'inl_decl' directly, so
+ * MIR lowering expands 'inl_decl' in-place into the thunk's single frame.
+ */
+static CevFnDecl *get_or_create_inline_thunk(Sema *s, CevFnDecl *inl_decl) {
+    if (inl_decl == NULL) return NULL;
+    if (inl_decl->inline_thunk != NULL) {
+        return inl_decl->inline_thunk;
+    }
+
+    CevFnDecl *thunk = cev_arena_alloc(s->arena, sizeof(CevFnDecl), sizeof(void *));
+    if (thunk == NULL) { s->diags->oom = true; return NULL; }
+    memset(thunk, 0, sizeof(*thunk));
+
+    size_t tid = s->next_poly_id++;
+    int nlen = snprintf(NULL, 0, "%.*s__inline_thunk_%zu",
+                        (int)inl_decl->name.len, inl_decl->name.ptr, tid);
+    if (nlen <= 0) { s->diags->oom = true; return NULL; }
+    char *ncopy = cev_arena_alloc(s->arena, (size_t)nlen + 1u, 1u);
+    if (ncopy == NULL) { s->diags->oom = true; return NULL; }
+    (void)snprintf(ncopy, (size_t)nlen + 1u, "%.*s__inline_thunk_%zu",
+                   (int)inl_decl->name.len, inl_decl->name.ptr, tid);
+    thunk->name = cev_str_from(ncopy, (size_t)nlen);
+
+    CevStr pfx = (inl_decl->pkg_id < s->prog->pkg_count)
+                     ? s->prog->pkgs[inl_decl->pkg_id].mangle_prefix
+                     : cev_str_from("", 0u);
+    if (pfx.len > 0u) {
+        size_t llen = pfx.len + (size_t)nlen;
+        char *lcopy = cev_arena_alloc(s->arena, llen + 1u, 1u);
+        if (lcopy == NULL) { s->diags->oom = true; return NULL; }
+        memcpy(lcopy, pfx.ptr, pfx.len);
+        memcpy(lcopy + pfx.len, ncopy, (size_t)nlen + 1u);
+        thunk->link_name = cev_str_from(lcopy, llen);
+    } else {
+        thunk->link_name = thunk->name;
+    }
+
+    thunk->pkg_id = inl_decl->pkg_id;
+    thunk->file_id = inl_decl->file_id;
+    thunk->is_pub = false;
+    thunk->is_sync = false;
+    thunk->is_inline = false;
+    thunk->is_inline_thunk = true;
+    thunk->is_poly_template = false;
+    thunk->resolved_ret_type = inl_decl->resolved_ret_type;
+    thunk->span = inl_decl->span;
+
+    size_t pc = inl_decl->param_count;
+    thunk->param_count = pc;
+    thunk->local_count = pc;
+    CevExpr **call_args = NULL;
+    if (pc > 0u) {
+        thunk->params = cev_arena_alloc(s->arena, pc * sizeof(CevParam), sizeof(void *));
+        thunk->local_types = cev_arena_alloc(s->arena, pc * sizeof(SemaType *), sizeof(void *));
+        thunk->local_flags = cev_arena_alloc(s->arena, pc * sizeof(uint8_t), 1u);
+        call_args = cev_arena_alloc(s->arena, pc * sizeof(CevExpr *), sizeof(void *));
+        if (thunk->params == NULL || thunk->local_types == NULL ||
+            thunk->local_flags == NULL || call_args == NULL) {
+            s->diags->oom = true;
+            return NULL;
+        }
+        memset(thunk->params, 0, pc * sizeof(CevParam));
+        memset(thunk->local_flags, 0, pc * sizeof(uint8_t));
+        for (size_t k = 0u; k < pc; k++) {
+            thunk->params[k].name = inl_decl->params[k].name;
+            thunk->params[k].resolved_type = inl_decl->params[k].resolved_type;
+            thunk->params[k].local_id = k;
+            thunk->params[k].span = inl_decl->params[k].span;
+            thunk->local_types[k] = inl_decl->params[k].resolved_type;
+
+            CevExpr *arg_e = cev_arena_alloc(s->arena, sizeof(CevExpr), sizeof(void *));
+            if (arg_e == NULL) { s->diags->oom = true; return NULL; }
+            memset(arg_e, 0, sizeof(*arg_e));
+            arg_e->kind = EXPR_IDENT;
+            arg_e->span = inl_decl->params[k].span;
+            arg_e->as.ident.name = inl_decl->params[k].name;
+            arg_e->as.ident.is_local = true;
+            arg_e->as.ident.local_id = k;
+            arg_e->sema_type = inl_decl->params[k].resolved_type;
+            arg_e->is_lvalue = true;
+            arg_e->is_mutable = false;
+            call_args[k] = arg_e;
+        }
+    }
+
+    SemaType *inl_ft = make_fn_decl_type(s, inl_decl);
+    if (inl_ft == NULL) return NULL;
+
+    CevExpr *callee_e = cev_arena_alloc(s->arena, sizeof(CevExpr), sizeof(void *));
+    CevExpr *call_e = cev_arena_alloc(s->arena, sizeof(CevExpr), sizeof(void *));
+    CevStmt *stmt = cev_arena_alloc(s->arena, sizeof(CevStmt), sizeof(void *));
+    CevStmt **stmts = cev_arena_alloc(s->arena, sizeof(CevStmt *), sizeof(void *));
+    CevExpr *body = cev_arena_alloc(s->arena, sizeof(CevExpr), sizeof(void *));
+    if (callee_e == NULL || call_e == NULL || stmt == NULL || stmts == NULL || body == NULL) {
+        s->diags->oom = true;
+        return NULL;
+    }
+    memset(callee_e, 0, sizeof(*callee_e));
+    callee_e->kind = EXPR_IDENT;
+    callee_e->span = inl_decl->span;
+    callee_e->as.ident.name = inl_decl->name;
+    callee_e->as.ident.is_local = false;
+    callee_e->sema_type = inl_ft;
+
+    memset(call_e, 0, sizeof(*call_e));
+    call_e->kind = EXPR_CALL;
+    call_e->span = inl_decl->span;
+    call_e->as.call.callee = callee_e;
+    call_e->as.call.args = call_args;
+    call_e->as.call.arg_count = pc;
+    call_e->sema_type = inl_decl->resolved_ret_type;
+
+    memset(stmt, 0, sizeof(*stmt));
+    stmt->span = inl_decl->span;
+    if (inl_decl->resolved_ret_type == NULL || inl_decl->resolved_ret_type->kind == STY_VOID) {
+        stmt->kind = STMT_EXPR;
+        stmt->as.expr_stmt.expr = call_e;
+    } else {
+        stmt->kind = STMT_RETURN;
+        stmt->as.ret.value = call_e;
+    }
+    stmts[0] = stmt;
+
+    memset(body, 0, sizeof(*body));
+    body->kind = EXPR_BLOCK;
+    body->span = inl_decl->span;
+    body->as.block.stmts = stmts;
+    body->as.block.stmt_count = 1u;
+    body->sema_type = s->ty_void;
+    thunk->body = body;
+
+    size_t new_fn_count = s->prog->fn_count + 1u;
+    CevFnDecl **nfns = cev_arena_alloc(s->arena, new_fn_count * sizeof(CevFnDecl *), sizeof(void *));
+    if (nfns == NULL) { s->diags->oom = true; return NULL; }
+    if (s->prog->fn_count > 0u) {
+        memcpy(nfns, s->prog->fns, s->prog->fn_count * sizeof(CevFnDecl *));
+    }
+    nfns[s->prog->fn_count] = thunk;
+    s->prog->fns = nfns;
+    s->prog->fn_count = new_fn_count;
+
+    inl_decl->inline_thunk = thunk;
+    return thunk;
+}
+
+static bool rewrite_inline_call_to_thunk(Sema *s, CevExpr *call, CevFnDecl *inl_decl) {
+    CevFnDecl *thunk = get_or_create_inline_thunk(s, inl_decl);
+    if (thunk == NULL) return false;
+    if (call->as.call.callee->kind == EXPR_POSTFIX_FIELD) {
+        call->as.call.callee->as.field.is_pkg_fn = true;
+        call->as.call.callee->as.field.fn_decl = thunk;
+    } else if (call->as.call.callee->kind == EXPR_IDENT) {
+        call->as.call.callee->as.ident.is_local = false;
+        call->as.call.callee->as.ident.name = thunk->name;
+    }
+    SemaType *ft = make_fn_decl_type(s, thunk);
+    if (ft == NULL) return false;
+    call->as.call.callee->sema_type = ft;
+    return true;
+}
+
 static SemaType *check_expr(Sema *s, CevExpr *e) {
     if (e == NULL) return NULL;
     e->is_lvalue = false;
@@ -7439,11 +7604,9 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                 carg->as.call.callee->sema_type->kind == STY_FN &&
                 carg->as.call.callee->sema_type->as.fn.decl != NULL &&
                 carg->as.call.callee->sema_type->as.fn.decl->is_inline) {
-                cev_diag_errorf(s->diags, carg->span,
-                                "cannot use '@offload' on 'inline fn' '%.*s'; wrap it in a regular 'fn'",
-                                (int)carg->as.call.callee->sema_type->as.fn.decl->name.len,
-                                carg->as.call.callee->sema_type->as.fn.decl->name.ptr);
-                return NULL;
+                if (!rewrite_inline_call_to_thunk(s, carg, carg->as.call.callee->sema_type->as.fn.decl)) {
+                    return NULL;
+                }
             }
             carg->as.call.is_offloaded = true;
             e->sema_type = rt;
@@ -7743,10 +7906,9 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                 return NULL;
             }
             if (ct->kind == STY_FN && ct->as.fn.decl != NULL && ct->as.fn.decl->is_inline) {
-                cev_diag_errorf(s->diags, c->span,
-                                "cannot pass 'inline fn' '%.*s' directly to '%s'; wrap it in a regular 'fn'",
-                                (int)ct->as.fn.decl->name.len, ct->as.fn.decl->name.ptr, kw);
-                return NULL;
+                if (!rewrite_inline_call_to_thunk(s, c, ct->as.fn.decl)) {
+                    return NULL;
+                }
             }
             /* Escape checks for await.any run in post-pass monotone fixpoint. */
             if (is_any) {
@@ -8356,10 +8518,9 @@ static bool check_stmt(Sema *s, CevStmt *st) {
             return false;
         }
         if (ct->kind == STY_FN && ct->as.fn.decl != NULL && ct->as.fn.decl->is_inline) {
-            cev_diag_errorf(s->diags, call->span,
-                            "cannot 'spawn' an 'inline fn' '%.*s'; wrap it in a regular 'fn'",
-                            (int)ct->as.fn.decl->name.len, ct->as.fn.decl->name.ptr);
-            return false;
+            if (!rewrite_inline_call_to_thunk(s, call, ct->as.fn.decl)) {
+                return false;
+            }
         }
         if (type_contains_result(spawn_res_ty)) {
             cev_diag_errorf(s->diags, call->span,

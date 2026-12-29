@@ -1,0 +1,11 @@
+// EXPECT-ERROR: cannot pass pointer to local variable
+inline fn touch(p: .* i32) {
+    @yield();
+    p.* = 42;
+}
+
+fn main() i32 {
+    var x: i32 = 1;
+    spawn touch(x.&);
+    return x;
+}

@@ -1,0 +1,176 @@
+// E2E regression test: 'inline fn' directly in spawn / await.all / await.any / @offload
+// via compiler-synthesized single-frame async thunks (sync, async, polymorphic, cross-pkg, sret).
+const fs = import "std/fs";
+const time = import "std/time";
+
+global var g_spawn_sum: i32 = 0;
+global var g_spawn_done: i32 = 0;
+global var g_void_all_hits: i32 = 0;
+
+struct BigResult {
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+}
+
+fn offload_only_add(x: i32, y: i32) i32 {
+    @mode_require(offload);
+    return x + y;
+}
+
+inline fn pure_add(a: i32, b: i32) i32 {
+    return a + b;
+}
+
+inline fn async_double(x: i32) i32 {
+    @yield();
+    return x * 2;
+}
+
+inline fn poly_scale(comptime k: i32, x) {
+    @yield();
+    return x * k;
+}
+
+inline fn sync_spawn_worker(v: i32) {
+    _ = @atomic_fetch_add(g_spawn_sum.&, v);
+    _ = @atomic_fetch_add(g_spawn_done.&, 1);
+}
+
+inline fn async_spawn_worker(v: i32) {
+    @yield();
+    _ = @atomic_fetch_add(g_spawn_sum.&, v);
+    _ = @atomic_fetch_add(g_spawn_done.&, 1);
+}
+
+inline fn poly_spawn_worker(comptime mult: i32, v) {
+    @yield();
+    _ = @atomic_fetch_add(g_spawn_sum.&, v * mult);
+    _ = @atomic_fetch_add(g_spawn_done.&, 1);
+}
+
+// Self-spawning inline fn terminates at compile time because 'spawn' targets the synthesized thunk.
+inline fn countdown_spawn(n: i32) {
+    if (n <= 0) {
+        _ = @atomic_fetch_add(g_spawn_done.&, 1);
+        return;
+    }
+    _ = @atomic_fetch_add(g_spawn_sum.&, n);
+    @yield();
+    spawn countdown_spawn(n - 1);
+}
+
+sync fn launch_from_sync(v: i32) {
+    spawn async_spawn_worker(v);
+}
+
+inline fn void_bump() {
+    @yield();
+    _ = @atomic_fetch_add(g_void_all_hits.&, 1);
+}
+
+inline fn fast_race(v: i32) i32 {
+    @yield();
+    return v;
+}
+
+inline fn slow_race(v: i32) i32 {
+    time.sleep_ms(80);
+    return v;
+}
+
+inline fn offload_wrapper(x: i32, y: i32) i32 {
+    return offload_only_add(x, y);
+}
+
+inline fn big_offload_fn(seed: i64) BigResult {
+    @yield();
+    return BigResult {
+        a: seed + 1,
+        b: seed + 2,
+        c: seed + 3,
+        d: seed + 4,
+    };
+}
+
+fn main() i32 {
+    // 1. spawn on sync, async, polymorphic, from sync fn, and self-spawning inline fn.
+    spawn sync_spawn_worker(10);          // +10, done=1
+    spawn async_spawn_worker(20);         // +20, done=2
+    spawn poly_spawn_worker(3, 5);        // +15, done=3
+    launch_from_sync(7);                  // +7,  done=4
+    spawn countdown_spawn(3);             // +3+2+1=6, done=5 (at n==0)
+
+    while (@atomic_load(g_spawn_done.&) < 5) {
+        @yield();
+    }
+    const spawn_total = @atomic_load(g_spawn_sum.&);
+    if (spawn_total != 58) {
+        @println("FAIL spawn_total=", spawn_total);
+        return 1;
+    }
+
+    // 2. await.all with sync, async (reused twice), poly, and cross-package std/fs.stat (pub inline fn).
+    const (a1, a2, a3, a4, st_res) = await.all(
+        pure_add(3, 4),
+        async_double(11),
+        async_double(12),
+        poly_scale(4, 5),
+        fs.stat(".")
+    );
+    if (a1 != 7 || a2 != 22 || a3 != 24 || a4 != 20) {
+        @println("FAIL await.all values");
+        return 2;
+    }
+    const st = switch (st_res) {
+        case .Ok(s): s,
+        else: {
+            @println("FAIL fs.stat");
+            return 3;
+        }
+    };
+    if (st.kind != fs.FileKind.Dir) {
+        @println("FAIL fs.stat kind");
+        return 4;
+    }
+
+    // 3. await.all on void inline fn.
+    const (u0, u1) = await.all(void_bump(), void_bump());
+    _ = u0;
+    _ = u1;
+    if (@atomic_load(g_void_all_hits.&) != 2) {
+        @println("FAIL void await.all");
+        return 5;
+    }
+
+    // 4. await.any on async & polymorphic inline fn.
+    const r1 = await.any(fast_race(77), slow_race(99));
+    if (r1 != 77) {
+        @println("FAIL await.any r1=", r1);
+        return 6;
+    }
+    const r2 = await.any(poly_scale(6, 7), slow_race(88));
+    if (r2 != 42) {
+        @println("FAIL await.any r2=", r2);
+        return 7;
+    }
+
+    // 5. @offload on sync (Track 1), async (Track 2), poly, @mode_require(offload) wrapper, and sret struct.
+    const o1 = @offload(pure_add(100, 23));
+    const o2 = @offload(async_double(30));
+    const o3 = @offload(poly_scale(5, 9));
+    const o4 = @offload(offload_wrapper(19, 23));
+    const big = @offload(big_offload_fn(10));
+    if (o1 != 123 || o2 != 60 || o3 != 45 || o4 != 42) {
+        @println("FAIL offload scalars");
+        return 8;
+    }
+    if (big.a != 11 || big.b != 12 || big.c != 13 || big.d != 14) {
+        @println("FAIL offload sret");
+        return 9;
+    }
+
+    @println("inline_concurrency_ok");
+    return 0;
+}

@@ -1222,6 +1222,18 @@
       "expect_stdout": "nested_patterns_ok\n"
     },
     {
+      "name": "98_inline_fn_concurrency",
+      "file": "tests/e2e/lang/98_inline_fn_concurrency.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "inline_concurrency_ok\n"
+    },
+    {
       "name": "example_duplex_actor",
       "file": "examples/duplex_actor.cev",
       "opt_modes": [

@@ -564,7 +564,8 @@ void cev_sema_run_coloring_pass(CevProgram *prog, CevArena *arena, CevDiagList *
         } else {
             for (size_t i = 0u; i < prog->fn_count; i++) {
                 const CevFnDecl *fn = prog->fns[i];
-                if (!fn->is_extern && !fn->is_sync && !fn->is_inline && !fn->requires_offload) {
+                if (!fn->is_extern && !fn->is_sync && !fn->is_inline &&
+                    !fn->is_inline_thunk && !fn->requires_offload) {
                     visited[i] = 1u;
                     queue[qt++] = i;
                 }
@@ -1015,7 +1016,7 @@ void cev_sema_run_reachability_pass(CevProgram *prog,
         CevFnDecl *fn = prog->fns[i];
         fn->is_reachable = (visited[i] != 0u);
         if (fn->body != NULL && !fn->is_reachable && !fn->used_in_comptime &&
-            !fn->is_comptime && !fn->is_poly_template &&
+            !fn->is_comptime && !fn->is_poly_template && !fn->is_inline_thunk &&
             fn->pkg_id == 0u && !fn->is_pub && !fn->is_extern) {
             if (fn->name.len == 0u || fn->name.ptr[0] != '_') {
                 cev_diag_warningf(diags, fn->span,

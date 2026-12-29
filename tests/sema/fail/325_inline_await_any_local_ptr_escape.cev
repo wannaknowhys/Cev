@@ -1,0 +1,15 @@
+// EXPECT-ERROR: cannot pass pointer to local variable
+inline fn race_touch(p: .* i32) i32 {
+    @yield();
+    return p.*;
+}
+
+inline fn other() i32 {
+    @yield();
+    return 7;
+}
+
+fn main() i32 {
+    var x: i32 = 1;
+    return await.any(race_touch(x.&), other());
+}

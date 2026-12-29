@@ -520,6 +520,7 @@ struct CevFnDecl {
     bool is_c_variadic;   /* true for bodyless 'extern sync fn foo(fixed..., ...)' */
     bool is_reentrant;
     bool is_inline;       /* true for frontend-expanded 'inline fn' (adaptive sync/async) */
+    bool is_inline_thunk; /* true for compiler-synthesized async thunk wrapping an 'inline fn' */
     bool is_poly_template;/* true for polymorphic 'inline fn' template (specialized at call sites) */
     bool has_inferred_ret;/* true when poly 'inline fn' omits explicit return type */
     bool is_comptime;     /* true for compile-time-only 'comptime fn' */
@@ -547,6 +548,7 @@ struct CevFnDecl {
     SemaType **local_types;       /* [local_count] resolved types populated by sema */
     uint8_t *local_flags;         /* [local_count] CEV_LOCAL_* bitmask populated by sema */
     CevExpr *body;                /* EXPR_BLOCK, or NULL for bodyless extern declarations */
+    CevFnDecl *inline_thunk;      /* cached synthesized async thunk for spawn/await.all/await.any/@offload */
     CevSpan span;
 };
 

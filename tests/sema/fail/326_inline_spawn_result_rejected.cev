@@ -1,0 +1,13 @@
+// EXPECT-ERROR: cannot 'spawn' a function returning Result
+enum MyErr { Fail }
+
+inline fn may_fail(flag: bool) i32 ! MyErr {
+    @yield();
+    if (flag) { return MyErr.Fail; }
+    return 1;
+}
+
+fn main() i32 {
+    spawn may_fail(false);
+    return 0;
+}

@@ -371,7 +371,7 @@ native boundary → explicit conversion → dynamic value
 - **自适应 `sync`/`async` 与静态护栏**：
   - **自适应可用性**：Pass 3a 在调用图上做传递闭包分析（`inline_is_async`）——若 `inline fn` 体内及传递调用的内联子链中**不含非 `spawn` 异步操作**（无 `@yield`/`@offload`/`await.all`/`await.any`/`reentrant` 调用/异步 `fn` / `extern await fn`），则视为纯同步内联函数，可无缝从 `sync fn`、普通 `fn`、`reentrant fn`、错误 `handler`、`on_exit` 及 `--freestanding` 调用；若含传递异步操作，则允许在普通 `fn` / `reentrant fn` 中调用（挂起点融合至调用方 Frame），但在 `sync fn`、错误 `handler`、`on_exit` 或 `--freestanding` 中调用编译报错。
   - **`spawn` 纯度穿透**：若 `inline fn` 内部使用 `spawn`，允许从普通 `sync fn` / `fn` 调用，但 `sync_spawn_purity_pass` 沿内联边向上传递，禁止 `extern sync fn` 导出回调、`on_exit` 与错误 `handler` 传递调用。
-  - **严格禁令**：① 禁止 `inline -> inline` 直接或互递归循环（编译报错）；② 禁止取 `inline fn` 作为函数指针值（无独立符号地址）；③ 禁止对 `inline fn` 直接使用 `spawn`、`await.all`、`await.any` 或 `@offload`（需挂起根帧或独立调度的场景请显式封装为普通 `fn`）。
+  - **严格禁令**：① 禁止 `inline -> inline` 直接或互递归循环（编译报错）；② 禁止取 `inline fn` 作为函数指针值（无独立符号地址）；③ *（2026-12-29 修订放开）* 早期版本曾禁止对 `inline fn` 直接使用 `spawn`、`await.all`、`await.any` 或 `@offload`，现改为**允许直接使用**——Sema 为每个在并发/卸载位置被直接调用的具象 `inline fn`（含已完成特化的多态 `inline fn` 与跨包 `pub inline fn`）按需合成并缓存唯一内部异步 thunk（`is_inline_thunk`），在 MIR 降级期将原 `inline fn` 原地展开进该 thunk 的单个 Frame（零额外封装 Frame），同时保持 Route A 逃逸检查、`spawn` 禁止返回 `Result`、`sync` `spawn` 纯度与 `@mode_require(offload)` 静态校验全量生效（注：原禁令①禁 `inline -> inline` 递归与②禁函数指针不变）。
 
 ### 13.7 只读静态反射 `TypeNode` 与 MIR 同步 `@comptime`（2026-12-28 拍板定稿）
 

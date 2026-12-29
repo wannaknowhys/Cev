@@ -1,0 +1,14 @@
+// EXPECT-ERROR: requires '@offload' mode
+fn blocking_work() i32 {
+    @mode_require(offload);
+    return 9;
+}
+
+inline fn wrap_blocking() {
+    _ = blocking_work();
+}
+
+fn main() i32 {
+    spawn wrap_blocking();
+    return 0;
+}
