@@ -89,11 +89,12 @@ build\hello.exe
 Hello, Cev!
 ```
 
-查看显式 `sync`/`async` 分层与结构化并发（`spawn` / `await.all`）及分配器用法，可运行 [`examples/primes.cev`](examples/primes.cev) 与 [`examples/arena.cev`](examples/arena.cev)：
+查看显式 `sync`/`async` 分层、结构化并发（`spawn` / `await.all`）、显式分配器与可重入 `std/pipe` 流式管线用法，可运行 [`examples/primes.cev`](examples/primes.cev)、[`examples/arena.cev`](examples/arena.cev) 与 [`examples/pipe_wc.cev`](examples/pipe_wc.cev)：
 
 ```sh
 ./build/cevc examples/primes.cev -o build/primes && ./build/primes
 ./build/cevc examples/arena.cev -o build/arena && ./build/arena
+./build/cevc examples/pipe_wc.cev -o build/pipe_wc && ./build/pipe_wc
 ```
 
 ## 运行测试

@@ -89,11 +89,12 @@ Expected output:
 Hello, Cev!
 ```
 
-For a taste of Cev's explicit `sync`/`async` split and structured concurrency (`spawn` / `await.all`), see [`examples/primes.cev`](examples/primes.cev) and [`examples/arena.cev`](examples/arena.cev):
+For a taste of Cev's explicit `sync`/`async` split, structured concurrency (`spawn` / `await.all`), explicit allocators, and reentrant `std/pipe` streaming, see [`examples/primes.cev`](examples/primes.cev), [`examples/arena.cev`](examples/arena.cev), and [`examples/pipe_wc.cev`](examples/pipe_wc.cev):
 
 ```sh
 ./build/cevc examples/primes.cev -o build/primes && ./build/primes
 ./build/cevc examples/arena.cev -o build/arena && ./build/arena
+./build/cevc examples/pipe_wc.cev -o build/pipe_wc && ./build/pipe_wc
 ```
 
 ## Running Tests

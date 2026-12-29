@@ -50,8 +50,9 @@
 - [ ] **同步世界反向阻塞桥 `rt.block_on(...)`**（`DESIGN.md` §11.2）
   - 在非核心 Worker OS 线程上投递 SQE 并阻塞等 CQE（带核心异步 Worker TLS 自锁检测 panic）。
 
-- [ ] **Pipe / Stream 与 `stream.stop()`（唯一停止机制）**（`DESIGN.md` §5.2 / §9）
-  - 坚持全语言**无 task cancellation** 原则；落地基于可重入 frame 的 source / filter / drain 管道与 `stop()`（向 source 注入 EOF completion）。
+- [ ] **Pipe / Stream 后续演进：编译期 `inline` 反向依赖壳子与 `stream.stop()`**（`DESIGN.md` §5.2 / §9 / §13.6）
+  - 现状：基于可重入 frame 的统一两阶段 Push/Pull 管线 `std/pipe`（`pipe.Node`）已落地；但手写裸 `reentrant fn (pipe.Cmd)` 需重复编写 10 分支协议样板。
+  - 待办：待 Step 3C-3（多态 `inline fn` / `comptime` 特化）落地后，为 `std/pipe` 补充编译期特化的 `source` / `tap` / `transform` / `drain` 反向依赖壳子（用户写强类型 `inline fn` 回调，异步挂起点直接融进宿主 `reentrant` Frame，零间接调用、零额外堆 Frame、自动补齐 Push/Pull 与全量控制消息，复杂 N:M 节点保留裸 `reentrant fn` 逃生口）；并坚持无 task cancellation 原则，按需补齐向 source 注入 EOF completion 的 `stream.stop()`。
 
 - [ ] **控制流与块清理收尾**（`DESIGN.md` §18 Q25）
   - 具名 `switch` 的 `continue :label val`（Milestone 4 延后项）。

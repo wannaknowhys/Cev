@@ -6,6 +6,15 @@
       "expect_stdout": "Hello, Cev!\n"
     },
     {
+      "file": "examples/pipe_wc.cev",
+      "expect_rc": 0,
+      "expect_stdout": "lines: 3\n",
+      "cleanup_files": [
+        "pipe_wc_input.tmp",
+        "pipe_wc_output.tmp"
+      ]
+    },
+    {
       "name": "01_fn_arith_control",
       "file": "tests/e2e/lang/01_fn_arith_control.cev",
       "opt_modes": [

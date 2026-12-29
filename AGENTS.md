@@ -13,7 +13,7 @@ Cev is a statically typed systems programming language with an explicit `sync`/`
 - `tests/` — Automated verification suites: `check_rt_abi.py`, `run_syntax_tests.py`, `run_sema_tests.py`, `run_ir_lint.py`, `run_runtime_tests.py`, `run_e2e_tests.py`.
 - `tools/` — Unified local/CI differential runner (`ci.py`, schema template `ci.example.json`).
 - `docs/` — Modular language design chapters (`docs/design/`) and open-question research memos (`docs/decisions/`).
-- `examples/` — Minimal runnable `.cev` examples (`hello.cev`, `primes.cev`, `arena.cev`).
+- `examples/` — Minimal runnable `.cev` examples (`hello.cev`, `primes.cev`, `arena.cev`, `pipe_wc.cev`).
 
 ## Authoritative Documentation & Lifecycle
 

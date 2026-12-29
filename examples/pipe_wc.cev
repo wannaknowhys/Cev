@@ -1,0 +1,136 @@
+// Demo: file -> line counter -> file, wired through std/pipe.
+// Writes a small text file, streams it through a bidirectional Push/Pull
+// counting node, verifies the copied output, and prints the line count.
+// Deterministic: 3 lines.
+
+const mem = import "std/mem";
+const buf = import "std/buf";
+const str_mod = import "std/str";
+const io = import "std/io";
+const pipe = import "std/pipe";
+const fs = import "std/fs";
+const fmt = import "std/fmt";
+const stdio = import "std/stdio";
+
+// Bidirectional Push/Pull pass-through node that counts newline bytes as chunks flow by.
+reentrant fn line_counter(count: .* u64) (pipe.Cmd) pipe.Reply ! io.IoError {
+    var up: ?pipe.Node = null;
+    var down: ?pipe.Node = null;
+    while (true) {
+        const cmd: pipe.Cmd = receive;
+        switch (cmd) {
+            case .Wire(pair): {
+                up = pair.0;
+                down = pair.1;
+                reply .Ok(.Continue);
+            }
+            case .Start: {
+                reply .Ok(.Continue);
+            }
+            case .OnChunk(bytes): {
+                for (b in bytes) {
+                    if (b == '\n') { count.* += 1; }
+                }
+                if (down == null) {
+                    reply .Ok(.Continue);
+                } else {
+                    const r = down.?(cmd);
+                    reply r;
+                }
+            }
+            case .Pull(dst): {
+                if (up == null) {
+                    reply .Invalid(0);
+                } else {
+                    const r = up.?(.Pull(dst));
+                    switch (r) {
+                        case .Ok(rep): {
+                            switch (rep) {
+                                case .Bytes(n): {
+                                    for (b in dst[0..n]) {
+                                        if (b == '\n') { count.* += 1; }
+                                    }
+                                    reply .Ok(.Bytes(n));
+                                }
+                                else: { reply .Ok(rep); }
+                            }
+                        }
+                        else: { reply r; }
+                    }
+                }
+            }
+            case .Eof, .Flush: {
+                if (down == null) {
+                    reply .Ok(.Continue);
+                } else {
+                    const r = down.?(cmd);
+                    reply r;
+                }
+            }
+            case .Error(_): {
+                if (down == null) {
+                    reply .Ok(.Stop);
+                } else {
+                    const r = down.?(cmd);
+                    reply r;
+                }
+            }
+            case .Pause, .Resume: {
+                if (up == null) {
+                    reply .Ok(.Continue);
+                } else {
+                    const r = up.?(cmd);
+                    reply r;
+                }
+            }
+            case .Quit(dir): {
+                pipe.propagate_quit(dir, up, down);
+                reply .Ok(.Continue);
+                break;
+            }
+        }
+    }
+}
+
+fn main() i32 {
+    const a: mem.Allocator = mem.mi_allocator();
+    const expected: str = "alpha\nbeta\ngamma\n";
+    const src_path: str = "pipe_wc_input.tmp";
+    const dst_path: str = "pipe_wc_output.tmp";
+
+    defer {
+        _ = fs.remove_file(src_path);
+        _ = fs.remove_file(dst_path);
+    }
+    fs.write_file(src_path, expected).@unwrap();
+
+    var lines: u64 = 0;
+    {
+        var sf: fs.File = fs.open_mode(src_path, .ReadOnly).@unwrap();
+        defer { _ = fs.close(sf.&); }
+        var df: fs.File = fs.open_mode(dst_path, .WriteCreateTrunc).@unwrap();
+        defer { _ = fs.close(df.&); }
+
+        const nodes: [3] pipe.Node = [
+            fs.file_node(sf.&, 4096),
+            line_counter(lines.&),
+            fs.file_node(df.&, 0),
+        ];
+        var p: pipe.Pipe = pipe.build(nodes[..]).@unwrap();
+        pipe.run(p.&).@unwrap();
+    }
+
+    var copied: buf.Buf = fs.read_file(a, dst_path).@unwrap();
+    defer { buf.deinit(copied.&); }
+    const content_ok: bool = str_mod.eql(buf.as_str(copied.&), expected);
+
+    var out: buf.Buf = buf.new(a);
+    defer { buf.deinit(out.&); }
+    fmt.append_str(out.&, "lines: ").@unwrap();
+    fmt.append_u64(out.&, lines).@unwrap();
+    fmt.append_str(out.&, "\n").@unwrap();
+    stdio.stdout_write(buf.as_slice(out.&)).@unwrap();
+
+    if ((lines == 3) && content_ok) { return 0; }
+    return 1;
+}
