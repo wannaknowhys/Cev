@@ -169,15 +169,19 @@ def expand_run_cases(
     return expanded, skipped, probe_failures
 
 
-def _merge_asan_options(base_env: dict[str, str], extra_opts: list[str]) -> dict[str, str]:
-    env = dict(base_env)
-    cur = env.get("ASAN_OPTIONS", "").strip()
+def _merge_san_var(env: dict[str, str], var_name: str, extra_opts: list[str]) -> None:
+    cur = env.get(var_name, "").strip()
     parts = [p for p in cur.split(":") if p]
     for opt in extra_opts:
         key = opt.split("=", 1)[0]
         parts = [p for p in parts if p.split("=", 1)[0] != key]
         parts.append(opt)
-    env["ASAN_OPTIONS"] = ":".join(parts)
+    env[var_name] = ":".join(parts)
+
+
+def _merge_asan_options(base_env: dict[str, str], extra_opts: list[str]) -> dict[str, str]:
+    env = dict(base_env)
+    _merge_san_var(env, "ASAN_OPTIONS", extra_opts)
     env.setdefault("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
     return env
 
@@ -586,10 +590,13 @@ def run_emergency_signal_check(
             "errors": "replace",
         }
         if sanitize:
-            popen_kwargs["env"] = _merge_asan_options(
+            env = _merge_asan_options(
                 os.environ,
                 ["handle_sigint=0", "handle_sigterm=0", "detect_leaks=0", "halt_on_error=1", "exitcode=42"],
             )
+            # Emergency exit intentionally skips worker join (DESIGN §11.4 invariant 4).
+            _merge_san_var(env, "TSAN_OPTIONS", ["report_thread_leaks=0", "halt_on_error=1", "exitcode=42"])
+            popen_kwargs["env"] = env
         if os.name == "nt":
             popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         else:
