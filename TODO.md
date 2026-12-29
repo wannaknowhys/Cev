@@ -1,7 +1,7 @@
 # Cev TODO（放行边界与后续演进待办）
 
 > 与根目录 [`DESIGN.md`](DESIGN.md)（专题分章见 [`docs/design/`](docs/design/)）、[`DONE.md`](DONE.md) 并列维护，记录已明确“暂时放行”的工程边界及后续排期任务；已完成并验证的条目按规范原文归档至 `DONE.md`。
-> 基线：GitHub Actions 8-job CI（Linux LLVM 19–22 含 LLVM 22 `--require-io-uring`、Windows Clang+MSVC 差分、macOS arm64 Homebrew LLVM、Alpine musl 静态构建、Linux ASan+UBSan 全范围）全套测试 `-Werror` 零警告通过（`reentrant fn`、`?T` niche、包级 `init()`/`fini()`、`std/mem`、`std/io`、`std/stdio`、`std/fs` `io_uring`/IOCP、`std/log`、`std/time`、`std/cpu`、hosted/embedded 信号隔离、`@offload` 挂起亲和性）。
+> 基线：GitHub Actions 9-job CI（Linux LLVM 19–22 含 LLVM 22 `--require-io-uring`、Windows Clang+MSVC 差分、macOS arm64 Homebrew LLVM、Alpine musl 静态构建、Linux ASan+UBSan 全范围、Linux TSan runtime+e2e）全套测试 `-Werror` 零警告通过（`reentrant fn`、`?T` niche、包级 `init()`/`fini()`、元组与多态 `inline fn`、`comptime fn` 与静态反射 `TypeNode`/`Node`、`std/mem`、`std/vec`、`std/str`、`std/buf`、`std/fmt`、`std/json`、`std/path`、`std/io`、`std/pipe`、`std/stdio`、`std/os`、`std/fs` `io_uring`/IOCP、`std/log`、`std/time`、`std/cpu`、hosted/embedded 信号隔离、`@offload` 挂起亲和性、`--sanitize` IR 插桩与 Debug/ReleaseSafe 运行时状态断言）。
 
 ---
 
@@ -19,9 +19,9 @@
   - 现状：`cev_fast_call_sqe` / `cev_fast_ret_cqe` 仅在调用/返回与 `@yield()` 边界检查时间片；函数内部无调用、无 `@yield()` 的纯算术死循环或超长循环不插编译器轮询桩。
   - 说明：按系统级语言零隐藏税原则刻意放行；长耗时 CPU 任务由调用方显式 `@offload(...)` 或函数首行 `@mode_require(offload);` 约束。仅在未来真实基准/调度需求明确时再评估可选安全模式抢占桩。
 
-- [ ] **包级 `CevRtConfig` 默认配置（库模式 vs `main` 可执行入口）**（`cev.pkg`、`compiler/core/codegen_ll.c`）
-  - 现状：`CevRtConfig` 已包含 `num_workers`、`max_blocking_threads`（`soft_cap`）、`max_blocking_hard_cap`（`hard_cap`）与 `blocking_idle_timeout_ms`，零值统一按可用逻辑核数自动估算；库嵌入大宿主进程时需由调用方显式限流（已在 `runtime/cev_rt.h` 注释警示）。
-  - 待办：后续在包清单中支持分别声明作为库被嵌入时的默认 `CevRtConfig` 与 `main` 独立入口时的默认 `CevRtConfig`。
+- [ ] **运行时配置三层模型：`cev.pkg` 默认配置 + 可选前导启动钩子（与 `on_exit` 对偶）**（`cev.pkg`、`compiler/core/codegen_ll.c`、`runtime/cev_rt.h`）
+  - 现状：`CevRtConfig` 已包含 `num_workers`、`sq_capacity`、`cq_capacity`、`timeslice_us`、`max_blocking_threads`（`soft_cap`）、`max_blocking_hard_cap`（`hard_cap`）与 `blocking_idle_timeout_ms`，零值统一按可用逻辑核数自动估算；生产运行时坚持零隐式 `getenv`；嵌入/库模式下 C 宿主自持 `main` 调 `cev_rt_init(&rt, &cfg)` 已打通（大宿主进程需由调用方显式限流，已在 `runtime/cev_rt.h` 注释警示）。
+  - 待办：① **层 1（包清单静态默认）**：在 `cev.pkg` 中支持分别声明作为库被嵌入时的默认 `CevRtConfig` 与 `main` 独立入口时的默认 `CevRtConfig`；② **层 2（可选纯同步前导启动钩子）**：评估与 `sync fn on_exit(code: i32) i32` 严格对偶的前导钩子（如 `sync fn on_configure(cfg: .* RtConfig)`，在 `cev_os_set_process_args` 之后、`cev_rt_init` 之前调用，同级纯 `sync`/禁 `spawn` 静态护栏），让独立程序自行解析 CLI/环境变量修改 `CevRtConfig` 而无需 runtime 引入隐式 `getenv`；③ **测试矩阵升级**：前导启动钩子落地后，将当前位于 `tests/runtime/test_rt_mpmc.c` 的并发参数配置扫描矩阵扩展/迁移至使用该可选前导钩子，直接驱动 `.cev` e2e 并发用例扫多组 `num_workers`/`timeslice_us`/`sq_capacity`。
 
 - [ ] **C FFI 聚合类型按值跨界拦截放行**（`compiler/core/sema.c` `check_c_abi_type`、`DESIGN.md` §11）
   - 现状：`extern` 边界当前拒绝按值传/返 `str`、数组、带载荷 `enum` 与 `struct`（要求显式传指针 `.* T` 与 `.ptr`/`.len`）；bodyless `extern sync fn` 已支持 C 可变参数调用 `...`（Step 3D-1）。
