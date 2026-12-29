@@ -6,7 +6,7 @@ Cev is a statically typed systems programming language with an explicit `sync`/`
 
 ## Repository Map
 
-- `compiler/include/`, `compiler/core/` — `cev_core` static library (lexer, parser, AST, sema, frontend `comptime fn` evaluator, escape/callgraph analysis, MIR `@comptime` / `TypeNode` evaluator in `comptime.c`, CFG-MIR lowering, `frame_plan`, LLVM IR codegen). Zero file I/O, zero global mutable state, pure ISO C11, zero third-party dependencies.
+- `compiler/include/`, `compiler/core/` — `cev_core` static library (lexer, parser, AST, sema, frontend `comptime fn` evaluator in `sema_comptime.c`, escape/callgraph analysis, MIR `@comptime` / `TypeNode` evaluator in `comptime.c`, CFG-MIR lowering, `frame_plan`, LLVM IR codegen). Zero file I/O, zero global mutable state, pure ISO C11, zero third-party dependencies.
 - `compiler/cli/` — `cevc` CLI driver, package discovery (`pkg_loader`), compiler/linker invocation, content-addressed object cache.
 - `runtime/` — Freestanding C11 runtime core (`cev_rt.c`, `cev_rt.h`), allocator (`cev_alloc.c`), Windows `-nostdlib` primitives (`cev_win_nostdlib.c`), and `runtime/os/` platform adapters (Win32 IOCP, Linux raw-syscall `io_uring`, POSIX offload, signals, timers).
 - `std/` — Standard library packages (`mem`, `reflect`, `str`, `buf`, `fmt`, `path`, `io`, `pipe`, `stdio`, `os`, `fs`, `log`, `time`, `cpu`), each with a `cev.pkg` manifest and platform-suffixed implementation files where needed.

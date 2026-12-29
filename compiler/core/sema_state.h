@@ -1,0 +1,195 @@
+#ifndef CEV_SEMA_STATE_H
+#define CEV_SEMA_STATE_H
+
+#include "sema.h"
+#include "sema_internal.h"
+#include "comptime.h"
+
+/*
+ * Private semantic-analyzer state and cross-module seam shared strictly
+ * between `sema.c` and `sema_comptime.c`. Not part of the public compiler API.
+ */
+
+typedef struct {
+    CevStr name;
+    SemaType *type;
+    bool is_const;
+    size_t local_id;
+    size_t comptime_depth;
+    CevSpan span;
+    bool check_unused;
+    bool used;
+} SemaVar;
+
+typedef struct SemaScope SemaScope;
+struct SemaScope {
+    SemaScope *parent;
+    SemaVar *vars;
+    size_t count;
+    size_t cap;
+};
+
+typedef struct TargetFrame TargetFrame;
+struct TargetFrame {
+    TargetFrame *parent;
+    bool is_loop;
+    bool has_label;
+    CevStr label;
+    CevSpan label_span;
+    bool used_break;
+    bool used_continue;
+    bool in_defer;
+    size_t id;
+    SemaType *value_type;
+    bool has_value_break;
+    CevExpr **break_vals;
+    size_t break_val_count;
+    size_t break_val_cap;
+};
+
+typedef enum {
+    CTV_NONE = 0,
+    CTV_TYPE,
+    CTV_INT,
+    CTV_BOOL,
+    CTV_STR
+} CtValKind;
+
+typedef struct {
+    CtValKind kind;
+    SemaType *ty;          /* concrete SemaType (for CTV_INT/BOOL/STR; s->ty_type for CTV_TYPE) */
+    SemaType *type_val;    /* non-NULL when kind == CTV_TYPE */
+    bool is_signed;
+    int64_t i64;
+    uint64_t u64;
+    bool bval;
+    const uint8_t *sbytes;
+    size_t slen;
+} CtVal;
+
+typedef struct {
+    CevStr name;
+    bool is_const;
+    CtVal val;
+} CtLocal;
+
+typedef struct CtScope CtScope;
+struct CtScope {
+    CtScope *parent;
+    CtLocal *vars;
+    size_t count;
+    size_t cap;
+};
+
+typedef struct CtEvalCtx CtEvalCtx;
+struct CtEvalCtx {
+    CtScope *scope;
+    const CevFnDecl *fn;
+    size_t depth;
+    bool has_return;
+    CtVal ret_val;
+    bool has_break;
+    bool has_continue;
+    bool has_target_label;
+    CevStr target_label;
+    bool failed;
+    size_t active_cache_idx;
+    bool has_active_cache;
+    bool in_tail_return;
+    size_t aux_emit_ordinal;
+};
+
+typedef struct {
+    const CevFnDecl *fn;
+    CtVal *args;
+    size_t arg_count;
+    uint64_t hash;
+    uint8_t state; /* 1 = EVALUATING, 2 = SHELL_READY, 3 = DONE, 4 = FAILED */
+    CtVal result;
+} CtFnCacheEntry;
+
+typedef struct {
+    CevArena *arena;
+    CevDiagList *diags;
+    CevProgram *prog;
+    CevRuntimeMode runtime_mode;
+    SemaScope *scope;
+    TargetFrame *targets;
+    size_t next_target_id;
+    uint32_t cur_pkg_id;
+    uint32_t cur_file_id;
+    CevFnDecl *cur_fn;
+    SemaType *cur_ret_type;
+    const CevExpr *allow_mode_require_expr;
+    const CevExpr *allow_sync_spawn_call;
+    size_t cur_receive_count;
+    size_t in_comptime_depth;
+    bool allow_type_type;
+    CtEvalCtx *ct_ctx;
+    size_t ct_steps;
+    bool ct_step_limit_hit;
+    CtFnCacheEntry *ct_cache;
+    size_t ct_cache_count;
+    size_t ct_cache_cap;
+    size_t *ct_cache_buckets; /* 0 = empty, otherwise (cache_idx + 1) */
+    size_t ct_cache_bucket_cap;
+    size_t next_ct_decl_id;
+    uint8_t *global_ct_state; /* 0 = unvisited, 1 = visiting, 2 = done, 3 = failed */
+    CtVal *global_ct_vals;
+    uint8_t *typedef_state; /* 0 = unvisited, 1 = visiting, 2 = done */
+    bool decl_types_ready;  /* true once Pass 0 has resolved all struct/enum/typedef decls */
+
+    SemaType *ty_void;
+    SemaType *ty_bool;
+    SemaType *ty_i8;
+    SemaType *ty_i16;
+    SemaType *ty_i32;
+    SemaType *ty_i64;
+    SemaType *ty_isize;
+    SemaType *ty_u8;
+    SemaType *ty_u16;
+    SemaType *ty_u32;
+    SemaType *ty_u64;
+    SemaType *ty_usize;
+    SemaType *ty_f32;
+    SemaType *ty_f64;
+    SemaType *ty_str;
+    SemaType *ty_type;
+    SemaType *ty_untyped_int;
+    SemaType *ty_untyped_char;
+    SemaType *ty_untyped_float;
+    SemaType *ty_null;
+    SemaType *ty_untyped_dot_variant;
+    SemaType *ty_untyped_empty_slice;
+    size_t next_result_id;
+} Sema;
+
+/* Helpers provided by sema.c for sema_comptime.c */
+SemaType *cev_sema_make_type(Sema *s, SemaTypeKind kind);
+bool cev_sema_same_base_type(const SemaType *a, const SemaType *b, bool check_const);
+bool cev_sema_int_literal_fits(CevStr text, bool is_neg, const SemaType *target);
+bool cev_sema_int_type_bounds(const SemaType *t, int64_t *out_min, int64_t *out_max, uint64_t *out_umax);
+bool cev_sema_extract_int_pat_value(CevExpr *lit, const SemaType *ty, int64_t *out_s, uint64_t *out_u);
+SemaType *cev_sema_resolve_type(Sema *s, const CevType *t);
+bool cev_sema_resolve_import_alias(const Sema *s, CevStr alias, uint32_t *out_pkg_id);
+CevStr cev_sema_pkg_display_name(const Sema *s, uint32_t pkg_id);
+SemaVar *cev_sema_lookup_var(Sema *s, CevStr name);
+CevFnDecl *cev_sema_lookup_fn(Sema *s, CevStr name);
+CevFnDecl *cev_sema_lookup_fn_in_pkg(const Sema *s, uint32_t pkg_id, CevStr name);
+CevGlobalDecl *cev_sema_lookup_global(const Sema *s, CevStr name);
+CevGlobalDecl *cev_sema_lookup_global_in_pkg(const Sema *s, uint32_t pkg_id, CevStr name);
+
+/* Frontend comptime evaluator entry points provided by sema_comptime.c */
+bool cev_sema_ct_type_is_supported_val(const SemaType *t);
+CtLocal *cev_sema_ct_lookup_var(CtScope *sc, CevStr name);
+bool cev_sema_eval_comptime_fn_call(Sema *s,
+                                    CevFnDecl *fn,
+                                    CevExpr **args,
+                                    size_t arg_count,
+                                    CevSpan call_span,
+                                    CtVal *out_val);
+bool cev_sema_eval_comptime_usize(Sema *s, const CevExpr *e, uint64_t *out_val);
+CevComptimeVal *cev_sema_ct_val_to_comptime_val(Sema *s, const CtVal *v);
+bool cev_sema_try_eval_comptime_type_call_expr(Sema *s, const CevExpr *e, SemaType **out_ty);
+
+#endif /* CEV_SEMA_STATE_H */
