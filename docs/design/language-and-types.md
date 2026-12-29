@@ -405,7 +405,7 @@ native boundary → explicit conversion → dynamic value
 - **按址迭代 `x.&` 可变性与安全规则**：
   - **只读放行、自动推导**：对可变数组 `[N] T`（非 `const`）或可变切片 `[] T` 使用 `for (x.& in seq)` 时，`x` 推导为可变指针 `.* T`（允许原地修改 `x.* = ...`）；对只读切片 `[] const T`、只读数组 `const [N] T` 或 `str` 使用 `for (x.& in seq)` 时，放行并将 `x` 推导为只读指针 `.* const T` / `.* const u8`（企图通过 `x.*` 写入编译报错）。
   - **安全禁令**：禁止对临时右值数组（如 `for (x.& in [1, 2, 3])`）取元素地址；对局部数组执行 `for (x.& in local_arr)` 自动标记数组根地址已取并接入 Route A 逃逸污点追踪（阻止返回或逃逸指向局部数组元素的指针）。
-- **明确排除项**：不引入 `do-while` 与 C 式三段 `for (init; cond; step)`；跨编译期静态展开（遍历 `TypeNode.fields` / `args...`）归属 Step 3C-3（*[规划中]*）。
+- **明确排除项**：不引入 `do-while` 与 C 式三段 `for (init; cond; step)`；编译期 `TypeNode` 反射切片与异构元组/`args...` 静态展开已于 Step 3C-3 落地（见 §13.10）。
 
 ### 13.9 `comptime fn`、`@emit struct`/`@emit enum` 固定字段类型合成与 `@compile_error`（2026-12-28 拍板落地）
 
@@ -422,3 +422,23 @@ native boundary → explicit conversion → dynamic value
   - 同时支持 `typedef` 命名构造（`typedef U32Vec = Vec(u32); U32Vec{ ... }`、`MyEither.Left(42)`）与直接内联构造（`Vec(u32){ ... }`、`vec.Vec(u32){ ... }`、`Either(i32, str).Left(42)`、`Either(i32, str).None`）。
   - 数组长度 `[N] T` 放开至任意编译期 `usize` 常量表达式（整数字面量、`@size`/`@align`、按需 3 态防环解析的 `global const`、`comptime` 局部/形参、`comptime fn` 标量调用及溢出检查的整数算术/位运算表达式，结果须 `> 0`）。
   - 新增 **`@compile_error(msg)`**：在 `comptime fn` 内接受编译期 `str`（在普通代码内接受字符串字面量），命中时立即以清晰报错中断当前编译与求值链，避免模板式级联长报错；求值器保留硬预算（1M 步 / 128 层深度）与全档位整数溢出/除零拦截。
+
+### 13.10 实变量优先多态 `inline fn`、编译期展开、`.@type`/`.@field` 与 `std/vec`（2026-12-29 拍板落地）
+
+- **多态 `inline fn`（严格仅限 `inline fn`）**：
+  - 普通 `fn` / `sync fn` / `extern fn` / `reentrant fn` 继续强制要求完整静态类型签名；仅 `inline fn` 支持三项调用点特化能力：
+    1. **无类型实变量形参**：`inline fn push(v, item)` 按调用点实参类型自动定型；纯未定型字面量（如 `42`、`null`、`.None`）通过 AST 替换前传至展开体，使 `vec.push(v.&, 42)!` 无摩擦收敛至 `Elem` 类型。
+    2. **显式 `comptime` 形参**：`inline fn new(comptime T: type, alloc: mem.Allocator) Vec(T)` 或 `comptime factor: usize`，支持类型或编译期标量，并允许后续形参与显式返回类型直接引用前面的 `comptime` 形参。
+    3. **异构可变元组包 `args...`**：仅允许作为 `inline fn` 的最后一个形参（禁止 `comptime args...`），将调用点剩余实参打包为具体匿名元组 `(T0, T1, ...)`（0 实参打包为 `void`/`()`），供编译期 `for` 展开消费；同型切片糖 `...[] const T` 延至 3D。
+  - **可选返回类型推导**：多态 `inline fn` 可省略返回类型（由各活跃 `return` 分支统一推导，无值返回推为 `void`），也可显式标注（含引用 `comptime` 形参的类型，如 `Vec(T) ! mem.AllocError`）。
+  - **缓存、递归与零符号保证**：调用点按 `(模板, 实参类型列表, comptime 实参列表)` 缓存并在定义包作用域卫生特化为具体 `inline fn`（相同实参类型递归特化立即报循环错，最大特化深度 128）；下游沿用 §13.6 纯前端展开管线，**绝不发射任何多态模板或特化体的独立 LLVM IR 函数符号**，天然保持 `sync`/`async` 自适应与 `--freestanding` 兼容。
+- **对称编译期类型提取 `.@type` 与字段访问 `.@field(name)`**：
+  - **`expr.@type`**（不求值，严格编译期 `type`）：与运行期只读描述 `@type_node(T)`/`expr.@type_node` 彻底分家，仅允许绑定至 `const T: type = expr.@type;` 或 `const T = expr.@type;`（禁止 `var`、禁止用作运行期值、禁止加括号 `.@type()`），用于实变量优先泛型从容器壳体反推元素类型（如 `const Elem: type = v.*.ptr.?.*.@type;`）。
+  - **`expr.@field(name)`**：接受编译期已知 `str`（支持链式 `user.@field("addr").@field("city")`），**严格要求显式解引用**（指针必须写 `p.*.@field(f.name)`，直接对指针使用报编译错）；字段缺失报编译错；Sema 原地改写为普通 `EXPR_POSTFIX_FIELD`，左值可变性、赋值、`.&` 取址与 Route A 逃逸检查完全同构于 `val.foo`，零运行期开销。
+- **编译期 `if`/`switch` 死分支剪除与 `for` 静态展开（零 DOM 反射）**：
+  - **`if (ct_cond)`**：条件为编译期 `bool` 时在类型检查前剪除死分支（死分支中的 `@compile_error` 或类型不匹配操作不触发）。
+  - **`switch (x.@type_node.*)` / `switch (@type_node(T).*)` / 标量编译期 `switch`**：按编译期目标类型剪除未命中分支；当命中分支仅使用可折叠反射元信息（`st.name`/`.size`/`.align`/`.fields.len`/`for (f in st.fields)`、`f.name`/`.offset`/`.field_type`、`i.bits`/`.signed`/`.is_size`、`en.variants`、`tup.elems`、`ft.params` 等）时完全零 DOM 展开（不发射运行期 `switch` 与 `@cev_tn_` 全局引用）；当分支将 `StructType`/`EnumType`/`TupleType`/`FnType` 用作运行期 DOM 值或动态下标时自动回退运行期 DOM `switch`；整数 `switch` 仍严格保持必须存在 `else:` 的穷尽契约。
+  - **编译期 `for` 静态展开**：同一 `for (a in seq)` / `for (i, a in seq)` / `for (a.& in seq)` 语法无缝扩展至异构元组（含 `args...` 与 0 元 `()`）及编译期反射切片（`st.fields`/`en.variants`/`tup.elems`/`ft.params`），静态展开每一轮并支持 `break`/`continue` 重写；反射切片展开禁止 `x.&`。
+- **真实参数化标准库 `std/vec`**：
+  - 纯 `comptime fn` + 多态 `inline fn` 实现（零 OOP/零 `self`、100% 支持 `--freestanding` 与 `@comptime`）：提供 `VecError { Empty }`、`Vec(T)`（拒绝 0 字节 ZST 元素）、`new`、`with_capacity`、`deinit`、`clear`、`len`、`is_empty`、`capacity`、`reserve`、`push`、`pop -> T ! VecError`、`get`、`get_ptr -> ?.* T`、`as_slice`、`as_const_slice`。
+  - *注*：`std/pipe` 编译期 `inline` 壳子按需另行演进，不与核心容器强绑定。

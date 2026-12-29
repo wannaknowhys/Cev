@@ -1,0 +1,12 @@
+// EXPECT-ERROR: compile error: floats are not supported here
+inline fn only_int(x) i64 {
+    switch (x.@type_node.*) {
+        case .Int(_): { return x.@cast(i64); }
+        else: { @compile_error("floats are not supported here"); }
+    }
+}
+
+fn bad() i64 {
+    const f: f64 = 3.14;
+    return only_int(f);
+}

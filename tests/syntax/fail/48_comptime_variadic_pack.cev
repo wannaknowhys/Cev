@@ -1,0 +1,4 @@
+// EXPECT-ERROR: variadic tuple pack 'args...' cannot be marked 'comptime'
+inline fn bad(comptime args...) void {
+    _ = args;
+}

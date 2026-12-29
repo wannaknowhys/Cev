@@ -847,7 +847,7 @@ static void compute_program_summaries(CevArena *arena,
         any_changed = false;
         for (size_t fi = 0u; fi < prog->fn_count && !diags->oom; fi++) {
             const CevFnDecl *fn = prog->fns[fi];
-            if (fn == NULL || fn->body == NULL || fn->is_extern || fn->is_reentrant || fn->is_comptime) continue;
+            if (fn == NULL || fn->body == NULL || fn->is_extern || fn->is_reentrant || fn->is_comptime || fn->is_poly_template) continue;
             if (!type_may_contain_ptr(fn->resolved_ret_type)) continue;
 
             SummaryCtx sc;
@@ -1442,7 +1442,7 @@ void cev_sema_check_program_escapes(CevArena *arena,
 
     for (size_t i = 0u; i < prog->fn_count && !diags->oom; i++) {
         const CevFnDecl *fn = prog->fns[i];
-        if (fn->resolved_ret_type == NULL || fn->body == NULL || fn->is_comptime) continue;
+        if (fn->resolved_ret_type == NULL || fn->body == NULL || fn->is_comptime || fn->is_poly_template) continue;
         check_fn_escapes(arena, diags, prog, summaries, fn);
     }
 }

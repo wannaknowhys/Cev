@@ -52,16 +52,25 @@ typedef enum {
     CTV_TYPE,
     CTV_INT,
     CTV_BOOL,
-    CTV_STR
+    CTV_STR,
+    CTV_TYPE_NODE,
+    CTV_STRUCT_INFO,
+    CTV_ENUM_INFO,
+    CTV_TUPLE_INFO,
+    CTV_FN_INFO,
+    CTV_FIELD_INFO,
+    CTV_VARIANT_INFO,
+    CTV_TUPLE_ELEM_INFO,
+    CTV_REFL_PAYLOAD
 } CtValKind;
 
 typedef struct {
     CtValKind kind;
     SemaType *ty;          /* concrete SemaType (for CTV_INT/BOOL/STR; s->ty_type for CTV_TYPE) */
-    SemaType *type_val;    /* non-NULL when kind == CTV_TYPE */
+    SemaType *type_val;    /* target SemaType for CTV_TYPE / CTV_TYPE_NODE / reflection info kinds */
     bool is_signed;
-    int64_t i64;
-    uint64_t u64;
+    int64_t i64;           /* signed int value OR byte offset for field/tuple-elem info */
+    uint64_t u64;          /* unsigned int value OR element/field/variant index */
     bool bval;
     const uint8_t *sbytes;
     size_t slen;
@@ -71,6 +80,7 @@ typedef struct {
     CevStr name;
     bool is_const;
     CtVal val;
+    const CevExpr *lit_subst; /* non-NULL for forwarded untyped literal in poly inline fn */
 } CtLocal;
 
 typedef struct CtScope CtScope;
@@ -109,17 +119,35 @@ typedef struct {
 } CtFnCacheEntry;
 
 typedef struct {
+    const CevFnDecl *tmpl;
+    SemaType **rt_arg_types;
+    size_t rt_arg_count;
+    CtVal *ct_args;
+    size_t ct_arg_count;
+    uint64_t hash;
+    uint8_t state; /* 1 = SPECIALIZING, 2 = DONE, 3 = FAILED */
+    CevFnDecl *spec_fn;
+} PolyInlineSpecEntry;
+
+typedef struct {
     CevArena *arena;
     CevDiagList *diags;
     CevProgram *prog;
     CevRuntimeMode runtime_mode;
     SemaScope *scope;
+    CtScope *sema_ct_scope; /* compile-time bindings active in current fn body / poly inline spec */
     TargetFrame *targets;
     size_t next_target_id;
     uint32_t cur_pkg_id;
     uint32_t cur_file_id;
     CevFnDecl *cur_fn;
     SemaType *cur_ret_type;
+    bool inferring_ret_type;
+    SemaType *inferred_ret_type;
+    bool inferred_ret_seen;
+    CevExpr **inferred_ret_exprs;
+    size_t inferred_ret_expr_count;
+    size_t inferred_ret_expr_cap;
     const CevExpr *allow_mode_require_expr;
     const CevExpr *allow_sync_spawn_call;
     size_t cur_receive_count;
@@ -134,6 +162,11 @@ typedef struct {
     size_t *ct_cache_buckets; /* 0 = empty, otherwise (cache_idx + 1) */
     size_t ct_cache_bucket_cap;
     size_t next_ct_decl_id;
+    PolyInlineSpecEntry *poly_specs;
+    size_t poly_spec_count;
+    size_t poly_spec_cap;
+    size_t poly_spec_depth;
+    size_t next_poly_id;
     uint8_t *global_ct_state; /* 0 = unvisited, 1 = visiting, 2 = done, 3 = failed */
     CtVal *global_ct_vals;
     uint8_t *typedef_state; /* 0 = unvisited, 1 = visiting, 2 = done */
@@ -171,6 +204,7 @@ bool cev_sema_int_literal_fits(CevStr text, bool is_neg, const SemaType *target)
 bool cev_sema_int_type_bounds(const SemaType *t, int64_t *out_min, int64_t *out_max, uint64_t *out_umax);
 bool cev_sema_extract_int_pat_value(CevExpr *lit, const SemaType *ty, int64_t *out_s, uint64_t *out_u);
 SemaType *cev_sema_resolve_type(Sema *s, const CevType *t);
+SemaType *cev_sema_check_expr_type_only(Sema *s, CevExpr *e);
 bool cev_sema_resolve_import_alias(const Sema *s, CevStr alias, uint32_t *out_pkg_id);
 CevStr cev_sema_pkg_display_name(const Sema *s, uint32_t pkg_id);
 SemaVar *cev_sema_lookup_var(Sema *s, CevStr name);
@@ -182,6 +216,20 @@ CevGlobalDecl *cev_sema_lookup_global_in_pkg(const Sema *s, uint32_t pkg_id, Cev
 /* Frontend comptime evaluator entry points provided by sema_comptime.c */
 bool cev_sema_ct_type_is_supported_val(const SemaType *t);
 CtLocal *cev_sema_ct_lookup_var(CtScope *sc, CevStr name);
+bool cev_sema_ct_push_scope_ptr(Sema *s, CtScope **head);
+void cev_sema_ct_pop_scope_ptr(CtScope **head);
+bool cev_sema_ct_bind_var(Sema *s,
+                          CtScope *sc,
+                          CevStr name,
+                          bool is_const,
+                          CtVal val,
+                          const CevExpr *lit_subst);
+bool cev_sema_ct_val_eq(const CtVal *a, const CtVal *b);
+uint64_t cev_sema_ct_hash_val(const CtVal *v);
+uint64_t cev_sema_ct_hash_type(const SemaType *t);
+bool cev_sema_ct_eval_type_arg(Sema *s, const CevExpr *arg, SemaType **out_ty);
+bool cev_sema_ct_eval_scalar_arg(Sema *s, const CevExpr *arg, SemaType *target_ty, CtVal *out_val);
+bool cev_sema_ct_try_eval_expr(Sema *s, const CevExpr *e, CtVal *out_val);
 bool cev_sema_eval_comptime_fn_call(Sema *s,
                                     CevFnDecl *fn,
                                     CevExpr **args,

@@ -1,0 +1,8 @@
+// EXPECT-ERROR: dereference explicitly with 'p.*.@field(...)'
+struct Pt {
+    x: i32,
+}
+
+fn bad(p: .* Pt) i32 {
+    return p.@field("x");
+}

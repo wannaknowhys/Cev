@@ -1876,6 +1876,36 @@ static CevExpr *parse_postfix(Parser *p) {
                 continue;
             }
 
+            if (cev_str_eq_cstr(name->text, "type")) {
+                if (cur(p)->kind == TOK_LPAREN) {
+                    cev_diag_errorf(p->diags, cur(p)->span,
+                                    "'.@type' takes no parentheses; write expr.@type");
+                    return NULL;
+                }
+                CevExpr *node = alloc_node(p, sizeof(CevExpr));
+                if (node == NULL) return NULL;
+                node->kind = EXPR_POSTFIX_EXPR_TYPE;
+                node->span = span_cover(expr->span, name->span);
+                node->as.unary.target = expr;
+                expr = node;
+                continue;
+            }
+
+            if (cev_str_eq_cstr(name->text, "field")) {
+                if (!expect(p, TOK_LPAREN, "'(' after '.@field'")) return NULL;
+                CevExpr *name_expr = parse_expr(p);
+                if (name_expr == NULL) return NULL;
+                if (!expect(p, TOK_RPAREN, "')' after '.@field' field name")) return NULL;
+                CevExpr *node = alloc_node(p, sizeof(CevExpr));
+                if (node == NULL) return NULL;
+                node->kind = EXPR_POSTFIX_FIELD_BY_NAME;
+                node->span = span_cover(expr->span, prev_tok(p)->span);
+                node->as.field_by_name.target = expr;
+                node->as.field_by_name.name_expr = name_expr;
+                expr = node;
+                continue;
+            }
+
             if (cev_str_eq_cstr(name->text, "tag")) {
                 if (cur(p)->kind == TOK_LPAREN) {
                     cev_diag_errorf(p->diags, cur(p)->span,
@@ -2818,6 +2848,7 @@ static CevFnDecl *parse_fn_decl(Parser *p) {
     size_t cap = 4u;
     size_t param_count = 0u;
     CevParam *params = NULL;
+    bool has_poly_param = false;
 
     if (cur(p)->kind != TOK_RPAREN) {
         params = alloc_node(p, cap * sizeof(CevParam));
@@ -2826,12 +2857,31 @@ static CevFnDecl *parse_fn_decl(Parser *p) {
         for (;;) {
             CevStr pname_text = {NULL, 0u};
             CevSpan pstart = cur(p)->span;
+            CevSpan pend = pstart;
+            bool p_is_comptime = false;
+            bool p_is_variadic = false;
+            CevType *ptype = NULL;
+
+            if (cur(p)->kind == TOK_KW_COMPTIME) {
+                const CevToken *ctk = advance(p);
+                if (!is_inline) {
+                    cev_diag_errorf(p->diags, ctk->span,
+                                    "'comptime' parameters are only allowed on 'inline fn'");
+                    return NULL;
+                }
+                p_is_comptime = true;
+                has_poly_param = true;
+            }
+
             if (is_extern) {
                 if (cur(p)->kind == TOK_IDENT && peek(p, 1u)->kind == TOK_COLON) {
                     pname_text = cur(p)->text;
                     advance(p);
                     advance(p);
                 }
+                ptype = parse_type(p);
+                if (ptype == NULL) return NULL;
+                pend = ptype->span;
             } else {
                 const CevToken *pname = cur(p);
                 if (pname->kind != TOK_IDENT) {
@@ -2839,11 +2889,42 @@ static CevFnDecl *parse_fn_decl(Parser *p) {
                     return NULL;
                 }
                 pname_text = pname->text;
+                pend = pname->span;
                 advance(p);
-                if (!expect(p, TOK_COLON, "':' after parameter name")) return NULL;
+                if (cur(p)->kind == TOK_ELLIPSIS) {
+                    const CevToken *el = advance(p);
+                    if (!is_inline) {
+                        cev_diag_errorf(p->diags, el->span,
+                                        "variadic tuple pack '%.*s...' is only allowed on 'inline fn'",
+                                        (int)pname_text.len, pname_text.ptr);
+                        return NULL;
+                    }
+                    if (p_is_comptime) {
+                        cev_diag_errorf(p->diags, el->span,
+                                        "variadic tuple pack '%.*s...' cannot be marked 'comptime'",
+                                        (int)pname_text.len, pname_text.ptr);
+                        return NULL;
+                    }
+                    p_is_variadic = true;
+                    has_poly_param = true;
+                    pend = el->span;
+                } else if (match(p, TOK_COLON)) {
+                    ptype = parse_type(p);
+                    if (ptype == NULL) return NULL;
+                    pend = ptype->span;
+                } else if (cur(p)->kind == TOK_COMMA || cur(p)->kind == TOK_RPAREN) {
+                    if (!is_inline) {
+                        cev_diag_errorf(p->diags, pname->span,
+                                        "untyped polymorphic parameter '%.*s' is only allowed on 'inline fn'",
+                                        (int)pname_text.len, pname_text.ptr);
+                        return NULL;
+                    }
+                    has_poly_param = true;
+                } else {
+                    cev_diag_errorf(p->diags, cur(p)->span, "expected ':' after parameter name");
+                    return NULL;
+                }
             }
-            CevType *ptype = parse_type(p);
-            if (ptype == NULL) return NULL;
 
             if (param_count == cap) {
                 size_t new_cap = cap * 2u;
@@ -2857,11 +2938,19 @@ static CevFnDecl *parse_fn_decl(Parser *p) {
             params[param_count].type = ptype;
             params[param_count].resolved_type = NULL;
             params[param_count].local_id = 0u;
-            params[param_count].span = span_cover(pstart, ptype->span);
+            params[param_count].is_comptime = p_is_comptime;
+            params[param_count].is_variadic = p_is_variadic;
+            params[param_count].span = span_cover(pstart, pend);
             param_count++;
 
             if (match(p, TOK_COMMA)) {
                 if (cur(p)->kind == TOK_RPAREN) break;
+                if (p_is_variadic) {
+                    cev_diag_errorf(p->diags, cur(p)->span,
+                                    "variadic tuple pack '%.*s...' must be the last parameter",
+                                    (int)pname_text.len, pname_text.ptr);
+                    return NULL;
+                }
                 continue;
             }
             break;
@@ -2943,6 +3032,8 @@ static CevFnDecl *parse_fn_decl(Parser *p) {
     fn->is_extern = is_extern;
     fn->is_reentrant = is_reentrant;
     fn->is_inline = is_inline;
+    fn->is_poly_template = is_inline && has_poly_param;
+    fn->has_inferred_ret = is_inline && has_poly_param && (ret_ty == NULL);
     fn->is_comptime = is_comptime;
     fn->requires_offload = false;
     fn->lower_as_frame = false;

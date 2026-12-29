@@ -382,6 +382,10 @@ static bool lex_one(Lexer *lx) {
         if (next == '@') { advance_char(lx); return push_token(lx, TOK_DOT_AT, start_pos, line, col); }
         if (next == '.') {
             advance_char(lx);
+            if (peek_at(lx, 0u) == '.') {
+                advance_char(lx);
+                return push_token(lx, TOK_ELLIPSIS, start_pos, line, col);
+            }
             if (peek_at(lx, 0u) == '=') {
                 advance_char(lx);
                 return push_token(lx, TOK_DOT_DOT_EQ, start_pos, line, col);
@@ -599,6 +603,7 @@ const char *cev_token_kind_name(CevTokenKind kind) {
     case TOK_DOT_STAR: return ".*";
     case TOK_DOT_AMP: return ".&";
     case TOK_DOT_AT: return ".@";
+    case TOK_ELLIPSIS: return "...";
     case TOK_DOT_DOT_EQ: return "..=";
     case TOK_DOT_DOT: return "..";
     case TOK_DOT_QUESTION: return ".?";

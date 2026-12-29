@@ -1,0 +1,5 @@
+// EXPECT-ERROR: compile-time 'type' binding must be declared 'const'
+fn bad(x: i32) void {
+    var T: type = x.@type;
+    _ = T;
+}

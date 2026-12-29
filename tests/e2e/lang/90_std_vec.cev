@@ -1,0 +1,94 @@
+// E2E Step 3C-3: std/vec (Vec(T), new, with_capacity, reserve, push, pop, get,
+// get_ptr, as_slice, as_const_slice, clear, deinit) at runtime and @comptime.
+
+const mem = import "std/mem";
+const str = import "std/str";
+const vec = import "std/vec";
+
+struct Point {
+    x: i32,
+    y: i64,
+}
+
+sync fn comptime_vec_sum(alloc: mem.Allocator) u64 ! mem.AllocError {
+    var v = vec.new(u64, alloc);
+    defer { vec.deinit(v.&); }
+    for (i in 1..=10) {
+        vec.push(v.&, i.@cast(u64))!;
+    }
+    var sum: u64 = 0;
+    for (x in vec.as_const_slice(v.&)) {
+        sum += x;
+    }
+    return .Ok(sum);
+}
+
+global const CT_SUM: u64 = @comptime(comptime_vec_sum(mem.comptime_alloc).@unwrap());
+
+fn main() i32 {
+    if (CT_SUM != 55) { return 1; }
+
+    const a: mem.Allocator = mem.mi_allocator();
+
+    // 1. Vec(u64) with untyped literal forwarding, growth, get/get_ptr, slice mutation, pop -> !VecError
+    var nums = vec.new(u64, a);
+    defer { vec.deinit(nums.&); }
+    if (@not(vec.is_empty(nums.&)) || vec.len(nums.&) != 0 || vec.capacity(nums.&) != 0) {
+        return 2;
+    }
+    switch (vec.pop(nums.&)) {
+        case .Ok(_): { return 3; }
+        case .Empty: {}
+    }
+
+    // Push untyped integer literal directly into Vec(u64)
+    vec.push(nums.&, 42).@unwrap();
+    for (i in 1..40) {
+        vec.push(nums.&, i.@cast(u64) * 10).@unwrap();
+    }
+    if (vec.len(nums.&) != 40 || vec.capacity(nums.&) < 40) { return 4; }
+    if (vec.get(nums.&, 0) != 42 || vec.get(nums.&, 39) != 390) { return 5; }
+
+    const p0: ?.* u64 = vec.get_ptr(nums.&, 0);
+    if (p0 == null) { return 6; }
+    p0.?.* = 100;
+    if (vec.get(nums.&, 0) != 100) { return 7; }
+    if (vec.get_ptr(nums.&, 40) != null) { return 8; }
+
+    // Mutate all elements via as_slice + for (x.& in ...)
+    for (x.& in vec.as_slice(nums.&)) {
+        x.* += 1;
+    }
+    if (vec.get(nums.&, 0) != 101 || vec.get(nums.&, 1) != 11) { return 9; }
+
+    // Pop last element and verify length decrements
+    const last: u64 = vec.pop(nums.&).@unwrap();
+    if (last != 391 || vec.len(nums.&) != 39) { return 10; }
+
+    vec.clear(nums.&);
+    if (@not(vec.is_empty(nums.&)) || vec.capacity(nums.&) < 40) { return 11; }
+
+    // 2. Vec(Point) with with_capacity + reserve
+    var pts = vec.with_capacity(Point, a, 4).@unwrap();
+    defer { vec.deinit(pts.&); }
+    if (vec.capacity(pts.&) != 4) { return 12; }
+    vec.reserve(pts.&, 20).@unwrap();
+    if (vec.capacity(pts.&) < 20) { return 13; }
+    vec.push(pts.&, Point { x: 3, y: 40 }).@unwrap();
+    vec.push(pts.&, Point { x: -5, y: 60 }).@unwrap();
+    const p_last: Point = vec.pop(pts.&).@unwrap();
+    if (p_last.x != -5 || p_last.y != 60 || vec.len(pts.&) != 1) { return 14; }
+
+    // 3. Vec(str) fat-slice elements
+    var names = vec.new(str, a);
+    defer { vec.deinit(names.&); }
+    vec.push(names.&, "alpha").@unwrap();
+    vec.push(names.&, "beta").@unwrap();
+    const ns: [] const str = vec.as_const_slice(names.&);
+    if (ns.len != 2 || @not(str.eql(ns[0], "alpha")) || @not(str.eql(ns[1], "beta"))) {
+        return 15;
+    }
+
+    @println("std_vec_ok");
+    return 0;
+}

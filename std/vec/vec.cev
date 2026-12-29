@@ -1,0 +1,210 @@
+// std/vec: Owned growable typed vector backed by an explicit std/mem.Allocator.
+// Pure comptime fn + polymorphic inline fn, 100% freestanding-compatible.
+//
+// Ownership:
+//   Callers own the Vec(T) and must call vec.deinit(v.&) to release its backing
+//   buffer (unless backed by an ArenaAllocator freed in bulk).
+//   as_slice(v.&), as_const_slice(v.&), and get_ptr(v.&, idx) return borrowed
+//   views into v's backing buffer and remain valid until the next mutating
+//   reserve/push/deinit call.
+
+const mem = import "std/mem";
+
+pub enum VecError {
+    Empty,
+}
+
+pub comptime fn Vec(T: type) type {
+    if (@size(T) == 0) {
+        @compile_error("std/vec.Vec(T) does not support zero-sized element types");
+    }
+    return @emit struct {
+        ptr: ?.* T,
+        len: usize,
+        cap: usize,
+        alloc: mem.Allocator,
+    };
+}
+
+pub inline fn new(comptime T: type, alloc: mem.Allocator) Vec(T) {
+    return Vec(T){
+        ptr: null,
+        len: 0,
+        cap: 0,
+        alloc: alloc,
+    };
+}
+
+pub inline fn with_capacity(comptime T: type, alloc: mem.Allocator, initial_cap: usize) Vec(T) ! mem.AllocError {
+    if (initial_cap == 0) {
+        return .Ok(new(T, alloc));
+    }
+    const elem_size: usize = @size(T);
+    const byte_len: usize = initial_cap *% elem_size;
+    if (byte_len / elem_size != initial_cap) {
+        return .OutOfMemory;
+    }
+    const raw: [] u8 = mem.alloc(alloc, byte_len, @align(T))!;
+    return .Ok(Vec(T){
+        ptr: raw.ptr.@cast(.* T),
+        len: 0,
+        cap: initial_cap,
+        alloc: alloc,
+    });
+}
+
+pub inline fn deinit(v) {
+    const Elem: type = v.*.ptr.?.*.@type;
+    if (v.*.cap > 0) {
+        const raw_ptr: .* u8 = v.*.ptr.?.@cast(.* u8);
+        const byte_len: usize = v.*.cap * @size(Elem);
+        mem.free(v.*.alloc, raw_ptr[0..byte_len], @align(Elem));
+    }
+    v.*.ptr = null;
+    v.*.len = 0;
+    v.*.cap = 0;
+}
+
+pub inline fn clear(v) {
+    v.*.len = 0;
+}
+
+pub inline fn len(v) usize {
+    return v.*.len;
+}
+
+pub inline fn is_empty(v) bool {
+    return v.*.len == 0;
+}
+
+pub inline fn capacity(v) usize {
+    return v.*.cap;
+}
+
+pub inline fn reserve(v, additional: usize) void ! mem.AllocError {
+    const Elem: type = v.*.ptr.?.*.@type;
+    const elem_size: usize = @size(Elem);
+    const elem_align: usize = @align(Elem);
+    const needed: usize = v.*.len +% additional;
+    if (needed < v.*.len) {
+        return .OutOfMemory;
+    }
+    if (needed <= v.*.cap) {
+        return .Ok;
+    }
+
+    var new_cap: usize = 8;
+    if (v.*.cap > 0) {
+        const doubled: usize = v.*.cap *% 2;
+        if ((doubled > v.*.cap) && (doubled > new_cap)) {
+            new_cap = doubled;
+        }
+    }
+    if (needed > new_cap) {
+        new_cap = needed;
+    }
+
+    var new_bytes: usize = new_cap *% elem_size;
+    if (new_bytes / elem_size != new_cap) {
+        new_cap = needed;
+        new_bytes = new_cap *% elem_size;
+        if (new_bytes / elem_size != new_cap) {
+            return .OutOfMemory;
+        }
+    }
+
+    if (v.*.cap > 0) {
+        const old_ptr: .* u8 = v.*.ptr.?.@cast(.* u8);
+        const old_bytes: usize = v.*.cap * elem_size;
+        if (mem.resize(v.*.alloc, old_ptr[0..old_bytes], elem_align, new_bytes)) {
+            v.*.cap = new_cap;
+            return .Ok;
+        }
+    }
+
+    var next_res: [] u8 ! mem.AllocError = mem.alloc(v.*.alloc, new_bytes, elem_align);
+    switch (next_res) {
+        case .Ok(_): {}
+        else: {
+            if (new_cap > needed) {
+                const min_bytes: usize = needed *% elem_size;
+                if (min_bytes / elem_size == needed) {
+                    new_cap = needed;
+                    next_res = mem.alloc(v.*.alloc, min_bytes, elem_align);
+                }
+            }
+        }
+    }
+    const next_buf: [] u8 = next_res!;
+    if (v.*.len > 0) {
+        const old_ptr: .* const u8 = v.*.ptr.?.@cast(.* const u8);
+        @memcpy(next_buf.ptr, old_ptr, v.*.len * elem_size);
+    }
+    if (v.*.cap > 0) {
+        const old_ptr: .* u8 = v.*.ptr.?.@cast(.* u8);
+        const old_bytes: usize = v.*.cap * elem_size;
+        mem.free(v.*.alloc, old_ptr[0..old_bytes], elem_align);
+    }
+    v.*.ptr = next_buf.ptr.@cast(.* Elem);
+    v.*.cap = new_cap;
+    return .Ok;
+}
+
+pub inline fn push(v, item) void ! mem.AllocError {
+    const Elem: type = v.*.ptr.?.*.@type;
+    const typed_item: Elem = item;
+    reserve(v, 1)!;
+    const base: .* Elem = v.*.ptr.?;
+    const elems: [] Elem = base[0..v.*.cap];
+    elems[v.*.len] = typed_item;
+    v.*.len += 1;
+    return .Ok;
+}
+
+pub inline fn pop(v) {
+    const Elem: type = v.*.ptr.?.*.@type;
+    if (v.*.len == 0) {
+        const err_res: Elem ! VecError = .Empty;
+        return err_res;
+    }
+    v.*.len -= 1;
+    const base: .* Elem = v.*.ptr.?;
+    const elems: [] Elem = base[0..v.*.cap];
+    const ok_res: Elem ! VecError = .Ok(elems[v.*.len]);
+    return ok_res;
+}
+
+pub inline fn as_slice(v) {
+    const Elem: type = v.*.ptr.?.*.@type;
+    if (v.*.len == 0) {
+        const empty: [] Elem = [];
+        return empty;
+    }
+    const base: .* Elem = v.*.ptr.?;
+    return base[0..v.*.len];
+}
+
+pub inline fn as_const_slice(v) {
+    const Elem: type = v.*.ptr.?.*.@type;
+    if (v.*.len == 0) {
+        const empty: [] const Elem = [];
+        return empty;
+    }
+    const base: .* const Elem = v.*.ptr.?;
+    return base[0..v.*.len];
+}
+
+pub inline fn get(v, idx: usize) {
+    return as_const_slice(v)[idx];
+}
+
+pub inline fn get_ptr(v, idx: usize) {
+    const Elem: type = v.*.ptr.?.*.@type;
+    if (idx >= v.*.len) {
+        const none: ?.* Elem = null;
+        return none;
+    }
+    const sl: [] Elem = as_slice(v);
+    const p: ?.* Elem = sl[idx].&;
+    return p;
+}

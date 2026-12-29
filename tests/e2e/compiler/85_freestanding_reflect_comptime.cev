@@ -28,7 +28,14 @@ sync fn build_tag(a: mem.Allocator, t: .* const reflect.TypeNode) str ! mem.Allo
 
 global const REG_TAG: str = @comptime(build_tag(mem.comptime_alloc, @type_node(Reg)).@unwrap());
 
+sync fn inspect_rt(t: .* const reflect.TypeNode) i32 {
+    switch (t.*) {
+        case .Struct(st): { return st.size.@cast(i32); }
+        else: { return 0; }
+    }
+}
+
 extern sync fn kmain() i32 {
     if (@type_node(Reg) == @type_node(u64)) { return 1; }
-    return REG_TAG.len.@cast(i32);
+    return REG_TAG.len.@cast(i32) + inspect_rt(@type_node(Reg));
 }

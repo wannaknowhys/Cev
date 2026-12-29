@@ -51,6 +51,58 @@ CtLocal *cev_sema_ct_lookup_var(CtScope *sc, CevStr name) {
     return NULL;
 }
 
+bool cev_sema_ct_push_scope_ptr(Sema *s, CtScope **head) {
+    CtScope *sc = cev_arena_alloc(s->arena, sizeof(CtScope), sizeof(void *));
+    if (sc == NULL) {
+        s->diags->oom = true;
+        return false;
+    }
+    memset(sc, 0, sizeof(*sc));
+    sc->parent = *head;
+    *head = sc;
+    return true;
+}
+
+void cev_sema_ct_pop_scope_ptr(CtScope **head) {
+    if (head != NULL && *head != NULL) {
+        *head = (*head)->parent;
+    }
+}
+
+bool cev_sema_ct_bind_var(Sema *s,
+                          CtScope *sc,
+                          CevStr name,
+                          bool is_const,
+                          CtVal val,
+                          const CevExpr *lit_subst) {
+    if (sc == NULL) return false;
+    for (size_t i = 0u; i < sc->count; i++) {
+        if (cev_str_eq(sc->vars[i].name, name)) {
+            sc->vars[i].is_const = is_const;
+            sc->vars[i].val = val;
+            sc->vars[i].lit_subst = lit_subst;
+            return true;
+        }
+    }
+    if (sc->count == sc->cap) {
+        size_t ncap = sc->cap == 0u ? 8u : sc->cap * 2u;
+        CtLocal *nv = cev_arena_alloc(s->arena, ncap * sizeof(CtLocal), sizeof(void *));
+        if (nv == NULL) {
+            s->diags->oom = true;
+            return false;
+        }
+        if (sc->count > 0u) memcpy(nv, sc->vars, sc->count * sizeof(CtLocal));
+        sc->vars = nv;
+        sc->cap = ncap;
+    }
+    sc->vars[sc->count].name = name;
+    sc->vars[sc->count].is_const = is_const;
+    sc->vars[sc->count].val = val;
+    sc->vars[sc->count].lit_subst = lit_subst;
+    sc->count++;
+    return true;
+}
+
 static bool ct_push_scope(Sema *s, CtEvalCtx *ctx) {
     CtScope *sc = cev_arena_alloc(s->arena, sizeof(CtScope), sizeof(void *));
     if (sc == NULL) {
@@ -95,6 +147,7 @@ static bool ct_declare_var(Sema *s, CtEvalCtx *ctx, CevStr name, bool is_const, 
     sc->vars[sc->count].name = name;
     sc->vars[sc->count].is_const = is_const;
     sc->vars[sc->count].val = val;
+    sc->vars[sc->count].lit_subst = NULL;
     sc->count++;
     return true;
 }
@@ -187,6 +240,44 @@ static uint64_t ct_hash_type(uint64_t h, const SemaType *t, int depth) {
         for (size_t i = 0u; i < t->as.tuple.elem_count; i++) {
             h = ct_hash_type(h, t->as.tuple.elems[i], depth + 1);
         }
+        break;
+    default:
+        break;
+    }
+    return h;
+}
+
+uint64_t cev_sema_ct_hash_type(const SemaType *t) {
+    return ct_hash_type(14695981039346656037ULL, t, 0);
+}
+
+uint64_t cev_sema_ct_hash_val(const CtVal *a) {
+    uint64_t h = 14695981039346656037ULL;
+    h = ct_hash_mix(h, (uint64_t)a->kind);
+    switch (a->kind) {
+    case CTV_TYPE:
+    case CTV_TYPE_NODE:
+    case CTV_STRUCT_INFO:
+    case CTV_ENUM_INFO:
+    case CTV_TUPLE_INFO:
+    case CTV_FN_INFO:
+        h = ct_hash_type(h, a->type_val, 0);
+        break;
+    case CTV_FIELD_INFO:
+    case CTV_VARIANT_INFO:
+    case CTV_TUPLE_ELEM_INFO:
+        h = ct_hash_type(h, a->type_val, 0);
+        h = ct_hash_mix(h, a->u64);
+        break;
+    case CTV_INT:
+        h = ct_hash_type(h, a->ty, 0);
+        h = ct_hash_mix(h, a->is_signed ? (uint64_t)a->i64 : a->u64);
+        break;
+    case CTV_BOOL:
+        h = ct_hash_mix(h, a->bval ? 1u : 0u);
+        break;
+    case CTV_STR:
+        h = ct_hash_bytes(h, a->sbytes, a->slen);
         break;
     default:
         break;
@@ -313,8 +404,24 @@ static bool ct_val_eq(const CtVal *a, const CtVal *b) {
     case CTV_STR:
         return a->slen == b->slen &&
                (a->slen == 0u || memcmp(a->sbytes, b->sbytes, a->slen) == 0);
+    case CTV_TYPE_NODE:
+        return cev_type_canonical_eq(a->type_val, b->type_val);
+    case CTV_STRUCT_INFO:
+    case CTV_ENUM_INFO:
+    case CTV_TUPLE_INFO:
+    case CTV_FN_INFO:
+    case CTV_REFL_PAYLOAD:
+        return same_base_type(a->type_val, b->type_val, true);
+    case CTV_FIELD_INFO:
+    case CTV_VARIANT_INFO:
+    case CTV_TUPLE_ELEM_INFO:
+        return same_base_type(a->type_val, b->type_val, true) && a->u64 == b->u64;
     }
     return false;
+}
+
+bool cev_sema_ct_val_eq(const CtVal *a, const CtVal *b) {
+    return ct_val_eq(a, b);
 }
 
 static bool ct_coerce_val(Sema *s, CtVal *val, SemaType *target, CevSpan span) {
@@ -492,6 +599,14 @@ static bool ct_eval_type_arg_as_type(Sema *s, const CevExpr *arg, SemaType **out
     if (arg == NULL) return false;
     if (arg->kind == EXPR_TYPE_ARG) {
         SemaType *rt = resolve_type(s, arg->as.type_query.type);
+        if (rt == NULL) return false;
+        *out_ty = rt;
+        return true;
+    }
+    if (arg->kind == EXPR_POSTFIX_EXPR_TYPE) {
+        CevExpr *inner_clone = cev_ast_clone_expr(arg->as.unary.target, s->arena, s->diags);
+        if (inner_clone == NULL) return false;
+        SemaType *rt = cev_sema_check_expr_type_only(s, inner_clone);
         if (rt == NULL) return false;
         *out_ty = rt;
         return true;
@@ -1233,6 +1348,282 @@ static bool ct_emit_enum(Sema *s, CtEvalCtx *ctx, const CevExpr *e, CtVal *out) 
     return true;
 }
 
+static bool ct_eval_refl_member(Sema *s, const CtVal *base, CevStr fld, CtVal *out) {
+    if (base->kind == CTV_STRUCT_INFO && base->type_val != NULL &&
+        base->type_val->kind == STY_STRUCT) {
+        const CevStructDecl *sd = base->type_val->as.strct.decl;
+        if (cev_str_eq_cstr(fld, "name")) {
+            out->kind = CTV_STR;
+            out->ty = s->ty_str;
+            out->sbytes = (const uint8_t *)sd->name.ptr;
+            out->slen = sd->name.len;
+            return true;
+        }
+        if (cev_str_eq_cstr(fld, "size") || cev_str_eq_cstr(fld, "align")) {
+            CevTypeLayout lo = { 0u, 1u };
+            if (cev_type_layout(base->type_val, &s->arena->allocator, &lo) == CEV_LAYOUT_OK) {
+                uint64_t v = cev_str_eq_cstr(fld, "size") ? lo.size : lo.align;
+                out->kind = CTV_INT;
+                out->ty = s->ty_usize;
+                out->is_signed = false;
+                out->u64 = v;
+                out->i64 = (int64_t)v;
+                return true;
+            }
+        }
+        return false;
+    }
+    if (base->kind == CTV_ENUM_INFO && base->type_val != NULL &&
+        base->type_val->kind == STY_ENUM) {
+        const CevEnumDecl *ed = base->type_val->as.enm.decl;
+        if (cev_str_eq_cstr(fld, "name")) {
+            out->kind = CTV_STR;
+            out->ty = s->ty_str;
+            out->sbytes = (const uint8_t *)ed->name.ptr;
+            out->slen = ed->name.len;
+            return true;
+        }
+        if (cev_str_eq_cstr(fld, "size") || cev_str_eq_cstr(fld, "align")) {
+            CevTypeLayout lo = { 0u, 1u };
+            if (cev_type_layout(base->type_val, &s->arena->allocator, &lo) == CEV_LAYOUT_OK) {
+                uint64_t v = cev_str_eq_cstr(fld, "size") ? lo.size : lo.align;
+                out->kind = CTV_INT;
+                out->ty = s->ty_usize;
+                out->is_signed = false;
+                out->u64 = v;
+                out->i64 = (int64_t)v;
+                return true;
+            }
+        }
+        return false;
+    }
+    if (base->kind == CTV_FIELD_INFO && base->type_val != NULL &&
+        base->type_val->kind == STY_STRUCT) {
+        const CevStructDecl *sd = base->type_val->as.strct.decl;
+        size_t fidx = (size_t)base->u64;
+        if (fidx < sd->field_count) {
+            if (cev_str_eq_cstr(fld, "name")) {
+                out->kind = CTV_STR;
+                out->ty = s->ty_str;
+                out->sbytes = (const uint8_t *)sd->fields[fidx].name.ptr;
+                out->slen = sd->fields[fidx].name.len;
+                return true;
+            }
+            if (cev_str_eq_cstr(fld, "offset")) {
+                out->kind = CTV_INT;
+                out->ty = s->ty_usize;
+                out->is_signed = false;
+                out->u64 = (uint64_t)base->i64;
+                out->i64 = base->i64;
+                return true;
+            }
+            if (cev_str_eq_cstr(fld, "field_type")) {
+                out->kind = CTV_TYPE_NODE;
+                out->ty = s->prog->reflect.type_node_ptr_ty;
+                out->type_val = sd->fields[fidx].resolved_type;
+                return true;
+            }
+        }
+        return false;
+    }
+    if (base->kind == CTV_VARIANT_INFO && base->type_val != NULL &&
+        base->type_val->kind == STY_ENUM) {
+        const CevEnumDecl *ed = base->type_val->as.enm.decl;
+        size_t vidx = (size_t)base->u64;
+        if (vidx < ed->variant_count) {
+            if (cev_str_eq_cstr(fld, "name")) {
+                out->kind = CTV_STR;
+                out->ty = s->ty_str;
+                out->sbytes = (const uint8_t *)ed->variants[vidx].name.ptr;
+                out->slen = ed->variants[vidx].name.len;
+                return true;
+            }
+            if (cev_str_eq_cstr(fld, "tag_value")) {
+                bool is_s = ed->resolved_tag_type != NULL && ed->resolved_tag_type->as.int_ty.is_signed;
+                int64_t tv = is_s ? ed->variants[vidx].tag_signed : (int64_t)ed->variants[vidx].tag_unsigned;
+                out->kind = CTV_INT;
+                out->ty = s->ty_i64;
+                out->is_signed = true;
+                out->i64 = tv;
+                out->u64 = (uint64_t)tv;
+                return true;
+            }
+            if (cev_str_eq_cstr(fld, "payload")) {
+                out->kind = CTV_TYPE_NODE;
+                out->ty = s->prog->reflect.type_node_ptr_ty;
+                out->type_val = ed->variants[vidx].resolved_payload;
+                out->bval = true; /* marks optional ?.* const TypeNode */
+                return true;
+            }
+        }
+        return false;
+    }
+    if (base->kind == CTV_TUPLE_ELEM_INFO && base->type_val != NULL &&
+        base->type_val->kind == STY_TUPLE) {
+        size_t eidx = (size_t)base->u64;
+        if (eidx < base->type_val->as.tuple.elem_count) {
+            if (cev_str_eq_cstr(fld, "offset")) {
+                out->kind = CTV_INT;
+                out->ty = s->ty_usize;
+                out->is_signed = false;
+                out->u64 = (uint64_t)base->i64;
+                out->i64 = base->i64;
+                return true;
+            }
+            if (cev_str_eq_cstr(fld, "elem_type")) {
+                out->kind = CTV_TYPE_NODE;
+                out->ty = s->prog->reflect.type_node_ptr_ty;
+                out->type_val = base->type_val->as.tuple.elems[eidx];
+                return true;
+            }
+        }
+        return false;
+    }
+    if (base->kind == CTV_TUPLE_INFO && base->type_val != NULL &&
+        base->type_val->kind == STY_TUPLE &&
+        (cev_str_eq_cstr(fld, "size") || cev_str_eq_cstr(fld, "align"))) {
+        CevTypeLayout lo = { 0u, 1u };
+        if (cev_type_layout(base->type_val, &s->arena->allocator, &lo) == CEV_LAYOUT_OK) {
+            uint64_t v = cev_str_eq_cstr(fld, "size") ? lo.size : lo.align;
+            out->kind = CTV_INT;
+            out->ty = s->ty_usize;
+            out->is_signed = false;
+            out->u64 = v;
+            out->i64 = (int64_t)v;
+            return true;
+        }
+        return false;
+    }
+    if (base->kind == CTV_FN_INFO && base->type_val != NULL &&
+        base->type_val->kind == STY_FN && cev_str_eq_cstr(fld, "ret")) {
+        out->kind = CTV_TYPE_NODE;
+        out->ty = s->prog->reflect.type_node_ptr_ty;
+        out->type_val = base->type_val->as.fn.ret_type;
+        return true;
+    }
+    if (base->kind == CTV_STR && cev_str_eq_cstr(fld, "len")) {
+        out->kind = CTV_INT;
+        out->ty = s->ty_usize;
+        out->is_signed = false;
+        out->u64 = (uint64_t)base->slen;
+        out->i64 = (int64_t)base->slen;
+        return true;
+    }
+    if (base->kind == CTV_REFL_PAYLOAD && base->type_val != NULL) {
+        const SemaType *rt = base->type_val;
+        if (rt->kind == STY_INT) {
+            if (cev_str_eq_cstr(fld, "bits")) {
+                uint8_t bits = rt->as.int_ty.is_size ? 64u : rt->as.int_ty.bits;
+                out->kind = CTV_INT;
+                out->ty = s->ty_u16;
+                out->is_signed = false;
+                out->u64 = bits;
+                out->i64 = bits;
+                return true;
+            }
+            if (cev_str_eq_cstr(fld, "signed")) {
+                out->kind = CTV_BOOL;
+                out->ty = s->ty_bool;
+                out->bval = rt->as.int_ty.is_signed;
+                return true;
+            }
+            if (cev_str_eq_cstr(fld, "is_size")) {
+                out->kind = CTV_BOOL;
+                out->ty = s->ty_bool;
+                out->bval = rt->as.int_ty.is_size;
+                return true;
+            }
+        } else if (rt->kind == STY_PTR) {
+            if (cev_str_eq_cstr(fld, "pointee")) {
+                out->kind = CTV_TYPE_NODE;
+                out->ty = s->prog->reflect.type_node_ptr_ty;
+                out->type_val = rt->as.ptr.inner;
+                return true;
+            }
+            if (cev_str_eq_cstr(fld, "pointee_const")) {
+                out->kind = CTV_BOOL;
+                out->ty = s->ty_bool;
+                out->bval = rt->as.ptr.inner->is_const;
+                return true;
+            }
+        } else if (rt->kind == STY_SLICE) {
+            if (cev_str_eq_cstr(fld, "elem")) {
+                out->kind = CTV_TYPE_NODE;
+                out->ty = s->prog->reflect.type_node_ptr_ty;
+                out->type_val = rt->as.slice.elem;
+                return true;
+            }
+            if (cev_str_eq_cstr(fld, "elem_const")) {
+                out->kind = CTV_BOOL;
+                out->ty = s->ty_bool;
+                out->bval = rt->as.slice.elem->is_const;
+                return true;
+            }
+        } else if (rt->kind == STY_ARRAY) {
+            if (cev_str_eq_cstr(fld, "elem")) {
+                out->kind = CTV_TYPE_NODE;
+                out->ty = s->prog->reflect.type_node_ptr_ty;
+                out->type_val = rt->as.array.elem;
+                return true;
+            }
+            if (cev_str_eq_cstr(fld, "len")) {
+                out->kind = CTV_INT;
+                out->ty = s->ty_usize;
+                out->is_signed = false;
+                out->u64 = rt->as.array.len;
+                out->i64 = (int64_t)rt->as.array.len;
+                return true;
+            }
+            if (cev_str_eq_cstr(fld, "elem_const")) {
+                out->kind = CTV_BOOL;
+                out->ty = s->ty_bool;
+                out->bval = rt->as.array.elem->is_const;
+                return true;
+            }
+        } else if (rt->kind == STY_ENUM && rt->as.enm.decl != NULL &&
+                   rt->as.enm.decl->is_result) {
+            if (cev_str_eq_cstr(fld, "ok")) {
+                out->kind = CTV_TYPE_NODE;
+                out->ty = s->prog->reflect.type_node_ptr_ty;
+                out->type_val = rt->as.enm.decl->result_ok_type;
+                return true;
+            }
+            if (cev_str_eq_cstr(fld, "err")) {
+                out->kind = CTV_TYPE_NODE;
+                out->ty = s->prog->reflect.type_node_ptr_ty;
+                out->type_val = rt->as.enm.decl->result_err_type;
+                return true;
+            }
+            if (cev_str_eq_cstr(fld, "size") || cev_str_eq_cstr(fld, "align")) {
+                CevTypeLayout lo = { 0u, 1u };
+                if (cev_type_layout(base->type_val, &s->arena->allocator, &lo) == CEV_LAYOUT_OK) {
+                    uint64_t v = cev_str_eq_cstr(fld, "size") ? lo.size : lo.align;
+                    out->kind = CTV_INT;
+                    out->ty = s->ty_usize;
+                    out->is_signed = false;
+                    out->u64 = v;
+                    out->i64 = (int64_t)v;
+                    return true;
+                }
+            }
+        } else if (rt->kind == STY_REENTRANT) {
+            if (cev_str_eq_cstr(fld, "qe_type")) {
+                out->kind = CTV_TYPE_NODE;
+                out->ty = s->prog->reflect.type_node_ptr_ty;
+                out->type_val = rt->as.reentrant.qe_type;
+                return true;
+            }
+            if (cev_str_eq_cstr(fld, "reply_type")) {
+                out->kind = CTV_TYPE_NODE;
+                out->ty = s->prog->reflect.type_node_ptr_ty;
+                out->type_val = rt->as.reentrant.reply_type;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static bool ct_eval_expr(Sema *s, CtEvalCtx *ctx, const CevExpr *e, SemaType *hint, CtVal *out) {
     if (e == NULL || (ctx != NULL && ctx->failed)) return false;
     if (!ct_step(s, ctx, e->span)) return false;
@@ -1304,6 +1695,17 @@ static bool ct_eval_expr(Sema *s, CtEvalCtx *ctx, const CevExpr *e, SemaType *hi
                 return true;
             }
         }
+        if (s->sema_ct_scope != NULL) {
+            CtLocal *lv = cev_sema_ct_lookup_var(s->sema_ct_scope, nm);
+            if (lv != NULL && lv->lit_subst == NULL) {
+                (void)lookup_var(s, nm);
+                *out = lv->val;
+                return true;
+            }
+            if (lv != NULL && lv->lit_subst != NULL) {
+                return ct_eval_expr(s, ctx, lv->lit_subst, hint, out);
+            }
+        }
         CevGlobalDecl *gd = lookup_global(s, nm);
         if (gd != NULL) {
             return eval_global_const_ct(s, gd, e->span, out);
@@ -1323,8 +1725,135 @@ static bool ct_eval_expr(Sema *s, CtEvalCtx *ctx, const CevExpr *e, SemaType *hi
         }
         return false;
     }
+    case EXPR_POSTFIX_INDEX: {
+        const CevExpr *tgt = e->as.index.target;
+        if (tgt->kind == EXPR_POSTFIX_FIELD && tgt->as.field.target->kind == EXPR_IDENT) {
+            CtLocal *lv = NULL;
+            CevStr rname = tgt->as.field.target->as.ident.name;
+            if (ctx != NULL) lv = cev_sema_ct_lookup_var(ctx->scope, rname);
+            if (lv == NULL && s->sema_ct_scope != NULL) {
+                lv = cev_sema_ct_lookup_var(s->sema_ct_scope, rname);
+            }
+            if (lv != NULL && lv->val.type_val != NULL) {
+                CtVal idxv;
+                if (!ct_eval_expr(s, ctx, e->as.index.index, s->ty_usize, &idxv) ||
+                    idxv.kind != CTV_INT || (idxv.is_signed && idxv.i64 < 0)) {
+                    return false;
+                }
+                size_t k = (size_t)idxv.u64;
+                CevStr sub = tgt->as.field.field;
+                if (lv->val.kind == CTV_STRUCT_INFO && cev_str_eq_cstr(sub, "fields")) {
+                    const CevStructDecl *sd = lv->val.type_val->as.strct.decl;
+                    if (k >= sd->field_count) return false;
+                    uint64_t running = 0u, cur_off = 0u;
+                    for (size_t fi = 0u; fi <= k; fi++) {
+                        CevTypeLayout flo = { 0u, 1u };
+                        (void)cev_type_layout(sd->fields[fi].resolved_type, &s->arena->allocator, &flo);
+                        uint64_t al = flo.align == 0u ? 1u : flo.align;
+                        cur_off = (running + (al - 1u)) & ~(al - 1u);
+                        running = cur_off + flo.size;
+                    }
+                    (void)lookup_var(s, rname);
+                    out->kind = CTV_FIELD_INFO;
+                    out->type_val = lv->val.type_val;
+                    out->u64 = (uint64_t)k;
+                    out->i64 = (int64_t)cur_off;
+                    return true;
+                }
+                if (lv->val.kind == CTV_ENUM_INFO && cev_str_eq_cstr(sub, "variants")) {
+                    const CevEnumDecl *ed = lv->val.type_val->as.enm.decl;
+                    if (k >= ed->variant_count) return false;
+                    (void)lookup_var(s, rname);
+                    out->kind = CTV_VARIANT_INFO;
+                    out->type_val = lv->val.type_val;
+                    out->u64 = (uint64_t)k;
+                    return true;
+                }
+                if (lv->val.kind == CTV_TUPLE_INFO && cev_str_eq_cstr(sub, "elems")) {
+                    const SemaType *tt = lv->val.type_val;
+                    if (k >= tt->as.tuple.elem_count) return false;
+                    uint64_t running = 0u, cur_off = 0u;
+                    for (size_t ei = 0u; ei <= k; ei++) {
+                        CevTypeLayout elo = { 0u, 1u };
+                        (void)cev_type_layout(tt->as.tuple.elems[ei], &s->arena->allocator, &elo);
+                        uint64_t al = elo.align == 0u ? 1u : elo.align;
+                        cur_off = (running + (al - 1u)) & ~(al - 1u);
+                        running = cur_off + elo.size;
+                    }
+                    (void)lookup_var(s, rname);
+                    out->kind = CTV_TUPLE_ELEM_INFO;
+                    out->type_val = lv->val.type_val;
+                    out->u64 = (uint64_t)k;
+                    out->i64 = (int64_t)cur_off;
+                    return true;
+                }
+                if (lv->val.kind == CTV_FN_INFO && cev_str_eq_cstr(sub, "params")) {
+                    const SemaType *ft = lv->val.type_val;
+                    if (k >= ft->as.fn.param_count) return false;
+                    (void)lookup_var(s, rname);
+                    out->kind = CTV_TYPE_NODE;
+                    out->ty = s->prog->reflect.type_node_ptr_ty;
+                    out->type_val = ft->as.fn.param_types[k];
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
     case EXPR_POSTFIX_FIELD: {
+        if (e->as.field.target->kind == EXPR_POSTFIX_INDEX) {
+            CtVal base;
+            if (ct_eval_expr(s, ctx, e->as.field.target, NULL, &base)) {
+                if (ct_eval_refl_member(s, &base, e->as.field.field, out)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (e->as.field.target->kind == EXPR_POSTFIX_FIELD &&
+            e->as.field.target->as.field.target->kind == EXPR_IDENT &&
+            cev_str_eq_cstr(e->as.field.field, "len")) {
+            CtLocal *lv = NULL;
+            CevStr rname = e->as.field.target->as.field.target->as.ident.name;
+            if (ctx != NULL) lv = cev_sema_ct_lookup_var(ctx->scope, rname);
+            if (lv == NULL && s->sema_ct_scope != NULL) {
+                lv = cev_sema_ct_lookup_var(s->sema_ct_scope, rname);
+            }
+            if (lv != NULL && lv->val.type_val != NULL) {
+                (void)lookup_var(s, rname);
+                CevStr sub = e->as.field.target->as.field.field;
+                size_t cnt = SIZE_MAX;
+                if (lv->val.kind == CTV_STRUCT_INFO && cev_str_eq_cstr(sub, "fields")) {
+                    cnt = lv->val.type_val->as.strct.decl->field_count;
+                } else if (lv->val.kind == CTV_ENUM_INFO && cev_str_eq_cstr(sub, "variants")) {
+                    cnt = lv->val.type_val->as.enm.decl->variant_count;
+                } else if (lv->val.kind == CTV_TUPLE_INFO && cev_str_eq_cstr(sub, "elems")) {
+                    cnt = lv->val.type_val->as.tuple.elem_count;
+                } else if (lv->val.kind == CTV_FN_INFO && cev_str_eq_cstr(sub, "params")) {
+                    cnt = lv->val.type_val->as.fn.param_count;
+                }
+                if (cnt != SIZE_MAX) {
+                    out->kind = CTV_INT;
+                    out->ty = s->ty_usize;
+                    out->is_signed = false;
+                    out->u64 = (uint64_t)cnt;
+                    out->i64 = (int64_t)cnt;
+                    return true;
+                }
+            }
+        }
         if (e->as.field.target->kind == EXPR_IDENT) {
+            CtLocal *lv = NULL;
+            if (ctx != NULL) lv = cev_sema_ct_lookup_var(ctx->scope, e->as.field.target->as.ident.name);
+            if (lv == NULL && s->sema_ct_scope != NULL) {
+                lv = cev_sema_ct_lookup_var(s->sema_ct_scope, e->as.field.target->as.ident.name);
+            }
+            if (lv != NULL) {
+                (void)lookup_var(s, e->as.field.target->as.ident.name);
+                if (ct_eval_refl_member(s, &lv->val, e->as.field.field, out)) {
+                    return true;
+                }
+            }
             uint32_t tpkg = 0u;
             if (resolve_import_alias(s, e->as.field.target->as.ident.name, &tpkg)) {
                 CevGlobalDecl *gd = lookup_global_in_pkg(s, tpkg, e->as.field.field);
@@ -1356,6 +1885,52 @@ static bool ct_eval_expr(Sema *s, CtEvalCtx *ctx, const CevExpr *e, SemaType *hi
         }
         cev_diag_errorf(s->diags, e->span, "unsupported field expression in comptime evaluation");
         return false;
+    }
+    case EXPR_TYPE_INFO: {
+        SemaType *qt = e->as.type_query.resolved_type != NULL
+                           ? e->as.type_query.resolved_type
+                           : resolve_type(s, e->as.type_query.type);
+        if (qt == NULL) return false;
+        out->kind = CTV_TYPE_NODE;
+        out->ty = s->prog->reflect.type_node_ptr_ty;
+        out->type_val = qt;
+        return true;
+    }
+    case EXPR_TYPE_OF: {
+        CevExpr *clone = cev_ast_clone_expr(e->as.unary.target, s->arena, s->diags);
+        if (clone == NULL) return false;
+        SemaType *tt = cev_sema_check_expr_type_only(s, clone);
+        if (tt == NULL) return false;
+        out->kind = CTV_TYPE_NODE;
+        out->ty = s->prog->reflect.type_node_ptr_ty;
+        out->type_val = tt;
+        return true;
+    }
+    case EXPR_POSTFIX_EXPR_TYPE: {
+        CevExpr *clone = cev_ast_clone_expr(e->as.unary.target, s->arena, s->diags);
+        if (clone == NULL) return false;
+        SemaType *tt = cev_sema_check_expr_type_only(s, clone);
+        if (tt == NULL) return false;
+        out->kind = CTV_TYPE;
+        out->ty = s->ty_type;
+        out->type_val = tt;
+        return true;
+    }
+    case EXPR_POSTFIX_SIZE:
+    case EXPR_POSTFIX_ALIGN: {
+        CevExpr *clone = cev_ast_clone_expr(e->as.unary.target, s->arena, s->diags);
+        if (clone == NULL) return false;
+        SemaType *qt = cev_sema_check_expr_type_only(s, clone);
+        if (qt == NULL) return false;
+        CevTypeLayout qlo = { 0u, 1u };
+        if (cev_type_layout(qt, &s->arena->allocator, &qlo) != CEV_LAYOUT_OK) return false;
+        uint64_t val = (e->kind == EXPR_POSTFIX_SIZE) ? qlo.size : qlo.align;
+        out->kind = CTV_INT;
+        out->ty = s->ty_usize;
+        out->is_signed = false;
+        out->u64 = val;
+        out->i64 = (int64_t)val;
+        return true;
     }
     case EXPR_TYPE_SIZE:
     case EXPR_TYPE_ALIGN: {
@@ -1557,7 +2132,8 @@ static bool ct_eval_expr(Sema *s, CtEvalCtx *ctx, const CevExpr *e, SemaType *hi
                                  : op_hint;
         if (!ct_eval_expr(s, ctx, e->as.binary.rhs, rhs_hint, &rv)) return false;
         if ((op == TOK_EQ_EQ || op == TOK_NEQ) &&
-            (lv.kind == CTV_BOOL || lv.kind == CTV_TYPE || lv.kind == CTV_STR)) {
+            (lv.kind == CTV_BOOL || lv.kind == CTV_TYPE || lv.kind == CTV_STR ||
+             lv.kind == CTV_TYPE_NODE)) {
             if (lv.kind != rv.kind) {
                 cev_diag_errorf(s->diags, e->span, "incompatible types in comptime comparison");
                 return false;
@@ -2166,6 +2742,63 @@ CevComptimeVal *cev_sema_ct_val_to_comptime_val(Sema *s, const CtVal *v) {
         return cv;
     }
     return NULL;
+}
+
+bool cev_sema_ct_eval_type_arg(Sema *s, const CevExpr *arg, SemaType **out_ty) {
+    return ct_eval_type_arg_as_type(s, arg, out_ty);
+}
+
+bool cev_sema_ct_eval_scalar_arg(Sema *s, const CevExpr *arg, SemaType *target_ty, CtVal *out_val) {
+    CtEvalCtx local_ctx;
+    memset(&local_ctx, 0, sizeof(local_ctx));
+    CtEvalCtx *saved_ctx = s->ct_ctx;
+    if (saved_ctx == NULL) {
+        s->ct_steps = 0u;
+        s->ct_step_limit_hit = false;
+        s->ct_ctx = &local_ctx;
+    }
+    CtVal res;
+    bool ok = ct_eval_expr(s, s->ct_ctx, arg, target_ty, &res);
+    if (ok && target_ty != NULL) {
+        ok = ct_coerce_val(s, &res, target_ty, arg->span);
+    } else if (ok) {
+        ok = ct_finalize_default(s, &res, arg->span);
+    }
+    s->ct_ctx = saved_ctx;
+    if (!ok) return false;
+    *out_val = res;
+    return true;
+}
+
+bool cev_sema_ct_try_eval_expr(Sema *s, const CevExpr *e, CtVal *out_val) {
+    if (e == NULL || s->diags->oom) return false;
+    size_t saved_count = s->diags->count;
+    size_t saved_errs = s->diags->error_count;
+    size_t saved_steps = s->ct_steps;
+    bool saved_hit = s->ct_step_limit_hit;
+
+    CtEvalCtx local_ctx;
+    memset(&local_ctx, 0, sizeof(local_ctx));
+    CtEvalCtx *saved_ctx = s->ct_ctx;
+    if (saved_ctx == NULL) {
+        s->ct_steps = 0u;
+        s->ct_step_limit_hit = false;
+        s->ct_ctx = &local_ctx;
+    }
+    CtVal res;
+    memset(&res, 0, sizeof(res));
+    bool ok = ct_eval_expr(s, s->ct_ctx, e, NULL, &res);
+    s->ct_ctx = saved_ctx;
+
+    if (!ok || s->diags->error_count > saved_errs) {
+        s->diags->count = saved_count;
+        s->diags->error_count = saved_errs;
+        s->ct_steps = saved_steps;
+        s->ct_step_limit_hit = saved_hit;
+        return false;
+    }
+    *out_val = res;
+    return true;
 }
 
 bool cev_sema_try_eval_comptime_type_call_expr(Sema *s, const CevExpr *e, SemaType **out_ty) {

@@ -1,0 +1,14 @@
+// EXPECT-ERROR: type mismatch: expected 'i64', got 'str'
+inline fn sum_all(args...) i64 {
+    var total: i64 = 0;
+    for (a in args) {
+        total += a;
+    }
+    return total;
+}
+
+fn bad() i64 {
+    const a: i64 = 1;
+    const b: str = "oops";
+    return sum_all(a, b);
+}

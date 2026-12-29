@@ -1,0 +1,4 @@
+// EXPECT-ERROR: compile error: std/vec.Vec(T) does not support zero-sized element types
+const vec = import "std/vec";
+
+typedef BadVec = vec.Vec(void);

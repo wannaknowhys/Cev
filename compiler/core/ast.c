@@ -509,6 +509,22 @@ static void dump_expr(const CevExpr *e, CevBuf *out, int depth) {
         indent(out, depth);
         cev_buf_putc(out, ')');
         break;
+    case EXPR_POSTFIX_FIELD_BY_NAME:
+        cev_buf_puts(out, "(postfix .@field\n");
+        dump_expr(e->as.field_by_name.target, out, depth + 1);
+        cev_buf_putc(out, '\n');
+        dump_expr(e->as.field_by_name.name_expr, out, depth + 1);
+        cev_buf_putc(out, '\n');
+        indent(out, depth);
+        cev_buf_putc(out, ')');
+        break;
+    case EXPR_POSTFIX_EXPR_TYPE:
+        cev_buf_puts(out, "(postfix .@type\n");
+        dump_expr(e->as.unary.target, out, depth + 1);
+        cev_buf_putc(out, '\n');
+        indent(out, depth);
+        cev_buf_putc(out, ')');
+        break;
     case EXPR_POSTFIX_TUPLE_INDEX:
         cev_buf_printf(out, "(postfix .%zu\n", e->as.tuple_index.index);
         dump_expr(e->as.tuple_index.target, out, depth + 1);
@@ -787,11 +803,20 @@ void cev_ast_dump_buf(const CevProgram *prog, CevBuf *out) {
             if (j > 0u) {
                 cev_buf_puts(out, ", ");
             }
+            if (fn->params[j].is_comptime) {
+                cev_buf_puts(out, "comptime ");
+            }
             if (fn->params[j].name.len > 0u) {
                 cev_buf_put_str(out, fn->params[j].name);
-                cev_buf_puts(out, ": ");
+                if (fn->params[j].is_variadic) {
+                    cev_buf_puts(out, "...");
+                } else if (fn->params[j].type != NULL) {
+                    cev_buf_puts(out, ": ");
+                }
             }
-            dump_type(fn->params[j].type, out);
+            if (fn->params[j].type != NULL) {
+                dump_type(fn->params[j].type, out);
+            }
         }
         cev_buf_puts(out, ") ");
         if (fn->is_handler && fn->is_handler_trap) {
@@ -820,4 +845,413 @@ void cev_ast_dump_buf(const CevProgram *prog, CevBuf *out) {
         cev_buf_puts(out, ")\n");
     }
     cev_buf_puts(out, ")\n");
+}
+
+/* =========================================================================
+ * Deep AST Cloner (used for polymorphic inline fn specialization & ct-for)
+ * ========================================================================= */
+
+static void *ast_clone_alloc(CevArena *arena, CevDiagList *diags, size_t sz) {
+    void *p = cev_arena_alloc(arena, sz, sizeof(void *));
+    if (p == NULL) {
+        diags->oom = true;
+    }
+    return p;
+}
+
+CevType *cev_ast_clone_type(const CevType *t, CevArena *arena, CevDiagList *diags) {
+    if (t == NULL) return NULL;
+    CevType *c = ast_clone_alloc(arena, diags, sizeof(CevType));
+    if (c == NULL) return NULL;
+    *c = *t;
+    switch (t->kind) {
+    case TY_NAMED:
+        break;
+    case TY_CALL:
+        if (t->as.call.arg_count > 0u) {
+            c->as.call.args = ast_clone_alloc(arena, diags, t->as.call.arg_count * sizeof(CevExpr *));
+            if (c->as.call.args == NULL) return NULL;
+            for (size_t i = 0u; i < t->as.call.arg_count; i++) {
+                c->as.call.args[i] = cev_ast_clone_expr(t->as.call.args[i], arena, diags);
+                if (diags->oom) return NULL;
+            }
+        }
+        break;
+    case TY_PTR:
+        c->as.ptr.inner = cev_ast_clone_type(t->as.ptr.inner, arena, diags);
+        break;
+    case TY_ARRAY:
+        c->as.array.len_expr = cev_ast_clone_expr(t->as.array.len_expr, arena, diags);
+        c->as.array.elem = cev_ast_clone_type(t->as.array.elem, arena, diags);
+        break;
+    case TY_CONST:
+        c->as.const_qual.inner = cev_ast_clone_type(t->as.const_qual.inner, arena, diags);
+        break;
+    case TY_FN:
+        if (t->as.fn_type.param_count > 0u) {
+            c->as.fn_type.param_types = ast_clone_alloc(
+                arena, diags, t->as.fn_type.param_count * sizeof(CevType *));
+            if (c->as.fn_type.param_types == NULL) return NULL;
+            for (size_t i = 0u; i < t->as.fn_type.param_count; i++) {
+                c->as.fn_type.param_types[i] = cev_ast_clone_type(t->as.fn_type.param_types[i], arena, diags);
+            }
+        }
+        c->as.fn_type.ret_type = cev_ast_clone_type(t->as.fn_type.ret_type, arena, diags);
+        break;
+    case TY_REENTRANT:
+        c->as.reentrant_type.qe_type = cev_ast_clone_type(t->as.reentrant_type.qe_type, arena, diags);
+        c->as.reentrant_type.reply_type = cev_ast_clone_type(t->as.reentrant_type.reply_type, arena, diags);
+        break;
+    case TY_RESULT:
+        c->as.result.ok_type = cev_ast_clone_type(t->as.result.ok_type, arena, diags);
+        c->as.result.err_type = cev_ast_clone_type(t->as.result.err_type, arena, diags);
+        break;
+    case TY_OPT:
+        c->as.opt.inner = cev_ast_clone_type(t->as.opt.inner, arena, diags);
+        break;
+    case TY_TUPLE:
+        if (t->as.tuple.elem_count > 0u) {
+            c->as.tuple.elems = ast_clone_alloc(arena, diags, t->as.tuple.elem_count * sizeof(CevType *));
+            if (c->as.tuple.elems == NULL) return NULL;
+            for (size_t i = 0u; i < t->as.tuple.elem_count; i++) {
+                c->as.tuple.elems[i] = cev_ast_clone_type(t->as.tuple.elems[i], arena, diags);
+            }
+        }
+        break;
+    }
+    return diags->oom ? NULL : c;
+}
+
+static bool clone_destruct_pat(const CevDestructPat *src,
+                               CevDestructPat *dst,
+                               CevArena *arena,
+                               CevDiagList *diags) {
+    *dst = *src;
+    dst->resolved_type = NULL;
+    dst->local_id = 0u;
+    dst->resolved_tuple_type = NULL;
+    if (!src->is_tuple) {
+        dst->type = cev_ast_clone_type(src->type, arena, diags);
+        return !diags->oom;
+    }
+    if (src->elem_count > 0u) {
+        dst->elems = ast_clone_alloc(arena, diags, src->elem_count * sizeof(CevDestructPat));
+        if (dst->elems == NULL) return false;
+        for (size_t i = 0u; i < src->elem_count; i++) {
+            if (!clone_destruct_pat(&src->elems[i], &dst->elems[i], arena, diags)) return false;
+        }
+    }
+    return true;
+}
+
+CevExpr *cev_ast_clone_expr(const CevExpr *e, CevArena *arena, CevDiagList *diags) {
+    if (e == NULL) return NULL;
+    CevExpr *c = ast_clone_alloc(arena, diags, sizeof(CevExpr));
+    if (c == NULL) return NULL;
+    *c = *e;
+    c->sema_type = NULL;
+    c->comptime_val = NULL;
+    c->is_lvalue = false;
+    c->is_mutable = false;
+
+    switch (e->kind) {
+    case EXPR_INT:
+    case EXPR_FLOAT:
+    case EXPR_STR:
+    case EXPR_CHAR:
+    case EXPR_BOOL:
+    case EXPR_NULL:
+    case EXPR_RECEIVE:
+        break;
+    case EXPR_IDENT:
+        c->as.ident.is_local = false;
+        c->as.ident.local_id = 0u;
+        c->as.ident.is_global = false;
+        c->as.ident.global_decl = NULL;
+        break;
+    case EXPR_DOT_VARIANT:
+        c->as.dot_variant.arg = cev_ast_clone_expr(e->as.dot_variant.arg, arena, diags);
+        c->as.dot_variant.enum_decl = NULL;
+        c->as.dot_variant.variant_idx = 0u;
+        break;
+    case EXPR_STRUCT_LIT:
+        c->as.struct_lit.type_expr = cev_ast_clone_type(e->as.struct_lit.type_expr, arena, diags);
+        if (e->as.struct_lit.field_count > 0u) {
+            c->as.struct_lit.fields = ast_clone_alloc(
+                arena, diags, e->as.struct_lit.field_count * sizeof(CevStructInitField));
+            if (c->as.struct_lit.fields == NULL) return NULL;
+            for (size_t i = 0u; i < e->as.struct_lit.field_count; i++) {
+                c->as.struct_lit.fields[i] = e->as.struct_lit.fields[i];
+                c->as.struct_lit.fields[i].value = cev_ast_clone_expr(
+                    e->as.struct_lit.fields[i].value, arena, diags);
+            }
+        }
+        break;
+    case EXPR_ARRAY_LIT:
+        if (e->as.array_lit.elem_count > 0u) {
+            c->as.array_lit.elems = ast_clone_alloc(
+                arena, diags, e->as.array_lit.elem_count * sizeof(CevExpr *));
+            if (c->as.array_lit.elems == NULL) return NULL;
+            for (size_t i = 0u; i < e->as.array_lit.elem_count; i++) {
+                c->as.array_lit.elems[i] = cev_ast_clone_expr(e->as.array_lit.elems[i], arena, diags);
+            }
+        }
+        break;
+    case EXPR_TUPLE_LIT:
+        if (e->as.tuple_lit.elem_count > 0u) {
+            c->as.tuple_lit.elems = ast_clone_alloc(
+                arena, diags, e->as.tuple_lit.elem_count * sizeof(CevExpr *));
+            if (c->as.tuple_lit.elems == NULL) return NULL;
+            for (size_t i = 0u; i < e->as.tuple_lit.elem_count; i++) {
+                c->as.tuple_lit.elems[i] = cev_ast_clone_expr(e->as.tuple_lit.elems[i], arena, diags);
+            }
+        }
+        break;
+    case EXPR_POSTFIX_DEREF:
+    case EXPR_POSTFIX_ADDR:
+    case EXPR_POSTFIX_UNWRAP:
+    case EXPR_POSTFIX_OPT_UNWRAP:
+    case EXPR_POSTFIX_RESULT_TRAP:
+    case EXPR_RESULT_LIFT:
+    case EXPR_OPT_LIFT:
+    case EXPR_POSTFIX_SIZE:
+    case EXPR_POSTFIX_ALIGN:
+    case EXPR_POSTFIX_TAG:
+    case EXPR_POSTFIX_EXPR_TYPE:
+    case EXPR_TYPE_OF:
+        c->as.unary.target = cev_ast_clone_expr(e->as.unary.target, arena, diags);
+        c->as.unary.resolved_handler = NULL;
+        break;
+    case EXPR_POSTFIX_OK_OR:
+        c->as.ok_or.target = cev_ast_clone_expr(e->as.ok_or.target, arena, diags);
+        c->as.ok_or.err_expr = cev_ast_clone_expr(e->as.ok_or.err_expr, arena, diags);
+        break;
+    case EXPR_POSTFIX_INDEX:
+        c->as.index.target = cev_ast_clone_expr(e->as.index.target, arena, diags);
+        c->as.index.index = cev_ast_clone_expr(e->as.index.index, arena, diags);
+        break;
+    case EXPR_POSTFIX_SLICE:
+        c->as.slice.target = cev_ast_clone_expr(e->as.slice.target, arena, diags);
+        c->as.slice.lo = cev_ast_clone_expr(e->as.slice.lo, arena, diags);
+        c->as.slice.hi = cev_ast_clone_expr(e->as.slice.hi, arena, diags);
+        break;
+    case EXPR_POSTFIX_FIELD:
+        c->as.field.target = cev_ast_clone_expr(e->as.field.target, arena, diags);
+        c->as.field.is_enum_val = false;
+        c->as.field.enum_decl = NULL;
+        c->as.field.variant_idx = 0u;
+        c->as.field.is_pkg_fn = false;
+        c->as.field.fn_decl = NULL;
+        c->as.field.is_pkg_global = false;
+        c->as.field.global_decl = NULL;
+        break;
+    case EXPR_POSTFIX_FIELD_BY_NAME:
+        c->as.field_by_name.target = cev_ast_clone_expr(e->as.field_by_name.target, arena, diags);
+        c->as.field_by_name.name_expr = cev_ast_clone_expr(e->as.field_by_name.name_expr, arena, diags);
+        break;
+    case EXPR_POSTFIX_TUPLE_INDEX:
+        c->as.tuple_index.target = cev_ast_clone_expr(e->as.tuple_index.target, arena, diags);
+        break;
+    case EXPR_POSTFIX_CAST:
+        c->as.cast.target = cev_ast_clone_expr(e->as.cast.target, arena, diags);
+        c->as.cast.type = cev_ast_clone_type(e->as.cast.type, arena, diags);
+        c->as.cast.resolved_type = NULL;
+        break;
+    case EXPR_TYPE_SIZE:
+    case EXPR_TYPE_ALIGN:
+    case EXPR_TYPE_INFO:
+    case EXPR_TYPE_ARG:
+        c->as.type_query.type = cev_ast_clone_type(e->as.type_query.type, arena, diags);
+        c->as.type_query.resolved_type = NULL;
+        break;
+    case EXPR_EMIT_STRUCT:
+        if (e->as.emit_struct.field_count > 0u) {
+            c->as.emit_struct.fields = ast_clone_alloc(
+                arena, diags, e->as.emit_struct.field_count * sizeof(CevStructField));
+            if (c->as.emit_struct.fields == NULL) return NULL;
+            for (size_t i = 0u; i < e->as.emit_struct.field_count; i++) {
+                c->as.emit_struct.fields[i] = e->as.emit_struct.fields[i];
+                c->as.emit_struct.fields[i].type = cev_ast_clone_type(
+                    e->as.emit_struct.fields[i].type, arena, diags);
+                c->as.emit_struct.fields[i].resolved_type = NULL;
+            }
+        }
+        break;
+    case EXPR_EMIT_ENUM:
+        c->as.emit_enum.tag_type = cev_ast_clone_type(e->as.emit_enum.tag_type, arena, diags);
+        if (e->as.emit_enum.variant_count > 0u) {
+            c->as.emit_enum.variants = ast_clone_alloc(
+                arena, diags, e->as.emit_enum.variant_count * sizeof(CevEnumVariant));
+            if (c->as.emit_enum.variants == NULL) return NULL;
+            for (size_t i = 0u; i < e->as.emit_enum.variant_count; i++) {
+                c->as.emit_enum.variants[i] = e->as.emit_enum.variants[i];
+                c->as.emit_enum.variants[i].payload_type = cev_ast_clone_type(
+                    e->as.emit_enum.variants[i].payload_type, arena, diags);
+                c->as.emit_enum.variants[i].resolved_payload = NULL;
+                c->as.emit_enum.variants[i].tag_expr = cev_ast_clone_expr(
+                    e->as.emit_enum.variants[i].tag_expr, arena, diags);
+            }
+        }
+        break;
+    case EXPR_CALL:
+        c->as.call.callee = cev_ast_clone_expr(e->as.call.callee, arena, diags);
+        c->as.call.is_enum_init = false;
+        c->as.call.is_offloaded = false;
+        c->as.call.enum_decl = NULL;
+        c->as.call.variant_idx = 0u;
+        c->as.call.codegen_id = 0u;
+        if (e->as.call.arg_count > 0u) {
+            c->as.call.args = ast_clone_alloc(arena, diags, e->as.call.arg_count * sizeof(CevExpr *));
+            if (c->as.call.args == NULL) return NULL;
+            for (size_t i = 0u; i < e->as.call.arg_count; i++) {
+                c->as.call.args[i] = cev_ast_clone_expr(e->as.call.args[i], arena, diags);
+            }
+        }
+        break;
+    case EXPR_BUILTIN_CALL:
+        if (e->as.builtin.arg_count > 0u) {
+            c->as.builtin.args = ast_clone_alloc(
+                arena, diags, e->as.builtin.arg_count * sizeof(CevExpr *));
+            if (c->as.builtin.args == NULL) return NULL;
+            for (size_t i = 0u; i < e->as.builtin.arg_count; i++) {
+                c->as.builtin.args[i] = cev_ast_clone_expr(e->as.builtin.args[i], arena, diags);
+            }
+        }
+        break;
+    case EXPR_BINARY:
+        c->as.binary.lhs = cev_ast_clone_expr(e->as.binary.lhs, arena, diags);
+        c->as.binary.rhs = cev_ast_clone_expr(e->as.binary.rhs, arena, diags);
+        break;
+    case EXPR_IF:
+        c->as.if_expr.cond = cev_ast_clone_expr(e->as.if_expr.cond, arena, diags);
+        c->as.if_expr.then_branch = cev_ast_clone_expr(e->as.if_expr.then_branch, arena, diags);
+        c->as.if_expr.else_branch = cev_ast_clone_expr(e->as.if_expr.else_branch, arena, diags);
+        break;
+    case EXPR_SWITCH:
+        c->as.switch_expr.cond = cev_ast_clone_expr(e->as.switch_expr.cond, arena, diags);
+        c->as.switch_expr.is_value_switch = false;
+        c->as.switch_expr.cond_is_ptr = false;
+        c->as.switch_expr.codegen_id = 0u;
+        if (e->as.switch_expr.arm_count > 0u) {
+            c->as.switch_expr.arms = ast_clone_alloc(
+                arena, diags, e->as.switch_expr.arm_count * sizeof(CevSwitchArm));
+            if (c->as.switch_expr.arms == NULL) return NULL;
+            for (size_t i = 0u; i < e->as.switch_expr.arm_count; i++) {
+                const CevSwitchArm *sa = &e->as.switch_expr.arms[i];
+                CevSwitchArm *da = &c->as.switch_expr.arms[i];
+                *da = *sa;
+                da->else_local_id = 0u;
+                da->else_bind_type = NULL;
+                da->body_is_noreturn = false;
+                if (sa->pat_count > 0u) {
+                    da->pats = ast_clone_alloc(arena, diags, sa->pat_count * sizeof(CevSwitchPat));
+                    if (da->pats == NULL) return NULL;
+                    for (size_t j = 0u; j < sa->pat_count; j++) {
+                        da->pats[j] = sa->pats[j];
+                        da->pats[j].resolved_variant_idx = 0u;
+                        da->pats[j].resolved_bind_type = NULL;
+                        da->pats[j].local_id = 0u;
+                        da->pats[j].lit_expr = cev_ast_clone_expr(sa->pats[j].lit_expr, arena, diags);
+                    }
+                }
+                da->body = cev_ast_clone_expr(sa->body, arena, diags);
+            }
+        }
+        break;
+    case EXPR_BLOCK:
+        c->as.block.is_value_block = false;
+        c->as.block.used_break = false;
+        c->as.block.codegen_id = 0u;
+        if (e->as.block.stmt_count > 0u) {
+            c->as.block.stmts = ast_clone_alloc(
+                arena, diags, e->as.block.stmt_count * sizeof(CevStmt *));
+            if (c->as.block.stmts == NULL) return NULL;
+            for (size_t i = 0u; i < e->as.block.stmt_count; i++) {
+                c->as.block.stmts[i] = cev_ast_clone_stmt(e->as.block.stmts[i], arena, diags);
+            }
+        }
+        break;
+    case EXPR_AWAIT_SINGLE:
+        c->as.await_single.expr = cev_ast_clone_expr(e->as.await_single.expr, arena, diags);
+        break;
+    case EXPR_AWAIT_ALL:
+    case EXPR_AWAIT_ANY:
+        if (e->as.await_group.call_count > 0u) {
+            c->as.await_group.calls = ast_clone_alloc(
+                arena, diags, e->as.await_group.call_count * sizeof(CevExpr *));
+            if (c->as.await_group.calls == NULL) return NULL;
+            for (size_t i = 0u; i < e->as.await_group.call_count; i++) {
+                c->as.await_group.calls[i] = cev_ast_clone_expr(e->as.await_group.calls[i], arena, diags);
+            }
+        }
+        break;
+    }
+    return diags->oom ? NULL : c;
+}
+
+CevStmt *cev_ast_clone_stmt(const CevStmt *st, CevArena *arena, CevDiagList *diags) {
+    if (st == NULL) return NULL;
+    CevStmt *c = ast_clone_alloc(arena, diags, sizeof(CevStmt));
+    if (c == NULL) return NULL;
+    *c = *st;
+
+    switch (st->kind) {
+    case STMT_VAR:
+        c->as.var_decl.type = cev_ast_clone_type(st->as.var_decl.type, arena, diags);
+        c->as.var_decl.init = cev_ast_clone_expr(st->as.var_decl.init, arena, diags);
+        c->as.var_decl.resolved_type = NULL;
+        c->as.var_decl.local_id = 0u;
+        break;
+    case STMT_DESTRUCT_VAR:
+        if (!clone_destruct_pat(&st->as.destruct_var.pattern, &c->as.destruct_var.pattern, arena, diags)) {
+            return NULL;
+        }
+        c->as.destruct_var.init = cev_ast_clone_expr(st->as.destruct_var.init, arena, diags);
+        break;
+    case STMT_ASSIGN:
+        c->as.assign.lhs = cev_ast_clone_expr(st->as.assign.lhs, arena, diags);
+        c->as.assign.rhs = cev_ast_clone_expr(st->as.assign.rhs, arena, diags);
+        break;
+    case STMT_RETURN:
+    case STMT_REPLY:
+        c->as.ret.value = cev_ast_clone_expr(st->as.ret.value, arena, diags);
+        break;
+    case STMT_DEFER:
+        c->as.defer_stmt.stmt = cev_ast_clone_stmt(st->as.defer_stmt.stmt, arena, diags);
+        break;
+    case STMT_SPAWN:
+        c->as.spawn_stmt.call = cev_ast_clone_expr(st->as.spawn_stmt.call, arena, diags);
+        break;
+    case STMT_WHILE:
+        c->as.while_stmt.cond = cev_ast_clone_expr(st->as.while_stmt.cond, arena, diags);
+        c->as.while_stmt.body = cev_ast_clone_expr(st->as.while_stmt.body, arena, diags);
+        c->as.while_stmt.used_break = false;
+        c->as.while_stmt.used_continue = false;
+        c->as.while_stmt.codegen_id = 0u;
+        break;
+    case STMT_FOR:
+        c->as.for_stmt.idx_local_id = 0u;
+        c->as.for_stmt.val_local_id = 0u;
+        c->as.for_stmt.val_resolved_type = NULL;
+        c->as.for_stmt.range_type = NULL;
+        c->as.for_stmt.iter_expr = cev_ast_clone_expr(st->as.for_stmt.iter_expr, arena, diags);
+        c->as.for_stmt.range_lo = cev_ast_clone_expr(st->as.for_stmt.range_lo, arena, diags);
+        c->as.for_stmt.range_hi = cev_ast_clone_expr(st->as.for_stmt.range_hi, arena, diags);
+        c->as.for_stmt.body = cev_ast_clone_expr(st->as.for_stmt.body, arena, diags);
+        c->as.for_stmt.used_break = false;
+        c->as.for_stmt.used_continue = false;
+        c->as.for_stmt.codegen_id = 0u;
+        break;
+    case STMT_BREAK:
+        c->as.brk.value = cev_ast_clone_expr(st->as.brk.value, arena, diags);
+        c->as.brk.target_id = 0u;
+        break;
+    case STMT_CONTINUE:
+        c->as.cont.target_id = 0u;
+        break;
+    case STMT_EXPR:
+        c->as.expr_stmt.expr = cev_ast_clone_expr(st->as.expr_stmt.expr, arena, diags);
+        break;
+    }
+    return diags->oom ? NULL : c;
 }

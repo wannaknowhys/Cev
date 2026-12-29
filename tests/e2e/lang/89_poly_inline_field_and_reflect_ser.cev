@@ -1,0 +1,203 @@
+// E2E Step 3C-3: polymorphic inline fn, comptime params, args... tuple pack,
+// .@type, .@field chaining/mutation, comptime if/switch/for pruning & unrolling,
+// zero-DOM recursive struct serializer, and adaptive sync/async poly inline fn.
+
+const mem = import "std/mem";
+const buf = import "std/buf";
+const fmt = import "std/fmt";
+const str = import "std/str";
+
+struct Addr {
+    city: str,
+    zip: u32,
+}
+
+struct User {
+    name: str,
+    age: i32,
+    active: bool,
+    addr: Addr,
+}
+
+inline fn identity(x) {
+    return x;
+}
+
+inline fn poly_mul(x, y) {
+    return x * y;
+}
+
+inline fn make_scaled(comptime T: type, comptime factor: usize, base) T {
+    const b: T = base;
+    return b * factor.@cast(T);
+}
+
+inline fn maybe_yield_add(x, y) {
+    @yield();
+    return x + y;
+}
+
+// Zero-DOM recursive reflection serializer:
+// compile-time switch pruning + compile-time for unrolling + .@field(f.name)
+// emit zero runtime switch instructions and zero @cev_tn_ loads.
+inline fn dump_any(b: .* buf.Buf, x) void ! mem.AllocError {
+    switch (x.@type_node.*) {
+        case .Int(i): {
+            if (i.signed) {
+                fmt.append_i64(b, x.@cast(i64))!;
+            } else {
+                fmt.append_u64(b, x.@cast(u64))!;
+            }
+        }
+        case .Bool: {
+            fmt.append_bool(b, x)!;
+        }
+        case .Str: {
+            fmt.append_str(b, x)!;
+        }
+        case .Struct(st): {
+            fmt.append_str(b, st.name)!;
+            buf.push_byte(b, '{')!;
+            for (idx, f in st.fields) {
+                if (idx > 0) {
+                    buf.push_byte(b, ',')!;
+                }
+                fmt.append_str(b, f.name)!;
+                buf.push_byte(b, '=')!;
+                dump_any(b, x.@field(f.name))!;
+            }
+            buf.push_byte(b, '}')!;
+        }
+        case .Tuple(_): {
+            buf.push_byte(b, '(')!;
+            for (idx, elem in x) {
+                if (idx > 0) {
+                    buf.push_byte(b, ',')!;
+                }
+                dump_any(b, elem)!;
+            }
+            buf.push_byte(b, ')')!;
+        }
+        else: {
+            @compile_error("unsupported type in dump_any");
+        }
+    }
+    return .Ok;
+}
+
+inline fn format_all(b: .* buf.Buf, args...) void ! mem.AllocError {
+    for (idx, a in args) {
+        if (idx > 0) {
+            fmt.append_str(b, "|")!;
+        }
+        dump_any(b, a)!;
+    }
+    return .Ok;
+}
+
+inline fn bump_all_in_place(tup_ptr) {
+    for (a.& in tup_ptr.*) {
+        switch (a.*.@type_node.*) {
+            case .Int(_): {
+                a.* += 1;
+            }
+            case .Bool: {
+                a.* = @not(a.*);
+            }
+            else: {
+                @compile_error("unsupported tuple element in bump_all_in_place");
+            }
+        }
+    }
+}
+
+sync fn sync_use_poly(a: i32, b: i32) i32 {
+    const p: i32 = poly_mul(a, b);
+    const s: u64 = make_scaled(u64, 3, 7);
+    return p + s.@cast(i32);
+}
+
+inline fn count_int_fields(x) usize {
+    switch (x.@type_node.*) {
+        case .Int(_): {
+            return 1;
+        }
+        case .Struct(st): {
+            var total: usize = 0;
+            for (f in st.fields) {
+                total += count_int_fields(x.@field(f.name));
+            }
+            return total;
+        }
+        else: {
+            return 0;
+        }
+    }
+}
+
+sync fn count_user_ints(u: User) usize {
+    return count_int_fields(u);
+}
+
+sync fn serialize_user(alloc: mem.Allocator, u: User) buf.Buf ! mem.AllocError {
+    var b: buf.Buf = buf.new(alloc);
+    errdefer { buf.deinit(b.&); }
+    dump_any(b.&, u)!;
+    return .Ok(b);
+}
+
+fn main() i32 {
+    // 1. Polymorphic inline fn: untyped params, comptime params, inferred return
+    const id_i: i32 = identity(19.@cast(i32));
+    const id_s: str = identity("cev");
+    if (id_i != 19 || @not(str.eql(id_s, "cev"))) { return 1; }
+    if (sync_use_poly(4, 5) != 41) { return 2; }
+    if (poly_mul(3.@cast(u64), 9.@cast(u64)) != 27) { return 3; }
+
+    // 2. Adaptive async poly inline fn (@yield allowed when called from async fn)
+    const ya: i64 = maybe_yield_add(100.@cast(i64), 23.@cast(i64));
+    if (ya != 123) { return 4; }
+
+    // 3. .@field chaining, mutation through explicit deref p.*.@field(...), and .&
+    var u: User = User {
+        name: "ada",
+        age: -7,
+        active: true,
+        addr: Addr { city: "sf", zip: 94105 },
+    };
+    if (@not(str.eql(u.@field("addr").@field("city"), "sf"))) { return 5; }
+    const up: .* User = u.&;
+    up.*.@field("age") = 36;
+    up.*.@field("addr").@field("zip") = 94107;
+    const zp: .* u32 = u.@field("addr").@field("zip").&;
+    if (zp.* != 94107 || u.age != 36) { return 6; }
+
+    // 4. Zero-DOM recursive reflection serializer
+    const a: mem.Allocator = mem.mi_allocator();
+    var sb: buf.Buf = serialize_user(a, u).@unwrap();
+    defer { buf.deinit(sb.&); }
+    const expect_user: str = "User{name=ada,age=36,active=true,addr=Addr{city=sf,zip=94107}}";
+    if (@not(str.eql(buf.as_str(sb.&), expect_user))) { return 7; }
+
+    // 5. Heterogeneous args... tuple pack (multi-arg, 0-arg, nested tuple, in-place mutation)
+    var fb: buf.Buf = buf.new(a);
+    defer { buf.deinit(fb.&); }
+    format_all(fb.&).@unwrap();
+    if (buf.as_str(fb.&).len != 0) { return 8; }
+    const pair = (10.@cast(i32), 20.@cast(u16));
+    format_all(fb.&, "k", -42.@cast(i32), true, pair).@unwrap();
+    if (@not(str.eql(buf.as_str(fb.&), "k|-42|true|(10,20)"))) { return 9; }
+
+    var mtup = (10.@cast(i32), 200.@cast(i64), false);
+    bump_all_in_place(mtup.&);
+    if (mtup.0 != 11 || mtup.1 != 201 || @not(mtup.2)) { return 10; }
+
+    // 6. Compile-time switch on scalar comptime param + .@type local binding + zero-DOM int-field count
+    const T_age: type = u.age.@type;
+    const copy_age: T_age = u.age;
+    if (copy_age != 36) { return 11; }
+    if (count_user_ints(u) != 2) { return 12; }
+
+    @println("poly_inline_reflect_ok");
+    return 0;
+}

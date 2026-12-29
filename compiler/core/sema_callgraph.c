@@ -139,6 +139,8 @@ static CevAstWalkAction color_expr_pre(const CevAstWalkCtx *wctx, CevExpr *e, vo
     case EXPR_TYPE_ARG:
     case EXPR_EMIT_STRUCT:
     case EXPR_EMIT_ENUM:
+    case EXPR_POSTFIX_EXPR_TYPE:
+    case EXPR_POSTFIX_FIELD_BY_NAME:
         break;
     case EXPR_TYPE_OF:
         return CEV_WALK_SKIP_CHILDREN;
@@ -411,7 +413,7 @@ void cev_sema_run_coloring_pass(CevProgram *prog, CevArena *arena, CevDiagList *
 
     for (size_t i = 0u; i < prog->fn_count; i++) {
         CevFnDecl *fn = prog->fns[i];
-        if (fn->is_comptime) {
+        if (fn->is_comptime || fn->is_poly_template) {
             fn->lower_as_frame = false;
             continue;
         }
@@ -953,7 +955,7 @@ void cev_sema_run_reachability_pass(CevProgram *prog,
     for (size_t i = 0u; i < prog->fn_count; i++) {
         const CevFnDecl *fn = prog->fns[i];
         bool is_root = false;
-        if (fn->is_comptime) {
+        if (fn->is_comptime || fn->is_poly_template) {
             continue;
         }
         if (fn->pkg_id == 0u &&
@@ -1012,7 +1014,8 @@ void cev_sema_run_reachability_pass(CevProgram *prog,
     for (size_t i = 0u; i < prog->fn_count; i++) {
         CevFnDecl *fn = prog->fns[i];
         fn->is_reachable = (visited[i] != 0u);
-        if (fn->body != NULL && !fn->is_reachable && !fn->used_in_comptime && !fn->is_comptime &&
+        if (fn->body != NULL && !fn->is_reachable && !fn->used_in_comptime &&
+            !fn->is_comptime && !fn->is_poly_template &&
             fn->pkg_id == 0u && !fn->is_pub && !fn->is_extern) {
             if (fn->name.len == 0u || fn->name.ptr[0] != '_') {
                 cev_diag_warningf(diags, fn->span,

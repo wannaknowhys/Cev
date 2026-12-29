@@ -1058,9 +1058,78 @@
       ],
       "expect_rc": 0,
       "expect_stdout": "cross_pkg_comptime_ok\n"
+    },
+    {
+      "name": "89_poly_inline_field_and_reflect_ser",
+      "file": "tests/e2e/lang/89_poly_inline_field_and_reflect_ser.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "poly_inline_reflect_ok\n"
+    },
+    {
+      "name": "90_std_vec",
+      "file": "tests/e2e/lang/90_std_vec.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "std_vec_ok\n"
     }
   ],
   "ir_checks": [
+    {
+      "name": "Zero-DOM reflection serializer: zero @cev_tn_, zero runtime switch, zero poly inline fn symbols",
+      "file": "tests/e2e/lang/89_poly_inline_field_and_reflect_ser.cev",
+      "contains": [
+        "@cev_fn_serialize_user("
+      ],
+      "not_contains": [
+        "@cev_tn_",
+        "@cev_fn_dump_any",
+        "@cev_fn_format_all",
+        "@cev_fn_identity",
+        "@cev_fn_poly_mul",
+        "@cev_fn_bump_all_in_place"
+      ]
+    },
+    {
+      "name": "Zero-DOM count_user_ints body has no runtime switch, TypeNode, or StructType",
+      "file": "tests/e2e/lang/89_poly_inline_field_and_reflect_ser.cev",
+      "within": {
+        "start": "@cev_fn_count_user_ints(",
+        "end": "\n}"
+      },
+      "not_contains": [
+        "switch ",
+        "@cev_tn_",
+        "StructType"
+      ]
+    },
+    {
+      "name": "Freestanding std/vec: zero @cev_rt_/@cev_os_ and zero standalone vec inline fn symbols",
+      "file": "tests/e2e/compiler/91_freestanding_std_vec.cev",
+      "extra_args": [
+        "--freestanding"
+      ],
+      "contains": [
+        "define i32 @kmain()"
+      ],
+      "not_contains": [
+        "@cev_rt_",
+        "@cev_os_",
+        "_push(",
+        "_pop(",
+        "_reserve("
+      ]
+    },
     {
       "name": "Reflect & @comptime DCE: comptime-only private helpers pruned and TypeNodes deduplicated",
       "file": "tests/e2e/lang/84_reflect_typenode_and_comptime.cev",

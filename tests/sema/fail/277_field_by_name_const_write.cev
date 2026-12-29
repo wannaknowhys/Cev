@@ -1,0 +1,9 @@
+// EXPECT-ERROR: cannot assign to immutable const target
+struct Pt {
+    x: i32,
+}
+
+fn bad(p: Pt) void {
+    const c: Pt = p;
+    c.@field("x") = 10;
+}

@@ -1,0 +1,8 @@
+// EXPECT-ERROR: '.@field(...)' argument must be a compile-time known 'str'
+struct Pt {
+    x: i32,
+}
+
+fn bad(p: Pt, k: str) i32 {
+    return p.@field(k);
+}

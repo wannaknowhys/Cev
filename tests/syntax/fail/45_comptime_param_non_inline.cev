@@ -1,0 +1,4 @@
+// EXPECT-ERROR: 'comptime' parameters are only allowed on 'inline fn'
+sync fn bad(comptime T: type) void {
+    _ = T;
+}

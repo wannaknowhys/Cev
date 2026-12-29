@@ -1,0 +1,4 @@
+// EXPECT-ERROR: compile-time 'type' from '.@type' cannot be used as a runtime value
+fn bad(x: i32) void {
+    _ = x.@type;
+}

@@ -1,0 +1,4 @@
+// EXPECT-ERROR: untyped polymorphic parameter 'x' is only allowed on 'inline fn'
+fn bad(x) i32 {
+    return x;
+}

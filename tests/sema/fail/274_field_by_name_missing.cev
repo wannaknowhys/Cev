@@ -1,0 +1,8 @@
+// EXPECT-ERROR: struct 'Pt' has no field 'nope'
+struct Pt {
+    x: i32,
+}
+
+fn bad(p: Pt) i32 {
+    return p.@field("nope");
+}

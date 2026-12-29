@@ -1,0 +1,5 @@
+// EXPECT-ERROR: '.@type' takes no parentheses; write expr.@type
+fn bad(x: i32) void {
+    const T: type = x.@type();
+    _ = T;
+}

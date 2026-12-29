@@ -1,0 +1,4 @@
+// EXPECT-ERROR: variadic tuple pack 'args...' is only allowed on 'inline fn'
+fn bad(args...) void {
+    _ = args;
+}

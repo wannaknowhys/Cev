@@ -3128,7 +3128,7 @@ bool cev_comptime_eval_program(CevProgram *prog,
     }
 
     for (size_t i = 0u; i < prog->fn_count && !diags->oom; i++) {
-        if (prog->fns[i]->body != NULL && !prog->fns[i]->is_comptime) {
+        if (prog->fns[i]->body != NULL && !prog->fns[i]->is_comptime && !prog->fns[i]->is_poly_template) {
             u.enclosing_fn = prog->fns[i];
             wctx.stopped = false;
             if (!cev_ast_walk_expr(&wctx, prog->fns[i]->body, &cb, &u)) {

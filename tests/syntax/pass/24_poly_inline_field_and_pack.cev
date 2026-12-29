@@ -1,0 +1,31 @@
+// Syntax pass: polymorphic inline fn, comptime params, args..., .@type, .@field.
+
+struct Inner {
+    city: str,
+}
+
+struct User {
+    addr: Inner,
+    age: u32,
+}
+
+inline fn get_elem(v) {
+    const Elem: type = v.*.ptr.?.*.@type;
+    return Elem;
+}
+
+inline fn scale(comptime factor: usize, x) {
+    return x * factor;
+}
+
+inline fn log_all(prefix: str, args...) {
+    for (i, a in args) {
+        _ = prefix;
+        _ = i;
+        _ = a;
+    }
+}
+
+fn demo(u: User) str {
+    return u.@field("addr").@field("city");
+}

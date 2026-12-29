@@ -548,7 +548,7 @@ static void emit_extern_decls(LlCg *cg, const CevProgram *prog) {
 }
 
 static void emit_function(LlCg *cg, const CevFnDecl *fn) {
-    if (fn->is_inline || fn->is_comptime) {
+    if (fn->is_inline || fn->is_comptime || fn->is_poly_template) {
         return;
     }
     if ((fn->is_extern || fn->is_handler) && fn->body == NULL) {

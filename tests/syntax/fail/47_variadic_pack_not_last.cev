@@ -1,0 +1,5 @@
+// EXPECT-ERROR: variadic tuple pack 'args...' must be the last parameter
+inline fn bad(args..., x: i32) void {
+    _ = args;
+    _ = x;
+}

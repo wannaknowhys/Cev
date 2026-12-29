@@ -152,6 +152,7 @@ bool cev_ast_walk_expr(CevAstWalkCtx *ctx,
         case EXPR_POSTFIX_SIZE:
         case EXPR_POSTFIX_ALIGN:
         case EXPR_POSTFIX_TAG:
+        case EXPR_POSTFIX_EXPR_TYPE:
         case EXPR_TYPE_OF:
             if (!cev_ast_walk_expr(ctx, e->as.unary.target, cb, user)) {
                 walk_pop_frame(ctx);
@@ -186,6 +187,14 @@ bool cev_ast_walk_expr(CevAstWalkCtx *ctx,
 
         case EXPR_POSTFIX_FIELD:
             if (!cev_ast_walk_expr(ctx, e->as.field.target, cb, user)) {
+                walk_pop_frame(ctx);
+                return false;
+            }
+            break;
+
+        case EXPR_POSTFIX_FIELD_BY_NAME:
+            if (!cev_ast_walk_expr(ctx, e->as.field_by_name.target, cb, user) ||
+                !cev_ast_walk_expr(ctx, e->as.field_by_name.name_expr, cb, user)) {
                 walk_pop_frame(ctx);
                 return false;
             }

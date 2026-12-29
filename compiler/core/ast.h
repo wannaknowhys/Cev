@@ -108,11 +108,13 @@ typedef enum {
     EXPR_POSTFIX_INDEX,  /* expr[index] */
     EXPR_POSTFIX_SLICE,  /* expr[lo..hi] */
     EXPR_POSTFIX_FIELD,  /* expr.field */
+    EXPR_POSTFIX_FIELD_BY_NAME, /* expr.@field(name) -> rewritten to EXPR_POSTFIX_FIELD in sema */
     EXPR_POSTFIX_TUPLE_INDEX, /* expr.0, expr.1, ... */
     EXPR_POSTFIX_CAST,   /* expr.@cast(type) */
     EXPR_POSTFIX_SIZE,   /* expr.@size */
     EXPR_POSTFIX_ALIGN,  /* expr.@align */
     EXPR_POSTFIX_TAG,    /* expr.@tag */
+    EXPR_POSTFIX_EXPR_TYPE, /* expr.@type (compile-time only) */
     EXPR_TYPE_SIZE,      /* @size(Type) */
     EXPR_TYPE_ALIGN,     /* @align(Type) */
     EXPR_TYPE_INFO,      /* @type_node(Type) -> .* const reflect.TypeNode */
@@ -271,6 +273,10 @@ struct CevExpr {
             bool is_pkg_global;
             CevGlobalDecl *global_decl;
         } field;
+        struct {
+            CevExpr *target;
+            CevExpr *name_expr;
+        } field_by_name;
         struct {
             CevExpr *target;
             CevType *type;
@@ -455,9 +461,11 @@ struct CevStmt {
 
 typedef struct {
     CevStr name;
-    CevType *type;
+    CevType *type;           /* NULL allowed for untyped polymorphic / variadic inline fn params */
     SemaType *resolved_type; /* populated by sema */
     size_t local_id;
+    bool is_comptime;        /* 'comptime T: type' or 'comptime n: usize' on inline fn */
+    bool is_variadic;        /* 'args...' heterogeneous tuple pack on inline fn */
     CevSpan span;
 } CevParam;
 
@@ -475,6 +483,8 @@ struct CevFnDecl {
     bool is_extern;
     bool is_reentrant;
     bool is_inline;       /* true for frontend-expanded 'inline fn' (adaptive sync/async) */
+    bool is_poly_template;/* true for polymorphic 'inline fn' template (specialized at call sites) */
+    bool has_inferred_ret;/* true when poly 'inline fn' omits explicit return type */
     bool is_comptime;     /* true for compile-time-only 'comptime fn' */
     bool inline_is_async; /* populated by sema_callgraph: transitive async effect of inline fn */
     bool is_handler;      /* true for package-local 'handler (e: E_in) E_out / trap' */
@@ -651,5 +661,8 @@ typedef struct {
 } CevProgram;
 
 void cev_ast_dump_buf(const CevProgram *prog, CevBuf *out);
+CevType *cev_ast_clone_type(const CevType *t, CevArena *arena, CevDiagList *diags);
+CevExpr *cev_ast_clone_expr(const CevExpr *e, CevArena *arena, CevDiagList *diags);
+CevStmt *cev_ast_clone_stmt(const CevStmt *st, CevArena *arena, CevDiagList *diags);
 
 #endif /* CEV_AST_H */

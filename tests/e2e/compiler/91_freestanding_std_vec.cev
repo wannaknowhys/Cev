@@ -1,0 +1,31 @@
+// Freestanding compiler test: std/vec compiles cleanly under --freestanding
+// with FixedBufferAllocator and zero @cev_rt_/@cev_os_ runtime dependencies.
+
+const mem = import "std/mem";
+const vec = import "std/vec";
+
+global var g_heap: [4096] u8;
+
+handler (mem.AllocError) trap;
+
+pub extern sync fn kmain() i32 {
+    var fba: mem.FixedBufferAllocator = mem.fixed_buffer_init(g_heap[..]);
+    const a: mem.Allocator = mem.fixed_buffer_allocator(fba.&);
+
+    var v = vec.with_capacity(u32, a, 4)!;
+    defer { vec.deinit(v.&); }
+
+    vec.push(v.&, 10)!;
+    vec.push(v.&, 20)!;
+    vec.push(v.&, 30)!;
+
+    var sum: u32 = 0;
+    for (x in vec.as_const_slice(v.&)) {
+        sum += x;
+    }
+    const last: u32 = vec.pop(v.&).@unwrap();
+    if (sum == 60 && last == 30 && vec.len(v.&) == 2) {
+        return 0;
+    }
+    return 1;
+}

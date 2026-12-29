@@ -1,0 +1,8 @@
+// EXPECT-ERROR: recursive polymorphic 'inline fn' 'loop_inf' with identical argument types is not allowed
+inline fn loop_inf(x) {
+    return loop_inf(x);
+}
+
+fn bad() i32 {
+    return loop_inf(1.@cast(i32));
+}

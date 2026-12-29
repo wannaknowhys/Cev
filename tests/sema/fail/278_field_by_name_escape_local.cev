@@ -1,0 +1,9 @@
+// EXPECT-ERROR: local variable
+struct Pt {
+    x: i32,
+}
+
+sync fn bad() .* i32 {
+    var p: Pt = Pt { x: 1 };
+    return p.@field("x").&;
+}
