@@ -133,13 +133,10 @@ sync fn engine_pump(e: .* PeerEngine) bool {
 }
 
 enum ActorCmd {
-    WirePipe: (PeerHandle, PeerHandle, pipe.Node, pipe.Node),
     TxPush: [] const u8,
     TxEof,
     TxPull: [] u8,
     RxFeed: ([] const u8, [] u8),
-    Kick,
-    RoundDone: (bool, bool),
     Shutdown,
 }
 
@@ -167,7 +164,8 @@ struct Session {
 }
 
 enum JoinCmd {
-    Done,
+    Start: Joiner,
+    RoundDone: (u8, bool, bool),
 }
 
 typedef Joiner = reentrant(JoinCmd) void;
@@ -344,17 +342,12 @@ reentrant fn duplex_drain(out: .* buf.Buf) (pipe.Cmd) pipe.Reply ! io.IoError {
     }
 }
 
-fn kick_peer(p: PeerHandle) {
-    _ = p(.Kick);
-}
-
-fn notify_done(j: Joiner) {
-    j(.Done);
-}
-
 // Run one round of one directional pipeline in its own spawned frame so both
 // owner actors remain free to serialize port forwards concurrently.
-fn drive_round(owner: PeerHandle,
+// Reports completion directly to session_joiner so no detached Kick tasks can
+// outlive actor shutdown.
+fn drive_round(dir: u8,
+               joiner: Joiner,
                head: pipe.Node,
                tail: pipe.Node,
                first: bool,
@@ -374,36 +367,19 @@ fn drive_round(owner: PeerHandle,
         else: {}
     }
     const made_progress: bool = (out_buf.*.len != before_len) || first;
-    _ = owner(.RoundDone((made_progress, pipe_done)));
+    joiner(.RoundDone((dir, made_progress, pipe_done)));
 }
 
-// Single owner actor per endpoint: exclusively owns PeerEngine and coordinates
-// its outbound pipeline round scheduling via Kick messages.
+// Single owner actor per endpoint: exclusively owns PeerEngine and serializes
+// its outbound/inbound port forwards.
 reentrant fn peer_actor(alloc: mem.Allocator,
                         key: u8,
-                        wait_for_rx: bool,
-                        peer_out: .* const buf.Buf,
-                        joiner: Joiner) (ActorCmd) ActorReply {
+                        wait_for_rx: bool) (ActorCmd) ActorReply {
     var eng: PeerEngine = engine_init(alloc, key, wait_for_rx);
-    var self_h: ?PeerHandle = null;
-    var peer: ?PeerHandle = null;
-    var head: ?pipe.Node = null;
-    var tail: ?pipe.Node = null;
-    var running: bool = false;
-    var kick_pending: bool = false;
-    var started: bool = false;
-    var pipe_done: bool = false;
 
     while (true) {
         const cmd: ActorCmd = receive;
         switch (cmd) {
-            case .WirePipe(info): {
-                self_h = info.0;
-                peer = info.1;
-                head = info.2;
-                tail = info.3;
-                reply .Ok;
-            }
             case .TxPush(bytes): {
                 buf.push(eng.tx_plain.&, bytes).@unwrap();
                 _ = engine_pump(eng.&);
@@ -436,24 +412,10 @@ reentrant fn peer_actor(alloc: mem.Allocator,
             case .RxFeed(pair): {
                 const wire_in: [] const u8 = pair.0;
                 const app_dst: [] u8 = pair.1;
-                const had_frames: u32 = eng.rx_frames;
                 if (wire_in.len > 0) {
                     buf.push(eng.rx_wire.&, wire_in).@unwrap();
                 }
                 _ = engine_pump(eng.&);
-                // Unlocking our own handshake gate wakes our own outbound pipeline.
-                if ((had_frames == 0) && (eng.rx_frames > 0) && eng.wait_for_rx_before_tx) {
-                    if (@not(pipe_done) && (self_h != null) && (head != null) && (tail != null)) {
-                        if (running) {
-                            kick_pending = true;
-                        } else {
-                            running = true;
-                            const first_r: bool = @not(started);
-                            started = true;
-                            spawn drive_round(self_h.?, head.?, tail.?, first_r, peer_out);
-                        }
-                    }
-                }
                 const avail: usize = eng.rx_plain.len - eng.rx_plain_pos;
                 if (avail > 0) {
                     var n: usize = avail;
@@ -471,43 +433,6 @@ reentrant fn peer_actor(alloc: mem.Allocator,
                     reply .Pause;
                 }
             }
-            case .Kick: {
-                if (@not(pipe_done) && (self_h != null) && (head != null) && (tail != null)) {
-                    if (running) {
-                        kick_pending = true;
-                    } else {
-                        running = true;
-                        const first_r: bool = @not(started);
-                        started = true;
-                        spawn drive_round(self_h.?, head.?, tail.?, first_r, peer_out);
-                    }
-                }
-                reply .Ok;
-            }
-            case .RoundDone(st): {
-                running = false;
-                const made_progress: bool = st.0;
-                const done: bool = st.1;
-                if (done) {
-                    pipe_done = true;
-                    if (peer != null) {
-                        spawn kick_peer(peer.?);
-                    }
-                    spawn notify_done(joiner);
-                } else {
-                    if (made_progress && (peer != null)) {
-                        spawn kick_peer(peer.?);
-                    }
-                    if (kick_pending) {
-                        kick_pending = false;
-                        running = true;
-                        const first_r: bool = @not(started);
-                        started = true;
-                        spawn drive_round(self_h.?, head.?, tail.?, first_r, peer_out);
-                    }
-                }
-                reply .Ok;
-            }
             case .Shutdown: {
                 engine_deinit(eng.&);
                 reply .Ok;
@@ -517,16 +442,68 @@ reentrant fn peer_actor(alloc: mem.Allocator,
     }
 }
 
-// Waits for both directional pipelines to finish, closes all pipe nodes and both
-// owner actors cleanly, verifies bidirectional payload integrity, and frees Session.
+// Single coordinator for both directional pipelines: tracks exact in-flight
+// drive_round counts so shutdown only runs once BOTH directions are complete
+// AND zero spawned tasks remain in flight (race-free two-phase close).
 reentrant fn session_joiner(sess: .* Session) (JoinCmd) void {
-    var done_count: u32 = 0;
+    var self_j: ?Joiner = null;
+    var ab_running: bool = false;
+    var ba_running: bool = false;
+    var ab_kick: bool = false;
+    var ba_kick: bool = false;
+    var ab_done: bool = false;
+    var ba_done: bool = false;
+
     while (true) {
         const cmd: JoinCmd = receive;
         switch (cmd) {
-            case .Done: {
-                done_count += 1;
-                if (done_count >= 2) {
+            case .Start(j): {
+                self_j = j;
+                ab_running = true;
+                ba_running = true;
+                spawn drive_round(0, j, sess.*.nodes_ab[0], sess.*.nodes_ab[3], true, sess.*.bob_got.&);
+                spawn drive_round(1, j, sess.*.nodes_ba[0], sess.*.nodes_ba[3], true, sess.*.alice_got.&);
+                reply;
+            }
+            case .RoundDone(ev): {
+                const dir: u8 = ev.0;
+                const made_progress: bool = ev.1;
+                const done: bool = ev.2;
+
+                if (dir == 0) {
+                    ab_running = false;
+                    if (done) {
+                        ab_done = true;
+                        ab_kick = false;
+                        if (@not(ba_done)) { ba_kick = true; }
+                    } else if (made_progress) {
+                        ab_kick = true;
+                        if (@not(ba_done)) { ba_kick = true; }
+                    }
+                } else {
+                    ba_running = false;
+                    if (done) {
+                        ba_done = true;
+                        ba_kick = false;
+                        if (@not(ab_done)) { ab_kick = true; }
+                    } else if (made_progress) {
+                        ba_kick = true;
+                        if (@not(ab_done)) { ab_kick = true; }
+                    }
+                }
+
+                if (ab_kick && @not(ab_running) && @not(ab_done)) {
+                    ab_kick = false;
+                    ab_running = true;
+                    spawn drive_round(0, self_j.?, sess.*.nodes_ab[0], sess.*.nodes_ab[3], false, sess.*.bob_got.&);
+                }
+                if (ba_kick && @not(ba_running) && @not(ba_done)) {
+                    ba_kick = false;
+                    ba_running = true;
+                    spawn drive_round(1, self_j.?, sess.*.nodes_ba[0], sess.*.nodes_ba[3], false, sess.*.alice_got.&);
+                }
+
+                if (ab_done && ba_done && @not(ab_running) && @not(ba_running)) {
                     pipe.close(sess.*.pipe_ab.&);
                     pipe.close(sess.*.pipe_ba.&);
                     _ = sess.*.alice.?(.Shutdown);
@@ -568,8 +545,8 @@ fn main() i32 {
 
     const joiner: Joiner = session_joiner(sess);
     // Alice sends first (wait_for_rx = false); Bob gates tx until it decodes Alice's first frame.
-    const alice: PeerHandle = peer_actor(a, 0x5A, false, sess.*.bob_got.&, joiner);
-    const bob: PeerHandle = peer_actor(a, 0x5A, true, sess.*.alice_got.&, joiner);
+    const alice: PeerHandle = peer_actor(a, 0x5A, false);
+    const bob: PeerHandle = peer_actor(a, 0x5A, true);
     sess.*.alice = alice;
     sess.*.bob = bob;
 
@@ -589,11 +566,7 @@ fn main() i32 {
     sess.*.pipe_ab = pipe.build(sess.*.nodes_ab[..]).@unwrap();
     sess.*.pipe_ba = pipe.build(sess.*.nodes_ba[..]).@unwrap();
 
-    _ = alice(.WirePipe((alice, bob, sess.*.nodes_ab[0], sess.*.nodes_ab[3])));
-    _ = bob(.WirePipe((bob, alice, sess.*.nodes_ba[0], sess.*.nodes_ba[3])));
-
-    // Kick both pipelines; runtime drain joins all foreground tasks and checks zero leaks.
-    spawn kick_peer(alice);
-    spawn kick_peer(bob);
+    // Start both directions via the coordinator; runtime drain joins all tasks and checks zero leaks.
+    joiner(.Start(joiner));
     return 0;
 }
