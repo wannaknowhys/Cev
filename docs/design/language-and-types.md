@@ -425,13 +425,13 @@ native boundary → explicit conversion → dynamic value
 
 ### 13.10 实变量优先多态 `inline fn`、编译期展开、`.@type`/`.@field` 与 `std/vec`（2026-12-29 拍板落地）
 
-- **多态 `inline fn`（严格仅限 `inline fn`）**：
-  - 普通 `fn` / `sync fn` / `extern fn` / `reentrant fn` 继续强制要求完整静态类型签名；仅 `inline fn` 支持三项调用点特化能力：
-    1. **无类型实变量形参**：`inline fn push(v, item)` 按调用点实参类型自动定型；纯未定型字面量（如 `42`、`null`、`.None`）通过 AST 替换前传至展开体，使 `vec.push(v.&, 42)!` 无摩擦收敛至 `Elem` 类型。
-    2. **显式 `comptime` 形参**：`inline fn new(comptime T: type, alloc: mem.Allocator) Vec(T)` 或 `comptime factor: usize`，支持类型或编译期标量，并允许后续形参与显式返回类型直接引用前面的 `comptime` 形参。
+- **多态 `inline fn` 与单态化 `reentrant fn`（严格仅限 `inline fn` / `reentrant fn`）**：
+  - 普通 `fn` / `sync fn` / `extern fn` / `comptime fn` 继续强制要求完整静态类型签名；仅 `inline fn` 与 `reentrant fn` 支持调用点单态化（`reentrant fn` 仍强制显式写明 `(QeType) ReplyType` 及可选 `! InitErr`，不做返回类型推导，且 `args...` 仍严格仅限 `inline fn`）：
+    1. **无类型实变量形参**：`inline fn push(v, item)` / `reentrant fn tap(comptime observe_fn, state) ...` 按调用点实参类型自动定型；纯未定型字面量（如 `42`、`null`、`.None`）通过 AST 替换前传至展开体，使 `vec.push(v.&, 42)!` 无摩擦收敛至 `Elem` 类型。
+    2. **显式 `comptime` 形参（含可调用函数符号）**：支持 `comptime T: type`、`comptime buf_size: usize` 等类型/标量，并支持无类型 `comptime cb` 接收可调用函数符号（接受 `inline fn` 含多态模板、`sync fn`、普通异步 `fn`、`extern sync/await fn` 以及外层透传的 `comptime` 函数符号；拒绝 `comptime fn`、`reentrant fn` 与 `main`/`init`/`fini`/`on_exit`；严禁作为运行期值泄露），在展开体内以 `cb(...)` 零间接静态直调（`inline fn` 回调直接融进宿主 Frame，零额外堆 Frame）。
     3. **异构可变元组包 `args...`**：仅允许作为 `inline fn` 的最后一个形参（禁止 `comptime args...`），将调用点剩余实参打包为具体匿名元组 `(T0, T1, ...)`（0 实参打包为 `void`/`()`），供编译期 `for` 展开消费；同型切片糖 `...[] const T` 延至 3D。
   - **可选返回类型推导**：多态 `inline fn` 可省略返回类型（由各活跃 `return` 分支统一推导，无值返回推为 `void`），也可显式标注（含引用 `comptime` 形参的类型，如 `Vec(T) ! mem.AllocError`）。
-  - **缓存、递归与零符号保证**：调用点按 `(模板, 实参类型列表, comptime 实参列表)` 缓存并在定义包作用域卫生特化为具体 `inline fn`（相同实参类型递归特化立即报循环错，最大特化深度 128）；下游沿用 §13.6 纯前端展开管线，**绝不发射任何多态模板或特化体的独立 LLVM IR 函数符号**，天然保持 `sync`/`async` 自适应与 `--freestanding` 兼容。
+  - **缓存、递归与零符号保证**：调用点按 `(模板, 实参类型列表, comptime 实参列表)` 缓存并在定义包作用域卫生特化为具体 `inline fn` 或具体 `reentrant fn`（相同实参类型递归特化立即报循环错，最大特化深度 128）；`inline fn` 特化体绝不发射独立 LLVM IR 符号，`reentrant fn` 特化体自动接入 Route A 逃逸与 5 状态格 `receive`/`reply` 精确静态校验。
 - **对称编译期类型提取 `.@type` 与字段访问 `.@field(name)`**：
   - **`expr.@type`**（不求值，严格编译期 `type`）：与运行期只读描述 `@type_node(T)`/`expr.@type_node` 彻底分家，仅允许绑定至 `const T: type = expr.@type;` 或 `const T = expr.@type;`（禁止 `var`、禁止用作运行期值、禁止加括号 `.@type()`），用于实变量优先泛型从容器壳体反推元素类型（如 `const Elem: type = v.*.ptr.?.*.@type;`）。
   - **`expr.@field(name)`**：接受编译期已知 `str`（支持链式 `user.@field("addr").@field("city")`），**严格要求显式解引用**（指针必须写 `p.*.@field(f.name)`，直接对指针使用报编译错）；字段缺失报编译错；Sema 原地改写为普通 `EXPR_POSTFIX_FIELD`，左值可变性、赋值、`.&` 取址与 Route A 逃逸检查完全同构于 `val.foo`，零运行期开销。
@@ -441,4 +441,4 @@ native boundary → explicit conversion → dynamic value
   - **编译期 `for` 静态展开**：同一 `for (a in seq)` / `for (i, a in seq)` / `for (a.& in seq)` 语法无缝扩展至异构元组（含 `args...` 与 0 元 `()`）及编译期反射切片（`st.fields`/`en.variants`/`tup.elems`/`ft.params`），静态展开每一轮并支持 `break`/`continue` 重写；反射切片展开禁止 `x.&`。
 - **真实参数化标准库 `std/vec`**：
   - 纯 `comptime fn` + 多态 `inline fn` 实现（零 OOP/零 `self`、100% 支持 `--freestanding` 与 `@comptime`）：提供 `VecError { Empty }`、`Vec(T)`（拒绝 0 字节 ZST 元素）、`new`、`with_capacity`、`deinit`、`clear`、`len`、`is_empty`、`capacity`、`reserve`、`push`、`pop -> T ! VecError`、`get`、`get_ptr -> ?.* T`、`as_slice`、`as_const_slice`。
-  - *注*：`std/pipe` 编译期 `inline` 壳子按需另行演进，不与核心容器强绑定。
+  - **`std/pipe` 编译期单节点模板壳子**：基于 `comptime` 函数符号与 `reentrant fn` 单态化提供四个单节点模板——`source(read_fn, state, comptime buf_size)`（`buf_size == 0` 零 scratch 纯 Pull）、`tap(observe_fn, state)`、`transform(xform_fn, state, comptime buf_size)`、`drain(write_fn, flush_fn, state)` + `noop_flush`，内部按编译期 `switch (st.@type_node.*)` 三态分派 `state`（`Void` 省略形参、`Pointer` 直传、其余值由帧内持有传 `st.&`）；复杂/零拷贝/四象限节点（`slice_source`、`buffered_filter`、`limit_filter`、`tee_drain`、`fs.file_node`）保留显式 `reentrant fn`；全双工双向流推荐采用单一 `reentrant` Owner Actor + 两条反向 `std/pipe` 范式（见 `examples/duplex_actor.cev`），不设泛用 `DuplexPipe` 框架样板。

@@ -1082,9 +1082,54 @@
       ],
       "expect_rc": 0,
       "expect_stdout": "std_vec_ok\n"
+    },
+    {
+      "name": "92_poly_reentrant_and_pipe_templates",
+      "file": "tests/e2e/lang/92_poly_reentrant_and_pipe_templates.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "poly_reentrant_pipe_ok\n"
+    },
+    {
+      "name": "example_duplex_actor",
+      "file": "examples/duplex_actor.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "duplex_actor_ok\n"
     }
   ],
   "ir_checks": [
+    {
+      "name": "Poly reentrant pipe templates & higher-order inline fn: zero standalone inline callback symbols",
+      "file": "tests/e2e/lang/92_poly_reentrant_and_pipe_templates.cev",
+      "contains": [
+        "source__poly_",
+        "transform__poly_",
+        "tap__poly_",
+        "drain__poly_"
+      ],
+      "not_contains": [
+        "@cev_fn_sort_with",
+        "@cev_fn_cmp_asc",
+        "@cev_fn_mem_read_cb",
+        "@cev_fn_upper_xform",
+        "@cev_fn_strip_x_xform",
+        "@cev_fn_count_bytes_tap",
+        "@cev_fn_reject_bang_tap",
+        "@cev_fn_flush_buf_write",
+        "@cev_fn_flush_buf_flush"
+      ]
+    },
     {
       "name": "Zero-DOM reflection serializer: zero @cev_tn_, zero runtime switch, zero poly inline fn symbols",
       "file": "tests/e2e/lang/89_poly_inline_field_and_reflect_ser.cev",

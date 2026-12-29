@@ -1,0 +1,12 @@
+// EXPECT-ERROR: compile-time function 'f' can only be called or passed to a 'comptime' parameter
+sync fn helper(x: i32) i32 {
+    return x + 1;
+}
+
+inline fn leak_it(comptime f) {
+    _ = f;
+}
+
+fn bad() void {
+    leak_it(helper);
+}

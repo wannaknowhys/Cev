@@ -1,0 +1,13 @@
+// EXPECT-ERROR: cannot pass 'reentrant fn' 'srv' as a callable 'comptime' argument
+reentrant fn srv() (i32) i32 {
+    const x: i32 = receive;
+    reply x;
+}
+
+inline fn call_it(comptime f) {
+    _ = f();
+}
+
+fn bad() void {
+    call_it(srv);
+}

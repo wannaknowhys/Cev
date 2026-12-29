@@ -1,0 +1,6 @@
+// EXPECT-ERROR: variadic tuple pack 'args...' is only allowed on 'inline fn'
+reentrant fn bad(args...) (i32) i32 {
+    _ = args;
+    const x: i32 = receive;
+    reply x;
+}

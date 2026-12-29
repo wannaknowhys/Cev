@@ -61,13 +61,15 @@ typedef enum {
     CTV_FIELD_INFO,
     CTV_VARIANT_INFO,
     CTV_TUPLE_ELEM_INFO,
-    CTV_REFL_PAYLOAD
+    CTV_REFL_PAYLOAD,
+    CTV_FN
 } CtValKind;
 
 typedef struct {
     CtValKind kind;
     SemaType *ty;          /* concrete SemaType (for CTV_INT/BOOL/STR; s->ty_type for CTV_TYPE) */
     SemaType *type_val;    /* target SemaType for CTV_TYPE / CTV_TYPE_NODE / reflection info kinds */
+    CevFnDecl *fn_decl;    /* target CevFnDecl for CTV_FN */
     bool is_signed;
     int64_t i64;           /* signed int value OR byte offset for field/tuple-elem info */
     uint64_t u64;          /* unsigned int value OR element/field/variant index */

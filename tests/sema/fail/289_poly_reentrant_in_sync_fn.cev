@@ -1,0 +1,10 @@
+// EXPECT-ERROR: cannot call 'reentrant fn' 'poly_srv' from 'sync fn' 'bad'
+reentrant fn poly_srv(x) (i32) i32 {
+    const v: i32 = receive;
+    reply v + x;
+}
+
+sync fn bad() void {
+    const h = poly_srv(1.@cast(i32));
+    _ = h;
+}

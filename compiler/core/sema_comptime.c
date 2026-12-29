@@ -279,6 +279,9 @@ uint64_t cev_sema_ct_hash_val(const CtVal *a) {
     case CTV_STR:
         h = ct_hash_bytes(h, a->sbytes, a->slen);
         break;
+    case CTV_FN:
+        h = ct_hash_mix(h, (uint64_t)(uintptr_t)a->fn_decl);
+        break;
     default:
         break;
     }
@@ -416,6 +419,8 @@ static bool ct_val_eq(const CtVal *a, const CtVal *b) {
     case CTV_VARIANT_INFO:
     case CTV_TUPLE_ELEM_INFO:
         return same_base_type(a->type_val, b->type_val, true) && a->u64 == b->u64;
+    case CTV_FN:
+        return a->fn_decl == b->fn_decl;
     }
     return false;
 }

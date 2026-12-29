@@ -1,0 +1,599 @@
+// Demo: Full-duplex two-actor bidirectional streaming over std/pipe (pure Cev).
+//
+// Recommended full-duplex paradigm (no generic DuplexPipe framework boilerplate):
+//   - Each endpoint is owned by a single `reentrant fn peer_actor` that serially
+//     holds its entire bidirectional protocol state (`PeerEngine`: send/recv queues,
+//     framing/XOR codec, handshake gate, and half-close flags).
+//   - Each actor exposes two thin `pipe.Node` ports (`tx_port` and `rx_port`)
+//     that never touch shared state directly; they forward every operation into
+//     their owner actor's mailbox.
+//   - Two independent reverse `std/pipe` pipelines connect the peers:
+//       Pipeline A->B: alice_src -> alice_tx -> bob_rx -> bob_drain
+//       Pipeline B->A: bob_src   -> bob_tx   -> alice_rx -> alice_drain
+//   - Bob's engine gates outbound transmission until it decodes Alice's first
+//     frame (simulating a protocol handshake), and progress wakes the peer via
+//     event-driven `.Kick` messages with zero sleep/@yield polling.
+
+const mem = import "std/mem";
+const buf = import "std/buf";
+const str_mod = import "std/str";
+const io = import "std/io";
+const os = import "std/os";
+const pipe = import "std/pipe";
+
+global const FRAME_DATA: u8 = 1;
+global const FRAME_CLOSE: u8 = 2;
+
+struct PeerEngine {
+    key: u8,
+    wait_for_rx_before_tx: bool,
+    rx_frames: u32,
+    tx_plain: buf.Buf,
+    tx_wire: buf.Buf,
+    tx_wire_pos: usize,
+    rx_wire: buf.Buf,
+    rx_wire_pos: usize,
+    rx_plain: buf.Buf,
+    rx_plain_pos: usize,
+    tx_eof: bool,
+    tx_close_emitted: bool,
+    rx_closed: bool,
+}
+
+sync fn engine_init(alloc: mem.Allocator, key: u8, wait_for_rx: bool) PeerEngine {
+    return PeerEngine {
+        key: key,
+        wait_for_rx_before_tx: wait_for_rx,
+        rx_frames: 0,
+        tx_plain: buf.new(alloc),
+        tx_wire: buf.new(alloc),
+        tx_wire_pos: 0,
+        rx_wire: buf.new(alloc),
+        rx_wire_pos: 0,
+        rx_plain: buf.new(alloc),
+        rx_plain_pos: 0,
+        tx_eof: false,
+        tx_close_emitted: false,
+        rx_closed: false,
+    };
+}
+
+sync fn engine_deinit(e: .* PeerEngine) {
+    buf.deinit(e.*.tx_plain.&);
+    buf.deinit(e.*.tx_wire.&);
+    buf.deinit(e.*.rx_wire.&);
+    buf.deinit(e.*.rx_plain.&);
+}
+
+// Pure sans-IO state machine pump: only ever called inside the owner peer_actor.
+sync fn engine_pump(e: .* PeerEngine) bool {
+    var progressed: bool = false;
+
+    // 1. Decode complete wire frames [tag: u8, len: u8, payload ^ key].
+    while ((e.*.rx_wire.len - e.*.rx_wire_pos) >= 2) {
+        const tag: u8 = e.*.rx_wire.data[e.*.rx_wire_pos];
+        const flen: usize = e.*.rx_wire.data[e.*.rx_wire_pos + 1].@cast(usize);
+        const avail: usize = e.*.rx_wire.len - e.*.rx_wire_pos;
+        if (avail < (2 + flen)) {
+            break;
+        }
+        e.*.rx_wire_pos += 2;
+        if (tag == FRAME_DATA) {
+            for (i in 0..flen) {
+                const b: u8 = e.*.rx_wire.data[e.*.rx_wire_pos + i] ^ e.*.key;
+                buf.push_byte(e.*.rx_plain.&, b).@unwrap();
+            }
+            e.*.rx_wire_pos += flen;
+            e.*.rx_frames += 1;
+            progressed = true;
+        } else if (tag == FRAME_CLOSE) {
+            e.*.rx_wire_pos += flen;
+            e.*.rx_closed = true;
+            progressed = true;
+        } else {
+            e.*.rx_wire_pos = e.*.rx_wire.len;
+            e.*.rx_closed = true;
+            break;
+        }
+    }
+    if (e.*.rx_wire_pos == e.*.rx_wire.len) {
+        buf.clear(e.*.rx_wire.&);
+        e.*.rx_wire_pos = 0;
+    }
+
+    // 2. Encode queued plaintext into framed wire chunks once handshake gate opens.
+    const tx_ready: bool = @not(e.*.wait_for_rx_before_tx) || (e.*.rx_frames > 0);
+    if (tx_ready) {
+        var off: usize = 0;
+        while (off < e.*.tx_plain.len) {
+            var n: usize = e.*.tx_plain.len - off;
+            if (n > 12) {
+                n = 12;
+            }
+            buf.push_byte(e.*.tx_wire.&, FRAME_DATA).@unwrap();
+            buf.push_byte(e.*.tx_wire.&, n.@cast(u8)).@unwrap();
+            for (i in 0..n) {
+                buf.push_byte(e.*.tx_wire.&, e.*.tx_plain.data[off + i] ^ e.*.key).@unwrap();
+            }
+            off += n;
+            progressed = true;
+        }
+        if (off > 0) {
+            buf.clear(e.*.tx_plain.&);
+        }
+        if (e.*.tx_eof && @not(e.*.tx_close_emitted)) {
+            buf.push_byte(e.*.tx_wire.&, FRAME_CLOSE).@unwrap();
+            buf.push_byte(e.*.tx_wire.&, 0).@unwrap();
+            e.*.tx_close_emitted = true;
+            progressed = true;
+        }
+    }
+
+    return progressed;
+}
+
+enum ActorCmd {
+    WirePipe: (PeerHandle, PeerHandle, pipe.Node, pipe.Node),
+    TxPush: [] const u8,
+    TxEof,
+    TxPull: [] u8,
+    RxFeed: ([] const u8, [] u8),
+    Kick,
+    RoundDone: (bool, bool),
+    Shutdown,
+}
+
+enum ActorReply {
+    Ok,
+    Bytes: usize,
+    Pause,
+    Closed,
+}
+
+typedef PeerHandle = reentrant(ActorCmd) ActorReply;
+
+struct Session {
+    alloc: mem.Allocator,
+    alice_msg: str,
+    bob_msg: str,
+    alice_got: buf.Buf,
+    bob_got: buf.Buf,
+    nodes_ab: [4] pipe.Node,
+    nodes_ba: [4] pipe.Node,
+    pipe_ab: pipe.Pipe,
+    pipe_ba: pipe.Pipe,
+    alice: ?PeerHandle,
+    bob: ?PeerHandle,
+}
+
+enum JoinCmd {
+    Done,
+}
+
+typedef Joiner = reentrant(JoinCmd) void;
+
+// Thin outbound port: forwards Push plaintext and Pull wire reads to its owner actor.
+reentrant fn tx_port(owner: PeerHandle) (pipe.Cmd) pipe.Reply ! io.IoError {
+    var up: ?pipe.Node = null;
+    var down: ?pipe.Node = null;
+
+    while (true) {
+        const cmd: pipe.Cmd = receive;
+        switch (cmd) {
+            case .Wire(pair): {
+                up = pair.0;
+                down = pair.1;
+                reply .Ok(.Continue);
+            }
+            case .OnChunk(bytes): {
+                _ = owner(.TxPush(bytes));
+                reply .Ok(.Continue);
+            }
+            case .Eof, .Flush: {
+                _ = owner(.TxEof);
+                reply .Ok(.Continue);
+            }
+            case .Pull(dst): {
+                switch (owner(.TxPull(dst))) {
+                    case .Bytes(n): { reply .Ok(.Bytes(n)); }
+                    case .Closed: { reply .Ok(.Bytes(0)); }
+                    else: { reply .Ok(.Pause); }
+                }
+            }
+            case .Start: { reply .Ok(.Pause); }
+            case .Pause, .Resume: { reply .Ok(.Continue); }
+            case .Error(_): { reply .Ok(.Stop); }
+            case .Quit(dir): {
+                pipe.propagate_quit(dir, up, down);
+                reply .Ok(.Continue);
+                break;
+            }
+        }
+    }
+}
+
+// Thin inbound port: pulls wire bytes from peer's tx_port and feeds its owner actor.
+reentrant fn rx_port(owner: PeerHandle) (pipe.Cmd) pipe.Reply ! io.IoError {
+    var up: ?pipe.Node = null;
+    var down: ?pipe.Node = null;
+
+    while (true) {
+        const cmd: pipe.Cmd = receive;
+        switch (cmd) {
+            case .Wire(pair): {
+                up = pair.0;
+                down = pair.1;
+                reply .Ok(.Continue);
+            }
+            case .Pull(dst): {
+                var out_rep: pipe.Reply = .Pause;
+                var tmp: [256] u8;
+                var guard: u32 = 0;
+                while (guard < 32) {
+                    guard += 1;
+                    var wire_n: usize = 0;
+                    var up_paused: bool = false;
+                    if (up != null) {
+                        switch (up.?(.Pull(tmp[..]))) {
+                            case .Ok(rep): {
+                                switch (rep) {
+                                    case .Bytes(n): {
+                                        wire_n = n;
+                                        if (n == 0) { up_paused = true; }
+                                    }
+                                    else: { up_paused = true; }
+                                }
+                            }
+                            else: { up_paused = true; }
+                        }
+                    } else {
+                        up_paused = true;
+                    }
+                    switch (owner(.RxFeed((tmp[0..wire_n], dst)))) {
+                        case .Bytes(n): {
+                            if (n > 0) {
+                                out_rep = .Bytes(n);
+                                break;
+                            }
+                            if (up_paused) {
+                                out_rep = .Pause;
+                                break;
+                            }
+                        }
+                        case .Closed: {
+                            out_rep = .Bytes(0);
+                            break;
+                        }
+                        else: {
+                            if (up_paused) {
+                                out_rep = .Pause;
+                                break;
+                            }
+                        }
+                    }
+                }
+                reply .Ok(out_rep);
+            }
+            case .Start: { reply .Ok(.Pause); }
+            case .OnChunk(_): { reply .Ok(.Continue); }
+            case .Eof, .Flush, .Pause, .Resume: { reply .Ok(.Continue); }
+            case .Error(_): { reply .Ok(.Stop); }
+            case .Quit(dir): {
+                pipe.propagate_quit(dir, up, down);
+                reply .Ok(.Continue);
+                break;
+            }
+        }
+    }
+}
+
+// Tail drain that yields `.Pause` when upstream pauses mid-handshake and returns
+// `.Continue` once upstream signals clean EOF (`.Bytes(0)`).
+reentrant fn duplex_drain(out: .* buf.Buf) (pipe.Cmd) pipe.Reply ! io.IoError {
+    var up: ?pipe.Node = null;
+    var down: ?pipe.Node = null;
+
+    while (true) {
+        const cmd: pipe.Cmd = receive;
+        switch (cmd) {
+            case .Wire(pair): {
+                up = pair.0;
+                down = pair.1;
+                reply .Ok(.Continue);
+            }
+            case .Start: {
+                var res: pipe.Reply = .Pause;
+                if (up != null) {
+                    var scratch: [128] u8;
+                    while (true) {
+                        var done: bool = false;
+                        switch (up.?(.Pull(scratch[..]))) {
+                            case .Ok(rep): {
+                                switch (rep) {
+                                    case .Bytes(n): {
+                                        if (n == 0) {
+                                            res = .Continue;
+                                            done = true;
+                                        } else {
+                                            buf.push(out, scratch[0..n]).@unwrap();
+                                        }
+                                    }
+                                    else: { done = true; }
+                                }
+                            }
+                            else: { done = true; }
+                        }
+                        if (done) { break; }
+                    }
+                }
+                reply .Ok(res);
+            }
+            case .OnChunk(bytes): {
+                buf.push(out, bytes).@unwrap();
+                reply .Ok(.Continue);
+            }
+            case .Eof, .Flush, .Pause, .Resume: { reply .Ok(.Continue); }
+            case .Error(_): { reply .Ok(.Stop); }
+            case .Pull(_): { reply .Invalid(0); }
+            case .Quit(dir): {
+                pipe.propagate_quit(dir, up, down);
+                reply .Ok(.Continue);
+                break;
+            }
+        }
+    }
+}
+
+fn kick_peer(p: PeerHandle) {
+    _ = p(.Kick);
+}
+
+fn notify_done(j: Joiner) {
+    j(.Done);
+}
+
+// Run one round of one directional pipeline in its own spawned frame so both
+// owner actors remain free to serialize port forwards concurrently.
+fn drive_round(owner: PeerHandle,
+               head: pipe.Node,
+               tail: pipe.Node,
+               first: bool,
+               out_buf: .* const buf.Buf) {
+    const before_len: usize = out_buf.*.len;
+    if (first) {
+        _ = head(.Start);
+    }
+    var pipe_done: bool = false;
+    switch (tail(.Start)) {
+        case .Ok(rep): {
+            switch (rep) {
+                case .Continue: { pipe_done = true; }
+                else: {}
+            }
+        }
+        else: {}
+    }
+    const made_progress: bool = (out_buf.*.len != before_len) || first;
+    _ = owner(.RoundDone((made_progress, pipe_done)));
+}
+
+// Single owner actor per endpoint: exclusively owns PeerEngine and coordinates
+// its outbound pipeline round scheduling via Kick messages.
+reentrant fn peer_actor(alloc: mem.Allocator,
+                        key: u8,
+                        wait_for_rx: bool,
+                        peer_out: .* const buf.Buf,
+                        joiner: Joiner) (ActorCmd) ActorReply {
+    var eng: PeerEngine = engine_init(alloc, key, wait_for_rx);
+    var self_h: ?PeerHandle = null;
+    var peer: ?PeerHandle = null;
+    var head: ?pipe.Node = null;
+    var tail: ?pipe.Node = null;
+    var running: bool = false;
+    var kick_pending: bool = false;
+    var started: bool = false;
+    var pipe_done: bool = false;
+
+    while (true) {
+        const cmd: ActorCmd = receive;
+        switch (cmd) {
+            case .WirePipe(info): {
+                self_h = info.0;
+                peer = info.1;
+                head = info.2;
+                tail = info.3;
+                reply .Ok;
+            }
+            case .TxPush(bytes): {
+                buf.push(eng.tx_plain.&, bytes).@unwrap();
+                _ = engine_pump(eng.&);
+                reply .Ok;
+            }
+            case .TxEof: {
+                eng.tx_eof = true;
+                _ = engine_pump(eng.&);
+                reply .Ok;
+            }
+            case .TxPull(dst): {
+                _ = engine_pump(eng.&);
+                const avail: usize = eng.tx_wire.len - eng.tx_wire_pos;
+                if (avail > 0) {
+                    var n: usize = avail;
+                    if (n > dst.len) { n = dst.len; }
+                    _ = mem.copy(dst[0..n], eng.tx_wire.data[eng.tx_wire_pos..(eng.tx_wire_pos + n)]);
+                    eng.tx_wire_pos += n;
+                    if (eng.tx_wire_pos == eng.tx_wire.len) {
+                        buf.clear(eng.tx_wire.&);
+                        eng.tx_wire_pos = 0;
+                    }
+                    reply .Bytes(n);
+                } else if (eng.tx_close_emitted) {
+                    reply .Closed;
+                } else {
+                    reply .Pause;
+                }
+            }
+            case .RxFeed(pair): {
+                const wire_in: [] const u8 = pair.0;
+                const app_dst: [] u8 = pair.1;
+                const had_frames: u32 = eng.rx_frames;
+                if (wire_in.len > 0) {
+                    buf.push(eng.rx_wire.&, wire_in).@unwrap();
+                }
+                _ = engine_pump(eng.&);
+                // Unlocking our own handshake gate wakes our own outbound pipeline.
+                if ((had_frames == 0) && (eng.rx_frames > 0) && eng.wait_for_rx_before_tx) {
+                    if (@not(pipe_done) && (self_h != null) && (head != null) && (tail != null)) {
+                        if (running) {
+                            kick_pending = true;
+                        } else {
+                            running = true;
+                            const first_r: bool = @not(started);
+                            started = true;
+                            spawn drive_round(self_h.?, head.?, tail.?, first_r, peer_out);
+                        }
+                    }
+                }
+                const avail: usize = eng.rx_plain.len - eng.rx_plain_pos;
+                if (avail > 0) {
+                    var n: usize = avail;
+                    if (n > app_dst.len) { n = app_dst.len; }
+                    _ = mem.copy(app_dst[0..n], eng.rx_plain.data[eng.rx_plain_pos..(eng.rx_plain_pos + n)]);
+                    eng.rx_plain_pos += n;
+                    if (eng.rx_plain_pos == eng.rx_plain.len) {
+                        buf.clear(eng.rx_plain.&);
+                        eng.rx_plain_pos = 0;
+                    }
+                    reply .Bytes(n);
+                } else if (eng.rx_closed) {
+                    reply .Closed;
+                } else {
+                    reply .Pause;
+                }
+            }
+            case .Kick: {
+                if (@not(pipe_done) && (self_h != null) && (head != null) && (tail != null)) {
+                    if (running) {
+                        kick_pending = true;
+                    } else {
+                        running = true;
+                        const first_r: bool = @not(started);
+                        started = true;
+                        spawn drive_round(self_h.?, head.?, tail.?, first_r, peer_out);
+                    }
+                }
+                reply .Ok;
+            }
+            case .RoundDone(st): {
+                running = false;
+                const made_progress: bool = st.0;
+                const done: bool = st.1;
+                if (done) {
+                    pipe_done = true;
+                    if (peer != null) {
+                        spawn kick_peer(peer.?);
+                    }
+                    spawn notify_done(joiner);
+                } else {
+                    if (made_progress && (peer != null)) {
+                        spawn kick_peer(peer.?);
+                    }
+                    if (kick_pending) {
+                        kick_pending = false;
+                        running = true;
+                        const first_r: bool = @not(started);
+                        started = true;
+                        spawn drive_round(self_h.?, head.?, tail.?, first_r, peer_out);
+                    }
+                }
+                reply .Ok;
+            }
+            case .Shutdown: {
+                engine_deinit(eng.&);
+                reply .Ok;
+                break;
+            }
+        }
+    }
+}
+
+// Waits for both directional pipelines to finish, closes all pipe nodes and both
+// owner actors cleanly, verifies bidirectional payload integrity, and frees Session.
+reentrant fn session_joiner(sess: .* Session) (JoinCmd) void {
+    var done_count: u32 = 0;
+    while (true) {
+        const cmd: JoinCmd = receive;
+        switch (cmd) {
+            case .Done: {
+                done_count += 1;
+                if (done_count >= 2) {
+                    pipe.close(sess.*.pipe_ab.&);
+                    pipe.close(sess.*.pipe_ba.&);
+                    _ = sess.*.alice.?(.Shutdown);
+                    _ = sess.*.bob.?(.Shutdown);
+
+                    const ab_ok: bool = str_mod.eql(buf.as_str(sess.*.bob_got.&), sess.*.alice_msg);
+                    const ba_ok: bool = str_mod.eql(buf.as_str(sess.*.alice_got.&), sess.*.bob_msg);
+                    const alloc: mem.Allocator = sess.*.alloc;
+                    buf.deinit(sess.*.alice_got.&);
+                    buf.deinit(sess.*.bob_got.&);
+                    const raw_ptr: .* u8 = sess.@cast(.* u8);
+                    mem.free(alloc, raw_ptr[0..@size(Session)], @align(Session));
+
+                    if (@not(ab_ok && ba_ok)) {
+                        os.exit(1);
+                    }
+                    @println("duplex_actor_ok");
+                    reply;
+                    break;
+                }
+                reply;
+            }
+        }
+    }
+}
+
+fn main() i32 {
+    const a: mem.Allocator = mem.mi_allocator();
+    const raw: [] u8 = mem.alloc(a, @size(Session), @align(Session)).@unwrap();
+    const sess: .* Session = raw.ptr.@cast(.* Session);
+
+    sess.*.alloc = a;
+    sess.*.alice_msg = "HELLO-FROM-ALICE:0123456789abcdef";
+    sess.*.bob_msg = "REPLY-FROM-BOB:fedcba9876543210";
+    sess.*.alice_got = buf.new(a);
+    sess.*.bob_got = buf.new(a);
+    sess.*.alice = null;
+    sess.*.bob = null;
+
+    const joiner: Joiner = session_joiner(sess);
+    // Alice sends first (wait_for_rx = false); Bob gates tx until it decodes Alice's first frame.
+    const alice: PeerHandle = peer_actor(a, 0x5A, false, sess.*.bob_got.&, joiner);
+    const bob: PeerHandle = peer_actor(a, 0x5A, true, sess.*.alice_got.&, joiner);
+    sess.*.alice = alice;
+    sess.*.bob = bob;
+
+    // Two reverse std/pipe pipelines bridged by thin tx/rx ports owned by each actor.
+    sess.*.nodes_ab = [
+        pipe.slice_source(sess.*.alice_msg, 16),
+        tx_port(alice),
+        rx_port(bob),
+        duplex_drain(sess.*.bob_got.&),
+    ];
+    sess.*.nodes_ba = [
+        pipe.slice_source(sess.*.bob_msg, 16),
+        tx_port(bob),
+        rx_port(alice),
+        duplex_drain(sess.*.alice_got.&),
+    ];
+    sess.*.pipe_ab = pipe.build(sess.*.nodes_ab[..]).@unwrap();
+    sess.*.pipe_ba = pipe.build(sess.*.nodes_ba[..]).@unwrap();
+
+    _ = alice(.WirePipe((alice, bob, sess.*.nodes_ab[0], sess.*.nodes_ab[3])));
+    _ = bob(.WirePipe((bob, alice, sess.*.nodes_ba[0], sess.*.nodes_ba[3])));
+
+    // Kick both pipelines; runtime drain joins all foreground tasks and checks zero leaks.
+    spawn kick_peer(alice);
+    spawn kick_peer(bob);
+    return 0;
+}

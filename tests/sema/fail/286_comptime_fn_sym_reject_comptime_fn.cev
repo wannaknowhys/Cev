@@ -1,0 +1,12 @@
+// EXPECT-ERROR: cannot pass 'comptime fn' 'mk' as a callable 'comptime' argument
+comptime fn mk(T: type) type {
+    return @emit struct { v: T };
+}
+
+inline fn call_it(comptime f) {
+    _ = f(i32);
+}
+
+fn bad() void {
+    call_it(mk);
+}

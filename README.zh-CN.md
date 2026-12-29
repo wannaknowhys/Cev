@@ -89,12 +89,13 @@ build\hello.exe
 Hello, Cev!
 ```
 
-查看显式 `sync`/`async` 分层、结构化并发（`spawn` / `await.all`）、显式分配器与可重入 `std/pipe` 流式管线用法，可运行 [`examples/primes.cev`](examples/primes.cev)、[`examples/arena.cev`](examples/arena.cev) 与 [`examples/pipe_wc.cev`](examples/pipe_wc.cev)：
+查看显式 `sync`/`async` 分层、结构化并发（`spawn` / `await.all`）、显式分配器、可重入 `std/pipe` 流式管线与全双工双 Actor 双向流用法，可运行 [`examples/primes.cev`](examples/primes.cev)、[`examples/arena.cev`](examples/arena.cev)、[`examples/pipe_wc.cev`](examples/pipe_wc.cev) 与 [`examples/duplex_actor.cev`](examples/duplex_actor.cev)：
 
 ```sh
 ./build/cevc examples/primes.cev -o build/primes && ./build/primes
 ./build/cevc examples/arena.cev -o build/arena && ./build/arena
 ./build/cevc examples/pipe_wc.cev -o build/pipe_wc && ./build/pipe_wc
+./build/cevc examples/duplex_actor.cev -o build/duplex_actor && ./build/duplex_actor
 ```
 
 ## 运行测试
@@ -128,7 +129,7 @@ python3 tests/run_e2e_tests.py <path-to-cevc>
 
 ## 当前状态
 
-- **已实现**：异步 I/O 与 `std/fs`（`open`、`read_at`/`write_at`、`file_size`、`truncate`、`stat`/`lstat`/`exists`、`read_file`/`write_file`、`mkdir`/`mkdir_all`、`remove_*`、`rename`、DIO 优先 `copy_file`、`read_dir` 及 `file_node` 管线适配）已在 Linux（`io_uring` + offload 回退）、Windows（`IOCP` + offload 回退）与 macOS（POSIX offload）打通端到端链路；具备 `std/mem` 显式分配器基础（含 `TrapAllocator` 与 `comptime_alloc`）、零开销 `?T` niche 可选类型、一等匿名元组（`()` 等价 `void`）、现代区间/切片/`str`/编译期静态展开 `for` 循环（`for (x in ...)` / `0..n` / `0..=n`，支持索引、按址 `x.&` 及异构元组/反射切片展开）、纯前端展开自适应与多态 `inline fn`（无类型形参、`comptime` 形参、`args...` 异构元组包、返回推导、零独立 IR 符号、异步挂起点直接融入调用方 Frame）、只读静态反射（`std/reflect.TypeNode`、`@type_node(T)`/`expr.@type_node`）、编译期 `expr.@type` 与 `expr.@field(name)` 及 `if`/`switch` 死分支剪除（零 DOM 反射）、布局精确 CFG-MIR `@comptime(expr)` 编译期求值（双执行并物化进 `.rodata`）、编译期类型合成（`comptime fn`、`@emit struct`/`@emit enum`、编译期 `[N] T` 数组长度与 `@compile_error`）、参数化容器 `std/vec`（`Vec(T)`，全通 `--freestanding` 与 `@comptime`）、包局部静态错误 `handler`（`handler (e: E_in) E_out` / `trap`）、包级 `global` 与拓扑序 `init()`/`fini()`、用户级可重入帧（`reentrant fn` / `receive` / `reply` / `@mbox_empty()`）、独立 freestanding 词法与缓冲地基（`std/str`、`std/buf`、`std/fmt`、`std/path`）、零状态 I/O 词汇表与错误分类 `std/io`、统一单句柄两阶段 Push/Pull 字节块管线 `std/pipe`（`pipe.Node`）、基于可重入帧的进程标准流 `std/stdio`（含 Windows TTY UTF-8、`*_is_tty()` 与 `*_node()` 管线适配）、进程接口 `std/os`（参数、可重入串行环境变量服务、`cwd`/`set_cwd`、`pid`、`exit`/`abort`）、常驻异步日志服务 `std/log`，以及独立 freestanding C11 运行时核心（`runtime/cev_rt.c`）。
+- **已实现**：异步 I/O 与 `std/fs`（`open`、`read_at`/`write_at`、`file_size`、`truncate`、`stat`/`lstat`/`exists`、`read_file`/`write_file`、`mkdir`/`mkdir_all`、`remove_*`、`rename`、DIO 优先 `copy_file`、`read_dir` 及 `file_node` 管线适配）已在 Linux（`io_uring` + offload 回退）、Windows（`IOCP` + offload 回退）与 macOS（POSIX offload）打通端到端链路；具备 `std/mem` 显式分配器基础（含 `TrapAllocator` 与 `comptime_alloc`）、零开销 `?T` niche 可选类型、一等匿名元组（`()` 等价 `void`）、现代区间/切片/`str`/编译期静态展开 `for` 循环（`for (x in ...)` / `0..n` / `0..=n`，支持索引、按址 `x.&` 及异构元组/反射切片展开）、纯前端展开自适应与多态 `inline fn` 及单态化 `reentrant fn`（无类型形参、`comptime` 类型/标量/可调用函数符号形参、`args...` 异构元组包、返回推导、零独立内联 IR 符号、异步挂起点直接融入调用方 Frame）、只读静态反射（`std/reflect.TypeNode`、`@type_node(T)`/`expr.@type_node`）、编译期 `expr.@type` 与 `expr.@field(name)` 及 `if`/`switch` 死分支剪除（零 DOM 反射）、布局精确 CFG-MIR `@comptime(expr)` 编译期求值（双执行并物化进 `.rodata`）、编译期类型合成（`comptime fn`、`@emit struct`/`@emit enum`、编译期 `[N] T` 数组长度与 `@compile_error`）、参数化容器 `std/vec`（`Vec(T)`，全通 `--freestanding` 与 `@comptime`）、包局部静态错误 `handler`（`handler (e: E_in) E_out` / `trap`）、包级 `global` 与拓扑序 `init()`/`fini()`、用户级可重入帧（`reentrant fn` / `receive` / `reply` / `@mbox_empty()`）、独立 freestanding 词法与缓冲地基（`std/str`、`std/buf`、`std/fmt`、`std/path`）、零状态 I/O 词汇表与错误分类 `std/io`、统一单句柄两阶段 Push/Pull 字节块管线 `std/pipe`（`pipe.Node`）、基于可重入帧的进程标准流 `std/stdio`（含 Windows TTY UTF-8、`*_is_tty()` 与 `*_node()` 管线适配）、进程接口 `std/os`（参数、可重入串行环境变量服务、`cwd`/`set_cwd`、`pid`、`exit`/`abort`）、常驻异步日志服务 `std/log`，以及独立 freestanding C11 运行时核心（`runtime/cev_rt.c`）。
 - **已知限制**：逃逸检查当前采用 Route A 明显局部/形参逃逸拦截（并非完整借用检查器）；`reentrant` 句柄当前为可拷贝 8 字节指针，两阶段关闭在 `move` 所有权落地前靠程序员契约配合运行期 `CLOSED` / 关机泄漏 trap 兜底；POSIX 宿主运行时仍链接系统 `libc`（`pthread`/系统调用），Windows 纯 Cev 可执行文件默认 `-nostdlib`（仅依赖 `kernel32.dll`）；`std/` 目前覆盖 `mem`、`reflect`、`vec`、`str`、`buf`、`fmt`、`path`、`io`、`pipe`、`stdio`、`os`、`fs`、`log`、`time`、`cpu` 模块。
 
 ## 文档

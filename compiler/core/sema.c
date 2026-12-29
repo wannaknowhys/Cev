@@ -4315,11 +4315,94 @@ static bool is_pure_untyped_literal(const CevExpr *e) {
            (e->kind == EXPR_DOT_VARIANT && !e->as.dot_variant.has_arg);
 }
 
+static bool ct_try_resolve_fn_arg(Sema *s, const CevExpr *arg, CevFnDecl **out_fn, bool *out_hard_err) {
+    *out_fn = NULL;
+    *out_hard_err = false;
+    if (arg == NULL) return false;
+    CevFnDecl *fn = NULL;
+    if (arg->kind == EXPR_IDENT) {
+        if (s->sema_ct_scope != NULL) {
+            CtLocal *lv = cev_sema_ct_lookup_var(s->sema_ct_scope, arg->as.ident.name);
+            if (lv != NULL && lv->val.kind == CTV_FN && lv->val.fn_decl != NULL) {
+                *out_fn = lv->val.fn_decl;
+                return true;
+            }
+        }
+        if (lookup_var(s, arg->as.ident.name) != NULL || lookup_global(s, arg->as.ident.name) != NULL) {
+            return false;
+        }
+        fn = lookup_fn(s, arg->as.ident.name);
+        if (fn == NULL) return false;
+    } else if (arg->kind == EXPR_POSTFIX_FIELD && arg->as.field.target->kind == EXPR_IDENT) {
+        CevStr alias = arg->as.field.target->as.ident.name;
+        if (lookup_var(s, alias) != NULL || lookup_global(s, alias) != NULL || lookup_fn(s, alias) != NULL) {
+            return false;
+        }
+        uint32_t tpkg = 0u;
+        if (!resolve_import_alias(s, alias, &tpkg)) return false;
+        fn = lookup_fn_in_pkg(s, tpkg, arg->as.field.field);
+        if (fn == NULL) return false;
+        if (tpkg != s->cur_pkg_id && !fn->is_pub) {
+            CevStr pn = pkg_display_name(s, tpkg);
+            cev_diag_errorf(s->diags, arg->span,
+                            "cannot access private function '%.*s' from package '%.*s'",
+                            (int)fn->name.len, fn->name.ptr, (int)pn.len, pn.ptr);
+            *out_hard_err = true;
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    if (fn->is_comptime) {
+        cev_diag_errorf(s->diags, arg->span,
+                        "cannot pass 'comptime fn' '%.*s' as a callable 'comptime' argument",
+                        (int)fn->name.len, fn->name.ptr);
+        *out_hard_err = true;
+        return false;
+    }
+    if (fn->is_reentrant) {
+        cev_diag_errorf(s->diags, arg->span,
+                        "cannot pass 'reentrant fn' '%.*s' as a callable 'comptime' argument",
+                        (int)fn->name.len, fn->name.ptr);
+        *out_hard_err = true;
+        return false;
+    }
+    bool is_root_hook = (fn->pkg_id == 0u &&
+                         (cev_str_eq_cstr(fn->name, "main") || cev_str_eq_cstr(fn->name, "on_exit")));
+    if (s->runtime_mode != CEV_RT_NONE && (is_root_hook || is_pkg_lifecycle_name(fn->name))) {
+        cev_diag_errorf(s->diags, arg->span,
+                        "cannot pass %s '%.*s' as a callable 'comptime' argument",
+                        cev_str_eq_cstr(fn->name, "main") ? "entry function" : "lifecycle hook",
+                        (int)fn->name.len, fn->name.ptr);
+        *out_hard_err = true;
+        return false;
+    }
+    *out_fn = fn;
+    return true;
+}
+
 static SemaType *specialize_poly_inline_call(Sema *s, CevExpr *e, CevFnDecl *tmpl) {
+    const char *kind_label = tmpl->is_reentrant ? "reentrant fn" : "inline fn";
+    if (tmpl->is_reentrant) {
+        if (s->runtime_mode == CEV_RT_NONE) {
+            cev_diag_errorf(s->diags, e->span,
+                            "cannot call 'reentrant fn' '%.*s' with '--runtime=none' / '--freestanding'",
+                            (int)tmpl->name.len, tmpl->name.ptr);
+            return NULL;
+        }
+        if (s->cur_fn != NULL && s->cur_fn->is_sync) {
+            cev_diag_errorf(s->diags, e->span,
+                            "cannot call 'reentrant fn' '%.*s' from 'sync fn' '%.*s'",
+                            (int)tmpl->name.len, tmpl->name.ptr,
+                            (int)s->cur_fn->name.len, s->cur_fn->name.ptr);
+            return NULL;
+        }
+    }
     if (s->poly_spec_depth >= 128u) {
         cev_diag_errorf(s->diags, e->span,
-                        "polymorphic 'inline fn' specialization depth exceeded (128) for '%.*s'",
-                        (int)tmpl->name.len, tmpl->name.ptr);
+                        "polymorphic '%s' specialization depth exceeded (128) for '%.*s'",
+                        kind_label, (int)tmpl->name.len, tmpl->name.ptr);
         return NULL;
     }
     bool has_variadic = (tmpl->param_count > 0u && tmpl->params[tmpl->param_count - 1u].is_variadic);
@@ -4327,14 +4410,14 @@ static SemaType *specialize_poly_inline_call(Sema *s, CevExpr *e, CevFnDecl *tmp
     if (has_variadic) {
         if (e->as.call.arg_count < fixed_params) {
             cev_diag_errorf(s->diags, e->span,
-                            "inline function '%.*s' expects at least %zu argument(s), got %zu",
-                            (int)tmpl->name.len, tmpl->name.ptr, fixed_params, e->as.call.arg_count);
+                            "%s '%.*s' expects at least %zu argument(s), got %zu",
+                            kind_label, (int)tmpl->name.len, tmpl->name.ptr, fixed_params, e->as.call.arg_count);
             return NULL;
         }
     } else if (e->as.call.arg_count != tmpl->param_count) {
         cev_diag_errorf(s->diags, e->span,
-                        "inline function '%.*s' expects %zu argument(s), got %zu",
-                        (int)tmpl->name.len, tmpl->name.ptr, tmpl->param_count, e->as.call.arg_count);
+                        "%s '%.*s' expects %zu argument(s), got %zu",
+                        kind_label, (int)tmpl->name.len, tmpl->name.ptr, tmpl->param_count, e->as.call.arg_count);
         return NULL;
     }
 
@@ -4406,7 +4489,15 @@ static SemaType *specialize_poly_inline_call(Sema *s, CevExpr *e, CevFnDecl *tmp
                 cv.ty = s->ty_type;
                 cv.type_val = at;
             } else {
-                if (!cev_sema_ct_eval_scalar_arg(s, arg, pty, &cv)) return NULL;
+                CevFnDecl *fn_arg = NULL;
+                bool hard_err = false;
+                if (pty == NULL && ct_try_resolve_fn_arg(s, arg, &fn_arg, &hard_err)) {
+                    cv.kind = CTV_FN;
+                    cv.fn_decl = fn_arg;
+                } else {
+                    if (hard_err) return NULL;
+                    if (!cev_sema_ct_eval_scalar_arg(s, arg, pty, &cv)) return NULL;
+                }
             }
             ct_names[ct_count] = p->name;
             ct_vals[ct_count] = cv;
@@ -4572,7 +4663,8 @@ static SemaType *specialize_poly_inline_call(Sema *s, CevExpr *e, CevFnDecl *tmp
     spec->pkg_id = tmpl->pkg_id;
     spec->file_id = tmpl->file_id;
     spec->is_pub = tmpl->is_pub;
-    spec->is_inline = true;
+    spec->is_inline = tmpl->is_inline;
+    spec->is_reentrant = tmpl->is_reentrant;
     spec->is_poly_template = false;
     spec->params = rt_params;
     spec->param_count = rt_count;
@@ -4585,6 +4677,7 @@ static SemaType *specialize_poly_inline_call(Sema *s, CevExpr *e, CevFnDecl *tmp
     uint32_t saved_file = s->cur_file_id;
     CevFnDecl *saved_fn = s->cur_fn;
     SemaType *saved_ret = s->cur_ret_type;
+    size_t saved_receive_count = s->cur_receive_count;
     SemaScope *saved_scope = s->scope;
     CtScope *saved_ct_scope = s->sema_ct_scope;
     TargetFrame *saved_targets = s->targets;
@@ -4599,6 +4692,7 @@ static SemaType *specialize_poly_inline_call(Sema *s, CevExpr *e, CevFnDecl *tmp
     s->cur_pkg_id = tmpl->pkg_id;
     s->cur_file_id = tmpl->file_id;
     s->cur_fn = spec;
+    s->cur_receive_count = 0u;
     s->scope = NULL;
     s->sema_ct_scope = NULL;
     s->targets = NULL;
@@ -4608,7 +4702,35 @@ static SemaType *specialize_poly_inline_call(Sema *s, CevExpr *e, CevFnDecl *tmp
         for (size_t i = 0u; i < ct_count; i++) {
             cev_sema_ct_bind_var(s, s->sema_ct_scope, ct_names[i], true, ct_vals[i], ct_lits[i]);
         }
-        if (tmpl->has_inferred_ret) {
+        if (tmpl->is_reentrant) {
+            s->inferring_ret_type = false;
+            spec->resolved_qe_type = (tmpl->qe_type != NULL) ? resolve_type(s, tmpl->qe_type) : s->ty_void;
+            spec->resolved_reply_type = (tmpl->reply_type != NULL) ? resolve_type(s, tmpl->reply_type) : s->ty_void;
+            if (tmpl->init_err_type != NULL) {
+                spec->resolved_init_err = resolve_type(s, tmpl->init_err_type);
+                if (spec->resolved_init_err == NULL) ok = false;
+            }
+            if (spec->resolved_qe_type == NULL || spec->resolved_reply_type == NULL) {
+                ok = false;
+            } else if (ok) {
+                SemaType *hty = make_type(s, STY_REENTRANT);
+                if (hty == NULL) {
+                    ok = false;
+                } else {
+                    hty->as.reentrant.qe_type = spec->resolved_qe_type;
+                    hty->as.reentrant.reply_type = spec->resolved_reply_type;
+                    spec->resolved_handle_type = hty;
+                    if (tmpl->init_err_type != NULL) {
+                        spec->resolved_ret_type = make_result_type(
+                            s, hty, spec->resolved_init_err, tmpl->span, tmpl->span, tmpl->init_err_type->span);
+                        if (spec->resolved_ret_type == NULL) ok = false;
+                    } else {
+                        spec->resolved_ret_type = hty;
+                    }
+                }
+            }
+            s->cur_ret_type = spec->resolved_ret_type;
+        } else if (tmpl->has_inferred_ret) {
             s->inferring_ret_type = true;
             s->inferred_ret_type = NULL;
             s->inferred_ret_seen = false;
@@ -4656,9 +4778,16 @@ static SemaType *specialize_poly_inline_call(Sema *s, CevExpr *e, CevFnDecl *tmp
         spec->resolved_ret_type = s->inferred_ret_type;
     }
 
-    if (ok && spec->resolved_ret_type != NULL &&
-        spec->resolved_ret_type->kind != STY_VOID &&
-        !block_always_returns(spec->body)) {
+    if (ok && tmpl->is_reentrant) {
+        if (s->cur_receive_count == 0u) {
+            cev_diag_errorf(s->diags, tmpl->span,
+                            "reentrant function '%.*s' must contain exactly one 'receive' expression",
+                            (int)tmpl->name.len, tmpl->name.ptr);
+            ok = false;
+        }
+    } else if (ok && spec->resolved_ret_type != NULL &&
+               spec->resolved_ret_type->kind != STY_VOID &&
+               !block_always_returns(spec->body)) {
         cev_diag_errorf(s->diags, tmpl->span,
                         "non-void inline function '%.*s' may exit without returning a value",
                         (int)tmpl->name.len, tmpl->name.ptr);
@@ -4673,6 +4802,7 @@ static SemaType *specialize_poly_inline_call(Sema *s, CevExpr *e, CevFnDecl *tmp
     s->cur_file_id = saved_file;
     s->cur_fn = saved_fn;
     s->cur_ret_type = saved_ret;
+    s->cur_receive_count = saved_receive_count;
     s->scope = saved_scope;
     s->sema_ct_scope = saved_ct_scope;
     s->targets = saved_targets;
@@ -4761,6 +4891,12 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                 if (ctv->val.kind == CTV_TYPE) {
                     cev_diag_errorf(s->diags, e->span,
                                     "compile-time 'type' '%.*s' cannot be used as a runtime value",
+                                    (int)e->as.ident.name.len, e->as.ident.name.ptr);
+                    return NULL;
+                }
+                if (ctv->val.kind == CTV_FN) {
+                    cev_diag_errorf(s->diags, e->span,
+                                    "compile-time function '%.*s' can only be called or passed to a 'comptime' parameter",
                                     (int)e->as.ident.name.len, e->as.ident.name.ptr);
                     return NULL;
                 }
@@ -6160,6 +6296,20 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                     if (ct == NULL) return NULL;
                     callee->sema_type = ct;
                 }
+            }
+        }
+        if (ct == NULL && callee->kind == EXPR_IDENT && s->sema_ct_scope != NULL) {
+            CtLocal *ctv = cev_sema_ct_lookup_var(s->sema_ct_scope, callee->as.ident.name);
+            if (ctv != NULL && ctv->val.kind == CTV_FN && ctv->val.fn_decl != NULL) {
+                CevFnDecl *direct = ctv->val.fn_decl;
+                if (direct->is_poly_template) {
+                    return specialize_poly_inline_call(s, e, direct);
+                }
+                callee->as.ident.is_local = false;
+                callee->as.ident.name = direct->name;
+                ct = make_fn_decl_type(s, direct);
+                if (ct == NULL) return NULL;
+                callee->sema_type = ct;
             }
         }
         if (ct == NULL && callee->kind == EXPR_IDENT && lookup_var(s, callee->as.ident.name) == NULL) {

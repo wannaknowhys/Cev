@@ -1,0 +1,199 @@
+// E2E Step 3C-3b:
+//   1. Higher-order zero-overhead inline fn with comptime callable symbols (sort_with / for_each).
+//   2. Polymorphic reentrant fn + std/pipe compile-time templates:
+//      - pipe.source (comptime buf_size = 0 pure-Pull zero-scratch AND buf_size > 0 Push+Pull,
+//        async callback with @yield fused into host reentrant frame)
+//      - pipe.tap (infallible void callback + fallible void ! io.IoError callback error propagation)
+//      - pipe.transform (1:1 uppercase codec + shrinking filter stripping 'x' in both Push and Pull)
+//      - pipe.drain (custom flush_fn counting flushes + pipe.noop_flush, stateless & stateful)
+
+const mem = import "std/mem";
+const buf = import "std/buf";
+const str_mod = import "std/str";
+const io = import "std/io";
+const pipe = import "std/pipe";
+
+// 1. Higher-order zero-overhead inline fn (insertion sort with comptime comparator).
+inline fn sort_with(items, comptime less_fn) {
+    var i: usize = 1;
+    while (i < items.len) {
+        const key = items[i];
+        var j: usize = i;
+        while (j > 0) {
+            if (less_fn(key, items[j - 1])) {
+                items[j] = items[j - 1];
+                j -= 1;
+            } else {
+                break;
+            }
+        }
+        items[j] = key;
+        i += 1;
+    }
+}
+
+inline fn cmp_asc(a: i32, b: i32) bool {
+    return a < b;
+}
+
+sync fn cmp_desc(a: i32, b: i32) bool {
+    return a > b;
+}
+
+// 2. std/pipe template callbacks (inline fn + async inline fn with @yield).
+struct MemReader {
+    data: [] const u8,
+    pos: usize,
+    yield_each: bool,
+}
+
+inline fn mem_read_cb(r: .* MemReader, dst: [] u8) usize ! io.IoError {
+    if (r.*.yield_each) {
+        @yield();
+    }
+    if ((r.*.pos >= r.*.data.len) || (dst.len == 0)) {
+        return .Ok(0);
+    }
+    var n: usize = r.*.data.len - r.*.pos;
+    if (n > dst.len) {
+        n = dst.len;
+    }
+    _ = mem.copy(dst[0..n], r.*.data[r.*.pos..(r.*.pos + n)]);
+    r.*.pos += n;
+    return .Ok(n);
+}
+
+inline fn upper_xform(src: [] const u8, dst: [] u8) usize ! io.IoError {
+    for (i, b in src) {
+        if ((b >= 'a') && (b <= 'z')) {
+            dst[i] = b - 32;
+        } else {
+            dst[i] = b;
+        }
+    }
+    return .Ok(src.len);
+}
+
+// Shrinking transform: drops all 'X' bytes (may return 0 on all-'X' chunks).
+inline fn strip_x_xform(src: [] const u8, dst: [] u8) usize ! io.IoError {
+    var out_n: usize = 0;
+    for (b in src) {
+        if (b != 'X') {
+            dst[out_n] = b;
+            out_n += 1;
+        }
+    }
+    return .Ok(out_n);
+}
+
+inline fn count_bytes_tap(total: .* usize, bytes: [] const u8) {
+    total.* += bytes.len;
+}
+
+inline fn reject_bang_tap(bytes: [] const u8) void ! io.IoError {
+    for (b in bytes) {
+        if (b == '!') {
+            return .Invalid(42);
+        }
+    }
+    return .Ok;
+}
+
+struct FlushBufState {
+    out: .* buf.Buf,
+    flushes: .* u32,
+}
+
+inline fn flush_buf_write(st: .* FlushBufState, bytes: [] const u8) void ! io.IoError {
+    switch (buf.push(st.*.out, bytes)) {
+        case .Ok: { return .Ok; }
+        case .OutOfMemory: { return .OutOfMemory; }
+        case .InvalidAlign: { return .Invalid(0); }
+    }
+}
+
+inline fn flush_buf_flush(st: .* FlushBufState) void ! io.IoError {
+    st.*.flushes.* += 1;
+    return .Ok;
+}
+
+sync fn run_sort_checks() i32 {
+    var arr: [5] i32 = [42, 7, 19, -3, 10];
+    sort_with(arr[..], cmp_asc);
+    if (arr[0] != -3 || arr[1] != 7 || arr[2] != 10 || arr[3] != 19 || arr[4] != 42) {
+        return 1;
+    }
+    sort_with(arr[..], cmp_desc);
+    if (arr[0] != 42 || arr[1] != 19 || arr[2] != 10 || arr[3] != 7 || arr[4] != -3) {
+        return 2;
+    }
+    return 0;
+}
+
+fn main() i32 {
+    const sc: i32 = run_sort_checks();
+    if (sc != 0) { return sc; }
+
+    const a: mem.Allocator = mem.mi_allocator();
+    const input: str = "abxxxxcdxxef";
+
+    // Test A: Push pipeline with async-yielding pipe.source (comptime buf_size = 4),
+    //         pipe.transform (1:1 upper, buf_size = 4), pipe.transform (shrinking strip 'X', buf_size = 4),
+    //         pipe.tap (infallible void), and pipe.drain (custom flush_fn).
+    var out_push: buf.Buf = buf.new(a);
+    defer { buf.deinit(out_push.&); }
+    var tap_push_bytes: usize = 0;
+    var flush_count: u32 = 0;
+    {
+        const nodes: [5] pipe.Node = [
+            pipe.source(mem_read_cb, MemReader { data: input, pos: 0, yield_each: true }, 4),
+            pipe.transform(upper_xform, (), 4),
+            pipe.transform(strip_x_xform, (), 4),
+            pipe.tap(count_bytes_tap, tap_push_bytes.&),
+            pipe.drain(flush_buf_write, flush_buf_flush, FlushBufState { out: out_push.&, flushes: flush_count.& }),
+        ];
+        var p: pipe.Pipe = pipe.build(nodes[..]).@unwrap();
+        pipe.run(p.&).@unwrap();
+    }
+    if (@not(str_mod.eql(buf.as_str(out_push.&), "ABCDEF"))) { return 10; }
+    if (tap_push_bytes != 6 || flush_count < 1) { return 11; }
+
+    // Test B: Pure-Pull pipeline with comptime buf_size = 0 source (zero Push scratch buffer!),
+    //         transform (upper + shrinking strip 'X', including an all-'X' 4-byte chunk!),
+    //         tap, and buf_drain (derived from pipe.drain + noop_flush).
+    var out_pull: buf.Buf = buf.new(a);
+    defer { buf.deinit(out_pull.&); }
+    var tap_pull_bytes: usize = 0;
+    {
+        const nodes: [5] pipe.Node = [
+            pipe.source(mem_read_cb, MemReader { data: input, pos: 0, yield_each: false }, 0),
+            pipe.transform(upper_xform, (), 4),
+            pipe.transform(strip_x_xform, (), 4),
+            pipe.tap(count_bytes_tap, tap_pull_bytes.&),
+            pipe.buf_drain(out_pull.&),
+        ];
+        var p: pipe.Pipe = pipe.build(nodes[..]).@unwrap();
+        pipe.run(p.&).@unwrap();
+    }
+    if (@not(str_mod.eql(buf.as_str(out_pull.&), "ABCDEF"))) { return 12; }
+    if (tap_pull_bytes != 6) { return 13; }
+
+    // Test C: Fallible pipe.tap propagates exact io.IoError and cleanly closes all nodes.
+    {
+        const nodes: [3] pipe.Node = [
+            pipe.slice_source("ok!boom", 3),
+            pipe.tap(reject_bang_tap, ()),
+            pipe.null_drain(),
+        ];
+        var p: pipe.Pipe = pipe.build(nodes[..]).@unwrap();
+        switch (pipe.run(p.&)) {
+            case .Invalid(code): {
+                if (code != 42) { return 14; }
+            }
+            else: { return 15; }
+        }
+    }
+
+    @println("poly_reentrant_pipe_ok");
+    return 0;
+}

@@ -1,0 +1,15 @@
+// EXPECT-ERROR: compile error: std/pipe.transform requires comptime buf_size > 0
+const io = import "std/io";
+const pipe = import "std/pipe";
+
+inline fn id_xform(src: [] const u8, dst: [] u8) usize ! io.IoError {
+    for (i in 0..src.len) {
+        dst[i] = src[i];
+    }
+    return .Ok(src.len);
+}
+
+fn bad() void {
+    const n: pipe.Node = pipe.transform(id_xform, (), 0);
+    _ = n;
+}

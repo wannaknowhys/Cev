@@ -2864,9 +2864,9 @@ static CevFnDecl *parse_fn_decl(Parser *p) {
 
             if (cur(p)->kind == TOK_KW_COMPTIME) {
                 const CevToken *ctk = advance(p);
-                if (!is_inline) {
+                if (!is_inline && !is_reentrant) {
                     cev_diag_errorf(p->diags, ctk->span,
-                                    "'comptime' parameters are only allowed on 'inline fn'");
+                                    "'comptime' parameters are only allowed on 'inline fn' or 'reentrant fn'");
                     return NULL;
                 }
                 p_is_comptime = true;
@@ -2913,9 +2913,9 @@ static CevFnDecl *parse_fn_decl(Parser *p) {
                     if (ptype == NULL) return NULL;
                     pend = ptype->span;
                 } else if (cur(p)->kind == TOK_COMMA || cur(p)->kind == TOK_RPAREN) {
-                    if (!is_inline) {
+                    if (!is_inline && !is_reentrant) {
                         cev_diag_errorf(p->diags, pname->span,
-                                        "untyped polymorphic parameter '%.*s' is only allowed on 'inline fn'",
+                                        "untyped polymorphic parameter '%.*s' is only allowed on 'inline fn' or 'reentrant fn'",
                                         (int)pname_text.len, pname_text.ptr);
                         return NULL;
                     }
@@ -3032,7 +3032,7 @@ static CevFnDecl *parse_fn_decl(Parser *p) {
     fn->is_extern = is_extern;
     fn->is_reentrant = is_reentrant;
     fn->is_inline = is_inline;
-    fn->is_poly_template = is_inline && has_poly_param;
+    fn->is_poly_template = (is_inline || is_reentrant) && has_poly_param;
     fn->has_inferred_ret = is_inline && has_poly_param && (ret_ty == NULL);
     fn->is_comptime = is_comptime;
     fn->requires_offload = false;
