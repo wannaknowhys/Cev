@@ -3,7 +3,13 @@
     {
       "file": "examples/hello.cev",
       "expect_rc": 0,
-      "expect_stdout": "Hello, Cev!\n"
+      "expect_stdout": "Hello, Cev!\n",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ]
     },
     {
       "file": "examples/pipe_wc.cev",
@@ -12,6 +18,12 @@
       "cleanup_files": [
         "pipe_wc_input.tmp",
         "pipe_wc_output.tmp"
+      ],
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
       ]
     },
     {
@@ -29,7 +41,11 @@
     {
       "file": "tests/e2e/lang/02_pointers_arrays_const.cev",
       "expect_rc": 0,
-      "expect_stdout": "arr: 11 22\nx: 42 read_const: 42\nread_pp: 42\n"
+      "expect_stdout": "arr: 11 22\nx: 42 read_const: 42\nread_pp: 42\n",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ]
     },
     {
       "name": "03_defer_order",
@@ -46,7 +62,11 @@
     {
       "file": "tests/e2e/lang/04_main_exit_code.cev",
       "expect_rc": 42,
-      "expect_stdout": "exit42\n"
+      "expect_stdout": "exit42\n",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ]
     },
     {
       "name": "05_overflow_trap",
@@ -61,27 +81,47 @@
     {
       "file": "tests/e2e/lang/06_struct_const_and_typedef.cev",
       "expect_rc": 0,
-      "expect_stdout": "vec: 8 10\nnodes: 1 99\n"
+      "expect_stdout": "vec: 8 10\nnodes: 1 99\n",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ]
     },
     {
       "file": "tests/e2e/lang/07_array_lit_and_len.cev",
       "expect_rc": 0,
-      "expect_stdout": "bytes: 1 3 len: 3\nnums: 40 60 lit_len: 4\nstr_len: 5 6\n"
+      "expect_stdout": "bytes: 1 3 len: 3\nnums: 40 60 lit_len: 4\nstr_len: 5 6\n",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ]
     },
     {
       "file": "tests/e2e/lang/08_labels_break_continue_defer.cev",
       "expect_rc": 0,
-      "expect_stdout": "dddd\nblk-defer\nsum: 4 rc: 1 2 picked: 104\n"
+      "expect_stdout": "dddd\nblk-defer\nsum: 4 rc: 1 2 picked: 104\n",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ]
     },
     {
       "file": "tests/e2e/lang/09_null_char_escapes_radix_ptr.cev",
       "expect_rc": 0,
-      "expect_stdout": "null_chk: true true true true\nchars: 65 1 10 65 true\nstr: AB 3 97 0 98 0\nradix: 165 493\nptr: 77 8\n"
+      "expect_stdout": "null_chk: true true true true\nchars: 65 1 10 65 true\nstr: AB 3 97 0 98 0\nradix: 165 493\nptr: 77 8\n",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ]
     },
     {
       "file": "tests/e2e/lang/10_compound_assign_single_eval.cev",
       "expect_rc": 0,
-      "expect_stdout": "single: 1 11 2\nops: 1 5\nwrap_sat_f: 4 255 0 4\n"
+      "expect_stdout": "single: 1 11 2\nops: 1 5\nwrap_sat_f: 4 255 0 4\n",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ]
     },
     {
       "name": "11_enum_tagged_union_switch",
@@ -98,7 +138,11 @@
     {
       "file": "tests/e2e/lang/12_switch_int_char_loop_break.cev",
       "expect_rc": 0,
-      "expect_stdout": "ch: 1 2 3\nint: 99 10 0\nstop-defer acc: 6 i: 3\n"
+      "expect_stdout": "ch: 1 2 3\nint: 99 10 0\nstop-defer acc: 6 i: 3\n",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ]
     },
     {
       "name": "13_sync_fn_yield_and_fastpath",
@@ -360,7 +404,11 @@
       "name": "34_size_no_eval",
       "file": "tests/e2e/compiler/34_size_no_eval.cev",
       "expect_rc": 0,
-      "expect_stdout": "sz: 8 calls: 0\n"
+      "expect_stdout": "sz: 8 calls: 0\n",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ]
     },
     {
       "name": "35_extern_await_and_sync_spawn",
@@ -371,19 +419,33 @@
         "--link-libc",
         "--c-src",
         "@repo/tests/e2e/lang/14_ffi_helpers.c"
+      ],
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
       ]
     },
     {
       "name": "36_ltr_snapshots_and_semantic_fixes",
       "file": "tests/e2e/compiler/36_ltr_snapshots_and_semantic_fixes.cev",
       "expect_rc": 0,
-      "expect_stdout": "assign: 200 30 arr: 5 6 pair: 10 11 slice: 1 22 print: 7 8\nsem: -1 0 1 2 1 1 42 1\n"
+      "expect_stdout": "assign: 200 30 arr: 5 6 pair: 10 11 slice: 1 22 print: 7 8\nsem: -1 0 1 2 1 1 42 1\n",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ]
     },
     {
       "name": "37_pkg_subdir_recursion",
       "file": "tests/e2e/pkg/subdir_app",
       "expect_rc": 0,
-      "expect_stdout": "subdir: 77\n"
+      "expect_stdout": "subdir: 77\n",
+      "opt_modes": [
+        "Debug",
+        "ReleaseFast"
+      ]
     },
     {
       "name": "38_std_mem_allocators",
@@ -619,7 +681,13 @@
         "@repo/tests/e2e/lang/14_ffi_helpers.c"
       ],
       "expect_rc": 0,
-      "expect_stdout": "offload_suspend_affinity_ok\n"
+      "expect_stdout": "offload_suspend_affinity_ok\n",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ]
     },
     {
       "name": "49_offload_suspend_affinity_io_offload",
@@ -631,7 +699,13 @@
         "@repo/tests/e2e/lang/14_ffi_helpers.c"
       ],
       "expect_rc": 0,
-      "expect_stdout": "offload_suspend_affinity_ok\n"
+      "expect_stdout": "offload_suspend_affinity_ok\n",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ]
     },
     {
       "name": "50_std_time_and_cpu",
