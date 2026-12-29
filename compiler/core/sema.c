@@ -4138,7 +4138,7 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
     case EXPR_TYPE_INFO: {
         if (!s->prog->reflect.resolved || s->prog->reflect.type_node_ptr_ty == NULL) {
             cev_diag_errorf(s->diags, e->span,
-                            "'@type(...)' requires the standard library package 'std/reflect'");
+                            "'@type_node(...)' requires the standard library package 'std/reflect'");
             return NULL;
         }
         SemaType *qt = resolve_type(s, e->as.type_query.type);
@@ -4164,7 +4164,7 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
     case EXPR_TYPE_OF: {
         if (!s->prog->reflect.resolved || s->prog->reflect.type_node_ptr_ty == NULL) {
             cev_diag_errorf(s->diags, e->span,
-                            "'@type_of(...)' requires the standard library package 'std/reflect'");
+                            "'.@type_node' requires the standard library package 'std/reflect'");
             return NULL;
         }
         SemaType *tt = check_expr(s, e->as.unary.target);

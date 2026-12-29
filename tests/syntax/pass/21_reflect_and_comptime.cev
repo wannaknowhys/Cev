@@ -5,8 +5,8 @@ sync fn add(a: i32, b: i32) i32 {
 }
 
 fn main() i32 {
-    const t1 = @type(i32);
-    const t2 = @type_of(add(1, 2));
+    const t1 = @type_node(i32);
+    const t2 = add(1, 2).@type_node;
     const v = @comptime(add(3, 4));
     _ = t1;
     _ = t2;

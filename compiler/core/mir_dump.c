@@ -132,7 +132,7 @@ static void dump_operand(CevBuf *out, const MirOperand *op) {
         cev_buf_puts(out, "()");
         break;
     case MIR_OP_TYPE_INFO:
-        cev_buf_puts(out, "@type(");
+        cev_buf_puts(out, "@type_node(");
         dump_type(out, op->as.type_info_target);
         cev_buf_putc(out, ')');
         break;

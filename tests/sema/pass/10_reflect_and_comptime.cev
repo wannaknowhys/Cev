@@ -1,4 +1,4 @@
-// Auto-loads std/reflect even without explicit import; verifies @type, @type_of, and @comptime.
+// Auto-loads std/reflect even without explicit import; verifies @type_node, .@type_node, and @comptime.
 
 struct Pair {
     a: i32,
@@ -18,8 +18,8 @@ sync fn sum_up_to(n: i32) i32 {
 global const TRI_10: i32 = @comptime(sum_up_to(10));
 
 fn main() i32 {
-    const t_pair = @type(Pair);
-    const t_val = @type_of(TRI_10);
+    const t_pair = @type_node(Pair);
+    const t_val = TRI_10.@type_node;
     if (t_pair == t_val) { return 1; }
     const x: u8 = @comptime(1 + 2);
     if (x != 3) { return 2; }

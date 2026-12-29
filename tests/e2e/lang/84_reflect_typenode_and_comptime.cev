@@ -1,6 +1,6 @@
 // E2E verification for Step 3B:
-// - Full 15-variant std/reflect.TypeNode static reflection (@type / @type_of)
-// - Transparent typedefs, pointer/slice constness, recursive struct graphs, unevaluated @type_of
+// - Full 15-variant std/reflect.TypeNode static reflection (@type_node / .@type_node)
+// - Transparent typedefs, pointer/slice constness, recursive struct graphs, unevaluated .@type_node
 // - Dual execution: identical sync fn (std/buf + std/fmt + std/path + std/reflect)
 //   running at @comptime(mem.comptime_alloc) and at runtime with byte-for-byte identical output
 // - Canonical TypeNode pointer identity across @comptime -> runtime boundary
@@ -95,10 +95,10 @@ sync fn find_field_type_or_void(t: .* const reflect.TypeNode, name: str) .* cons
                 }
                 i += 1;
             }
-            return @type(void);
+            return @type_node(void);
         }
         else: {
-            return @type(void);
+            return @type_node(void);
         }
     }
 }
@@ -126,8 +126,8 @@ sync fn sum_squares() u32 {
 }
 
 global const SQUARES: [8] u32 = @comptime(gen_squares());
-global const USER_DESC_GLOBAL: str = @comptime(describe_struct(mem.comptime_alloc, @type(User)).@unwrap());
-global const USER_TY_GLOBAL: .* const reflect.TypeNode = @type(User);
+global const USER_DESC_GLOBAL: str = @comptime(describe_struct(mem.comptime_alloc, @type_node(User)).@unwrap());
+global const USER_TY_GLOBAL: .* const reflect.TypeNode = @type_node(User);
 global const BANNER: BannerCfg = BannerCfg {
     title: @comptime(format_report(mem.comptime_alloc).@unwrap()),
     total: @comptime(sum_squares()),
@@ -140,37 +140,37 @@ sync fn _side_effect_bump(p: .* i32) i32 {
 
 fn main() i32 {
     // 1. Canonical pointer identity, transparent typedef, () == void
-    if (@type(UserId) != @type(u64)) { return 1; }
-    if (@type(User) != USER_TY_GLOBAL) { return 2; }
-    if (@type(()) != @type(void)) { return 3; }
+    if (@type_node(UserId) != @type_node(u64)) { return 1; }
+    if (@type_node(User) != USER_TY_GLOBAL) { return 2; }
+    if (@type_node(()) != @type_node(void)) { return 3; }
 
-    // 2. @type_of does NOT evaluate its argument
+    // 2. .@type_node does NOT evaluate its argument
     var counter: i32 = 0;
-    const t_se = @type_of(_side_effect_bump(counter.&));
-    if (counter != 0 || t_se != @type(i32)) { return 4; }
+    const t_se = _side_effect_bump(counter.&).@type_node;
+    if (counter != 0 || t_se != @type_node(i32)) { return 4; }
 
     // 3. Pointer / Slice / Array constness & descriptors
-    if (@type(.* i32) == @type(.* const i32)) { return 5; }
-    if (@type([] u8) == @type([] const u8)) { return 6; }
-    switch (@type([4] const u16).*) {
+    if (@type_node(.* i32) == @type_node(.* const i32)) { return 5; }
+    if (@type_node([] u8) == @type_node([] const u8)) { return 6; }
+    switch (@type_node([4] const u16).*) {
         case .Array(ar): {
-            if (ar.len != 4 || @not(ar.elem_const) || ar.elem != @type(u16)) { return 7; }
+            if (ar.len != 4 || @not(ar.elem_const) || ar.elem != @type_node(u16)) { return 7; }
         }
         else: { return 8; }
     }
-    switch (@type(usize).*) {
+    switch (@type_node(usize).*) {
         case .Int(it): {
             if (it.bits != 64 || it.signed || @not(it.is_size)) { return 9; }
         }
         else: { return 10; }
     }
-    switch (@type(f32).*) {
+    switch (@type_node(f32).*) {
         case .Float(bits): { if (bits != 32) { return 11; } }
         else: { return 12; }
     }
 
     // 4. Recursive struct graph identity
-    const list_t = @type(RecList);
+    const list_t = @type_node(RecList);
     const next_t = find_field_type_or_void(list_t, "next");
     switch (next_t.*) {
         case .Optional(opt_in): {
@@ -185,7 +185,7 @@ fn main() i32 {
     }
 
     // 5. Enum (pure + custom signed tags & payload), Result, Fn, Reentrant, Tuple
-    switch (@type(Color).*) {
+    switch (@type_node(Color).*) {
         case .Enum(en): {
             if (@not(str.eql(en.name, "Color")) || en.variants.len != 3) { return 16; }
             if (en.variants[0].tag_value != -5 || en.variants[2].tag_value != 7) { return 17; }
@@ -193,34 +193,34 @@ fn main() i32 {
         }
         else: { return 19; }
     }
-    switch (@type(Shape).*) {
+    switch (@type_node(Shape).*) {
         case .Enum(en): {
-            if (en.variants[1].payload == null || en.variants[1].payload.? != @type(f64)) { return 20; }
+            if (en.variants[1].payload == null || en.variants[1].payload.? != @type_node(f64)) { return 20; }
         }
         else: { return 21; }
     }
-    switch (@type(i32 ! MyErr).*) {
+    switch (@type_node(i32 ! MyErr).*) {
         case .Result(rt): {
-            if (rt.ok != @type(i32) || rt.err != @type(MyErr)) { return 22; }
+            if (rt.ok != @type_node(i32) || rt.err != @type_node(MyErr)) { return 22; }
         }
         else: { return 23; }
     }
-    switch (@type(sync fn(i32, str) bool).*) {
+    switch (@type_node(sync fn(i32, str) bool).*) {
         case .Fn(ft): {
-            if (ft.kind != .Sync || ft.params.len != 2 || ft.params[0] != @type(i32) || ft.ret != @type(bool)) { return 24; }
+            if (ft.kind != .Sync || ft.params.len != 2 || ft.params[0] != @type_node(i32) || ft.ret != @type_node(bool)) { return 24; }
         }
         else: { return 25; }
     }
-    switch (@type(reentrant(i32) str).*) {
+    switch (@type_node(reentrant(i32) str).*) {
         case .Reentrant(re): {
-            if (re.qe_type != @type(i32) || re.reply_type != @type(str)) { return 26; }
+            if (re.qe_type != @type_node(i32) || re.reply_type != @type_node(str)) { return 26; }
         }
         else: { return 27; }
     }
-    switch (@type((i32, str, ())).*) {
+    switch (@type_node((i32, str, ())).*) {
         case .Tuple(tt): {
-            if (tt.elems.len != 3 || tt.elems[0].elem_type != @type(i32) ||
-                tt.elems[1].elem_type != @type(str) || tt.elems[2].elem_type != @type(void)) {
+            if (tt.elems.len != 3 || tt.elems[0].elem_type != @type_node(i32) ||
+                tt.elems[1].elem_type != @type_node(str) || tt.elems[2].elem_type != @type_node(void)) {
                 return 28;
             }
         }
@@ -228,19 +228,19 @@ fn main() i32 {
     }
 
     // 6. Dual execution byte-for-byte identity (@comptime vs runtime)
-    const ct_desc: str = @comptime(describe_struct(mem.comptime_alloc, @type(User)).@unwrap());
+    const ct_desc: str = @comptime(describe_struct(mem.comptime_alloc, @type_node(User)).@unwrap());
     const ct_rep: str = @comptime(format_report(mem.comptime_alloc).@unwrap());
     var arena = mem.arena_init(mem.mi_allocator());
     defer { mem.arena_deinit(arena.&); }
     const aa = mem.arena_allocator(arena.&);
-    const rt_desc: str = describe_struct(aa, @type(User)).@unwrap();
+    const rt_desc: str = describe_struct(aa, @type_node(User)).@unwrap();
     const rt_rep: str = format_report(aa).@unwrap();
     if (@not(str.eql(ct_desc, rt_desc)) || @not(str.eql(USER_DESC_GLOBAL, rt_desc))) { return 30; }
     if (@not(str.eql(ct_rep, rt_rep)) || @not(str.eql(BANNER.title, rt_rep))) { return 31; }
 
-    // 7. Pointer identity of TypeNode returned from @comptime matches runtime @type(...)
-    const age_t = @comptime(find_field_type_or_void(@type(User), "age"));
-    if (age_t != @type(u32)) { return 32; }
+    // 7. Pointer identity of TypeNode returned from @comptime matches runtime @type_node(...)
+    const age_t = @comptime(find_field_type_or_void(@type_node(User), "age"));
+    if (age_t != @type_node(u32)) { return 32; }
 
     // 8. Precomputed global const array & chained comptime sum (0+1+4+9+16+25+36+49 = 140)
     if (SQUARES[0] != 0 || SQUARES[3] != 9 || SQUARES[7] != 49 || BANNER.total != 140) { return 33; }

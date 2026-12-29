@@ -1,5 +1,5 @@
 // Freestanding verification for Step 3B:
-// @type, @type_of, std/reflect, and @comptime(mem.comptime_alloc) emit zero @cev_rt_/@cev_os_ symbols.
+// @type_node, .@type_node, std/reflect, and @comptime(mem.comptime_alloc) emit zero @cev_rt_/@cev_os_ symbols.
 
 const reflect = import "std/reflect";
 const mem = import "std/mem";
@@ -26,9 +26,9 @@ sync fn build_tag(a: mem.Allocator, t: .* const reflect.TypeNode) str ! mem.Allo
     }
 }
 
-global const REG_TAG: str = @comptime(build_tag(mem.comptime_alloc, @type(Reg)).@unwrap());
+global const REG_TAG: str = @comptime(build_tag(mem.comptime_alloc, @type_node(Reg)).@unwrap());
 
 extern sync fn kmain() i32 {
-    if (@type(Reg) == @type(u64)) { return 1; }
+    if (@type_node(Reg) == @type_node(u64)) { return 1; }
     return REG_TAG.len.@cast(i32);
 }

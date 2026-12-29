@@ -164,9 +164,9 @@ fn main() i32 {
     if (either_score(e2) != 42 || either_score(e3) != 5) { return 13; }
     if (e0.@tag != 0 || e2.@tag != 1 || e3.@tag != 2) { return 14; }
 
-    // 7. Reflection identity: @type(Vec(u32)) == @type(U32Vec) and canonical name
-    const t_vec = @type(Vec(u32));
-    const t_alias = @type(U32Vec);
+    // 7. Reflection identity: @type_node(Vec(u32)) == @type_node(U32Vec) and canonical name
+    const t_vec = @type_node(Vec(u32));
+    const t_alias = @type_node(U32Vec);
     if (t_vec != t_alias) { return 15; }
     switch (t_vec.*) {
         case .Struct(st): {

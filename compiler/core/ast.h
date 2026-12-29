@@ -115,8 +115,8 @@ typedef enum {
     EXPR_POSTFIX_TAG,    /* expr.@tag */
     EXPR_TYPE_SIZE,      /* @size(Type) */
     EXPR_TYPE_ALIGN,     /* @align(Type) */
-    EXPR_TYPE_INFO,      /* @type(Type) -> .* const reflect.TypeNode */
-    EXPR_TYPE_OF,        /* @type_of(expr) -> .* const reflect.TypeNode */
+    EXPR_TYPE_INFO,      /* @type_node(Type) -> .* const reflect.TypeNode */
+    EXPR_TYPE_OF,        /* expr.@type_node -> .* const reflect.TypeNode */
     EXPR_TYPE_ARG,       /* type expression used as comptime argument or comptime value */
     EXPR_EMIT_STRUCT,    /* @emit struct { ... } inside comptime fn */
     EXPR_EMIT_ENUM,      /* @emit enum [: Tag] { ... } inside comptime fn */
@@ -630,7 +630,7 @@ typedef struct {
 typedef struct {
     CevImportDecl *imports; /* single-file parse output */
     size_t import_count;
-    bool uses_reflect;      /* true if @type(...) or @type_of(...) appears in AST */
+    bool uses_reflect;      /* true if @type_node(...) or .@type_node appears in AST */
     bool has_reflect_pkg;
     uint32_t reflect_pkg_id;
     CevReflectTypes reflect;

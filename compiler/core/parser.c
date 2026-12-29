@@ -1471,12 +1471,12 @@ static CevExpr *parse_primary(Parser *p) {
         }
         if (cev_str_eq_cstr(t->text, "@size") ||
             cev_str_eq_cstr(t->text, "@align") ||
-            cev_str_eq_cstr(t->text, "@type")) {
+            cev_str_eq_cstr(t->text, "@type_node")) {
             bool is_align = cev_str_eq_cstr(t->text, "@align");
-            bool is_type = cev_str_eq_cstr(t->text, "@type");
-            const char *lp_msg = is_type ? "'(' after '@type'"
+            bool is_type = cev_str_eq_cstr(t->text, "@type_node");
+            const char *lp_msg = is_type ? "'(' after '@type_node'"
                                          : (is_align ? "'(' after '@align'" : "'(' after '@size'");
-            const char *rp_msg = is_type ? "')' after '@type' type"
+            const char *rp_msg = is_type ? "')' after '@type_node' type"
                                          : (is_align ? "')' after '@align' type" : "')' after '@size' type");
             if (!expect(p, TOK_LPAREN, lp_msg)) {
                 return NULL;
@@ -1495,23 +1495,6 @@ static CevExpr *parse_primary(Parser *p) {
             node->span = span_cover(t->span, prev_tok(p)->span);
             node->as.type_query.type = ty;
             node->as.type_query.resolved_type = NULL;
-            return node;
-        }
-        if (cev_str_eq_cstr(t->text, "@type_of")) {
-            if (!expect(p, TOK_LPAREN, "'(' after '@type_of'")) {
-                return NULL;
-            }
-            CevExpr *arg = parse_expr(p);
-            if (arg == NULL) return NULL;
-            if (!expect(p, TOK_RPAREN, "')' after '@type_of' expression")) {
-                return NULL;
-            }
-            p->uses_reflect = true;
-            CevExpr *node = alloc_node(p, sizeof(CevExpr));
-            if (node == NULL) return NULL;
-            node->kind = EXPR_TYPE_OF;
-            node->span = span_cover(t->span, prev_tok(p)->span);
-            node->as.unary.target = arg;
             return node;
         }
         if (is_postfix_only_builtin_bare(t->text)) {
@@ -1871,6 +1854,22 @@ static CevExpr *parse_postfix(Parser *p) {
                 CevExpr *node = alloc_node(p, sizeof(CevExpr));
                 if (node == NULL) return NULL;
                 node->kind = EXPR_POSTFIX_ALIGN;
+                node->span = span_cover(expr->span, name->span);
+                node->as.unary.target = expr;
+                expr = node;
+                continue;
+            }
+
+            if (cev_str_eq_cstr(name->text, "type_node")) {
+                if (cur(p)->kind == TOK_LPAREN) {
+                    cev_diag_errorf(p->diags, cur(p)->span,
+                                    "'.@type_node' takes no parentheses; write expr.@type_node");
+                    return NULL;
+                }
+                p->uses_reflect = true;
+                CevExpr *node = alloc_node(p, sizeof(CevExpr));
+                if (node == NULL) return NULL;
+                node->kind = EXPR_TYPE_OF;
                 node->span = span_cover(expr->span, name->span);
                 node->as.unary.target = expr;
                 expr = node;

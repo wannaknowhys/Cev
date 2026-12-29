@@ -9,8 +9,8 @@ fn main() i32 {
     const v: containers.Vec(u32) = containers.make_empty_u32_vec();
     const score = helper.sum_meta(v);
     if (score != 28) { return 1; }
-    const t1 = @type(containers.Vec(u32));
-    const t2 = @type_of(v);
+    const t1 = @type_node(containers.Vec(u32));
+    const t2 = v.@type_node;
     if (t1 != t2) { return 2; }
     @println("cross_pkg_comptime_ok");
     return 0;
