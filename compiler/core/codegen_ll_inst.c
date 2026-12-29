@@ -1191,18 +1191,42 @@ void cev_llcg_emit_mir_inst(LlCg *cg, const MirInst *in) {
         const char *rty = has_ret ? cev_llcg_ll_type(cg, ft->as.fn.ret_type) : "void";
         const char *res = NULL;
         if (is_extern) {
-            if (!has_ret) {
-                cev_buf_printf(&cg->body_buf, "  call void %s(", fn_ref);
+            if (ft->as.fn.is_c_variadic) {
+                if (!has_ret) {
+                    cev_buf_puts(&cg->body_buf, "  call void (");
+                } else {
+                    res = cev_llcg_fresh_tmp(cg);
+                    cev_buf_printf(&cg->body_buf, "  %s = call %s (", res, rty);
+                }
+                for (size_t j = 0u; j < ft->as.fn.param_count; j++) {
+                    if (j > 0u) cev_buf_puts(&cg->body_buf, ", ");
+                    cev_ll_emit_type_to(&cg->body_buf, ft->as.fn.param_types[j]);
+                }
+                if (ft->as.fn.param_count > 0u) cev_buf_puts(&cg->body_buf, ", ");
+                cev_buf_printf(&cg->body_buf, "...) %s(", fn_ref);
+                for (uint32_t i = 0u; i < argc; i++) {
+                    if (i > 0u) cev_buf_puts(&cg->body_buf, ", ");
+                    const SemaType *aty = ((size_t)i < ft->as.fn.param_count)
+                                              ? ft->as.fn.param_types[i]
+                                              : in->as.call_sync.args[i].type;
+                    cev_buf_printf(&cg->body_buf, "%s %s",
+                                   cev_llcg_ll_type(cg, aty), final_args[i]);
+                }
+                cev_buf_puts(&cg->body_buf, ")\n");
             } else {
-                res = cev_llcg_fresh_tmp(cg);
-                cev_buf_printf(&cg->body_buf, "  %s = call %s %s(", res, rty, fn_ref);
+                if (!has_ret) {
+                    cev_buf_printf(&cg->body_buf, "  call void %s(", fn_ref);
+                } else {
+                    res = cev_llcg_fresh_tmp(cg);
+                    cev_buf_printf(&cg->body_buf, "  %s = call %s %s(", res, rty, fn_ref);
+                }
+                for (uint32_t i = 0u; i < argc; i++) {
+                    if (i > 0u) cev_buf_puts(&cg->body_buf, ", ");
+                    cev_buf_printf(&cg->body_buf, "%s %s",
+                                   cev_llcg_ll_type(cg, ft->as.fn.param_types[i]), final_args[i]);
+                }
+                cev_buf_puts(&cg->body_buf, ")\n");
             }
-            for (uint32_t i = 0u; i < argc; i++) {
-                if (i > 0u) cev_buf_puts(&cg->body_buf, ", ");
-                cev_buf_printf(&cg->body_buf, "%s %s",
-                               cev_llcg_ll_type(cg, ft->as.fn.param_types[i]), final_args[i]);
-            }
-            cev_buf_puts(&cg->body_buf, ")\n");
         } else {
             const char *w_arg = cg->in_extern_ccc_fn ? "null" : "%w";
             if (!has_ret) {

@@ -1,0 +1,6 @@
+extern sync fn cev_c_printf(fmt: .* const u8, ...) i32;
+extern sync fn cev_c_ioctl(fd: i32, req: u64, ...) i32;
+
+fn main() i32 {
+    return 0;
+}

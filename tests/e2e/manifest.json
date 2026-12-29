@@ -1108,6 +1108,22 @@
       "expect_stdout": "comptime_3c4_ok\n"
     },
     {
+      "name": "95_comptime_str_and_c_variadic",
+      "file": "tests/e2e/lang/95_comptime_str_and_c_variadic.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "extra_args": [
+        "--c-src",
+        "@repo/tests/e2e/lang/95_c_variadic_helpers.c"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "slice_3d1_ok\n"
+    },
+    {
       "name": "example_duplex_actor",
       "file": "examples/duplex_actor.cev",
       "opt_modes": [
@@ -1121,6 +1137,22 @@
     }
   ],
   "ir_checks": [
+    {
+      "name": "Slice 3D-1 comptime str slice & FFI C variadic: variadic declare/call & zero comptime fn symbols",
+      "file": "tests/e2e/lang/95_comptime_str_and_c_variadic.cev",
+      "contains": [
+        "declare i64 @cev_test_sum_varargs(i32, ...)",
+        "declare double @cev_test_promo_varargs(i32, ...)",
+        "call i64 (i32, ...) @cev_test_sum_varargs(",
+        "call double (i32, ...) @cev_test_promo_varargs("
+      ],
+      "not_contains": [
+        "@cev_fn_count_char",
+        "@cev_fn_extract_between",
+        "@cev_fn_slice_head",
+        "@cev_fn_slice_tail"
+      ]
+    },
     {
       "name": "Step 3C-4 zero-macro stamps + mat_chain DP: zero @cev_tn_, zero comptime/poly template symbols",
       "file": "tests/e2e/lang/93_comptime_reflect_stamps_and_mat_chain.cev",

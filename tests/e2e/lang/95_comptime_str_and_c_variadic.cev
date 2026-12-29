@@ -1,0 +1,76 @@
+// Step 3D-1 E2E: CTV_STR compile-time byte indexing & slicing + FFI C variadic calls.
+const str = import "std/str";
+
+extern sync fn cev_test_sum_varargs(count: i32, ...) i64;
+extern sync fn cev_test_promo_varargs(fixed: i32, ...) f64;
+
+comptime fn count_char(s: str, target: u8) usize {
+    var n: usize = 0;
+    for (i in 0..s.len) {
+        if (s[i] == target) {
+            n += 1;
+        }
+    }
+    return n;
+}
+
+comptime fn extract_between(s: str, open: u8, close: u8) str {
+    var lo: usize = 0;
+    var found: bool = false;
+    for (i in 0..s.len) {
+        if (@not(found)) {
+            if (s[i] == open) {
+                lo = i + 1;
+                found = true;
+            }
+        } else {
+            if (s[i] == close) {
+                return s[lo..i];
+            }
+        }
+    }
+    @compile_error("delimiters not found");
+    return "";
+}
+
+inline fn slice_head(comptime s: str, comptime n: usize) str {
+    return s[..n];
+}
+
+inline fn slice_tail(comptime s: str, comptime n: usize) str {
+    return s[n..];
+}
+
+global const BRACE_COUNT: usize = count_char("a{}b{}c{}", '{');
+global const INNER_SPEC: str = extract_between("val={:02x}!", '{', '}');
+
+fn main() i32 {
+    // 1. Compile-time string byte indexing & slicing
+    if (BRACE_COUNT != 3) { return 1; }
+    if (@not(str.eql(INNER_SPEC, ":02x"))) { return 2; }
+    const h: str = slice_head("abcdef", 3);
+    const t: str = slice_tail("abcdef", 3);
+    if (@not(str.eql(h, "abc")) || @not(str.eql(t, "def"))) { return 3; }
+
+    // 2. C variadic extern sync fn with 0 variadic args and multiple int args
+    const s0: i64 = cev_test_sum_varargs(0);
+    if (s0 != 0) { return 10; }
+    const s3: i64 = cev_test_sum_varargs(3, 10, 20, 30);
+    if (s3 != 60) { return 11; }
+
+    // 3. C11 default argument promotions across bool, i8, u8, i16, u16, f32, i64, ptr
+    const b: bool = true;
+    const s8: i8 = -5;
+    const u8v: u8 = 255;
+    const s16: i16 = -300;
+    const u16v: u16 = 60000;
+    const f32v: f32 = 2.5;
+    const big: i64 = 100000;
+    const tag_str: str = "A"; // 'A' == 65
+    // Expected: 10 + 1 - 5 + 255 - 300 + 60000 + 2.5 + 100000 + 65 = 160028.5
+    const res: f64 = cev_test_promo_varargs(10, b, s8, u8v, s16, u16v, f32v, big, tag_str.ptr);
+    if (res != 160028.5) { return 12; }
+
+    @println("slice_3d1_ok");
+    return 0;
+}

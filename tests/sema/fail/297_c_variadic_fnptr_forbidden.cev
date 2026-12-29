@@ -1,0 +1,7 @@
+// EXPECT-ERROR: cannot take C variadic extern function
+extern sync fn my_c_var(a: i32, ...) i32;
+fn main() i32 {
+    const fp = my_c_var;
+    _ = fp;
+    return 0;
+}

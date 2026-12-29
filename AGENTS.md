@@ -91,3 +91,4 @@ python3 tools/ci.py --local-only
 - **Behavior-preserving refactors** (parser, sema, MIR, `frame_plan`, codegen): capture baseline `.ll` and diagnostic snapshots across optimization modes before editing and verify 0-byte diffs afterward.
 - **Language / runtime / `std` changes**: add both positive and negative tests (`tests/syntax/{pass,fail}`, `tests/sema/fail`, `tests/e2e/{lang,compiler,pkg}`) and update the relevant `docs/design/` chapter and `TODO.md` / `DONE.md`.
 - **Keep diffs scoped**: avoid bundling unrelated cleanups or speculative abstractions with a targeted fix or feature.
+- **Syntax sugar discipline**: when developing `std` packages or examples and hitting repeated syntactic friction, do not add ad-hoc language syntax sugar in passing; record the concrete friction in `TODO.md` under the deferred syntax-sugar backlog and propose it only after accumulating at least 2–3 real caller pain points.

@@ -1,0 +1,5 @@
+// EXPECT-ERROR: expects at least 2 argument
+extern sync fn my_c_var(a: i32, b: i32, ...) i32;
+fn main() i32 {
+    return my_c_var(1);
+}

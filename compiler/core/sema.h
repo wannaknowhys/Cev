@@ -58,6 +58,7 @@ struct SemaType {
         struct {
             bool is_sync;
             bool is_extern;
+            bool is_c_variadic;
             SemaType **param_types;
             size_t param_count;
             SemaType *ret_type;

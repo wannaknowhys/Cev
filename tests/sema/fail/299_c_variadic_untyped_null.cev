@@ -1,0 +1,5 @@
+// EXPECT-ERROR: cannot pass untyped 'null' to C variadic argument
+extern sync fn my_c_var(a: i32, ...) i32;
+fn main() i32 {
+    return my_c_var(1, null);
+}

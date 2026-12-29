@@ -542,6 +542,10 @@ static void emit_extern_decls(LlCg *cg, const CevProgram *prog) {
             if (j > 0u) cev_buf_puts(&cg->globals_buf, ", ");
             cev_ll_emit_type_to(&cg->globals_buf, fn->params[j].resolved_type);
         }
+        if (fn->is_c_variadic) {
+            if (fn->param_count > 0u) cev_buf_puts(&cg->globals_buf, ", ");
+            cev_buf_puts(&cg->globals_buf, "...");
+        }
         cev_buf_puts(&cg->globals_buf, ")\n");
     }
     cev_buf_putc(&cg->globals_buf, '\n');

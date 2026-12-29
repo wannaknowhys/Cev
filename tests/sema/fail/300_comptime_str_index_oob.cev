@@ -1,0 +1,8 @@
+// EXPECT-ERROR: comptime string index 5 out of bounds for length 3
+comptime fn bad_byte(s: str) u8 {
+    return s[5];
+}
+fn main() i32 {
+    const b = bad_byte("abc");
+    return b.@cast(i32);
+}

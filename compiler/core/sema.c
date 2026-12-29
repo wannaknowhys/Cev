@@ -404,6 +404,7 @@ static SemaType *make_fn_decl_type(Sema *s, CevFnDecl *fn) {
     if (ft == NULL) return NULL;
     ft->as.fn.is_sync = fn->is_sync;
     ft->as.fn.is_extern = fn->is_extern;
+    ft->as.fn.is_c_variadic = fn->is_c_variadic;
     ft->as.fn.param_count = fn->param_count;
     ft->as.fn.param_types = NULL;
     ft->as.fn.ret_type = fn->resolved_ret_type;
@@ -4997,6 +4998,12 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                                 (int)fn->name.len, fn->name.ptr);
                 return NULL;
             }
+            if (fn->is_c_variadic) {
+                cev_diag_errorf(s->diags, e->span,
+                                "cannot take C variadic extern function '%.*s' as a function pointer value",
+                                (int)fn->name.len, fn->name.ptr);
+                return NULL;
+            }
             if (!fn->is_sync && !fn->is_extern) {
                 fn->lower_as_frame = true;
             }
@@ -5454,6 +5461,15 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         return e->sema_type;
     }
     case EXPR_POSTFIX_SLICE: {
+        if (s->sema_ct_scope != NULL) {
+            CtVal scv;
+            if (cev_sema_ct_try_eval_expr(s, e, &scv) && scv.kind == CTV_STR) {
+                CevExpr *ce = ct_make_const_expr_from_val(s, &scv, e->span);
+                if (ce == NULL) return NULL;
+                *e = *ce;
+                return check_expr(s, e);
+            }
+        }
         CevExpr *target = e->as.slice.target;
         CevExpr *lo = e->as.slice.lo;
         CevExpr *hi = e->as.slice.hi;
@@ -5752,6 +5768,12 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                     if (fn->is_comptime) {
                         cev_diag_errorf(s->diags, e->span,
                                         "cannot take 'comptime fn' '%.*s' as a function pointer value",
+                                        (int)fn->name.len, fn->name.ptr);
+                        return NULL;
+                    }
+                    if (fn->is_c_variadic) {
+                        cev_diag_errorf(s->diags, e->span,
+                                        "cannot take C variadic extern function '%.*s' as a function pointer value",
                                         (int)fn->name.len, fn->name.ptr);
                         return NULL;
                     }
@@ -6487,6 +6509,70 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                     (int)s->cur_fn->name.len, s->cur_fn->name.ptr);
             }
             return NULL;
+        }
+        if (ct->as.fn.is_c_variadic) {
+            if (e->as.call.arg_count < ct->as.fn.param_count) {
+                cev_diag_errorf(s->diags, e->span,
+                                "variadic extern function '%.*s' expects at least %zu argument(s), got %zu",
+                                ct->as.fn.decl != NULL ? (int)ct->as.fn.decl->name.len : 1,
+                                ct->as.fn.decl != NULL ? ct->as.fn.decl->name.ptr : "?",
+                                ct->as.fn.param_count, e->as.call.arg_count);
+                return NULL;
+            }
+            for (size_t i = 0u; i < ct->as.fn.param_count; i++) {
+                CevExpr *arg = e->as.call.args[i];
+                if (check_expr(s, arg) == NULL) return NULL;
+                if (!coerce_expr(s, arg, ct->as.fn.param_types[i])) return NULL;
+            }
+            for (size_t i = ct->as.fn.param_count; i < e->as.call.arg_count; i++) {
+                CevExpr *arg = e->as.call.args[i];
+                SemaType *at = check_expr(s, arg);
+                if (at == NULL) return NULL;
+                if (at->kind == STY_NULL) {
+                    cev_diag_errorf(s->diags, arg->span,
+                                    "cannot pass untyped 'null' to C variadic argument; cast to a typed pointer");
+                    return NULL;
+                }
+                if (at->kind == STY_UNTYPED_DOT_VARIANT || at->kind == STY_UNTYPED_EMPTY_SLICE) {
+                    cev_diag_errorf(s->diags, arg->span,
+                                    "cannot pass untyped literal to C variadic argument");
+                    return NULL;
+                }
+                if (!finalize_default_type(s, arg)) return NULL;
+                at = arg->sema_type;
+                if (!check_c_abi_type(s, at, false, arg->span)) return NULL;
+                /* C11 default argument promotions: bool/i8/i16 -> i32, u8/u16 -> u32, f32 -> f64. */
+                SemaType *promo = NULL;
+                if (at->kind == STY_BOOL) {
+                    promo = s->ty_i32;
+                } else if (at->kind == STY_INT && !at->as.int_ty.is_size && at->as.int_ty.bits < 32u) {
+                    promo = at->as.int_ty.is_signed ? s->ty_i32 : s->ty_u32;
+                } else if (at->kind == STY_FLOAT && at->as.float_ty.bits == 32u) {
+                    promo = s->ty_f64;
+                } else if (at->kind == STY_ENUM && at->as.enm.decl != NULL &&
+                           !at->as.enm.decl->has_payload &&
+                           at->as.enm.decl->resolved_tag_type != NULL &&
+                           !at->as.enm.decl->resolved_tag_type->as.int_ty.is_size &&
+                           at->as.enm.decl->resolved_tag_type->as.int_ty.bits < 32u) {
+                    promo = at->as.enm.decl->resolved_tag_type->as.int_ty.is_signed ? s->ty_i32 : s->ty_u32;
+                }
+                if (promo != NULL) {
+                    CevExpr *wrap = cev_arena_alloc(s->arena, sizeof(CevExpr), sizeof(void *));
+                    if (wrap == NULL) {
+                        s->diags->oom = true;
+                        return NULL;
+                    }
+                    memset(wrap, 0, sizeof(*wrap));
+                    wrap->kind = EXPR_POSTFIX_CAST;
+                    wrap->span = arg->span;
+                    wrap->as.cast.target = arg;
+                    wrap->as.cast.resolved_type = promo;
+                    wrap->sema_type = promo;
+                    e->as.call.args[i] = wrap;
+                }
+            }
+            e->sema_type = ct->as.fn.ret_type;
+            return e->sema_type;
         }
         if (e->as.call.arg_count != ct->as.fn.param_count) {
             if (ct->as.fn.decl != NULL) {
@@ -8898,6 +8984,7 @@ bool cev_sema_check(CevProgram *prog,
                                          (int)fn->name.len, fn->name.ptr);
                 } else {
                     bool sig_ok = (prev->is_sync == fn->is_sync) &&
+                                  (prev->is_c_variadic == fn->is_c_variadic) &&
                                   (prev->param_count == fn->param_count) &&
                                   (prev->resolved_ret_type != NULL && fn->resolved_ret_type != NULL &&
                                    same_base_type(prev->resolved_ret_type, fn->resolved_ret_type, true));

@@ -458,3 +458,6 @@ native boundary → explicit conversion → dynamic value
   - 所有元组支持 `.len`（编译期 `usize` 常量；空元组 `()` 为 `0`）；
   - 元组支持方括号编译期下标 `tup[ct_idx]`（要求 `ct_idx` 为编译期非负整数常量且 `< tup.len`；拒绝运行期变量下标、越界下标与对 `()` 取下标），在 Sema 原地改写为 `EXPR_POSTFIX_TUPLE_INDEX`，完整保留左值可变性、`.&` 取址与 Route A 逃逸检查，零运行期开销；
   - 纯地方表达式上的定长数组 `.len`（如 `a.len`、`a[0].len`）与元组 `.len`（如 `args.len`）在前端编译期求值器中折叠为 `usize` 常量，使 `inline fn mat_mul(a, b)` 可直接写出 `const M: usize = a.len; const K: usize = a[0].len; var out: [M][N] f64;`（带副作用的表达式如 `make_arr().len` 不跳过求值）。
+- **编译期字符串下标/切片与 FFI C 可变参数（2026-12-29 Step 3D-1 补齐）**：
+  - `comptime fn` 与编译期求值上下文支持 `str` 逐字节下标 `s[i] -> u8` 与切片 `s[lo..hi]` / `s[lo..]` / `s[..hi]` / `s[..] -> str`（越界、负下标与 `lo > hi` 均在编译期报错）；在多态 `inline fn` 中对编译期 `str` 切片原地折叠为 `.rodata` 字面量。
+  - **FFI C 可变参数调用**：仅放行无函数体的 `extern sync fn` 声明尾部 `...`（须至少 1 个固定形参；禁 `extern await fn`、禁带函数体定义 `va_list`、禁取函数指针；阻塞 C 变参调用在 `@offload` 内调 `extern sync fn`）。变参实参须通过 `check_c_abi_type`（禁未定型 `null`），并自动按 C11 默认实参提升（`bool`/`i8`/`i16`→`i32`、`u8`/`u16`→`u32`、`f32`→`f64`），LLVM IR 发射 `declare ... (..., ...)` 与 `call ... (..., ...)`。

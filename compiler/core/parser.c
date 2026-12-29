@@ -2849,12 +2849,35 @@ static CevFnDecl *parse_fn_decl(Parser *p) {
     size_t param_count = 0u;
     CevParam *params = NULL;
     bool has_poly_param = false;
+    bool is_c_variadic = false;
 
     if (cur(p)->kind != TOK_RPAREN) {
         params = alloc_node(p, cap * sizeof(CevParam));
         if (params == NULL) return NULL;
 
         for (;;) {
+            if (cur(p)->kind == TOK_ELLIPSIS) {
+                const CevToken *el = advance(p);
+                if (!is_extern) {
+                    cev_diag_errorf(p->diags, el->span,
+                                    "C variadic '...' is only allowed on 'extern sync fn' declarations");
+                    return NULL;
+                }
+                if (param_count == 0u) {
+                    cev_diag_errorf(p->diags, el->span,
+                                    "C variadic 'extern sync fn' requires at least one fixed parameter before '...'");
+                    return NULL;
+                }
+                is_c_variadic = true;
+                if (match(p, TOK_COMMA)) {
+                    if (cur(p)->kind != TOK_RPAREN) {
+                        cev_diag_errorf(p->diags, cur(p)->span,
+                                        "C variadic '...' must be the last parameter");
+                        return NULL;
+                    }
+                }
+                break;
+            }
             CevStr pname_text = {NULL, 0u};
             CevSpan pstart = cur(p)->span;
             CevSpan pend = pstart;
@@ -2999,7 +3022,17 @@ static CevFnDecl *parse_fn_decl(Parser *p) {
                             (int)name->text.len, name->text.ptr);
             return NULL;
         }
+        if (is_c_variadic && !is_sync) {
+            cev_diag_errorf(p->diags, kw->span,
+                            "C variadic '...' is only allowed on 'extern sync fn' (not 'extern await fn')");
+            return NULL;
+        }
     } else if (cur(p)->kind == TOK_LBRACE) {
+        if (is_c_variadic) {
+            cev_diag_errorf(p->diags, cur(p)->span,
+                            "C variadic 'extern sync fn' cannot have a function body in Cev");
+            return NULL;
+        }
         if (is_extern && !is_sync) {
             cev_diag_errorf(
                 p->diags, cur(p)->span,
@@ -3030,6 +3063,7 @@ static CevFnDecl *parse_fn_decl(Parser *p) {
     fn->name = name->text;
     fn->is_sync = is_sync;
     fn->is_extern = is_extern;
+    fn->is_c_variadic = is_c_variadic;
     fn->is_reentrant = is_reentrant;
     fn->is_inline = is_inline;
     fn->is_poly_template = (is_inline || is_reentrant) && has_poly_param;

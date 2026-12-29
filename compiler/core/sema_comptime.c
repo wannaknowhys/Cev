@@ -334,6 +334,7 @@ static uint64_t ct_hash_type(uint64_t h, const SemaType *t, int depth) {
     case STY_FN:
         h = ct_hash_mix(h, t->as.fn.is_sync ? 1u : 0u);
         h = ct_hash_mix(h, t->as.fn.is_extern ? 1u : 0u);
+        h = ct_hash_mix(h, t->as.fn.is_c_variadic ? 1u : 0u);
         h = ct_hash_mix(h, (uint64_t)t->as.fn.param_count);
         for (size_t i = 0u; i < t->as.fn.param_count; i++) {
             h = ct_hash_type(h, t->as.fn.param_types[i], depth + 1);
@@ -2198,8 +2199,92 @@ static bool ct_eval_expr(Sema *s, CtEvalCtx *ctx, const CevExpr *e, SemaType *hi
             *out = ct_clone_val(s, base.arr_elems[(size_t)idxv.u64], &cok);
             return cok;
         }
+        if (base.kind == CTV_STR) {
+            CtVal idxv;
+            if (!ct_eval_expr(s, ctx, e->as.index.index, s->ty_usize, &idxv)) return false;
+            if (idxv.kind != CTV_INT) {
+                cev_diag_errorf(s->diags, e->as.index.index->span,
+                                "comptime string index must be an integer");
+                return false;
+            }
+            if (idxv.is_signed && idxv.i64 < 0) {
+                cev_diag_errorf(s->diags, e->as.index.index->span,
+                                "comptime string index cannot be negative");
+                return false;
+            }
+            if (idxv.u64 >= (uint64_t)base.slen) {
+                cev_diag_errorf(s->diags, e->as.index.index->span,
+                                "comptime string index %llu out of bounds for length %zu",
+                                (unsigned long long)idxv.u64, base.slen);
+                return false;
+            }
+            uint8_t byte_val = base.sbytes[(size_t)idxv.u64];
+            out->kind = CTV_INT;
+            out->ty = s->ty_u8;
+            out->is_signed = false;
+            out->u64 = (uint64_t)byte_val;
+            out->i64 = (int64_t)byte_val;
+            return true;
+        }
         cev_diag_errorf(s->diags, e->span, "cannot index non-array value in comptime evaluation");
         return false;
+    }
+    case EXPR_POSTFIX_SLICE: {
+        CtVal base;
+        if (!ct_eval_expr(s, ctx, e->as.slice.target, NULL, &base)) return false;
+        if (base.kind != CTV_STR) {
+            cev_diag_errorf(s->diags, e->span, "comptime slicing is only supported on 'str'");
+            return false;
+        }
+        uint64_t lo = 0u;
+        uint64_t hi = (uint64_t)base.slen;
+        if (e->as.slice.lo != NULL) {
+            CtVal lov;
+            if (!ct_eval_expr(s, ctx, e->as.slice.lo, s->ty_usize, &lov)) return false;
+            if (lov.kind != CTV_INT) {
+                cev_diag_errorf(s->diags, e->as.slice.lo->span,
+                                "comptime string slice lower bound must be an integer");
+                return false;
+            }
+            if (lov.is_signed && lov.i64 < 0) {
+                cev_diag_errorf(s->diags, e->as.slice.lo->span,
+                                "comptime string slice lower bound cannot be negative");
+                return false;
+            }
+            lo = lov.u64;
+        }
+        if (e->as.slice.hi != NULL) {
+            CtVal hiv;
+            if (!ct_eval_expr(s, ctx, e->as.slice.hi, s->ty_usize, &hiv)) return false;
+            if (hiv.kind != CTV_INT) {
+                cev_diag_errorf(s->diags, e->as.slice.hi->span,
+                                "comptime string slice upper bound must be an integer");
+                return false;
+            }
+            if (hiv.is_signed && hiv.i64 < 0) {
+                cev_diag_errorf(s->diags, e->as.slice.hi->span,
+                                "comptime string slice upper bound cannot be negative");
+                return false;
+            }
+            hi = hiv.u64;
+        }
+        if (lo > hi) {
+            cev_diag_errorf(s->diags, e->span,
+                            "comptime string slice lower bound %llu exceeds upper bound %llu",
+                            (unsigned long long)lo, (unsigned long long)hi);
+            return false;
+        }
+        if (hi > (uint64_t)base.slen) {
+            cev_diag_errorf(s->diags, e->span,
+                            "comptime string slice upper bound %llu out of bounds for length %zu",
+                            (unsigned long long)hi, base.slen);
+            return false;
+        }
+        out->kind = CTV_STR;
+        out->ty = s->ty_str;
+        out->sbytes = (hi > lo) ? (base.sbytes + (size_t)lo) : (const uint8_t *)"";
+        out->slen = (size_t)(hi - lo);
+        return true;
     }
     case EXPR_POSTFIX_FIELD: {
         bool can_probe_rt_len = cev_str_eq_cstr(e->as.field.field, "len") &&

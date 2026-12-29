@@ -482,6 +482,7 @@ struct CevFnDecl {
     bool is_pub;
     bool is_sync;
     bool is_extern;
+    bool is_c_variadic;   /* true for bodyless 'extern sync fn foo(fixed..., ...)' */
     bool is_reentrant;
     bool is_inline;       /* true for frontend-expanded 'inline fn' (adaptive sync/async) */
     bool is_poly_template;/* true for polymorphic 'inline fn' template (specialized at call sites) */

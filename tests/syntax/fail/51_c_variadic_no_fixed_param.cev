@@ -1,0 +1,3 @@
+// EXPECT-ERROR: requires at least one fixed parameter
+extern sync fn bad(...) i32;
+fn main() i32 { return 0; }

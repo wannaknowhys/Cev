@@ -1,0 +1,8 @@
+// EXPECT-ERROR: comptime string slice lower bound 3 exceeds upper bound 1
+comptime fn bad_slice(s: str) str {
+    return s[3..1];
+}
+fn main() i32 {
+    const sub = bad_slice("abcd");
+    return sub.len.@cast(i32);
+}

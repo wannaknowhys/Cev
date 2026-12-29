@@ -24,8 +24,8 @@
   - 待办：后续在包清单中支持分别声明作为库被嵌入时的默认 `CevRtConfig` 与 `main` 独立入口时的默认 `CevRtConfig`。
 
 - [ ] **C FFI 聚合类型按值跨界拦截放行**（`compiler/core/sema.c` `check_c_abi_type`、`DESIGN.md` §11）
-  - 现状：`extern` 边界当前拒绝按值传/返 `str`、数组、带载荷 `enum` 与 `struct`（要求显式传指针 `.* T` 与 `.ptr`/`.len`），且暂不支持 C 可变参数 `...`。
-  - 待办：若后续需直连按值传小结构体的 C 库，需在 `codegen_ll` 补齐目标平台 C ABI 前端分类降级（Win64 `<= 8B` 整数寄存器 / `> 8B` 隐式指针 vs SysV x86_64 eightbyte 拆分）；同步评估 `extern union` 裸联合体、C11 匿名成员 FFI 边界提升以及可变参数 `...`。
+  - 现状：`extern` 边界当前拒绝按值传/返 `str`、数组、带载荷 `enum` 与 `struct`（要求显式传指针 `.* T` 与 `.ptr`/`.len`）；bodyless `extern sync fn` 已支持 C 可变参数调用 `...`（Step 3D-1）。
+  - 待办：若后续需直连按值传小结构体的 C 库，需在 `codegen_ll` 补齐目标平台 C ABI 前端分类降级（Win64 `<= 8B` 整数寄存器 / `> 8B` 隐式指针 vs SysV x86_64 eightbyte 拆分）；同步评估 `extern union` 裸联合体与 C11 匿名成员 FFI 边界提升。
 
 
 - [ ] **编译器全分支 `return` 后死代码 / unreachable 诊断警告（P2，不阻断主线）**
@@ -60,3 +60,12 @@
 
 - [ ] **Runtime 两级队列与原生 OS 异步 I/O 环**（`DESIGN.md` §11.1 / §18 Q2）
   - 每核 Local SQ/CQ + Global 溢出两级队列及偏好 Hint。
+
+---
+
+## 3. 按需评估（暂缓语法糖）
+
+> 开发 `std` 与示例时遇到重复语法摩擦不顺手加糖，先在此登记具体调用方痛点，累计 ≥2–3 个真实刚需场景后再统一评估立项。
+
+- [ ] **同型可变参数切片糖 `args: ...T`**（2026-12-29 Step 3D 拍板暂缓）
+  - 现状：普通 `fn` / `sync fn` 统一使用显式切片 `[] const T`，多态 `inline fn` 已有异构元组包 `args...`；当前全仓零刚需，暂不引入 `args: ...T` 与 `xs...` 展开糖。
