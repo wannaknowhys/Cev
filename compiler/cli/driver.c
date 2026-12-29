@@ -250,11 +250,14 @@ static void diagnose_llvm_capability_on_failure(const char *cc,
     }
 }
 
+static void append_sanitize_flags(CevArgv *argv, const char *sanitize_spec, bool for_compile);
+
 static bool compile_ll_obj(const char *cc,
                            const char *target_triple,
                            const char *ll_path,
                            const char *obj_path,
                            const char *opt_flag,
+                           const char *sanitize_spec,
                            CevTempDir *td) {
     CevArgv argv;
     cev_argv_init(&argv);
@@ -265,6 +268,7 @@ static bool compile_ll_obj(const char *cc,
     (void)cev_argv_push(&argv, "-c");
     (void)cev_argv_push(&argv, "-Wno-override-module");
     (void)cev_argv_push(&argv, opt_flag);
+    append_sanitize_flags(&argv, sanitize_spec, true);
     (void)cev_argv_push(&argv, ll_path);
     (void)cev_argv_push(&argv, "-o");
     (void)cev_argv_push(&argv, obj_path);
@@ -825,7 +829,7 @@ bool cev_driver_compile_ll(const char *ll_path,
     const char *link_obj_os = obj_os;
     const char *link_obj_alloc = obj_alloc;
 
-    bool ok = compile_ll_obj(cc, target_triple, ll_path, obj_prog, opt_flag, td);
+    bool ok = compile_ll_obj(cc, target_triple, ll_path, obj_prog, opt_flag, sanitize_spec, td);
 
     /* 1. runtime/cev_rt.c -> rt.o (cached under rt-v1) */
     if (ok) {
@@ -1085,6 +1089,7 @@ bool cev_driver_compile_ll_obj(const char *ll_path,
                                const char *target_triple,
                                CevOptMode opt_mode,
                                bool freestanding,
+                               const char *sanitize_spec,
                                CevTempDir *td_in) {
     if (ll_path == NULL || obj_path == NULL) {
         return false;
@@ -1119,6 +1124,7 @@ bool cev_driver_compile_ll_obj(const char *ll_path,
         (void)cev_argv_push(&argv, "-fno-builtin");
     }
     (void)cev_argv_push(&argv, opt_flag);
+    append_sanitize_flags(&argv, sanitize_spec, true);
     (void)cev_argv_push(&argv, ll_path);
     (void)cev_argv_push(&argv, "-o");
     (void)cev_argv_push(&argv, obj_path);

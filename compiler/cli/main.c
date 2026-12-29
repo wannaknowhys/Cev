@@ -242,6 +242,30 @@ static bool validate_sanitize_arg(const char *s) {
     return true;
 }
 
+static uint32_t parse_sanitize_flags(const char *s) {
+    if (s == NULL || s[0] == '\0') {
+        return 0u;
+    }
+    uint32_t flags = 0u;
+    const char *p = s;
+    while (*p != '\0') {
+        const char *comma = strchr(p, ',');
+        size_t len = (comma != NULL) ? (size_t)(comma - p) : strlen(p);
+        if (len == 7u && memcmp(p, "address", 7u) == 0) {
+            flags |= (uint32_t)CEV_SANITIZE_ADDRESS;
+        } else if (len == 6u && memcmp(p, "thread", 6u) == 0) {
+            flags |= (uint32_t)CEV_SANITIZE_THREAD;
+        } else if (len == 6u && memcmp(p, "memory", 6u) == 0) {
+            flags |= (uint32_t)CEV_SANITIZE_MEMORY;
+        }
+        if (comma == NULL) {
+            break;
+        }
+        p = comma + 1;
+    }
+    return flags;
+}
+
 static bool same_source_file(const char *a, const char *b) {
     if (a == NULL || b == NULL) return false;
 #ifdef _WIN32
@@ -577,9 +601,11 @@ static int run_cli(int argc, char **argv, ExtraCSrcList *extra_c_list) {
         return 2;
     }
 
-    if (sanitize_spec != NULL && (runtime_mode == CEV_RT_NONE || mode != MODE_BUILD)) {
+    if (sanitize_spec != NULL &&
+        (runtime_mode == CEV_RT_NONE ||
+         (mode != MODE_BUILD && mode != MODE_EMIT_LL && mode != MODE_EMIT_OBJ))) {
         fprintf(stderr,
-                "cevc: '--sanitize' cannot be used with '--runtime=none' / '--freestanding' or non-linking modes (requires hosted runtime link)\n");
+                "cevc: '--sanitize' cannot be used with '--runtime=none' / '--freestanding' or dump/query modes\n");
         return 2;
     }
 
@@ -624,7 +650,7 @@ static int run_cli(int argc, char **argv, ExtraCSrcList *extra_c_list) {
 
     /* Cross-validate --runtime, --io, and cross-linking against resolved target OS & arch. */
     if (runtime_mode != CEV_RT_NONE) {
-        if (sanitize_spec != NULL && target_os == CEV_TARGET_OS_WIN32 && !link_libc) {
+        if (sanitize_spec != NULL && mode == MODE_BUILD && target_os == CEV_TARGET_OS_WIN32 && !link_libc) {
             fprintf(stderr,
                     "cevc: '--sanitize' on Windows requires '--link-libc' (default zero-CRT -nostdlib cannot link sanitizer runtimes)\n");
             return 2;
@@ -761,6 +787,9 @@ static int run_cli(int argc, char **argv, ExtraCSrcList *extra_c_list) {
     cev_unit_set_opt_mode(unit, opt_mode);
     cev_unit_set_runtime_mode(unit, runtime_mode);
     cev_unit_set_whole_program(unit, mode == MODE_BUILD && runtime_mode != CEV_RT_NONE);
+    if (sanitize_spec != NULL) {
+        cev_unit_set_sanitize_flags(unit, parse_sanitize_flags(sanitize_spec));
+    }
 
     if (has_root_pkg) {
         size_t start_i = input_is_dir ? 1u : 0u;
@@ -874,6 +903,7 @@ static int run_cli(int argc, char **argv, ExtraCSrcList *extra_c_list) {
                         !cev_driver_compile_ll_obj(tmp_ll, obj_out, cc_override,
                                                    target_triple, opt_mode,
                                                    runtime_mode == CEV_RT_NONE,
+                                                   sanitize_spec,
                                                    &td)) {
                         fprintf(stderr, "cevc: object compilation failed\n");
                         exit_code = 1;

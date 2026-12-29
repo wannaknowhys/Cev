@@ -1776,6 +1776,51 @@
       "contains": [
         "call void @llvm.memmove.p0.p0.i64(ptr align 1 "
       ]
+    },
+    {
+      "name": "IR sanitize=address,undefined: every emitted define carries sanitize_address",
+      "file": "tests/e2e/compiler/35_extern_await_and_sync_spawn.cev",
+      "extra_args": [
+        "--sanitize=address,undefined"
+      ],
+      "line_rules": [
+        {
+          "select_regex": "^define ",
+          "require_regex": "\\) sanitize_address \\{$",
+          "min_matches": 5
+        }
+      ],
+      "not_contains": [
+        "sanitize_thread",
+        "sanitize_memory"
+      ]
+    },
+    {
+      "name": "IR sanitize=thread: every emitted define carries sanitize_thread",
+      "file": "tests/e2e/compiler/35_extern_await_and_sync_spawn.cev",
+      "extra_args": [
+        "--sanitize=thread"
+      ],
+      "line_rules": [
+        {
+          "select_regex": "^define ",
+          "require_regex": "\\) sanitize_thread \\{$",
+          "min_matches": 5
+        }
+      ],
+      "not_contains": [
+        "sanitize_address",
+        "sanitize_memory"
+      ]
+    },
+    {
+      "name": "IR default (no --sanitize): zero sanitizer attributes emitted",
+      "file": "tests/e2e/compiler/35_extern_await_and_sync_spawn.cev",
+      "not_contains": [
+        "sanitize_address",
+        "sanitize_thread",
+        "sanitize_memory"
+      ]
     }
   ],
   "freestanding": {
@@ -2129,10 +2174,10 @@
       "platform": "any"
     },
     {
-      "name": "CLI guardrail: --sanitize rejected in --emit-ll mode",
+      "name": "CLI guardrail: --sanitize rejected in --dump-ast mode",
       "args": [
         "--sanitize=address,undefined",
-        "--emit-ll",
+        "--dump-ast",
         "@repo/examples/hello.cev"
       ],
       "expect_stderr_sub": "'--sanitize' cannot be used",

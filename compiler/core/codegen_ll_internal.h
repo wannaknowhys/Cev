@@ -57,6 +57,7 @@ typedef struct {
     const SemaType *cur_ret_type;
     bool safety_checks;
     CevRuntimeMode runtime_mode;
+    const char *fn_san_attrs; /* "" or space-separated sanitizer attrs with trailing space */
     bool is_frame_fn;
     bool in_extern_ccc_fn;
     bool ret_uses_sret;

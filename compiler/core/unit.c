@@ -38,6 +38,7 @@ struct CevUnit {
     CevOptMode opt_mode;
     CevRuntimeMode runtime_mode;
     bool whole_program;
+    uint32_t sanitize_flags;
 
     /* Package loader state */
     const char *root_dir;
@@ -674,6 +675,16 @@ bool cev_unit_get_whole_program(const CevUnit *unit) {
     return unit != NULL && unit->whole_program;
 }
 
+void cev_unit_set_sanitize_flags(CevUnit *unit, uint32_t sanitize_flags) {
+    if (unit != NULL) {
+        unit->sanitize_flags = sanitize_flags;
+    }
+}
+
+uint32_t cev_unit_get_sanitize_flags(const CevUnit *unit) {
+    return unit != NULL ? unit->sanitize_flags : 0u;
+}
+
 void cev_unit_set_pkg_loader(CevUnit *unit,
                              const char *root_dir,
                              const char *root_pkg_name,
@@ -843,7 +854,7 @@ bool cev_unit_emit_ll(CevUnit *unit, CevStr *out) {
     CevBuf buf;
     cev_buf_init(&buf, &unit->arena);
     if (!cev_codegen_ll(&unit->prog, &unit->arena, &unit->diags, unit->opt_mode,
-                        unit->runtime_mode, &buf)) {
+                        unit->runtime_mode, unit->sanitize_flags, &buf)) {
         return false;
     }
     *out = cev_buf_finish(&buf);

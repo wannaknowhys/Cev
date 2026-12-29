@@ -31,13 +31,13 @@ sync fn bump_side(v: i32) i32 {
 
 sync fn sync_unit(u: (), x: i32) () {
     const _copy: void = u;
-    g_void_hits += x;
+    _ = @atomic_fetch_add(g_void_hits.&, x);
     return ();
 }
 
 fn async_unit(u: void, x: i32) () {
     @yield();
-    g_void_hits += x;
+    _ = @atomic_fetch_add(g_void_hits.&, x);
     return u;
 }
 
@@ -106,8 +106,8 @@ fn main() i32 {
     const fp: sync fn((), i32) () = sync_unit;
     const () = fp(u1, 4);
     const () = @offload(sync_unit((), 8));
-    if (g_void_hits != 15) {
-        @println("FAIL unit hits=", g_void_hits);
+    if (@atomic_load(g_void_hits.&) != 15) {
+        @println("FAIL unit hits=", @atomic_load(g_void_hits.&));
         return 1;
     }
 
@@ -145,14 +145,14 @@ fn main() i32 {
     const (va, vb) = await.all(async_unit((), 30), async_unit((), 40));
     const () = va;
     const () = vb;
-    if (g_void_hits != 115) {
-        @println("FAIL await.all void hits=", g_void_hits);
+    if (@atomic_load(g_void_hits.&) != 115) {
+        @println("FAIL await.all void hits=", @atomic_load(g_void_hits.&));
         return 5;
     }
 
     const mv: (void, bool) = await.all(async_unit((), 5), async_flag(1));
     const () = mv.0;
-    if (@not(mv.1) || g_void_hits != 120) {
+    if (@not(mv.1) || @atomic_load(g_void_hits.&) != 120) {
         return 6;
     }
 

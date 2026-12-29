@@ -539,8 +539,8 @@ size_t cev_llcg_emit_offload_thunk(LlCg *cg,
     size_t tid = cg->thunk_id++;
     snprintf(out_tname, out_tcap, "@__cev_blk_thunk_%zu", tid);
     cev_buf_printf(&cg->thunks_buf,
-                   "define internal void %s(ptr %%w_ded, ptr %%ap, ptr %%cqe_p) {\nentry:\n",
-                   out_tname);
+                   "define internal void %s(ptr %%w_ded, ptr %%ap, ptr %%cqe_p) %s{\nentry:\n",
+                   out_tname, cg->fn_san_attrs);
     size_t tfi = 0u;
     const char *tcal = fn_ref;
     if (!is_direct) {
@@ -686,7 +686,7 @@ void cev_llcg_emit_extern_await_step_wrapper(LlCg *cg,
 
     /* 2) Synthesized 2-state preserve_nonecc step function (frame size = 96B). */
     cev_buf_printf(&cg->thunks_buf,
-                   "define internal preserve_nonecc void %s(ptr %%w, ptr %%frame) {\n"
+                   "define internal preserve_nonecc void %s(ptr %%w, ptr %%frame) %s{\n"
                    "entry:\n"
                    "  %%ip_p = getelementptr inbounds %%CevFrameHdr, ptr %%frame, i32 0, i32 " CEV_ABI_STR(CEV_FRAME_HDR_IDX_IP) "\n"
                    "  %%ip = load i32, ptr %%ip_p, align 8\n"
@@ -695,7 +695,7 @@ void cev_llcg_emit_extern_await_step_wrapper(LlCg *cg,
                    "s0:\n"
                    "  store i32 1, ptr %%ip_p, align 8\n"
                    "  %%args_slot = getelementptr inbounds i8, ptr %%frame, i64 64\n",
-                   out_step_name);
+                   out_step_name, cg->fn_san_attrs);
     if (abytes > 32u) {
         cev_buf_puts(&cg->thunks_buf,
                      "  %ap_i = load i64, ptr %args_slot, align 8\n"

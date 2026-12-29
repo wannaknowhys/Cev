@@ -54,6 +54,14 @@ typedef enum {
     CEV_RT_NONE = 1
 } CevRuntimeMode;
 
+/* Bitmask for LLVM IR function sanitizer attributes emitted by codegen. */
+enum {
+    CEV_SANITIZE_NONE = 0u,
+    CEV_SANITIZE_ADDRESS = 1u << 0,
+    CEV_SANITIZE_THREAD = 1u << 1,
+    CEV_SANITIZE_MEMORY = 1u << 2
+};
+
 typedef struct CevUnit CevUnit;
 
 /*
@@ -76,6 +84,9 @@ CevRuntimeMode cev_unit_get_runtime_mode(const CevUnit *unit);
 
 void cev_unit_set_whole_program(CevUnit *unit, bool whole_program);
 bool cev_unit_get_whole_program(const CevUnit *unit);
+
+void cev_unit_set_sanitize_flags(CevUnit *unit, uint32_t sanitize_flags);
+uint32_t cev_unit_get_sanitize_flags(const CevUnit *unit);
 
 typedef struct {
     const char *filename;

@@ -16,6 +16,7 @@ bool cev_codegen_ll(const CevProgram *prog,
                     CevDiagList *diags,
                     CevOptMode opt_mode,
                     CevRuntimeMode runtime_mode,
+                    uint32_t sanitize_flags,
                     CevBuf *out);
 
 #endif /* CEV_CODEGEN_LL_H */

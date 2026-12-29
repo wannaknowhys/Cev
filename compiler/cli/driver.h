@@ -58,6 +58,7 @@ bool cev_driver_compile_ll_obj(const char *ll_path,
                                const char *target_triple,
                                CevOptMode opt_mode,
                                bool freestanding,
+                               const char *sanitize_spec,
                                CevTempDir *td);
 
 #endif /* CEV_CLI_DRIVER_H */

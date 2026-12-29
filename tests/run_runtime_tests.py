@@ -75,14 +75,35 @@ def main() -> int:
         run_env.setdefault("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
 
     c_flags = ["-c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", "-O2", *san_c_flags, f"-I{rt_dir}"]
-    ll_flags = ["-c", "-Wno-override-module", "-O2"]
+    ll_flags = ["-c", "-Wno-override-module", "-O2", *san_c_flags]
+
+    tasks_ll_path = test_dir / "test_tasks.ll"
+    if args.sanitize:
+        san_tokens = [tok.strip() for tok in args.sanitize.split(",") if tok.strip()]
+        san_ir_attrs: list[str] = []
+        if "address" in san_tokens:
+            san_ir_attrs.append("sanitize_address")
+        if "thread" in san_tokens:
+            san_ir_attrs.append("sanitize_thread")
+        if "memory" in san_tokens:
+            san_ir_attrs.append("sanitize_memory")
+        if san_ir_attrs:
+            attr_str = " ".join(san_ir_attrs)
+            raw_ll = tasks_ll_path.read_text(encoding="utf-8")
+            patched_lines: list[str] = []
+            for ln in raw_ll.splitlines(keepends=True):
+                if ln.startswith("define ") and ") {" in ln:
+                    ln = ln.replace(") {", f") {attr_str} {{", 1)
+                patched_lines.append(ln)
+            tasks_ll_path = out_dir / "test_tasks_san.ll"
+            tasks_ll_path.write_text("".join(patched_lines), encoding="utf-8")
 
     build_timeout = max(60.0, args.timeout)
     steps = [
         ("compile cev_os.c", [clang, *c_flags, str(rt_dir / "cev_os.c"), "-o", str(obj_os)]),
         ("compile cev_alloc.c", [clang, *c_flags, str(rt_dir / "cev_alloc.c"), "-o", str(obj_alloc)]),
         ("compile cev_rt.c", [clang, *c_flags, str(rt_dir / "cev_rt.c"), "-o", str(obj_rt)]),
-        ("compile test_tasks.ll", [clang, *ll_flags, str(test_dir / "test_tasks.ll"), "-o", str(obj_tasks)]),
+        ("compile test_tasks.ll", [clang, *ll_flags, str(tasks_ll_path), "-o", str(obj_tasks)]),
         ("compile test_rt_mpmc.c", [clang, *c_flags, str(test_dir / "test_rt_mpmc.c"), "-o", str(obj_test)]),
     ]
     for label, cmd in steps:
