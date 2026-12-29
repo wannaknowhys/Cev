@@ -24,7 +24,7 @@ void cev_os_io_submit(CevWorker *w,
         if (w->is_dedicated != 0u) {
             cev_os_ded_arm(w, frame);
         }
-        cev_io_uring_submit(w->rt, frame, op, handle, buf, len, offset);
+        cev_io_uring_submit(w, frame, op, handle, buf, len, offset);
         return;
     }
 #endif

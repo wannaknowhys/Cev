@@ -1,10 +1,30 @@
 /* Linux raw-syscall io_uring async IO backend (zero liburing dependency). */
 
 #if defined(__linux__)
+#ifdef CEV_TEST_FAULT_INJECT
+typedef int (*CevIoUringEnterHookFn)(int ring_fd,
+                                     uint32_t to_submit,
+                                     uint32_t min_complete,
+                                     uint32_t flags);
+static _Atomic(uintptr_t) g_cev_test_uring_enter_hook = 0u;
+
+void cev_test_set_io_uring_enter_hook(CevIoUringEnterHookFn fn) {
+    atomic_store_explicit(&g_cev_test_uring_enter_hook, (uintptr_t)fn, memory_order_release);
+}
+#endif
+
 static int cev_io_uring_enter_raw(int ring_fd,
                                   uint32_t to_submit,
                                   uint32_t min_complete,
                                   uint32_t flags) {
+#ifdef CEV_TEST_FAULT_INJECT
+    uintptr_t hp = atomic_load_explicit(&g_cev_test_uring_enter_hook, memory_order_acquire);
+    if (hp != 0u) {
+        CevIoUringEnterHookFn hook;
+        memcpy(&hook, &hp, sizeof(hook));
+        return hook(ring_fd, to_submit, min_complete, flags);
+    }
+#endif
     long r;
     do {
         r = syscall(__NR_io_uring_enter, ring_fd, to_submit, min_complete, flags, NULL, (size_t)0);
@@ -235,13 +255,14 @@ static void *cev_io_uring_poller_proc(void *arg) {
     return NULL;
 }
 
-static void cev_io_uring_submit(CevRt *rt,
+static void cev_io_uring_submit(CevWorker *w,
                                 void *frame,
                                 uint32_t op,
                                 int64_t handle,
                                 void *buf,
                                 uint64_t len,
                                 uint64_t offset) {
+    CevRt *rt = w->rt;
     CevOsState *os = (CevOsState *)rt->os_state;
     atomic_fetch_add_explicit((_Atomic int64_t *)&rt->active_tasks, 1, memory_order_seq_cst);
 
@@ -289,7 +310,7 @@ static void cev_io_uring_submit(CevRt *rt,
         sqe.opcode = CEV_IORING_OP_WRITE;
     } else {
         cev_mutex_unlock(&os->uring_sq_lock);
-        cev_rt_dedicated_complete_thunk(os->uring_poller_worker, frame, EINVAL, (uint64_t)(-(int64_t)EINVAL), 0u);
+        cev_rt_dedicated_complete_thunk(w, frame, EINVAL, (uint64_t)(-(int64_t)EINVAL), 0u);
         return;
     }
     sqe.fd = (int32_t)handle;
@@ -298,11 +319,10 @@ static void cev_io_uring_submit(CevRt *rt,
     sqe.len = (uint32_t)((len > 0x7ffff000ULL) ? 0x7ffff000ULL : len);
     sqe.user_data = (uint64_t)(uintptr_t)frame;
     int submit_rc = cev_io_uring_push_sqe_locked(os, &sqe);
-    CevWorker *wp = os->uring_poller_worker;
     cev_mutex_unlock(&os->uring_sq_lock);
     if (submit_rc < 0) {
         int32_t err = -submit_rc;
-        cev_rt_dedicated_complete_thunk(wp, frame, err, (uint64_t)(-(int64_t)err), 0u);
+        cev_rt_dedicated_complete_thunk(w, frame, err, (uint64_t)(-(int64_t)err), 0u);
     }
 }
 #endif

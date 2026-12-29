@@ -839,10 +839,10 @@ def run_stage2_suites(
         for be in llvm_backends:
             bname = be["name"]
             bcc = be["cc"]
-            suites.append((f"runtime[{bname}]", [py, "tests/run_runtime_tests.py", bcc]))
+            suites.append((f"runtime[{bname}]", [py, "tests/run_runtime_tests.py", bcc, *e2e_extra]))
             suites.append((f"e2e[{bname}]", [py, "tests/run_e2e_tests.py", str(cevc_bin), bcc, *e2e_extra]))
     else:
-        suites.append(("runtime", [py, "tests/run_runtime_tests.py"]))
+        suites.append(("runtime", [py, "tests/run_runtime_tests.py", *e2e_extra]))
         suites.append(("e2e", [py, "tests/run_e2e_tests.py", str(cevc_bin), *e2e_extra]))
     results: list[SuiteResult] = []
     for name, cmd in suites:

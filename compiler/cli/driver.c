@@ -336,6 +336,7 @@ static bool compile_rt_core_obj(const char *cc,
                                 const char *obj_path,
                                 const char *rt_opt_flag,
                                 bool rt_stats_enabled,
+                                bool rt_debug_checks,
                                 const char *extra_flag,
                                 const char *sanitize_spec) {
     CevArgv argv;
@@ -349,6 +350,7 @@ static bool compile_rt_core_obj(const char *cc,
     (void)cev_argv_push(&argv, rt_opt_flag);
     append_sanitize_flags(&argv, sanitize_spec, true);
     (void)cev_argv_push(&argv, rt_stats_enabled ? "-DCEV_RT_STATS=1" : "-DCEV_RT_STATS=0");
+    (void)cev_argv_push(&argv, rt_debug_checks ? "-DCEV_RT_DEBUG_CHECKS=1" : "-DCEV_RT_DEBUG_CHECKS=0");
     (void)cev_argv_push_join(&argv, "-I", rt_dir);
     if (extra_flag != NULL && extra_flag[0] != '\0') {
         (void)cev_argv_push(&argv, extra_flag);
@@ -833,6 +835,7 @@ bool cev_driver_compile_ll(const char *ll_path,
 
     /* 1. runtime/cev_rt.c -> rt.o (cached under rt-v1) */
     if (ok) {
+        bool rt_debug_checks = (opt_mode == CEV_OPT_DEBUG || opt_mode == CEV_OPT_RELEASE_SAFE);
 #ifdef _WIN32
         const char *rt_extra = link_libc ? "-D_DLL" : "-fno-builtin";
 #else
@@ -845,6 +848,7 @@ bool cev_driver_compile_ll(const char *ll_path,
             CevSha256 s = rt_base_sha;
             cev_sha256_update_str(&s, "rt.c");
             cev_sha256_update_str(&s, rt_stats_enabled ? "-DCEV_RT_STATS=1" : "-DCEV_RT_STATS=0");
+            cev_sha256_update_str(&s, rt_debug_checks ? "-DCEV_RT_DEBUG_CHECKS=1" : "-DCEV_RT_DEBUG_CHECKS=0");
             cev_sha256_update_str(&s, rt_extra != NULL ? rt_extra : "");
             if (cev_sha256_update_file(&s, rt_c)) {
                 cev_sha256_final_hex(&s, key_rt);
@@ -858,7 +862,8 @@ bool cev_driver_compile_ll(const char *ll_path,
         }
         if (!hit) {
             ok = compile_rt_core_obj(cc, target_triple, rt_dir, rt_c, obj_rt,
-                                     rt_opt_flag, rt_stats_enabled, rt_extra, sanitize_spec);
+                                     rt_opt_flag, rt_stats_enabled, rt_debug_checks,
+                                     rt_extra, sanitize_spec);
             if (ok && have_key) {
                 (void)cev_cache_publish(&cache, "rt-v1", key_rt, ".o", obj_rt);
             }

@@ -36,6 +36,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Compile and execute Cev runtime baseline tests.")
     ap.add_argument("clang", nargs="?", default=None, help="Optional path to clang")
     ap.add_argument("--sanitize", default=None, help="Comma-separated Clang sanitizers (e.g. address,undefined)")
+    ap.add_argument("--require-io-uring", action="store_true", help="Fail instead of skip if Linux io_uring is unavailable")
     ap.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SEC, help="Per-case execution timeout in seconds")
     ap.add_argument("--json-out", type=Path, default=None, help="Optional path to write JSON test report")
     args = ap.parse_args()
@@ -102,7 +103,7 @@ def main() -> int:
     steps = [
         ("compile cev_os.c", [clang, *c_flags, str(rt_dir / "cev_os.c"), "-o", str(obj_os)]),
         ("compile cev_alloc.c", [clang, *c_flags, str(rt_dir / "cev_alloc.c"), "-o", str(obj_alloc)]),
-        ("compile cev_rt.c", [clang, *c_flags, str(rt_dir / "cev_rt.c"), "-o", str(obj_rt)]),
+        ("compile cev_rt.c", [clang, *c_flags, "-DCEV_RT_DEBUG_CHECKS=1", str(rt_dir / "cev_rt.c"), "-o", str(obj_rt)]),
         ("compile test_tasks.ll", [clang, *ll_flags, str(tasks_ll_path), "-o", str(obj_tasks)]),
         ("compile test_rt_mpmc.c", [clang, *c_flags, str(test_dir / "test_rt_mpmc.c"), "-o", str(obj_test)]),
     ]
@@ -134,14 +135,25 @@ def main() -> int:
     failed = 0
     crashed = 0
     timed_out = 0
+    skipped = 0
     records: list[dict[str, object]] = []
 
-    for name in cases:
-        res = run_cmd([str(exe), "--case", name], timeout_sec=args.timeout, env=run_env)
+    def run_normal_case(bin_path: Path, name: str, allow_skip_77: bool = False) -> None:
+        nonlocal passed, failed, crashed, timed_out, skipped
+        res = run_cmd([str(bin_path), "--case", name], timeout_sec=args.timeout, env=run_env)
         if res.timed_out:
             print(f"[TIMEOUT] runtime case {name} exceeded {args.timeout:.1f}s")
             timed_out += 1
             records.append({"name": name, "status": "timeout", "rc": res.returncode, "elapsed_s": round(res.elapsed_s, 3)})
+        elif allow_skip_77 and res.returncode == 77:
+            if args.require_io_uring:
+                print(f"[FAIL] runtime case {name} skipped (io_uring unavailable under --require-io-uring)", file=sys.stderr)
+                failed += 1
+                records.append({"name": name, "status": "fail", "rc": res.returncode, "elapsed_s": round(res.elapsed_s, 3)})
+            else:
+                print(f"[SKIP] {name} (io_uring unavailable on kernel)")
+                skipped += 1
+                records.append({"name": name, "status": "skip", "rc": res.returncode, "elapsed_s": round(res.elapsed_s, 3)})
         elif is_crash_rc(res.returncode, res.stderr):
             print(f"[CRASH] runtime case {name} crashed (rc={res.returncode})")
             if res.stdout:
@@ -167,9 +179,85 @@ def main() -> int:
             passed += 1
             records.append({"name": name, "status": "pass", "rc": res.returncode, "elapsed_s": round(res.elapsed_s, 3)})
 
-    total = len(cases)
+    def run_trap_case(bin_path: Path, name: str, expect_sub: str, allow_skip_77: bool = False) -> None:
+        nonlocal passed, failed, timed_out, skipped
+        res = run_cmd([str(bin_path), "--trap-case", name], timeout_sec=args.timeout, env=run_env)
+        if res.timed_out:
+            print(f"[TIMEOUT] runtime trap case {name} exceeded {args.timeout:.1f}s")
+            timed_out += 1
+            records.append({"name": name, "status": "timeout", "rc": res.returncode, "elapsed_s": round(res.elapsed_s, 3)})
+        elif allow_skip_77 and res.returncode == 77:
+            if args.require_io_uring:
+                print(f"[FAIL] runtime trap case {name} skipped (io_uring unavailable under --require-io-uring)", file=sys.stderr)
+                failed += 1
+                records.append({"name": name, "status": "fail", "rc": res.returncode, "elapsed_s": round(res.elapsed_s, 3)})
+            else:
+                print(f"[SKIP] {name} (io_uring unavailable on kernel)")
+                skipped += 1
+                records.append({"name": name, "status": "skip", "rc": res.returncode, "elapsed_s": round(res.elapsed_s, 3)})
+        elif res.returncode != 0 and expect_sub in res.stderr:
+            print(f"[PASS] {name} (trapped as expected)")
+            passed += 1
+            records.append({"name": name, "status": "pass", "rc": res.returncode, "elapsed_s": round(res.elapsed_s, 3)})
+        else:
+            print(
+                f"[FAIL] runtime trap case {name} (rc={res.returncode}, expected={expect_sub!r}, stderr={res.stderr.strip()!r})",
+                file=sys.stderr,
+            )
+            failed += 1
+            records.append({"name": name, "status": "fail", "rc": res.returncode, "elapsed_s": round(res.elapsed_s, 3)})
+
+    for name in cases:
+        run_normal_case(exe, name)
+
+    trap_lst = run_cmd([str(exe), "--list-traps"], timeout_sec=10.0, env=run_env)
+    if trap_lst.timed_out or trap_lst.returncode != 0:
+        print(f"[FAIL] test_rt_mpmc --list-traps failed (rc={trap_lst.returncode})", file=sys.stderr)
+        return 1
+    for ln in trap_lst.stdout.splitlines():
+        if "\t" not in ln:
+            continue
+        tname, tsub = ln.split("\t", 1)
+        run_trap_case(exe, tname.strip(), tsub.strip())
+
+    # Linux-only P0-04 io_uring_enter syscall fault-injection regression suite.
+    if sys.platform.startswith("linux"):
+        obj_os_fi = out_dir / "cev_os_fi.o"
+        obj_uf = out_dir / "test_io_uring_fault.o"
+        exe_uf = out_dir / "test_io_uring_fault"
+        fi_steps = [
+            ("compile cev_os.c (fault-inject)", [clang, *c_flags, "-DCEV_TEST_FAULT_INJECT=1", str(rt_dir / "cev_os.c"), "-o", str(obj_os_fi)]),
+            ("compile test_io_uring_fault.c", [clang, *c_flags, str(test_dir / "test_io_uring_fault.c"), "-o", str(obj_uf)]),
+        ]
+        for label, cmd in fi_steps:
+            rc = run_build_step(label, cmd, build_timeout)
+            if rc != 0:
+                return rc
+        uf_link = [clang, "-O2", *san_link_flags, str(obj_os_fi), str(obj_alloc), str(obj_rt), str(obj_uf), "-o", str(exe_uf), "-pthread"]
+        rc = run_build_step("link test_io_uring_fault", uf_link, build_timeout)
+        if rc != 0:
+            return rc
+
+        uf_lst = run_cmd([str(exe_uf), "--list"], timeout_sec=10.0, env=run_env)
+        if uf_lst.timed_out or uf_lst.returncode != 0:
+            print(f"[FAIL] test_io_uring_fault --list failed (rc={uf_lst.returncode})", file=sys.stderr)
+            return 1
+        for name in [ln.strip() for ln in uf_lst.stdout.splitlines() if ln.strip()]:
+            run_normal_case(exe_uf, name, allow_skip_77=True)
+
+        uf_traps = run_cmd([str(exe_uf), "--list-traps"], timeout_sec=10.0, env=run_env)
+        if uf_traps.timed_out or uf_traps.returncode != 0:
+            print(f"[FAIL] test_io_uring_fault --list-traps failed (rc={uf_traps.returncode})", file=sys.stderr)
+            return 1
+        for ln in uf_traps.stdout.splitlines():
+            if "\t" not in ln:
+                continue
+            tname, tsub = ln.split("\t", 1)
+            run_trap_case(exe_uf, tname.strip(), tsub.strip(), allow_skip_77=True)
+
+    total = len(records)
     bad = failed + crashed + timed_out
-    print(f"\nSummary: {passed}/{total} runtime tests passed ({failed} failed, {crashed} crashed, {timed_out} timed_out)")
+    print(f"\nSummary: {passed}/{total} runtime tests passed ({failed} failed, {crashed} crashed, {timed_out} timed_out, {skipped} skipped)")
     write_json_report(
         args.json_out,
         {
@@ -179,6 +267,7 @@ def main() -> int:
             "failed": failed,
             "crashed": crashed,
             "timed_out": timed_out,
+            "skipped": skipped,
             "elapsed_s": round(time.monotonic() - t0, 3),
             "cases": records,
         },

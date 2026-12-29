@@ -21,8 +21,31 @@
 #define CEV_RT_STATS 1
 #endif
 
+#ifndef CEV_RT_DEBUG_CHECKS
+#define CEV_RT_DEBUG_CHECKS 0
+#endif
+
+/* Internal debug-only sentinel bit (bit 7 of CevFrameHdr.flags, outside public flags 0x01..0x40). */
+#define CEV_FRM_F_FREED 0x80u
+
 #define CEV_PRESERVE_NONE __attribute__((preserve_none))
 #define CEV_ALWAYS_INLINE static inline __attribute__((always_inline))
+
+#if CEV_RT_DEBUG_CHECKS
+CEV_ALWAYS_INLINE void cev_dbg_check_live_frame(const CevFrameHdr *f, const char *msg) {
+    if (__builtin_expect(f == NULL ||
+                             (f->flags & (uint8_t)CEV_FRM_F_FREED) != 0u ||
+                             f->step_fn == NULL,
+                         0)) {
+        cev_rt_trap(msg);
+    }
+}
+#else
+CEV_ALWAYS_INLINE void cev_dbg_check_live_frame(const CevFrameHdr *f, const char *msg) {
+    (void)f;
+    (void)msg;
+}
+#endif
 
 /*
  * Clang's -Wpedantic flags `return void_expr;` even when required by musttail.
@@ -266,9 +289,24 @@ CEV_PRESERVE_NONE void *cev_frame_alloc(CevWorker *w, uint64_t bytes) {
 }
 
 CEV_PRESERVE_NONE void cev_frame_free(CevWorker *w, CevFrameHdr *frame) {
+#if CEV_RT_DEBUG_CHECKS
+    if (__builtin_expect(frame == NULL, 0)) {
+        cev_rt_trap("null frame free");
+    }
+    if (__builtin_expect((frame->flags & (uint8_t)CEV_FRM_F_FREED) != 0u, 0)) {
+        cev_rt_trap("double free of Cev frame");
+    }
+#endif
     cev_stat_inc(&w->frames_freed);
 
     uint8_t sc = frame->size_class;
+#if CEV_RT_DEBUG_CHECKS
+    if (__builtin_expect(sc >= (uint8_t)CEV_SLAB_CLASSES && sc != (uint8_t)CEV_SLAB_OVERSIZE, 0)) {
+        cev_rt_trap("corrupt Cev frame size_class on free");
+    }
+    frame->flags = (uint8_t)(frame->flags | (uint8_t)CEV_FRM_F_FREED);
+    frame->step_fn = NULL;
+#endif
     if (sc < (uint8_t)CEV_SLAB_CLASSES) {
         frame->next_ready = w->freelists[sc];
         w->freelists[sc] = frame;
@@ -430,6 +468,7 @@ static CEV_PRESERVE_NONE bool cev_reentrant_pop(CevWorker *w, CevFrameHdr *frame
 }
 
 CEV_PRESERVE_NONE void cev_reentrant_enter(CevWorker *w, CevFrameHdr *frame) {
+    cev_dbg_check_live_frame(frame, "attempt to resume freed or null-step frame");
     if (cev_reentrant_pop(w, frame)) {
         cev_stat_inc(&w->steps_executed);
         CevStepFn fn = cev_step_fn_from_ptr(frame->step_fn);
@@ -456,6 +495,7 @@ CEV_PRESERVE_NONE void cev_deliver_cqe(CevWorker *w,
     if (parent == NULL) {
         return;
     }
+    cev_dbg_check_live_frame(parent, "late or duplicate CQE delivered to freed frame");
 
     CevRt *rt = w->rt;
     CevCqe cqe;
@@ -497,11 +537,21 @@ CEV_PRESERVE_NONE void cev_frame_complete(CevWorker *w,
                                           uint64_t p0,
                                           uint64_t p1) {
     CevRt *rt = w->rt;
+#if CEV_RT_DEBUG_CHECKS
+    if (__builtin_expect(frame == NULL || (frame->flags & (uint8_t)CEV_FRM_F_FREED) != 0u, 0)) {
+        cev_rt_trap("duplicate completion of already-freed frame");
+    }
+#endif
 
     /* Read header metadata BEFORE freeing the frame. */
     CevFrameHdr *parent = (CevFrameHdr *)frame->parent;
     uint8_t flags = frame->flags;
     uint16_t slot = frame->parent_slot;
+#if CEV_RT_DEBUG_CHECKS
+    if (parent != NULL && (flags & (uint8_t)(CEV_FRM_F_ROOT | CEV_FRM_F_DETACHED)) == 0u) {
+        cev_dbg_check_live_frame(parent, "completion delivered to freed parent frame");
+    }
+#endif
 
     cev_frame_free(w, frame);
     cev_stat_inc(&w->cqes_pushed);
@@ -558,6 +608,7 @@ CEV_PRESERVE_NONE void cev_fast_call_sqe(CevWorker *w, CevFrameHdr *unused) {
         cev_stat_inc(&w->fast_calls);
         cev_stat_inc(&w->steps_executed);
         CevFrameHdr *callee = cev_materialize_sqe(w, &w->scratch_sqe, false);
+        cev_dbg_check_live_frame(callee, "attempt to resume freed or null-step frame");
         CevStepFn fn = cev_step_fn_from_ptr(callee->step_fn);
         CEV_MUSTTAIL(fn(w, callee));
     }
@@ -594,6 +645,7 @@ CEV_PRESERVE_NONE void cev_fast_ret_cqe(CevWorker *w, CevFrameHdr *frame) {
             cev_stat_inc(&w->fast_returns);
             cev_stat_inc(&w->steps_executed);
 
+            cev_dbg_check_live_frame(parent, "attempt to resume freed or null-step frame");
             CevStepFn pfn = cev_step_fn_from_ptr(parent->step_fn);
             CEV_MUSTTAIL(pfn(w, parent));
         }
@@ -608,6 +660,7 @@ CEV_PRESERVE_NONE void cev_fast_ret_cqe(CevWorker *w, CevFrameHdr *frame) {
 }
 
 CEV_PRESERVE_NONE void cev_fast_yield(CevWorker *w, CevFrameHdr *frame) {
+    cev_dbg_check_live_frame(frame, "attempt to resume freed or null-step frame");
     if (!cev_check_slice_expired(w)) {
         cev_stat_inc(&w->fast_yields);
         CevStepFn fn = cev_step_fn_from_ptr(frame->step_fn);
@@ -672,6 +725,7 @@ CEV_PRESERVE_NONE void cev_worker_next(CevWorker *w, CevFrameHdr *unused) {
             continue;
         }
         CevFrameHdr *parent = (CevFrameHdr *)(uintptr_t)cqe_buf.user_data;
+        cev_dbg_check_live_frame(parent, "attempt to resume freed or null-step frame");
         if ((parent->flags & (uint8_t)CEV_FRM_F_REENTRANT) != 0u) {
             cev_reentrant_post(w, parent, &cqe_buf);
             continue;
@@ -713,6 +767,7 @@ CEV_PRESERVE_NONE void cev_worker_next(CevWorker *w, CevFrameHdr *unused) {
 
 dispatch_sq: {
     CevFrameHdr *frame_sq = cev_materialize_sqe(w, &sqe_buf, true);
+    cev_dbg_check_live_frame(frame_sq, "attempt to resume freed or null-step frame");
     if ((frame_sq->flags & (uint8_t)CEV_FRM_F_REENTRANT) != 0u) {
         CEV_MUSTTAIL(cev_reentrant_enter(w, frame_sq));
     }
@@ -722,6 +777,7 @@ dispatch_sq: {
 }
 
 dispatch_ov:
+    cev_dbg_check_live_frame(ov_frame, "attempt to resume freed or null-step frame");
     if ((ov_frame->flags & (uint8_t)CEV_FRM_F_REENTRANT) != 0u) {
         CEV_MUSTTAIL(cev_reentrant_enter(w, ov_frame));
     }
@@ -774,6 +830,7 @@ void cev_rt_dedicated_complete_thunk(CevWorker *w,
     cev_stat_inc(&w->cqes_pushed);
 
     if (parent != NULL) {
+        cev_dbg_check_live_frame(parent, "late or duplicate CQE delivered to freed frame");
         CevCqe cqe;
         cqe.user_data = (uint64_t)(uintptr_t)parent;
         cqe.tag = (uint32_t)tag;
@@ -830,6 +887,11 @@ CEV_PRESERVE_NONE void *cev_await_all_alloc(CevWorker *w,
 
 CEV_PRESERVE_NONE void cev_await_all_step(CevWorker *w, CevFrameHdr *frame) {
     CevAwaitAllFrame *af = (CevAwaitAllFrame *)frame;
+#if CEV_RT_DEBUG_CHECKS
+    if (__builtin_expect(af->remaining == 0u, 0)) {
+        cev_rt_trap("duplicate CQE delivered to completed await combinator frame");
+    }
+#endif
     if (af->results_ptr != NULL) {
         uint64_t slot = (uint64_t)af->hdr.inbox.slot;
         CevAwaitAllResultSlot *dst = &af->results_ptr[slot];
@@ -878,6 +940,11 @@ CEV_PRESERVE_NONE void *cev_await_any_alloc(CevWorker *w,
 
 CEV_PRESERVE_NONE void cev_await_any_step(CevWorker *w, CevFrameHdr *frame) {
     CevAwaitAnyFrame *af = (CevAwaitAnyFrame *)frame;
+#if CEV_RT_DEBUG_CHECKS
+    if (__builtin_expect(af->remaining == 0u, 0)) {
+        cev_rt_trap("duplicate CQE delivered to completed await combinator frame");
+    }
+#endif
     if (af->won == 0u) {
         af->won = 1u;
         if (af->caller_sret != NULL) {
@@ -1077,6 +1144,11 @@ CEV_PRESERVE_NONE void cev_reentrant_reply(CevWorker *w,
                                            uint64_t p0,
                                            uint64_t p1) {
     CevUserReentrantHdr *uh = (CevUserReentrantHdr *)((uint8_t *)frame + 64u);
+#if CEV_RT_DEBUG_CHECKS
+    if (__builtin_expect((uh->re_flags & 2u) == 0u, 0)) {
+        cev_rt_trap("reentrant reply without active request");
+    }
+#endif
     CevFrameHdr *caller = (CevFrameHdr *)uh->cur_caller;
     uint16_t slot = uh->cur_slot;
     uh->cur_caller = NULL;

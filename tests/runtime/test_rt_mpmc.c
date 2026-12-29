@@ -1076,6 +1076,7 @@ static void nested_parent_thunk(CevWorker *w_ded, void *args, CevCqe *out_cqe) {
     NestedBlkCtx *ctx = (NestedBlkCtx *)args;
     CevFrameHdr wait_hdr;
     memset(&wait_hdr, 0, sizeof(wait_hdr));
+    wait_hdr.step_fn = (void *)(uintptr_t)nested_parent_thunk;
     ctx->wait_hdr = &wait_hdr;
     cev_os_ded_arm(w_ded, &wait_hdr);
     atomic_store_explicit(&ctx->armed, 1, memory_order_release);
@@ -1857,12 +1858,175 @@ static int case_user_reentrant_frame_lifecycle_and_concurrency(void) {
            (unsigned long long)st.frames_allocated);
     return 0;
 }
+
+static int case_concurrency_config_matrix_invariance(void) {
+    /* Sweep (num_workers, sq_capacity, cq_capacity, timeslice_us) across extreme and default shapes. */
+    const struct {
+        uint32_t workers;
+        uint32_t sq;
+        uint32_t cq;
+        uint32_t ts_us;
+        const char *label;
+    } matrix[] = {
+        {1u, 16u, 32u, 1u, "1w_sq16_ts1us"},
+        {2u, 32u, 64u, 1u, "2w_sq32_ts1us"},
+        {4u, 64u, 128u, 200u, "4w_sq64_ts200us"},
+        {0u, 256u, 512u, 50u, "auto_sq256_ts50us"},
+    };
+
+    for (size_t i = 0u; i < sizeof(matrix) / sizeof(matrix[0]); ++i) {
+        CevRt rt;
+        CevRtConfig cfg = {
+            matrix[i].workers,
+            matrix[i].sq,
+            matrix[i].cq,
+            matrix[i].ts_us,
+            0u, 0u, 0u, 0u, 0u, 0u, 0u
+        };
+        if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
+            fprintf(stderr, "[FAIL] config_matrix(%s): init failed\n", matrix[i].label);
+            return 1;
+        }
+        g_test_user_actor = NULL;
+        g_test_user_final_acc = 0u;
+        g_test_user_final_emp = 0u;
+
+        CevSqe root = make_call_sqe((uint64_t)(uintptr_t)test_user_actor_driver_step,
+                                    (uint16_t)CEV_SQE_F_ROOT, 0u, 0u, 0u, 0u, 0u);
+        if (cev_rt_submit(&rt, &root) != CEV_RT_OK) {
+            cev_rt_destroy(&rt);
+            fprintf(stderr, "[FAIL] config_matrix(%s): submit failed\n", matrix[i].label);
+            return 1;
+        }
+        CevCqe cqe;
+        memset(&cqe, 0, sizeof(cqe));
+        if (cev_rt_run(&rt, &cqe) != CEV_RT_OK || cqe.tag != 0u || cqe.payload[0] != 1234u) {
+            cev_rt_destroy(&rt);
+            fprintf(stderr, "[FAIL] config_matrix(%s): run mismatch tag=%u p0=%llu\n",
+                    matrix[i].label, cqe.tag, (unsigned long long)cqe.payload[0]);
+            return 1;
+        }
+        if (cev_rt_run_fini_stack(&rt) != CEV_RT_OK) {
+            cev_rt_destroy(&rt);
+            fprintf(stderr, "[FAIL] config_matrix(%s): fini failed\n", matrix[i].label);
+            return 1;
+        }
+        CevRtStats st;
+        cev_rt_get_stats(&rt, &st);
+        int64_t rem_active = rt.active_tasks;
+        int64_t rem_reent = rt.reentrant_tasks;
+        cev_rt_destroy(&rt);
+
+        if (g_test_user_final_acc != 1328u || rem_active != 0 || rem_reent != 0 ||
+            st.frames_allocated != st.frames_freed) {
+            fprintf(stderr,
+                    "[FAIL] config_matrix(%s): acc=%llu active=%lld reent=%lld alloc=%llu free=%llu\n",
+                    matrix[i].label,
+                    (unsigned long long)g_test_user_final_acc,
+                    (long long)rem_active,
+                    (long long)rem_reent,
+                    (unsigned long long)st.frames_allocated,
+                    (unsigned long long)st.frames_freed);
+            return 1;
+        }
+    }
+    printf("[PASS] concurrency_config_matrix_invariance (4 configs x acc=1328 leaks=0)\n");
+    return 0;
+}
+
+extern TEST_PRESERVE_NONE void cev_deliver_cqe(CevWorker *w,
+                                               CevFrameHdr *parent,
+                                               uint32_t tag,
+                                               uint16_t slot,
+                                               uint64_t p0,
+                                               uint64_t p1);
+extern TEST_PRESERVE_NONE void *cev_await_all_alloc(CevWorker *w,
+                                                    CevFrameHdr *parent,
+                                                    uint64_t count,
+                                                    void *results_ptr);
+extern TEST_PRESERVE_NONE void cev_await_all_step(CevWorker *w, CevFrameHdr *frame);
+
+static TEST_PRESERVE_NONE void trap_dummy_step(CevWorker *w, CevFrameHdr *frame) {
+    (void)w;
+    (void)frame;
+}
+
+static TEST_PRESERVE_NONE void trap_double_free_step(CevWorker *w, CevFrameHdr *frame) {
+    (void)frame;
+    CevFrameHdr *victim = (CevFrameHdr *)cev_frame_alloc(w, 64u);
+    victim->step_fn = (void *)(uintptr_t)trap_dummy_step;
+    cev_frame_free(w, victim);
+    cev_frame_free(w, victim); /* Must trap under CEV_RT_DEBUG_CHECKS=1 */
+    TEST_MUSTTAIL(cev_worker_next(w, NULL));
+}
+
+static TEST_PRESERVE_NONE void trap_late_cqe_step(CevWorker *w, CevFrameHdr *frame) {
+    (void)frame;
+    CevFrameHdr *victim = (CevFrameHdr *)cev_frame_alloc(w, 64u);
+    victim->step_fn = (void *)(uintptr_t)trap_dummy_step;
+    cev_frame_free(w, victim);
+    /* Inject a late CQE targeting the already-freed frame (B-section ABA probe). */
+    cev_deliver_cqe(w, victim, 0u, 0u, 42u, 0u);
+    TEST_MUSTTAIL(cev_worker_next(w, NULL));
+}
+
+static TEST_PRESERVE_NONE void trap_dup_await_all_cqe_step(CevWorker *w, CevFrameHdr *frame) {
+    CevFrameHdr *af = (CevFrameHdr *)cev_await_all_alloc(w, frame, 0u, NULL);
+    /* Inject a duplicate CQE when remaining == 0 (post-completion duplicate settlement). */
+    TEST_MUSTTAIL(cev_await_all_step(w, af));
+}
+
+static int run_trap_step_root(void *step_fn_ptr) {
+    CevRt rt;
+    CevRtConfig cfg = {1u, 64u, 128u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    if (cev_rt_init(&rt, &cfg) != CEV_RT_OK) {
+        return 2;
+    }
+    CevSqe root = make_call_sqe((uint64_t)(uintptr_t)step_fn_ptr,
+                                (uint16_t)CEV_SQE_F_ROOT, 0u, 0u, 0u, 0u, 0u);
+    if (cev_rt_submit(&rt, &root) != CEV_RT_OK) {
+        cev_rt_destroy(&rt);
+        return 2;
+    }
+    CevCqe cqe;
+    memset(&cqe, 0, sizeof(cqe));
+    (void)cev_rt_run(&rt, &cqe);
+    cev_rt_destroy(&rt);
+    /* Reaching here means the expected trap did NOT fire. */
+    return 0;
+}
+
+static int trap_case_double_free_frame(void) {
+    return run_trap_step_root((void *)(uintptr_t)trap_double_free_step);
+}
+
+static int trap_case_late_cqe_to_freed_frame(void) {
+    return run_trap_step_root((void *)(uintptr_t)trap_late_cqe_step);
+}
+
+static int trap_case_duplicate_cqe_to_completed_await_all(void) {
+    return run_trap_step_root((void *)(uintptr_t)trap_dup_await_all_cqe_step);
+}
 #endif
 
 typedef struct {
     const char *name;
     int (*fn)(void);
 } RtTestCase;
+
+typedef struct {
+    const char *name;
+    const char *expect_stderr;
+    int (*fn)(void);
+} RtTrapCase;
+
+static const RtTrapCase k_rt_trap_cases[] = {
+#if defined(__clang__)
+    {"trap_double_free_frame", "double free of Cev frame", trap_case_double_free_frame},
+    {"trap_late_cqe_to_freed_frame", "late or duplicate CQE delivered to freed frame", trap_case_late_cqe_to_freed_frame},
+    {"trap_duplicate_cqe_to_completed_await_all", "duplicate CQE delivered to completed await combinator frame", trap_case_duplicate_cqe_to_completed_await_all},
+#endif
+};
 
 static const RtTestCase k_rt_cases[] = {
     {"single_worker_fact", case_single_worker_fact},
@@ -1885,15 +2049,24 @@ static const RtTestCase k_rt_cases[] = {
     {"alloc_bounded_slowpath_and_orphan_reclaim", case_alloc_bounded_slowpath_and_orphan_reclaim},
 #if defined(__clang__)
     {"user_reentrant_frame_lifecycle_and_concurrency", case_user_reentrant_frame_lifecycle_and_concurrency},
+    {"concurrency_config_matrix_invariance", case_concurrency_config_matrix_invariance},
 #endif
 };
 
 int main(int argc, char **argv) {
     const size_t ncases = sizeof(k_rt_cases) / sizeof(k_rt_cases[0]);
+    const size_t ntraps = sizeof(k_rt_trap_cases) / sizeof(k_rt_trap_cases[0]);
 
     if (argc == 2 && strcmp(argv[1], "--list") == 0) {
         for (size_t i = 0; i < ncases; ++i) {
             printf("%s\n", k_rt_cases[i].name);
+        }
+        return 0;
+    }
+
+    if (argc == 2 && strcmp(argv[1], "--list-traps") == 0) {
+        for (size_t i = 0; i < ntraps; ++i) {
+            printf("%s\t%s\n", k_rt_trap_cases[i].name, k_rt_trap_cases[i].expect_stderr);
         }
         return 0;
     }
@@ -1908,8 +2081,18 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    if (argc == 3 && strcmp(argv[1], "--trap-case") == 0) {
+        for (size_t i = 0; i < ntraps; ++i) {
+            if (strcmp(argv[2], k_rt_trap_cases[i].name) == 0) {
+                return k_rt_trap_cases[i].fn();
+            }
+        }
+        fprintf(stderr, "unknown runtime trap case: %s\n", argv[2]);
+        return 2;
+    }
+
     if (argc != 1) {
-        fprintf(stderr, "Usage: %s [--list | --case <name>]\n", argv[0]);
+        fprintf(stderr, "Usage: %s [--list | --case <name> | --list-traps | --trap-case <name>]\n", argv[0]);
         return 2;
     }
 
