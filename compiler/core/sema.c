@@ -4411,7 +4411,9 @@ static bool ct_try_unroll_for(Sema *s, CevStmt *st, bool *out_ok) {
     size_t saved_dc = s->diags->count;
     size_t saved_ec = s->diags->error_count;
     size_t saved_oc = s->diags->omitted_count;
+    s->speculative_diag_depth++;
     SemaType *probe_ty = check_expr(s, iter_probe);
+    s->speculative_diag_depth--;
     if (probe_ty == NULL || (probe_ty->kind != STY_TUPLE && probe_ty->kind != STY_VOID)) {
         s->diags->count = saved_dc;
         s->diags->error_count = saved_ec;
@@ -7000,6 +7002,15 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                             return NULL;
                         }
                         e->comptime_val = cev_sema_ct_val_to_comptime_val(s, &ct_res);
+                        if (e->comptime_val == NULL) {
+                            if (!s->diags->oom) {
+                                cev_diag_errorf(
+                                    s->diags, e->span,
+                                    "compile-time value returned by '%.*s' cannot be lowered to a runtime constant",
+                                    (int)direct->name.len, direct->name.ptr);
+                            }
+                            return NULL;
+                        }
                         e->sema_type = ct_res.ty;
                         return e->sema_type;
                     }
@@ -7045,6 +7056,15 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                         return NULL;
                     }
                     e->comptime_val = cev_sema_ct_val_to_comptime_val(s, &ct_res);
+                    if (e->comptime_val == NULL) {
+                        if (!s->diags->oom) {
+                            cev_diag_errorf(
+                                s->diags, e->span,
+                                "compile-time value returned by '%.*s' cannot be lowered to a runtime constant",
+                                (int)direct->name.len, direct->name.ptr);
+                        }
+                        return NULL;
+                    }
                     e->sema_type = ct_res.ty;
                     return e->sema_type;
                 }

@@ -1,0 +1,23 @@
+// EXPECT-ERROR: unknown package alias 'io'
+// Regression test for speculative comptime probe cache poisoning (nightly fuzz crash_rc43_C_span_533):
+// Evaluating a failing comptime fn inside an `if` condition first runs a speculative
+// comptime probe (`cev_sema_ct_try_eval_expr`) that rolls back diagnostics on failure.
+// That rolled-back probe must not leave a FAILED entry in `ct_cache` that silently
+// suppresses the real diagnostic during normal checking and lets untyped AST reach MIR lowering.
+
+comptime fn bad_sum(n: u32) u32 {
+    var acc: u32 = 0;
+    for (x in 1..=n) {
+        acc += x;
+    }
+    const _h: io.Missing = 0;
+    return acc;
+}
+
+fn main() i32 {
+    if (bad_sum(10) != 55) {
+        return 1;
+    }
+    const _ct: u32 = @comptime(bad_sum(10) + 5);
+    return 0;
+}

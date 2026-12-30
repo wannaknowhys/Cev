@@ -166,6 +166,7 @@ typedef struct {
     const CevExpr *allow_sync_spawn_call;
     size_t cur_receive_count;
     size_t in_comptime_depth;
+    size_t speculative_diag_depth; /* > 0 during speculative probes that may roll back s->diags */
     bool allow_type_type;
     CtEvalCtx *ct_ctx;
     size_t ct_steps;

@@ -433,6 +433,7 @@ static bool ct_cache_rehash(Sema *s, size_t new_cap) {
     memset(nb, 0, new_cap * sizeof(size_t));
     size_t mask = new_cap - 1u;
     for (size_t i = 0u; i < s->ct_cache_count; i++) {
+        if (s->ct_cache[i].state == 0u) continue;
         size_t slot = (size_t)(s->ct_cache[i].hash & (uint64_t)mask);
         while (nb[slot] != 0u) {
             slot = (slot + 1u) & mask;
@@ -459,7 +460,7 @@ static size_t ct_cache_find(const Sema *s,
     while (s->ct_cache_buckets[slot] != 0u) {
         size_t idx = s->ct_cache_buckets[slot] - 1u;
         const CtFnCacheEntry *ent = &s->ct_cache[idx];
-        if (ent->hash == hash && ent->fn == fn && ent->arg_count == arg_count) {
+        if (ent->state != 0u && ent->hash == hash && ent->fn == fn && ent->arg_count == arg_count) {
             bool match = true;
             for (size_t k = 0u; k < arg_count; k++) {
                 if (!ct_val_eq(&ent->args[k], &args[k])) {
@@ -757,7 +758,7 @@ static bool eval_global_const_ct(Sema *s, CevGlobalDecl *gd, CevSpan use_span, C
     s->cur_file_id = saved_file;
     s->ct_ctx = saved_ctx;
     if (!ok) {
-        s->global_ct_state[gidx] = 3u;
+        s->global_ct_state[gidx] = (s->speculative_diag_depth > 0u) ? 0u : 3u;
         return false;
     }
     s->global_ct_vals[gidx] = res;
@@ -2293,10 +2294,14 @@ static bool ct_eval_expr(Sema *s, CtEvalCtx *ctx, const CevExpr *e, SemaType *hi
                                 ct_expr_is_pure_place(e->as.field.target);
         size_t saved_dc = s->diags->count;
         size_t saved_ec = s->diags->error_count;
+        size_t saved_oc = s->diags->omitted_count;
 
         if (e->as.field.target->kind == EXPR_POSTFIX_INDEX) {
             CtVal base;
-            if (ct_eval_expr(s, ctx, e->as.field.target, NULL, &base)) {
+            if (can_probe_rt_len) s->speculative_diag_depth++;
+            bool base_ok = ct_eval_expr(s, ctx, e->as.field.target, NULL, &base);
+            if (can_probe_rt_len) s->speculative_diag_depth--;
+            if (base_ok) {
                 if (ct_eval_refl_member(s, &base, e->as.field.field, out)) {
                     return true;
                 }
@@ -2304,6 +2309,7 @@ static bool ct_eval_expr(Sema *s, CtEvalCtx *ctx, const CevExpr *e, SemaType *hi
             if (!can_probe_rt_len) return false;
             s->diags->count = saved_dc;
             s->diags->error_count = saved_ec;
+            s->diags->omitted_count = saved_oc;
         } else if (e->as.field.target->kind == EXPR_POSTFIX_FIELD &&
                    e->as.field.target->as.field.target->kind == EXPR_IDENT &&
                    cev_str_eq_cstr(e->as.field.field, "len")) {
@@ -2380,9 +2386,12 @@ static bool ct_eval_expr(Sema *s, CtEvalCtx *ctx, const CevExpr *e, SemaType *hi
         if (can_probe_rt_len) {
             s->diags->count = saved_dc;
             s->diags->error_count = saved_ec;
+            s->diags->omitted_count = saved_oc;
             CevExpr *clone = cev_ast_clone_expr(e->as.field.target, s->arena, s->diags);
             if (clone != NULL) {
+                s->speculative_diag_depth++;
                 SemaType *tt = cev_sema_check_expr_type_only(s, clone);
+                s->speculative_diag_depth--;
                 if (tt != NULL && (tt->kind == STY_ARRAY || tt->kind == STY_TUPLE || tt->kind == STY_VOID)) {
                     uint64_t len = (tt->kind == STY_ARRAY)
                                        ? tt->as.array.len
@@ -2397,6 +2406,7 @@ static bool ct_eval_expr(Sema *s, CtEvalCtx *ctx, const CevExpr *e, SemaType *hi
             }
             s->diags->count = saved_dc;
             s->diags->error_count = saved_ec;
+            s->diags->omitted_count = saved_oc;
         }
         cev_diag_errorf(s->diags, e->span, "unsupported field expression in comptime evaluation");
         return false;
@@ -3529,7 +3539,8 @@ bool cev_sema_eval_comptime_fn_call(Sema *s,
     s->allow_type_type = saved_allow;
 
     if (!ok || ctx.failed) {
-        s->ct_cache[cache_idx].state = 4u; /* FAILED */
+        /* Never poison the cache with a diagnostic-suppressing FAILED entry during a speculative probe. */
+        s->ct_cache[cache_idx].state = (s->speculative_diag_depth > 0u) ? 0u : 4u;
         memset(&s->ct_cache[cache_idx].result, 0, sizeof(CtVal));
         return false;
     }
@@ -3537,7 +3548,7 @@ bool cev_sema_eval_comptime_fn_call(Sema *s,
         cev_diag_errorf(s->diags, fn->span,
                         "comptime function '%.*s' exited without returning a value",
                         (int)fn->name.len, fn->name.ptr);
-        s->ct_cache[cache_idx].state = 4u; /* FAILED */
+        s->ct_cache[cache_idx].state = (s->speculative_diag_depth > 0u) ? 0u : 4u;
         memset(&s->ct_cache[cache_idx].result, 0, sizeof(CtVal));
         return false;
     }
@@ -3718,6 +3729,7 @@ bool cev_sema_ct_try_eval_expr(Sema *s, const CevExpr *e, CtVal *out_val) {
     if (e == NULL || s->diags->oom) return false;
     size_t saved_count = s->diags->count;
     size_t saved_errs = s->diags->error_count;
+    size_t saved_omitted = s->diags->omitted_count;
     size_t saved_steps = s->ct_steps;
     bool saved_hit = s->ct_step_limit_hit;
 
@@ -3731,12 +3743,15 @@ bool cev_sema_ct_try_eval_expr(Sema *s, const CevExpr *e, CtVal *out_val) {
     }
     CtVal res;
     memset(&res, 0, sizeof(res));
+    s->speculative_diag_depth++;
     bool ok = ct_eval_expr(s, s->ct_ctx, e, NULL, &res);
+    s->speculative_diag_depth--;
     s->ct_ctx = saved_ctx;
 
     if (!ok || s->diags->error_count > saved_errs) {
         s->diags->count = saved_count;
         s->diags->error_count = saved_errs;
+        s->diags->omitted_count = saved_omitted;
         s->ct_steps = saved_steps;
         s->ct_step_limit_hit = saved_hit;
         return false;
