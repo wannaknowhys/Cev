@@ -1,0 +1,17 @@
+// EXPECT-ERROR: unknown package alias 'io'
+// EXPECT-STDERR: note: in instantiation of 'bad_poly(i32)' called here
+// Sibling regression to 9671fd0 / 333: `cev_sema_ct_try_eval_expr` rolls back
+// diagnostics on speculative probe failure and must also restore `poly_noted_diag_end`
+// so real checking attaches the instantiation note to the re-emitted root-cause error.
+
+inline fn bad_poly(x) {
+    const _h: io.Missing = 0;
+    return x;
+}
+
+fn main() i32 {
+    if (bad_poly(3.@cast(i32)).@size == 4) {
+        return 1;
+    }
+    return 0;
+}

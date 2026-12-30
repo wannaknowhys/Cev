@@ -2295,6 +2295,7 @@ static bool ct_eval_expr(Sema *s, CtEvalCtx *ctx, const CevExpr *e, SemaType *hi
         size_t saved_dc = s->diags->count;
         size_t saved_ec = s->diags->error_count;
         size_t saved_oc = s->diags->omitted_count;
+        size_t saved_poly_noted = s->poly_noted_diag_end;
 
         if (e->as.field.target->kind == EXPR_POSTFIX_INDEX) {
             CtVal base;
@@ -2310,6 +2311,7 @@ static bool ct_eval_expr(Sema *s, CtEvalCtx *ctx, const CevExpr *e, SemaType *hi
             s->diags->count = saved_dc;
             s->diags->error_count = saved_ec;
             s->diags->omitted_count = saved_oc;
+            s->poly_noted_diag_end = saved_poly_noted;
         } else if (e->as.field.target->kind == EXPR_POSTFIX_FIELD &&
                    e->as.field.target->as.field.target->kind == EXPR_IDENT &&
                    cev_str_eq_cstr(e->as.field.field, "len")) {
@@ -2387,9 +2389,9 @@ static bool ct_eval_expr(Sema *s, CtEvalCtx *ctx, const CevExpr *e, SemaType *hi
             s->diags->count = saved_dc;
             s->diags->error_count = saved_ec;
             s->diags->omitted_count = saved_oc;
+            s->poly_noted_diag_end = saved_poly_noted;
             CevExpr *clone = cev_ast_clone_expr(e->as.field.target, s->arena, s->diags);
             if (clone != NULL) {
-                size_t saved_poly_noted = s->poly_noted_diag_end;
                 s->speculative_diag_depth++;
                 SemaType *tt = cev_sema_check_expr_type_only(s, clone);
                 s->speculative_diag_depth--;
@@ -2404,11 +2406,11 @@ static bool ct_eval_expr(Sema *s, CtEvalCtx *ctx, const CevExpr *e, SemaType *hi
                     out->i64 = (int64_t)len;
                     return true;
                 }
-                s->poly_noted_diag_end = saved_poly_noted;
             }
             s->diags->count = saved_dc;
             s->diags->error_count = saved_ec;
             s->diags->omitted_count = saved_oc;
+            s->poly_noted_diag_end = saved_poly_noted;
         }
         cev_diag_errorf(s->diags, e->span, "unsupported field expression in comptime evaluation");
         return false;
@@ -3732,6 +3734,7 @@ bool cev_sema_ct_try_eval_expr(Sema *s, const CevExpr *e, CtVal *out_val) {
     size_t saved_count = s->diags->count;
     size_t saved_errs = s->diags->error_count;
     size_t saved_omitted = s->diags->omitted_count;
+    size_t saved_poly_noted = s->poly_noted_diag_end;
     size_t saved_steps = s->ct_steps;
     bool saved_hit = s->ct_step_limit_hit;
 
@@ -3754,6 +3757,7 @@ bool cev_sema_ct_try_eval_expr(Sema *s, const CevExpr *e, CtVal *out_val) {
         s->diags->count = saved_count;
         s->diags->error_count = saved_errs;
         s->diags->omitted_count = saved_omitted;
+        s->poly_noted_diag_end = saved_poly_noted;
         s->ct_steps = saved_steps;
         s->ct_step_limit_hit = saved_hit;
         return false;
