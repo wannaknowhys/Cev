@@ -7327,21 +7327,7 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                     "builtin '@__sleep_ms' requires hosted runtime (not available with '--runtime=none' / '--freestanding')");
                 return NULL;
             }
-            if (cev_str_eq_cstr(name, "@comptime")) {
             if (e->as.builtin.arg_count != 1u) {
-                cev_diag_errorf(s->diags, e->span,
-                                "'@comptime' expects 1 argument, got %zu",
-                                e->as.builtin.arg_count);
-                return NULL;
-            }
-            s->in_comptime_depth++;
-            SemaType *ct = check_expr(s, e->as.builtin.args[0]);
-            s->in_comptime_depth--;
-            if (ct == NULL) return NULL;
-            e->sema_type = ct;
-            return e->sema_type;
-        }
-        if (e->as.builtin.arg_count != 1u) {
                 cev_diag_errorf(s->diags, e->span,
                                 "builtin '@__sleep_ms' expects 1 argument (ms: u64), got %zu",
                                 e->as.builtin.arg_count);
@@ -7542,21 +7528,7 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                                 "'@mode_require' must be the first statement of a function body");
                 return NULL;
             }
-            if (cev_str_eq_cstr(name, "@comptime")) {
             if (e->as.builtin.arg_count != 1u) {
-                cev_diag_errorf(s->diags, e->span,
-                                "'@comptime' expects 1 argument, got %zu",
-                                e->as.builtin.arg_count);
-                return NULL;
-            }
-            s->in_comptime_depth++;
-            SemaType *ct = check_expr(s, e->as.builtin.args[0]);
-            s->in_comptime_depth--;
-            if (ct == NULL) return NULL;
-            e->sema_type = ct;
-            return e->sema_type;
-        }
-        if (e->as.builtin.arg_count != 1u) {
                 cev_diag_errorf(s->diags, e->span,
                                 "builtin '@mode_require' expects 1 argument, got %zu",
                                 e->as.builtin.arg_count);
@@ -7593,21 +7565,7 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                     "builtin '@offload' requires hosted runtime (not available with '--runtime=none' / '--freestanding')");
                 return NULL;
             }
-            if (cev_str_eq_cstr(name, "@comptime")) {
             if (e->as.builtin.arg_count != 1u) {
-                cev_diag_errorf(s->diags, e->span,
-                                "'@comptime' expects 1 argument, got %zu",
-                                e->as.builtin.arg_count);
-                return NULL;
-            }
-            s->in_comptime_depth++;
-            SemaType *ct = check_expr(s, e->as.builtin.args[0]);
-            s->in_comptime_depth--;
-            if (ct == NULL) return NULL;
-            e->sema_type = ct;
-            return e->sema_type;
-        }
-        if (e->as.builtin.arg_count != 1u) {
                 cev_diag_errorf(s->diags, e->span,
                                 "builtin '@offload' expects 1 call expression argument, got %zu",
                                 e->as.builtin.arg_count);
