@@ -1469,6 +1469,7 @@ static bool coerce_block_breaks_in_stmt(Sema *s, CevStmt *st, size_t block_id, S
     return true;
 }
 
+/* Coerce `e` to `target`. On failure, emits a precise diagnostic; callers must not emit a second error. */
 static bool coerce_expr(Sema *s, CevExpr *e, SemaType *target) {
     if (e == NULL || e->sema_type == NULL || target == NULL) {
         return false;
@@ -7361,8 +7362,6 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             SemaType *at = check_expr(s, e->as.builtin.args[0]);
             if (at == NULL) return NULL;
             if (!coerce_expr(s, e->as.builtin.args[0], s->ty_u64)) {
-                cev_diag_errorf(s->diags, e->as.builtin.args[0]->span,
-                                "builtin '@__sleep_ms' expects 'u64' duration in milliseconds");
                 return NULL;
             }
             e->sema_type = s->ty_void;
@@ -7412,28 +7411,21 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                 return NULL;
             }
             if (!coerce_expr(s, e->as.builtin.args[0], s->ty_u32)) {
-                cev_diag_errorf(s->diags, e->as.builtin.args[0]->span,
-                                "builtin '@__io_submit' arg 1 (op) expects 'u32'");
                 return NULL;
             }
             if (!coerce_expr(s, e->as.builtin.args[1], s->ty_i64)) {
-                cev_diag_errorf(s->diags, e->as.builtin.args[1]->span,
-                                "builtin '@__io_submit' arg 2 (handle) expects 'i64'");
                 return NULL;
             }
             if (at2->kind != STY_PTR) {
                 cev_diag_errorf(s->diags, e->as.builtin.args[2]->span,
-                                "builtin '@__io_submit' arg 3 (buf_ptr) expects a pointer");
+                                "builtin '@__io_submit' arg 3 (buf_ptr) expects a pointer, got '%s'",
+                                type_str(s, at2));
                 return NULL;
             }
             if (!coerce_expr(s, e->as.builtin.args[3], s->ty_usize)) {
-                cev_diag_errorf(s->diags, e->as.builtin.args[3]->span,
-                                "builtin '@__io_submit' arg 4 (buf_len) expects 'usize'");
                 return NULL;
             }
             if (!coerce_expr(s, e->as.builtin.args[4], s->ty_u64)) {
-                cev_diag_errorf(s->diags, e->as.builtin.args[4]->span,
-                                "builtin '@__io_submit' arg 5 (offset) expects 'u64'");
                 return NULL;
             }
             e->sema_type = s->ty_i64;
@@ -7490,9 +7482,6 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                 return NULL;
             }
             if (!coerce_expr(s, e->as.builtin.args[2], s->ty_usize)) {
-                cev_diag_errorf(s->diags, e->as.builtin.args[2]->span,
-                                "builtin '%.*s' arg 3 (len) expects 'usize'",
-                                (int)name.len, name.ptr);
                 return NULL;
             }
             e->sema_type = s->ty_void;
@@ -7533,14 +7522,9 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                 return NULL;
             }
             if (!coerce_expr(s, e->as.builtin.args[1], s->ty_u8)) {
-                cev_diag_errorf(s->diags, e->as.builtin.args[1]->span,
-                                "builtin '@memset' arg 2 (val) expects 'u8', got '%s'",
-                                type_str(s, at1));
                 return NULL;
             }
             if (!coerce_expr(s, e->as.builtin.args[2], s->ty_usize)) {
-                cev_diag_errorf(s->diags, e->as.builtin.args[2]->span,
-                                "builtin '@memset' arg 3 (len) expects 'usize'");
                 return NULL;
             }
             e->sema_type = s->ty_void;

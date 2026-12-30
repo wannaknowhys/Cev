@@ -1,4 +1,5 @@
-// EXPECT-ERROR: arg 2 (val) expects 'u8'
+// EXPECT-ERROR: type mismatch: expected 'u8', got 'i32'
+// FORBID-STDERR: builtin '@memset' arg 2
 sync fn bad(dst: .* u8, v: i32) {
     @memset(dst, v, 4);
 }

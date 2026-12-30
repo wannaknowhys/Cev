@@ -1,0 +1,4 @@
+// EXPECT-ERROR: builtin '@__io_submit' arg 3 (buf_ptr) expects a pointer, got 'int-literal'
+fn bad() {
+    _ = @__io_submit(1, 2, 3, 4, 5);
+}

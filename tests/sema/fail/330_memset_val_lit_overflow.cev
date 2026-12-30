@@ -1,0 +1,5 @@
+// EXPECT-ERROR: integer literal out of range for 'u8'
+// FORBID-STDERR: builtin '@memset' arg 2
+sync fn bad(dst: .* u8) {
+    @memset(dst, 256, 4);
+}
