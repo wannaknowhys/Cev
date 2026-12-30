@@ -40,7 +40,7 @@ struct PeerEngine {
     rx_closed: bool,
 }
 
-sync fn engine_init(alloc: mem.Allocator, key: u8, wait_for_rx: bool) PeerEngine {
+fn engine_init(alloc: mem.Allocator, key: u8, wait_for_rx: bool) PeerEngine {
     return PeerEngine {
         key: key,
         wait_for_rx_before_tx: wait_for_rx,
@@ -58,7 +58,7 @@ sync fn engine_init(alloc: mem.Allocator, key: u8, wait_for_rx: bool) PeerEngine
     };
 }
 
-sync fn engine_deinit(e: .* PeerEngine) {
+inline fn engine_deinit(e: .* PeerEngine) {
     buf.deinit(e.*.tx_plain.&);
     buf.deinit(e.*.tx_wire.&);
     buf.deinit(e.*.rx_wire.&);

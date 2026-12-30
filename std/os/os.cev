@@ -294,7 +294,7 @@ pub fn env(alloc: mem.Allocator) EnvList ! OsError {
     }
 }
 
-pub sync fn free_env(e: .* EnvList) {
+pub inline fn free_env(e: .* EnvList) {
     if (e.*.items.len > 0) {
         const bytes: [] u8 = e.*.items.ptr.@cast(.* u8)[0..(e.*.items.len * @size(EnvVar))];
         mem.free(e.*.alloc, bytes, @align(EnvVar));
@@ -390,7 +390,7 @@ pub sync fn args(alloc: mem.Allocator) Args ! OsError {
     });
 }
 
-pub sync fn free_args(a: .* Args) {
+pub inline fn free_args(a: .* Args) {
     if (a.*.items.len > 0) {
         const bytes: [] u8 = a.*.items.ptr.@cast(.* u8)[0..(a.*.items.len * @size(str))];
         mem.free(a.*.alloc, bytes, @align(str));
@@ -432,7 +432,7 @@ pub sync fn cwd(alloc: mem.Allocator) buf.Buf ! OsError {
     return .Other(0);
 }
 
-pub sync fn set_cwd(dir: str) void ! OsError {
+pub inline fn set_cwd(dir: str) void ! OsError {
     if (dir.len == 0) {
         return .Invalid;
     }

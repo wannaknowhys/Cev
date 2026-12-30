@@ -218,7 +218,7 @@ sync fn find_ext_dot(base: str) (usize, bool) {
     return (0, false);
 }
 
-pub sync fn extension_for(flavor: Flavor, p: str) str {
+pub inline fn extension_for(flavor: Flavor, p: str) str {
     const base: str = basename_for(flavor, p);
     const (dot, found) = find_ext_dot(base);
     if (@not(found)) {
@@ -235,7 +235,7 @@ pub inline fn extension_windows(p: str) str {
     return extension_for(.Windows, p);
 }
 
-pub sync fn stem_for(flavor: Flavor, p: str) str {
+pub inline fn stem_for(flavor: Flavor, p: str) str {
     const base: str = basename_for(flavor, p);
     const (dot, found) = find_ext_dot(base);
     if (@not(found)) {
@@ -335,7 +335,7 @@ sync fn normalize_into(flavor: Flavor, out: .* buf.Buf, p: str) void ! mem.Alloc
 }
 
 // Returns the lexically normalized form of `p` in a newly allocated Buf.
-pub sync fn normalize_for(flavor: Flavor, alloc: mem.Allocator, p: str) buf.Buf ! mem.AllocError {
+pub inline fn normalize_for(flavor: Flavor, alloc: mem.Allocator, p: str) buf.Buf ! mem.AllocError {
     var out: buf.Buf = buf.new(alloc);
     errdefer { buf.deinit(out.&); }
     normalize_into(flavor, out.&, p)!;
@@ -352,7 +352,7 @@ pub inline fn normalize_windows(alloc: mem.Allocator, p: str) buf.Buf ! mem.Allo
 
 // Returns the normalized join of `a` and `b` in a newly allocated Buf.
 // If `b` is absolute under `flavor`, `a` is replaced by `b`.
-pub sync fn join_for(flavor: Flavor, alloc: mem.Allocator, a: str, b: str) buf.Buf ! mem.AllocError {
+pub inline fn join_for(flavor: Flavor, alloc: mem.Allocator, a: str, b: str) buf.Buf ! mem.AllocError {
     if (is_absolute_for(flavor, b)) {
         return normalize_for(flavor, alloc, b);
     }

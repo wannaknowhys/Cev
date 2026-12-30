@@ -105,7 +105,7 @@ pub sync fn write_escaped_str(b: .* buf.Buf, s: str) void ! JsonError {
     return .Ok;
 }
 
-pub sync fn write_f64(b: .* buf.Buf, v: f64) void ! JsonError {
+pub inline fn write_f64(b: .* buf.Buf, v: f64) void ! JsonError {
     if (v != v) {
         return .NonFiniteFloat;
     }
@@ -601,7 +601,7 @@ sync fn parse_string_to_buf(p: .* Parser, out: .* buf.Buf) void ! JsonError {
 }
 
 // Parses a JSON string and returns an exact-sized owned copy in `alloc`.
-sync fn parse_owned_string(p: .* Parser, alloc: mem.Allocator) str ! JsonError {
+inline fn parse_owned_string(p: .* Parser, alloc: mem.Allocator) str ! JsonError {
     var tmp: buf.Buf = buf.new(alloc);
     defer buf.deinit(tmp.&);
     parse_string_to_buf(p, tmp.&)!;
@@ -684,7 +684,7 @@ sync fn scan_number(p: .* Parser) NumToken ! JsonError {
     });
 }
 
-sync fn parse_bool_val(p: .* Parser) bool ! JsonError {
+inline fn parse_bool_val(p: .* Parser) bool ! JsonError {
     skip_ws(p);
     const c: u8 = peek_byte(p)!;
     if (c == 't') {
@@ -698,7 +698,7 @@ sync fn parse_bool_val(p: .* Parser) bool ! JsonError {
     return .TypeMismatch(p.*.pos);
 }
 
-sync fn parse_i64_val(p: .* Parser) i64 ! JsonError {
+inline fn parse_i64_val(p: .* Parser) i64 ! JsonError {
     const tok: NumToken = scan_number(p)!;
     if (tok.is_float) {
         return .TypeMismatch(tok.start);
@@ -710,7 +710,7 @@ sync fn parse_i64_val(p: .* Parser) i64 ! JsonError {
     }
 }
 
-sync fn parse_u64_val(p: .* Parser) u64 ! JsonError {
+inline fn parse_u64_val(p: .* Parser) u64 ! JsonError {
     const tok: NumToken = scan_number(p)!;
     if (tok.is_float) {
         return .TypeMismatch(tok.start);
@@ -725,7 +725,7 @@ sync fn parse_u64_val(p: .* Parser) u64 ! JsonError {
     }
 }
 
-sync fn parse_f64_val(p: .* Parser) f64 ! JsonError {
+inline fn parse_f64_val(p: .* Parser) f64 ! JsonError {
     const tok: NumToken = scan_number(p)!;
     switch (str_mod.parse_f64(tok.text)) {
         case .Ok(v): {
@@ -1012,7 +1012,7 @@ sync fn parse_node_value(p: .* Parser, alloc: mem.Allocator) reflect.Node ! Json
     return .UnexpectedToken(p.*.pos);
 }
 
-pub sync fn parse_node(alloc: mem.Allocator, input: str, opts: ParseOptions) reflect.Node ! JsonError {
+pub inline fn parse_node(alloc: mem.Allocator, input: str, opts: ParseOptions) reflect.Node ! JsonError {
     var p: Parser = parser_init(input, opts)!;
     var root: reflect.Node = parse_node_value(p.&, alloc)!;
     errdefer reflect.deinit_node(alloc, root.&);
@@ -1027,7 +1027,7 @@ pub sync fn parse_node(alloc: mem.Allocator, input: str, opts: ParseOptions) ref
 // Zero-DOM compile-time polymorphic streaming static parser
 // =========================================================================
 
-sync fn check_signed_range(v: i64, bits: u16, pos: usize) void ! JsonError {
+inline fn check_signed_range(v: i64, bits: u16, pos: usize) void ! JsonError {
     if (bits == 8) {
         if ((v < -128) || (v > 127)) { return .IntegerOverflow(pos); }
     } else if (bits == 16) {
@@ -1038,7 +1038,7 @@ sync fn check_signed_range(v: i64, bits: u16, pos: usize) void ! JsonError {
     return .Ok;
 }
 
-sync fn check_unsigned_range(v: u64, bits: u16, pos: usize) void ! JsonError {
+inline fn check_unsigned_range(v: u64, bits: u16, pos: usize) void ! JsonError {
     if (bits == 8) {
         if (v > 255) { return .IntegerOverflow(pos); }
     } else if (bits == 16) {

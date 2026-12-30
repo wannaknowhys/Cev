@@ -39,7 +39,7 @@ pub typedef SourceHandle = reentrant(SourceCmd) usize ! IoError;
 
 extern sync fn cev_os_io_err_kind(os_err: i32) i32;
 
-pub sync fn map_os_err(code: i32) IoError {
+pub fn map_os_err(code: i32) IoError {
     if (code < 0) {
         return .Invalid(0);
     }

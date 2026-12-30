@@ -154,7 +154,7 @@ pub inline fn classify_rw_error(kind: i32,
     return io.classify_rw_error(kind, code, direct, buf_addr, len, offset);
 }
 
-sync fn map_rw_err(f: .* File, code: i32, buf_addr: usize, len: usize, offset: u64) IoError {
+inline fn map_rw_err(f: .* File, code: i32, buf_addr: usize, len: usize, offset: u64) IoError {
     if (code < 0) {
         return .Invalid(0);
     }
@@ -627,7 +627,7 @@ pub fn read_dir(alloc: mem.Allocator, p: str) DirList ! IoError {
     return .Other(0);
 }
 
-pub sync fn free_dir(d: .* DirList) {
+pub inline fn free_dir(d: .* DirList) {
     if (d.*.items.len > 0) {
         const bytes: [] u8 = d.*.items.ptr.@cast(.* u8)[0..(d.*.items.len * @size(DirEntry))];
         mem.free(d.*.alloc, bytes, @align(DirEntry));

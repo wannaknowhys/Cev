@@ -67,7 +67,7 @@ global const TRACK_VTABLE: mem.AllocatorVTable = mem.AllocatorVTable {
     free: track_free,
 };
 
-sync fn tracked_allocator(t: .* LeakTracker) mem.Allocator {
+inline fn tracked_allocator(t: .* LeakTracker) mem.Allocator {
     return mem.Allocator {
         ctx: t.@cast(.* void),
         vtable: TRACK_VTABLE.&,
