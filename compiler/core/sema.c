@@ -4411,6 +4411,7 @@ static bool ct_try_unroll_for(Sema *s, CevStmt *st, bool *out_ok) {
     size_t saved_dc = s->diags->count;
     size_t saved_ec = s->diags->error_count;
     size_t saved_oc = s->diags->omitted_count;
+    size_t saved_poly_noted = s->poly_noted_diag_end;
     s->speculative_diag_depth++;
     SemaType *probe_ty = check_expr(s, iter_probe);
     s->speculative_diag_depth--;
@@ -4418,6 +4419,7 @@ static bool ct_try_unroll_for(Sema *s, CevStmt *st, bool *out_ok) {
         s->diags->count = saved_dc;
         s->diags->error_count = saved_ec;
         s->diags->omitted_count = saved_oc;
+        s->poly_noted_diag_end = saved_poly_noted;
         return false;
     }
     /* Now actually check the real iter expression once. */
@@ -5026,7 +5028,7 @@ static SemaType *specialize_poly_inline_call(Sema *s, CevExpr *e, CevFnDecl *tmp
     if (!has_lit_subst) {
         for (size_t ci = 0u; ci < s->poly_spec_count; ci++) {
             const PolyInlineSpecEntry *ent = &s->poly_specs[ci];
-            if (ent->hash != shash || ent->tmpl != tmpl ||
+            if (ent->state == 0u || ent->hash != shash || ent->tmpl != tmpl ||
                 ent->rt_arg_count != rt_count || ent->ct_arg_count != ct_count) {
                 continue;
             }
@@ -5273,7 +5275,10 @@ static SemaType *specialize_poly_inline_call(Sema *s, CevExpr *e, CevFnDecl *tmp
     s->inferred_ret_expr_cap = saved_infer_cap;
 
     if (!ok || spec->resolved_ret_type == NULL) {
-        if (cache_idx != SIZE_MAX) s->poly_specs[cache_idx].state = 3u;
+        /* Never poison poly_specs with FAILED during a speculative probe that rolls back diagnostics. */
+        if (cache_idx != SIZE_MAX) {
+            s->poly_specs[cache_idx].state = (s->speculative_diag_depth > 0u) ? 0u : 3u;
+        }
         return NULL;
     }
 

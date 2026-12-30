@@ -1,0 +1,17 @@
+// EXPECT-ERROR: unknown package alias 'io'
+// FORBID-STDERR: instantiation of 'bad_poly(i32)' failed
+// Sibling regression to 332: the speculative `for` iter probe (`ct_try_unroll_for` Case B)
+// rolls back diagnostics on failure and must not poison `poly_specs` with a FAILED entry
+// that suppresses the root-cause diagnostic during normal type-checking.
+
+inline fn bad_poly(x) {
+    const _h: io.Missing = 0;
+    return x;
+}
+
+fn main() i32 {
+    for (v in bad_poly(3.@cast(i32))) {
+        return v;
+    }
+    return 0;
+}

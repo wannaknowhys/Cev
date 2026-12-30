@@ -2389,6 +2389,7 @@ static bool ct_eval_expr(Sema *s, CtEvalCtx *ctx, const CevExpr *e, SemaType *hi
             s->diags->omitted_count = saved_oc;
             CevExpr *clone = cev_ast_clone_expr(e->as.field.target, s->arena, s->diags);
             if (clone != NULL) {
+                size_t saved_poly_noted = s->poly_noted_diag_end;
                 s->speculative_diag_depth++;
                 SemaType *tt = cev_sema_check_expr_type_only(s, clone);
                 s->speculative_diag_depth--;
@@ -2403,6 +2404,7 @@ static bool ct_eval_expr(Sema *s, CtEvalCtx *ctx, const CevExpr *e, SemaType *hi
                     out->i64 = (int64_t)len;
                     return true;
                 }
+                s->poly_noted_diag_end = saved_poly_noted;
             }
             s->diags->count = saved_dc;
             s->diags->error_count = saved_ec;

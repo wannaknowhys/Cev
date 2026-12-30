@@ -137,7 +137,7 @@ typedef struct {
     CtVal *ct_args;
     size_t ct_arg_count;
     uint64_t hash;
-    uint8_t state; /* 1 = SPECIALIZING, 2 = DONE, 3 = FAILED */
+    uint8_t state; /* 0 = evicted (speculative failure), 1 = SPECIALIZING, 2 = DONE, 3 = FAILED */
     CevFnDecl *spec_fn;
 } PolyInlineSpecEntry;
 
