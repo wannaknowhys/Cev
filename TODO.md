@@ -1,7 +1,7 @@
 # Cev TODO（放行边界与后续演进待办）
 
 > 与根目录 [`DESIGN.md`](DESIGN.md)（专题分章见 [`docs/design/`](docs/design/)）、[`DONE.md`](DONE.md) 并列维护，记录已明确“暂时放行”的工程边界及后续排期任务；已完成并验证的条目按规范原文归档至 `DONE.md`。
-> 基线：GitHub Actions 9-job CI（Linux LLVM 19–22 含 LLVM 22 `--require-io-uring`、Windows Clang+MSVC 差分、macOS arm64 Homebrew LLVM、Alpine musl 静态构建、Linux ASan+UBSan 全范围、Linux TSan runtime+e2e）全套测试 `-Werror` 零警告通过（`reentrant fn`、`?T` niche、包级 `init()`/`fini()`、元组与多态 `inline fn`、`comptime fn` 与静态反射 `TypeNode`/`Node`、`std/mem`、`std/vec`、`std/str`、`std/buf`、`std/fmt`、`std/json`、`std/path`、`std/io`、`std/pipe`、`std/stdio`、`std/os`、`std/fs` `io_uring`/IOCP、`std/log`、`std/time`、`std/cpu`、hosted/embedded 信号隔离、`@offload` 挂起亲和性、`--sanitize` IR 插桩与 Debug/ReleaseSafe 运行时状态断言）。
+> 基线：GitHub Actions 9-job CI（Linux LLVM 19–22 含 LLVM 22 `--require-io-uring`、Windows Clang+MSVC 差分、macOS arm64 Homebrew LLVM、Alpine musl 静态构建、Linux ASan+UBSan 全范围、Linux TSan runtime+e2e）全套测试 `-Werror` 零警告通过，并已接入每日 ASan+UBSan 变异 fuzz 与每周并发 soak（`Nightly Fuzz & Weekly Soak`）验证体系（`reentrant fn`、`?T` niche、包级 `init()`/`fini()`、元组与多态 `inline fn`、`comptime fn` 与静态反射 `TypeNode`/`Node`、`std/mem`、`std/vec`、`std/str`、`std/buf`、`std/fmt`、`std/json`、`std/path`、`std/io`、`std/pipe`、`std/stdio`、`std/os`、`std/fs` `io_uring`/IOCP、`std/log`、`std/time`、`std/cpu`、hosted/embedded 信号隔离、`@offload` 挂起亲和性、`--sanitize` IR 插桩与 Debug/ReleaseSafe 运行时状态断言）。
 
 ---
 
@@ -26,13 +26,6 @@
 - [ ] **C FFI 聚合类型按值跨界拦截放行**（`compiler/core/sema.c` `check_c_abi_type`、`DESIGN.md` §11）
   - 现状：`extern` 边界当前拒绝按值传/返 `str`、数组、带载荷 `enum` 与 `struct`（要求显式传指针 `.* T` 与 `.ptr`/`.len`）；bodyless `extern sync fn` 已支持 C 可变参数调用 `...`（Step 3D-1）。
   - 待办：若后续需直连按值传小结构体的 C 库，需在 `codegen_ll` 补齐目标平台 C ABI 前端分类降级（Win64 `<= 8B` 整数寄存器 / `> 8B` 隐式指针 vs SysV x86_64 eightbyte 拆分）；同步评估 `extern union` 裸联合体与 C11 匿名成员 FFI 边界提升。
-
-
-- [x] **编译器全分支 `return` 后死代码 / unreachable 诊断警告（P2，不阻断主线）**
-  - 已落地：sema 层在函数体与语句块遍历中检测 `return` / `break` / `continue` / 全分支终结 `if` / 穷尽 `switch` 后的不可达语句，发出单条 `warning: unreachable statement`（`comptime` 折叠分支、`poly inline` 实例化体与带标签块出口自动豁免）；已纳入 `run_e2e_tests.py` 回归检查。
-
-- [x] **测试文档卫生（P2，不阻断主线）**
-  - 已落地：补齐 `14`/`15`/`19`/`23`/`27` 五个 e2e 用例的 `Language guarantee` / `Compiler implementation note` 双段头注释；`run_e2e_tests.py` 已新增 `--only=<lang|compiler|pkg>` 与 `--filter=<substr>` 过滤参数。
 
 - [ ] **Apple Silicon 128B cache line 伪共享评估与微基准（P2，纯性能项，不影响正确性）**（`runtime/cev_rt.h`、`runtime/cev_os.c`、`runtime/cev_rt.c`）
   - 现状：`CevRing` 当前按 64B 缓存行隔离 `enqueue_pos`（0..64）与 `dequeue_pos`（64..128），在 128B cache line 的 Apple Silicon 上两者落入同一缓存行；`ring->slots` / `ring->seqs`（SoA `uint64_t[]`，相邻 16 槽共用一条 128B 线）与 `CevWorker` 数组当前按 64B 对齐。

@@ -115,3 +115,11 @@
   - 现状：`switch` 当前仅支持单层变体解构；遇到 `T ! E` 嵌套带载荷枚举时，被迫手写双层 `switch` 并重复 `else` 分支。
   - 已积累真实调用方痛点（≥3 处）：`std/pipe/pipe.cev`（多处 `Reply ! io.IoError` 分发）、`examples/duplex_actor.cev`（`rx_port`、`duplex_drain`）、`std/fs`（内部结果分发）；后续评估 `pattern-tuple` Step 2 时一并立项。
   - *完成日期（2026-12-29）*：已落地 `compiler/core/sema_pattern.{h,c}` Maranget 模式矩阵与全链路 `parser`/`sema`/`sema_escape`/`mir_lower` 支持，一次补齐嵌套枚举/`Result`/`?T`/元组/`bool`/`()` 模式、带载荷一致绑定 or-pattern、编译期 `const` `case`、整数/字符区间（`..`/`..=`/开放区间）全值域穷尽与具体反例见证诊断（禁运行期变量 `case`、禁 `guard`、不放宽穷尽性）。
+
+## 2026-12-30 — P2 诊断与测试文档卫生收口（2026-12-30 从 `TODO.md` 原文归档）
+
+- [x] **编译器全分支 `return` 后死代码 / unreachable 诊断警告（P2，不阻断主线）**（完成日期：2026-12-30）
+  - 已落地：sema 层在函数体与语句块遍历中检测 `return` / `break` / `continue` / 全分支终结 `if` / 穷尽 `switch` 后的不可达语句，发出单条 `warning: unreachable statement`（`comptime` 折叠分支、`poly inline` 实例化体与带标签块出口自动豁免）；已纳入 `run_e2e_tests.py` 回归检查。
+
+- [x] **测试文档卫生（P2，不阻断主线）**（完成日期：2026-12-30）
+  - 已落地：补齐 `14`/`15`/`19`/`23`/`27` 五个 e2e 用例的 `Language guarantee` / `Compiler implementation note` 双段头注释；`run_e2e_tests.py` 已新增 `--only=<lang|compiler|pkg>` 与 `--filter=<substr>` 过滤参数。
