@@ -2,6 +2,10 @@
 // deterministic detached loser drain AFTER all 64 helper frames are freed,
 // and 4-way scalar race draining during runtime shutdown.
 // Uses global var + atomic load/store for race-free loser synchronization.
+// Language guarantee: await.any returns the first completed branch's value immediately while
+// detached losing branches continue safely to completion without corrupting freed caller state.
+// Compiler implementation note: CevAwaitAnyFrame detached staging slots and >16B sret layout
+// are runtime/lowering details; user code only relies on memory-safe detached loser completion.
 
 struct BigRace {
     tag: u64,

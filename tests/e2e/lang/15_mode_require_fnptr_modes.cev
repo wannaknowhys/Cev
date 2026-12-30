@@ -1,5 +1,9 @@
 // Verify @mode_require(offload) runtime trap via indirect fn ptr in Debug/ReleaseSafe
 // and check elision in ReleaseFast/ReleaseSmall.
+// Language guarantee: Calling a @mode_require(offload) function outside @offload(...) is a
+// contract violation (traps in Debug/ReleaseSafe; unchecked UB in ReleaseFast/ReleaseSmall).
+// Compiler implementation note: Direct calls are rejected statically by sema; indirect calls
+// through function pointers rely on runtime mode-flag checks in safe build modes.
 
 fn must_be_offloaded() i32 {
     @mode_require(offload);

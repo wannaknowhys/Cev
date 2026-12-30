@@ -1,6 +1,10 @@
 // E2E test: emergency signal (SIGTERM on POSIX / CTRL_BREAK_EVENT on Windows)
 // unwinds the runtime immediately without draining pending tasks, skips
 // sync fn on_exit, and exits with 143.
+// Language guarantee: Emergency termination signals abort pending task draining immediately,
+// bypass sync fn on_exit, and exit with status 143.
+// Compiler implementation note: Platform signal delivery uses SIGTERM on POSIX and
+// CTRL_BREAK_EVENT via SetConsoleCtrlHandler on Windows in the hosted runtime.
 
 const time = import "std/time";
 fn bg_sleeper() {

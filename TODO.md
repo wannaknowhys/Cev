@@ -28,12 +28,11 @@
   - 待办：若后续需直连按值传小结构体的 C 库，需在 `codegen_ll` 补齐目标平台 C ABI 前端分类降级（Win64 `<= 8B` 整数寄存器 / `> 8B` 隐式指针 vs SysV x86_64 eightbyte 拆分）；同步评估 `extern union` 裸联合体与 C11 匿名成员 FFI 边界提升。
 
 
-- [ ] **编译器全分支 `return` 后死代码 / unreachable 诊断警告（P2，不阻断主线）**
-  - 现状：sema 已支持穷尽 `switch` 各分支均 `return` 时无需尾随 `return`，但若手写多余尾随 `return` 目前静默忽略。
-  - 待办：后续在 MIR/sema 补齐 unreachable statement 警告。
+- [x] **编译器全分支 `return` 后死代码 / unreachable 诊断警告（P2，不阻断主线）**
+  - 已落地：sema 层在函数体与语句块遍历中检测 `return` / `break` / `continue` / 全分支终结 `if` / 穷尽 `switch` 后的不可达语句，发出单条 `warning: unreachable statement`（`comptime` 折叠分支、`poly inline` 实例化体与带标签块出口自动豁免）；已纳入 `run_e2e_tests.py` 回归检查。
 
-- [ ] **测试文档卫生（P2，不阻断主线）**
-  - 将 `Language guarantee` / `Compiler implementation note` 双段头注释推广至剩余 e2e 文件（`14`/`15`/`19`/`23`/`27`）；按需为 `run_e2e_tests.py` 增加 `--only=lang|compiler` 过滤参数。
+- [x] **测试文档卫生（P2，不阻断主线）**
+  - 已落地：补齐 `14`/`15`/`19`/`23`/`27` 五个 e2e 用例的 `Language guarantee` / `Compiler implementation note` 双段头注释；`run_e2e_tests.py` 已新增 `--only=<lang|compiler|pkg>` 与 `--filter=<substr>` 过滤参数。
 
 - [ ] **Apple Silicon 128B cache line 伪共享评估与微基准（P2，纯性能项，不影响正确性）**（`runtime/cev_rt.h`、`runtime/cev_os.c`、`runtime/cev_rt.c`）
   - 现状：`CevRing` 当前按 64B 缓存行隔离 `enqueue_pos`（0..64）与 `dequeue_pos`（64..128），在 128B cache line 的 Apple Silicon 上两者落入同一缓存行；`ring->slots` / `ring->seqs`（SoA `uint64_t[]`，相邻 16 槽共用一条 128B 线）与 `CevWorker` 数组当前按 64B 对齐。

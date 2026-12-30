@@ -1,5 +1,10 @@
 // Verify extern sync fn direct C ABI calls, C qsort callback export, blocking extern await fn
 // thread-pool offload, and @offload(...) single-thread TLS pinning.
+// Language guarantee: extern sync fn calls directly via C ABI without suspending; extern await fn
+// runs without blocking async workers; @offload(...) pins execution of a @mode_require(offload)
+// function and its transitive calls to a single dedicated OS thread preserving OS TLS.
+// Compiler implementation note: Offload thread-pool scheduling and blocking worker dispatch are
+// runtime implementation details; only single-thread affinity and non-blocking worker progress are guaranteed.
 
 extern sync fn abs(x: i32) i32;
 extern sync fn strlen(s: .* const u8) usize;

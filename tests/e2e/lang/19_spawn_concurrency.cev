@@ -1,5 +1,9 @@
 // Verify spawn: tiny callee forced to Track 2, >32B args + >16B sret return,
 // loop spawning, and runtime drain after main returns.
+// Language guarantee: Spawned tasks execute concurrently with arbitrary parameter/return sizes,
+// and normal process exit drains all spawned tasks before terminating.
+// Compiler implementation note: Track 2 frame promotion for tiny spawn callees and >32B arg /
+// >16B sret staging layouts are internal lowering details, not user-visible language guarantees.
 
 struct BigRet {
     a: u64,
