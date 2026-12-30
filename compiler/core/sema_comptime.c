@@ -2292,26 +2292,18 @@ static bool ct_eval_expr(Sema *s, CtEvalCtx *ctx, const CevExpr *e, SemaType *hi
                                 (ctx == NULL || ctx->fn == NULL) &&
                                 s->cur_fn != NULL &&
                                 ct_expr_is_pure_place(e->as.field.target);
-        size_t saved_dc = s->diags->count;
-        size_t saved_ec = s->diags->error_count;
-        size_t saved_oc = s->diags->omitted_count;
-        size_t saved_poly_noted = s->poly_noted_diag_end;
 
         if (e->as.field.target->kind == EXPR_POSTFIX_INDEX) {
             CtVal base;
-            if (can_probe_rt_len) s->speculative_diag_depth++;
+            SemaDiagCheckpoint cp = {0};
+            if (can_probe_rt_len) sema_diag_checkpoint_begin(s, &cp);
             bool base_ok = ct_eval_expr(s, ctx, e->as.field.target, NULL, &base);
-            if (can_probe_rt_len) s->speculative_diag_depth--;
-            if (base_ok) {
-                if (ct_eval_refl_member(s, &base, e->as.field.field, out)) {
-                    return true;
-                }
+            if (base_ok && ct_eval_refl_member(s, &base, e->as.field.field, out)) {
+                if (can_probe_rt_len) sema_diag_checkpoint_commit(s, &cp);
+                return true;
             }
             if (!can_probe_rt_len) return false;
-            s->diags->count = saved_dc;
-            s->diags->error_count = saved_ec;
-            s->diags->omitted_count = saved_oc;
-            s->poly_noted_diag_end = saved_poly_noted;
+            sema_diag_checkpoint_rollback(s, &cp);
         } else if (e->as.field.target->kind == EXPR_POSTFIX_FIELD &&
                    e->as.field.target->as.field.target->kind == EXPR_IDENT &&
                    cev_str_eq_cstr(e->as.field.field, "len")) {
@@ -2386,15 +2378,11 @@ static bool ct_eval_expr(Sema *s, CtEvalCtx *ctx, const CevExpr *e, SemaType *hi
             }
         }
         if (can_probe_rt_len) {
-            s->diags->count = saved_dc;
-            s->diags->error_count = saved_ec;
-            s->diags->omitted_count = saved_oc;
-            s->poly_noted_diag_end = saved_poly_noted;
+            SemaDiagCheckpoint cp;
+            sema_diag_checkpoint_begin(s, &cp);
             CevExpr *clone = cev_ast_clone_expr(e->as.field.target, s->arena, s->diags);
             if (clone != NULL) {
-                s->speculative_diag_depth++;
                 SemaType *tt = cev_sema_check_expr_type_only(s, clone);
-                s->speculative_diag_depth--;
                 if (tt != NULL && (tt->kind == STY_ARRAY || tt->kind == STY_TUPLE || tt->kind == STY_VOID)) {
                     uint64_t len = (tt->kind == STY_ARRAY)
                                        ? tt->as.array.len
@@ -2404,13 +2392,11 @@ static bool ct_eval_expr(Sema *s, CtEvalCtx *ctx, const CevExpr *e, SemaType *hi
                     out->is_signed = false;
                     out->u64 = len;
                     out->i64 = (int64_t)len;
+                    sema_diag_checkpoint_commit(s, &cp);
                     return true;
                 }
             }
-            s->diags->count = saved_dc;
-            s->diags->error_count = saved_ec;
-            s->diags->omitted_count = saved_oc;
-            s->poly_noted_diag_end = saved_poly_noted;
+            sema_diag_checkpoint_rollback(s, &cp);
         }
         cev_diag_errorf(s->diags, e->span, "unsupported field expression in comptime evaluation");
         return false;
@@ -3731,10 +3717,8 @@ bool cev_sema_ct_eval_scalar_arg(Sema *s, const CevExpr *arg, SemaType *target_t
 
 bool cev_sema_ct_try_eval_expr(Sema *s, const CevExpr *e, CtVal *out_val) {
     if (e == NULL || s->diags->oom) return false;
-    size_t saved_count = s->diags->count;
-    size_t saved_errs = s->diags->error_count;
-    size_t saved_omitted = s->diags->omitted_count;
-    size_t saved_poly_noted = s->poly_noted_diag_end;
+    SemaDiagCheckpoint cp;
+    sema_diag_checkpoint_begin(s, &cp);
     size_t saved_steps = s->ct_steps;
     bool saved_hit = s->ct_step_limit_hit;
 
@@ -3748,20 +3732,16 @@ bool cev_sema_ct_try_eval_expr(Sema *s, const CevExpr *e, CtVal *out_val) {
     }
     CtVal res;
     memset(&res, 0, sizeof(res));
-    s->speculative_diag_depth++;
     bool ok = ct_eval_expr(s, s->ct_ctx, e, NULL, &res);
-    s->speculative_diag_depth--;
     s->ct_ctx = saved_ctx;
 
-    if (!ok || s->diags->error_count > saved_errs) {
-        s->diags->count = saved_count;
-        s->diags->error_count = saved_errs;
-        s->diags->omitted_count = saved_omitted;
-        s->poly_noted_diag_end = saved_poly_noted;
+    if (!ok || s->diags->error_count > cp.error_count) {
+        sema_diag_checkpoint_rollback(s, &cp);
         s->ct_steps = saved_steps;
         s->ct_step_limit_hit = saved_hit;
         return false;
     }
+    sema_diag_checkpoint_commit(s, &cp);
     *out_val = res;
     return true;
 }

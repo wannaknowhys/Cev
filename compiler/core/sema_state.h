@@ -216,6 +216,44 @@ typedef struct {
     size_t next_result_id;
 } Sema;
 
+typedef struct {
+    size_t diag_count;
+    size_t error_count;
+    size_t omitted_count;
+    size_t poly_noted_diag_end;
+    size_t depth;
+} SemaDiagCheckpoint;
+
+/*
+ * Begin a speculative diagnostic probe that may roll back s->diags on failure.
+ * Invariants:
+ *   1. Add any new diagnostic-companion state to SemaDiagCheckpoint here instead
+ *      of hand-writing save/restore logic at probe call sites.
+ *   2. Any new failure-cache write site must check s->speculative_diag_depth and
+ *      must not write a FAILED entry while speculative_diag_depth > 0
+ *      (currently 3 sites: ct_cache, global_ct_state, poly_specs).
+ */
+static inline void sema_diag_checkpoint_begin(Sema *s, SemaDiagCheckpoint *cp) {
+    cp->diag_count = s->diags->count;
+    cp->error_count = s->diags->error_count;
+    cp->omitted_count = s->diags->omitted_count;
+    cp->poly_noted_diag_end = s->poly_noted_diag_end;
+    cp->depth = s->speculative_diag_depth;
+    s->speculative_diag_depth++;
+}
+
+static inline void sema_diag_checkpoint_rollback(Sema *s, const SemaDiagCheckpoint *cp) {
+    s->diags->count = cp->diag_count;
+    s->diags->error_count = cp->error_count;
+    s->diags->omitted_count = cp->omitted_count;
+    s->poly_noted_diag_end = cp->poly_noted_diag_end;
+    s->speculative_diag_depth = cp->depth;
+}
+
+static inline void sema_diag_checkpoint_commit(Sema *s, const SemaDiagCheckpoint *cp) {
+    s->speculative_diag_depth = cp->depth;
+}
+
 /* Helpers provided by sema.c for sema_comptime.c */
 SemaType *cev_sema_make_type(Sema *s, SemaTypeKind kind);
 bool cev_sema_same_base_type(const SemaType *a, const SemaType *b, bool check_const);

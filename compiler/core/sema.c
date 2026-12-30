@@ -4408,20 +4408,14 @@ static bool ct_try_unroll_for(Sema *s, CevStmt *st, bool *out_ok) {
     /* Case B: Heterogeneous tuple or empty 0-tuple (args...) */
     CevExpr *iter_probe = cev_ast_clone_expr(iter, s->arena, s->diags);
     if (iter_probe == NULL) { *out_ok = false; return true; }
-    size_t saved_dc = s->diags->count;
-    size_t saved_ec = s->diags->error_count;
-    size_t saved_oc = s->diags->omitted_count;
-    size_t saved_poly_noted = s->poly_noted_diag_end;
-    s->speculative_diag_depth++;
+    SemaDiagCheckpoint cp;
+    sema_diag_checkpoint_begin(s, &cp);
     SemaType *probe_ty = check_expr(s, iter_probe);
-    s->speculative_diag_depth--;
     if (probe_ty == NULL || (probe_ty->kind != STY_TUPLE && probe_ty->kind != STY_VOID)) {
-        s->diags->count = saved_dc;
-        s->diags->error_count = saved_ec;
-        s->diags->omitted_count = saved_oc;
-        s->poly_noted_diag_end = saved_poly_noted;
+        sema_diag_checkpoint_rollback(s, &cp);
         return false;
     }
+    sema_diag_checkpoint_commit(s, &cp);
     /* Now actually check the real iter expression once. */
     SemaType *it = check_expr(s, iter);
     if (it == NULL) { *out_ok = false; return true; }
