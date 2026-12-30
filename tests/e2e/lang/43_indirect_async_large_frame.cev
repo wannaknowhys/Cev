@@ -1,5 +1,6 @@
 // P0-1 regression: indirect async fn pointer calls must allocate exact frame size
-// via %CevAsyncFnDesc rather than hardcoded 2048B.
+// via %CevAsyncFnDesc rather than hardcoded 2048B (covering await, spawn, await.all,
+// await.any, both sides of the 2048B slab/oversize boundary, and >32B args packing).
 
 const time = import "std/time";
 global var g_ok: i32 = 0;
@@ -43,6 +44,83 @@ fn big_void(seed: i32) {
     }
 }
 
+// Frame size just below 2048B (stays in slab size-class 5: <= 2048B).
+fn border_below(seed: i32) i32 {
+    var buf: [460] i32;
+    var i: usize = 0;
+    while (i < buf.len) {
+        buf[i] = seed + i.@cast(i32);
+        i += 1;
+    }
+    time.sleep_ms(5);
+    var s: i32 = 0;
+    i = 0;
+    while (i < buf.len) {
+        s += buf[i];
+        i += 1;
+    }
+    return s;
+}
+
+// Frame size just above 2048B (crosses into CEV_SLAB_OVERSIZE aligned alloc).
+fn border_above(seed: i32) i32 {
+    var buf: [500] i32;
+    var i: usize = 0;
+    while (i < buf.len) {
+        buf[i] = seed + i.@cast(i32);
+        i += 1;
+    }
+    time.sleep_ms(5);
+    var s: i32 = 0;
+    i = 0;
+    while (i < buf.len) {
+        s += buf[i];
+        i += 1;
+    }
+    return s;
+}
+
+// Large frame (>2048B) + >32B args (48B) to exercise total = fsz + abytes and pack_dst = child + fsz.
+fn big_many_args(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) i64 {
+    var buf: [600] i32;
+    const base: i32 = (a + b + c + d + e + f).@cast(i32);
+    var i: usize = 0;
+    while (i < buf.len) {
+        buf[i] = base;
+        i += 1;
+    }
+    time.sleep_ms(5);
+    var s: i64 = 0;
+    i = 0;
+    while (i < buf.len) {
+        s += buf[i].@cast(i64);
+        i += 1;
+    }
+    return s;
+}
+
+fn big_many_args_void(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) {
+    var buf: [600] i32;
+    const base: i32 = (a + b + c + d + e + f).@cast(i32);
+    var i: usize = 0;
+    while (i < buf.len) {
+        buf[i] = base;
+        i += 1;
+    }
+    time.sleep_ms(5);
+    var s: i64 = 0;
+    i = 0;
+    while (i < buf.len) {
+        s += buf[i].@cast(i64);
+        i += 1;
+    }
+    if (s == base.@cast(i64) * 600) {
+        _ = @atomic_fetch_add(g_ok.&, 1);
+    } else {
+        _ = @atomic_fetch_add(g_bad.&, 1);
+    }
+}
+
 fn run_call(f: fn(i32) i32, seed: i32) {
     const r: i32 = f(seed);
     if (r == seed * 2000) {
@@ -55,8 +133,12 @@ fn run_call(f: fn(i32) i32, seed: i32) {
 fn main() i32 {
     const f_val: fn(i32) i32 = big;
     const f_void: fn(i32) = big_void;
+    const f_below: fn(i32) i32 = border_below;
+    const f_above: fn(i32) i32 = border_above;
+    const f_many: fn(i64, i64, i64, i64, i64, i64) i64 = big_many_args;
+    const f_many_void: fn(i64, i64, i64, i64, i64, i64) = big_many_args_void;
 
-    // 1. 16 concurrent indirect calls with large frame
+    // 1. 16 concurrent indirect calls with large frame (8KB)
     var i: i32 = 0;
     while (i < 16) {
         spawn run_call(f_val, i + 1);
@@ -70,22 +152,61 @@ fn main() i32 {
         i += 1;
     }
 
-    // 3. Indirect await.all of 8KB-frame async fns
+    // 3. Indirect spawn with >32B args (48B) + >2048B frame
+    spawn f_many_void(1, 2, 3, 4, 5, 6);
+    spawn f_many_void(10, 20, 30, 40, 50, 60);
+
+    // 4. Indirect await.all of 8KB-frame async fns
     const res: (i32, i32) = await.all(f_val(7), f_val(9));
     if ((res.0 != 14000) || (res.1 != 18000)) {
         @print("FAIL_AWAIT_ALL\n");
         return 1;
     }
 
-    // Wait for spawned tasks (main returns and runtime drains active_tasks,
-    // check via sleep + on-exit or simple poll loop).
+    // 5. Indirect await.any of 8KB-frame async fns
+    const any_res: i32 = await.any(f_val(3), f_val(5));
+    if ((any_res != 6000) && (any_res != 10000)) {
+        @print("FAIL_AWAIT_ANY\n");
+        return 3;
+    }
+
+    // 6. Both sides of the 2048B slab/oversize boundary via indirect await & await.all
+    const exp_below: i32 = 460 * 10 + (460 * 459) / 2;
+    const exp_above: i32 = 500 * 10 + (500 * 499) / 2;
+    const b_pair: (i32, i32) = await.all(f_below(10), f_above(10));
+    if ((b_pair.0 != exp_below) || (b_pair.1 != exp_above)) {
+        @print("FAIL_BOUNDARY_AWAIT_ALL\n");
+        return 4;
+    }
+    if ((f_below(10) != exp_below) || (f_above(10) != exp_above)) {
+        @print("FAIL_BOUNDARY_AWAIT\n");
+        return 5;
+    }
+
+    // 7. Indirect await / await.all / await.any with >32B args + >2048B frame
+    if (f_many(1, 2, 3, 4, 5, 6) != 21 * 600) {
+        @print("FAIL_MANY_AWAIT\n");
+        return 6;
+    }
+    const m_pair: (i64, i64) = await.all(f_many(1, 1, 1, 1, 1, 1), f_many(2, 2, 2, 2, 2, 2));
+    if ((m_pair.0 != 6 * 600) || (m_pair.1 != 12 * 600)) {
+        @print("FAIL_MANY_AWAIT_ALL\n");
+        return 7;
+    }
+    const m_any: i64 = await.any(f_many(3, 3, 3, 3, 3, 3), f_many(4, 4, 4, 4, 4, 4));
+    if ((m_any != 18 * 600) && (m_any != 24 * 600)) {
+        @print("FAIL_MANY_AWAIT_ANY\n");
+        return 8;
+    }
+
+    // Wait for 16 + 4 + 2 = 22 spawned tasks
     var spins: i32 = 0;
-    while ((@atomic_load(g_ok.&) + @atomic_load(g_bad.&) < 20) && (spins < 500)) {
+    while ((@atomic_load(g_ok.&) + @atomic_load(g_bad.&) < 22) && (spins < 500)) {
         time.sleep_ms(5);
         spins += 1;
     }
 
-    if ((@atomic_load(g_ok.&) != 20) || (@atomic_load(g_bad.&) != 0)) {
+    if ((@atomic_load(g_ok.&) != 22) || (@atomic_load(g_bad.&) != 0)) {
         @print("FAIL_INDIRECT_LARGE_FRAME\n");
         return 2;
     }

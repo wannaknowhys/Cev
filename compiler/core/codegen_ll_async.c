@@ -1184,7 +1184,7 @@ static void emit_await_group(LlCg *cg, MirBlockId bb_id, const MirTerm *term) {
         const char *indirect_ext_fn = NULL;
 
         const char *tg_val = cev_llcg_fresh_tmp(cg);
-        const char *fsz = NULL;
+        const char *fsz;
         if (is_ext_await) {
             char step_sym[64];
             const CevFnDecl *decl = is_direct ? br->callee.as.fn_decl : NULL;
@@ -1285,22 +1285,13 @@ static void emit_await_group(LlCg *cg, MirBlockId bb_id, const MirTerm *term) {
             cev_ll_gep_struct(&cg->body_buf, ud_p, "%CevSqe", sqe_p, CEV_SQE_IDX_USER_DATA);
             cev_ll_store(&cg->body_buf, "i64", af_i, ud_p, 8u);
             cev_ll_gep_struct(&cg->body_buf, ax_p, "%CevSqe", sqe_p, CEV_SQE_IDX_AUX);
-            if (fsz != NULL) {
-                cev_ll_store(&cg->body_buf, "i64", fsz, ax_p, 8u);
-            } else {
-                cev_ll_store(&cg->body_buf, "i64", "2048", ax_p, 8u);
-            }
+            cev_ll_store(&cg->body_buf, "i64", fsz, ax_p, 8u);
             cev_buf_printf(&cg->body_buf,
                            "  call preserve_nonecc void @cev_sq_submit_new(ptr %%w, ptr %s)\n", sqe_p);
         } else {
             const char *total = cev_llcg_fresh_tmp(cg);
-            if (fsz != NULL) {
-                cev_buf_printf(&cg->body_buf, "  %s = add i64 %s, %llu\n",
-                               total, fsz, (unsigned long long)abytes);
-            } else {
-                cev_buf_printf(&cg->body_buf, "  %s = add i64 2048, %llu\n",
-                               total, (unsigned long long)abytes);
-            }
+            cev_buf_printf(&cg->body_buf, "  %s = add i64 %s, %llu\n",
+                           total, fsz, (unsigned long long)abytes);
             const char *child = cev_llcg_fresh_tmp(cg);
             cev_buf_printf(&cg->body_buf,
                            "  %s = call preserve_nonecc ptr @cev_frame_alloc(ptr %%w, i64 %s)\n",
@@ -1321,11 +1312,7 @@ static void emit_await_group(LlCg *cg, MirBlockId bb_id, const MirTerm *term) {
             cev_buf_printf(&cg->body_buf, "  store i16 %u, ptr %s, align 2\n", bi, ps_p);
 
             const char *pack_dst = cev_llcg_fresh_tmp(cg);
-            if (fsz != NULL) {
-                cev_ll_gep_elem(&cg->body_buf, pack_dst, "i8", child, "i64", fsz);
-            } else {
-                cev_ll_gep_byte(&cg->body_buf, pack_dst, child, 2048u);
-            }
+            cev_ll_gep_elem(&cg->body_buf, pack_dst, "i8", child, "i64", fsz);
             cev_llcg_emit_memset_zero(cg, pack_dst, abytes);
 
             size_t field_idx = 0u;
