@@ -1234,6 +1234,18 @@
       "expect_stdout": "inline_concurrency_ok\n"
     },
     {
+      "name": "99_mem_set_zero_and_comptime",
+      "file": "tests/e2e/compiler/99_mem_set_zero_and_comptime.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "mem_set_zero_ok\n"
+    },
+    {
       "name": "example_duplex_actor",
       "file": "examples/duplex_actor.cev",
       "opt_modes": [
@@ -1873,6 +1885,21 @@
       },
       "contains": [
         "call void @llvm.memmove.p0.p0.i64(ptr align 1 "
+      ]
+    },
+    {
+      "name": "IR mem.zero: nested inline expands directly to @llvm.memset with no mem__zero/set call",
+      "file": "tests/e2e/compiler/99_mem_set_zero_and_comptime.cev",
+      "within": {
+        "start": "define internal preserve_nonecc void @cev_fn_helper_zero_inline(",
+        "end": "\n}\n"
+      },
+      "contains": [
+        "call void @llvm.memset.p0.i64(ptr align 1 "
+      ],
+      "not_contains": [
+        "mem__zero",
+        "mem__set"
       ]
     },
     {

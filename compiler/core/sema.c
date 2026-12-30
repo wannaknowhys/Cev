@@ -7498,6 +7498,54 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             e->sema_type = s->ty_void;
             return e->sema_type;
         }
+        if (cev_str_eq_cstr(name, "@memset")) {
+            if (e->as.builtin.arg_count != 3u) {
+                cev_diag_errorf(s->diags, e->span,
+                                "builtin '@memset' expects 3 arguments (dst, val, len), got %zu",
+                                e->as.builtin.arg_count);
+                return NULL;
+            }
+            SemaType *at0 = check_expr(s, e->as.builtin.args[0]);
+            SemaType *at1 = check_expr(s, e->as.builtin.args[1]);
+            SemaType *at2 = check_expr(s, e->as.builtin.args[2]);
+            if (at0 == NULL || at1 == NULL || at2 == NULL) return NULL;
+
+            if (at0->kind != STY_PTR || at0->as.ptr.inner == NULL) {
+                cev_diag_errorf(s->diags, e->as.builtin.args[0]->span,
+                                "builtin '@memset' arg 1 (dst) expects '.* u8' or '.* void', got '%s'",
+                                type_str(s, at0));
+                return NULL;
+            }
+            if (at0->as.ptr.inner->is_const) {
+                cev_diag_errorf(s->diags, e->as.builtin.args[0]->span,
+                                "builtin '@memset' arg 1 (dst) must be a mutable pointer, got '%s'",
+                                type_str(s, at0));
+                return NULL;
+            }
+            const SemaType *d_in = at0->as.ptr.inner;
+            bool dst_ok = (d_in->kind == STY_VOID) ||
+                          (d_in->kind == STY_INT && !d_in->as.int_ty.is_signed &&
+                           !d_in->as.int_ty.is_size && d_in->as.int_ty.bits == 8u);
+            if (!dst_ok) {
+                cev_diag_errorf(s->diags, e->as.builtin.args[0]->span,
+                                "builtin '@memset' arg 1 (dst) expects '.* u8' or '.* void', got '%s'",
+                                type_str(s, at0));
+                return NULL;
+            }
+            if (!coerce_expr(s, e->as.builtin.args[1], s->ty_u8)) {
+                cev_diag_errorf(s->diags, e->as.builtin.args[1]->span,
+                                "builtin '@memset' arg 2 (val) expects 'u8', got '%s'",
+                                type_str(s, at1));
+                return NULL;
+            }
+            if (!coerce_expr(s, e->as.builtin.args[2], s->ty_usize)) {
+                cev_diag_errorf(s->diags, e->as.builtin.args[2]->span,
+                                "builtin '@memset' arg 3 (len) expects 'usize'");
+                return NULL;
+            }
+            e->sema_type = s->ty_void;
+            return e->sema_type;
+        }
         if (cev_str_eq_cstr(name, "@mode_require")) {
             if (s->runtime_mode == CEV_RT_NONE) {
                 cev_diag_errorf(

@@ -936,6 +936,20 @@ static bool vm_copy_bytes(ComptimeVm *vm,
     return true;
 }
 
+static bool vm_set_bytes(ComptimeVm *vm,
+                         uint32_t dst_id,
+                         uint64_t dst_off,
+                         uint8_t val,
+                         uint64_t len,
+                         CevSpan span) {
+    if (len == 0u) return true;
+    if (!vm_check_range(vm, dst_id, dst_off, len, span)) return false;
+    VmAlloc *da = vm_get_alloc(vm, dst_id);
+    memset(da->bytes + dst_off, (int)val, (size_t)len);
+    vm_clear_relocs_range(da, dst_off, len);
+    return true;
+}
+
 static bool vm_write_ptr(ComptimeVm *vm, uint32_t dst_id, uint64_t off, VmPtr p, CevSpan span) {
     if (!vm_check_range(vm, dst_id, off, 8u, span)) return false;
     VmAlloc *a = vm_get_alloc(vm, dst_id);
@@ -2673,6 +2687,23 @@ static bool vm_exec_fn(ComptimeVm *vm,
                     VmPtr sp = vm_read_ptr(vm, st, 0u, in->span);
                     if (!vm_copy_bytes(vm, dp.alloc_id, dp.offset, sp.alloc_id, sp.offset, n,
                                        in->as.builtin.kind == MIR_BUILTIN_MEMCPY, in->span)) {
+                        ok = false;
+                    }
+                    break;
+                }
+                case MIR_BUILTIN_MEMSET: {
+                    uint32_t dt = vm_new_alloc(vm, VM_ALLOC_STACK, 8u, 8u, in->span);
+                    uint64_t val = 0u;
+                    uint64_t n = 0u;
+                    if (dt == 0u ||
+                        !vm_eval_operand_into(vm, local_allocs, &in->as.builtin.args[0], dt, 0u, in->span) ||
+                        !vm_eval_operand_scalar_u64(vm, local_allocs, &in->as.builtin.args[1], &val, in->span) ||
+                        !vm_eval_operand_scalar_u64(vm, local_allocs, &in->as.builtin.args[2], &n, in->span)) {
+                        ok = false;
+                        break;
+                    }
+                    VmPtr dp = vm_read_ptr(vm, dt, 0u, in->span);
+                    if (!vm_set_bytes(vm, dp.alloc_id, dp.offset, (uint8_t)(val & 0xFFu), n, in->span)) {
                         ok = false;
                     }
                     break;

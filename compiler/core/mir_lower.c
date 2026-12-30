@@ -2936,7 +2936,8 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
             if (dst == MIR_LOCAL_NONE) return empty;
             return make_local_op(b, dst);
         }
-        if (cev_str_eq_cstr(n, "@memcpy") || cev_str_eq_cstr(n, "@memmove")) {
+        if (cev_str_eq_cstr(n, "@memcpy") || cev_str_eq_cstr(n, "@memmove") ||
+            cev_str_eq_cstr(n, "@memset")) {
             MirOperand *args = mir_alloc(b, 3u * sizeof(MirOperand), sizeof(void *));
             if (args == NULL) return empty;
             for (uint32_t i = 0u; i < 3u; i++) {
@@ -2954,9 +2955,13 @@ static MirOperand lower_expr(MirBuilder *b, const CevExpr *e) {
             in.kind = MIR_INST_BUILTIN;
             in.span = e->span;
             in.as.builtin.dst = MIR_LOCAL_NONE;
-            in.as.builtin.kind = cev_str_eq_cstr(n, "@memcpy")
-                                     ? MIR_BUILTIN_MEMCPY
-                                     : MIR_BUILTIN_MEMMOVE;
+            if (cev_str_eq_cstr(n, "@memcpy")) {
+                in.as.builtin.kind = MIR_BUILTIN_MEMCPY;
+            } else if (cev_str_eq_cstr(n, "@memmove")) {
+                in.as.builtin.kind = MIR_BUILTIN_MEMMOVE;
+            } else {
+                in.as.builtin.kind = MIR_BUILTIN_MEMSET;
+            }
             in.as.builtin.args = args;
             in.as.builtin.arg_count = 3u;
             emit_inst(b, in);

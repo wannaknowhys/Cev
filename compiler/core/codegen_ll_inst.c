@@ -1621,6 +1621,26 @@ void cev_llcg_emit_mir_inst(LlCg *cg, const MirInst *in) {
             cev_llcg_emit_label(cg, done_bb);
             break;
         }
+        case MIR_BUILTIN_MEMSET: {
+            const char *dst_p = cev_llcg_emit_mir_operand(cg, &in->as.builtin.args[0]);
+            const char *val_v = cev_llcg_emit_mir_operand(cg, &in->as.builtin.args[1]);
+            const char *len_v = cev_llcg_emit_mir_operand(cg, &in->as.builtin.args[2]);
+
+            /* Guard len == 0 (empty-slice sentinel) in all opt modes. */
+            const char *is_zero = cev_llcg_fresh_tmp(cg);
+            const char *work_bb = cev_llcg_fresh_lbl(cg, "memset_work");
+            const char *done_bb = cev_llcg_fresh_lbl(cg, "memset_done");
+            cev_ll_icmp(&cg->body_buf, is_zero, "eq", "i64", len_v, "0");
+            cev_llcg_emit_cond_br(cg, is_zero, done_bb, work_bb);
+
+            cev_llcg_emit_label(cg, work_bb);
+            cev_buf_printf(&cg->body_buf,
+                           "  call void @llvm.memset.p0.i64(ptr align 1 %s, i8 %s, i64 %s, i1 false)\n",
+                           dst_p, val_v, len_v);
+            cev_llcg_emit_br(cg, done_bb);
+            cev_llcg_emit_label(cg, done_bb);
+            break;
+        }
 
         case MIR_BUILTIN_MBOX_EMPTY: {
             const SemaType *dst_ty = cg->mir_fn->locals[in->as.builtin.dst].type;

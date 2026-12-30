@@ -1654,12 +1654,12 @@ pub fn unused_pub() i32 {
 }
 
 fn main() i32 {
-    var b: [4] u8 = [1, 2, 3, 4];
-    mem.zero(b[0..4]);
-    if (b[0] == 0) {
-        return 0;
-    }
-    return 1;
+    var b: [64] u8;
+    var fba: mem.FixedBufferAllocator = mem.fixed_buffer_init(b[0..64]);
+    const child: mem.Allocator = mem.fixed_buffer_allocator(fba.&);
+    var arena: mem.ArenaAllocator = mem.arena_init(child);
+    mem.arena_deinit(arena.&);
+    return 0;
 }
 """,
         encoding="utf-8",
@@ -1676,8 +1676,8 @@ fn main() i32 {
         and r5.returncode == 0
         and "@cev_fn_unused_pub(" not in ir5
         and "define " in ir5
-        and "mem__zero(" in ir5
-        and "arena_deinit(" not in ir5 and "arena_reset(" not in ir5
+        and "arena_deinit(" in ir5
+        and "arena_reset(" not in ir5
         and "warning:" not in p5.stderr
     ):
         print("[PASS] dce_pub_pruned_in_exe_with_std")

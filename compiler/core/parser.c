@@ -447,6 +447,7 @@ static bool is_prefix_builtin(CevStr name) {
            cev_str_eq_cstr(name, "@atomic_cas") ||
            cev_str_eq_cstr(name, "@memcpy") ||
            cev_str_eq_cstr(name, "@memmove") ||
+           cev_str_eq_cstr(name, "@memset") ||
            cev_str_eq_cstr(name, "@offload") ||
            cev_str_eq_cstr(name, "@mode_require") ||
            cev_str_eq_cstr(name, "@comptime") ||
@@ -471,7 +472,8 @@ static bool is_prefix_only_name(CevStr name) {
            cev_str_eq_cstr(name, "offload") ||
            cev_str_eq_cstr(name, "mode_require") ||
            cev_str_eq_cstr(name, "memcpy") ||
-           cev_str_eq_cstr(name, "memmove");
+           cev_str_eq_cstr(name, "memmove") ||
+           cev_str_eq_cstr(name, "memset");
 }
 
 static CevExpr **parse_comptime_arg_list(Parser *p, size_t *out_count, CevSpan *out_end_span) {

@@ -168,6 +168,7 @@ static const char *builtin_name(MirBuiltinKind k) {
     case MIR_BUILTIN_ATOMIC_CAS:       return "@atomic_cas";
     case MIR_BUILTIN_MEMCPY:           return "@memcpy";
     case MIR_BUILTIN_MEMMOVE:          return "@memmove";
+    case MIR_BUILTIN_MEMSET:           return "@memset";
     case MIR_BUILTIN_MBOX_EMPTY:       return "@mbox_empty";
     }
     return "@builtin";

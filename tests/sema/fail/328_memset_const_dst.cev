@@ -1,0 +1,4 @@
+// EXPECT-ERROR: must be a mutable pointer
+sync fn bad(dst: .* const u8) {
+    @memset(dst, 0, 4);
+}

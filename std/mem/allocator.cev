@@ -43,14 +43,18 @@
 // 7. Alignment arithmetic:
 //    - align_forward() uses checked '+' (traps on overflow in Debug/ReleaseSafe).
 //    - align_forward_checked() returns usize ! AllocError (.InvalidAlign / .OutOfMemory).
-// 8. Byte-slice copy primitives:
+// 8. Byte-slice fill & copy primitives:
+//    - set(buf, val) fills `buf` with `val` via @memset; zero(buf) forwards to
+//      set(buf, 0). Neither provides a secure-erase guarantee: ordinary @memset
+//      may be eliminated by the optimizer if `buf` is not read afterward.
 //    - copy(dst, src) -> usize copies n = min(dst.len, src.len) bytes via @memcpy
 //      (noalias): overlapping ranges trap ("memcpy alias") in Debug/ReleaseSafe and
 //      are contract UB in ReleaseFast/ReleaseSmall.
 //    - copy_overlapping(dst, src) -> usize copies n = min(dst.len, src.len) bytes
 //      via @memmove (always overlap-safe, equivalent to copying via a temp buffer).
-//    - Both treat n == 0 (including empty-slice sentinel pointers), dst.ptr == src.ptr
-//      self-copies, and exact-adjacent ranges (|dst - src| == n) as valid.
+//    - All treat n == 0 (including empty-slice sentinel pointers), and copy/
+//      copy_overlapping treat dst.ptr == src.ptr self-copies and exact-adjacent
+//      ranges (|dst - src| == n) as valid.
 
 pub enum AllocError {
     OutOfMemory,
@@ -142,10 +146,14 @@ pub inline fn free(a: Allocator, buf: [] u8, align: usize) {
     a.vtable.*.free(a.ctx, buf, align);
 }
 
-pub sync fn zero(buf: [] u8) {
-    for (slot.& in buf) {
-        slot.* = 0;
-    }
+pub inline fn set(buf: [] u8, val: u8) {
+    @memset(buf.ptr, val, buf.len);
+}
+
+// Not a secure-erase guarantee: ordinary @memset may be eliminated by the
+// optimizer if `buf` is not read afterward.
+pub inline fn zero(buf: [] u8) {
+    set(buf, 0);
 }
 
 pub inline fn copy(dst: [] u8, src: [] const u8) usize {
