@@ -685,12 +685,19 @@ def main() -> int:
     _QUIET_PASS = False
     sanitize: str | None = None
     json_out: Path | None = None
+    only_cat: str | None = None
+    filter_sub: str | None = None
+    usage = (
+        "Usage: run_e2e_tests.py <path-to-cevc> [cc-path] [--timeout <sec>] "
+        "[--require-io-uring] [--sanitize <list>] [--only <lang|compiler|pkg>] "
+        "[--filter <substr>] [--json-out <path>] [-q]"
+    )
     positional: list[str] = []
     i = 0
     while i < len(args):
         if args[i] == "--timeout":
             if i + 1 >= len(args):
-                print("Usage: run_e2e_tests.py <path-to-cevc> [cc-path] [--timeout <sec>] [--require-io-uring] [--sanitize <list>] [--json-out <path>] [-q]", file=sys.stderr)
+                print(usage, file=sys.stderr)
                 return 2
             try:
                 case_timeout_sec = float(args[i + 1])
@@ -709,16 +716,34 @@ def main() -> int:
             i += 1
         elif args[i] == "--sanitize":
             if i + 1 >= len(args):
-                print("Usage: run_e2e_tests.py <path-to-cevc> [cc-path] [--timeout <sec>] [--require-io-uring] [--sanitize <list>] [--json-out <path>]", file=sys.stderr)
+                print(usage, file=sys.stderr)
                 return 2
             sanitize = args[i + 1]
             i += 2
         elif args[i].startswith("--sanitize="):
             sanitize = args[i][len("--sanitize="):]
             i += 1
+        elif args[i] == "--only":
+            if i + 1 >= len(args):
+                print(usage, file=sys.stderr)
+                return 2
+            only_cat = args[i + 1]
+            i += 2
+        elif args[i].startswith("--only="):
+            only_cat = args[i][len("--only="):]
+            i += 1
+        elif args[i] == "--filter":
+            if i + 1 >= len(args):
+                print(usage, file=sys.stderr)
+                return 2
+            filter_sub = args[i + 1]
+            i += 2
+        elif args[i].startswith("--filter="):
+            filter_sub = args[i][len("--filter="):]
+            i += 1
         elif args[i] == "--json-out":
             if i + 1 >= len(args):
-                print("Usage: run_e2e_tests.py <path-to-cevc> [cc-path] [--timeout <sec>] [--require-io-uring] [--sanitize <list>] [--json-out <path>]", file=sys.stderr)
+                print(usage, file=sys.stderr)
                 return 2
             json_out = Path(args[i + 1])
             i += 2
@@ -726,8 +751,12 @@ def main() -> int:
             positional.append(args[i])
             i += 1
 
+    if only_cat is not None and only_cat not in ("lang", "compiler", "pkg"):
+        print(f"Invalid --only value: {only_cat!r} (expected lang, compiler, or pkg)", file=sys.stderr)
+        return 2
+
     if len(positional) < 1 or len(positional) > 2:
-        print("Usage: run_e2e_tests.py <path-to-cevc> [cc-path] [--timeout <sec>] [--require-io-uring] [--sanitize <list>] [--json-out <path>]", file=sys.stderr)
+        print(usage, file=sys.stderr)
         return 2
 
     t0 = time.monotonic()
@@ -745,31 +774,50 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     exe_ext = ".exe" if os.name == "nt" else ""
 
+    def _match_item(item: dict) -> bool:
+        file_str = str(item.get("file", item.get("source", ""))).replace("\\", "/")
+        name_str = str(item.get("name", ""))
+        if only_cat is not None:
+            if f"tests/e2e/{only_cat}/" not in file_str:
+                return False
+        if filter_sub is not None:
+            needle = filter_sub.lower()
+            if needle not in file_str.lower() and needle not in name_str.lower():
+                return False
+        return True
+
+    run_cases = [it for it in manifest["run_cases"] if _match_item(it)]
+    ir_checks = [it for it in manifest["ir_checks"] if _match_item(it)]
+
     n1, f1, skipped_items = run_compile_and_exec_cases(
         cevc_path,
         cc_path,
         repo_root,
         out_dir,
         exe_ext,
-        manifest["run_cases"],
+        run_cases,
         case_timeout_sec,
         require_io_uring=require_io_uring,
         sanitize=sanitize,
     )
-    n2, f2 = run_ir_checks(cevc_path, repo_root, manifest["ir_checks"])
-    n3, f3 = run_freestanding_checks(cevc_path, cc_path, repo_root, out_dir, exe_ext, manifest["freestanding"])
+    n2, f2 = run_ir_checks(cevc_path, repo_root, ir_checks)
+    n3, f3 = (0, 0)
+    if "freestanding" in manifest and _match_item(manifest["freestanding"]):
+        n3, f3 = run_freestanding_checks(cevc_path, cc_path, repo_root, out_dir, exe_ext, manifest["freestanding"])
     n4, f4 = (0, 0)
-    if "emergency_signal" in manifest:
+    if "emergency_signal" in manifest and _match_item(manifest["emergency_signal"]):
         n4, f4 = run_emergency_signal_check(
             cevc_path, cc_path, repo_root, out_dir, exe_ext, manifest["emergency_signal"],
             sanitize=sanitize,
         )
 
     n5, f5 = (0, 0)
-    if "cli_guardrails" in manifest:
+    if "cli_guardrails" in manifest and only_cat in (None, "compiler"):
         plat = "win32" if os.name == "nt" else "posix"
         for g in manifest["cli_guardrails"]:
             if g.get("platform", "any") not in ("any", plat):
+                continue
+            if filter_sub is not None and filter_sub.lower() not in g.get("name", "").lower():
                 continue
             n5 += 1
             g_args = [
@@ -785,11 +833,11 @@ def main() -> int:
                 print(f"[{tag}] {g['name']} (kind={g_kind}, rc={g_proc.returncode}, stderr={g_proc.stderr.strip()!r})")
                 f5 += 1
 
-    n6, f6 = run_versioning_checks(cevc_path, cc_path, repo_root, out_dir)
-    n7, f7 = run_dead_code_checks(cevc_path, cc_path, repo_root, out_dir)
-    n8, f8 = run_build_script_guard_checks(repo_root, out_dir)
-    n9, f9 = run_pkg_discovery_checks(cevc_path, cc_path, out_dir, exe_ext)
-    n10, f10 = run_diag_flood_checks(cevc_path, out_dir)
+    n6, f6 = run_versioning_checks(cevc_path, cc_path, repo_root, out_dir) if (only_cat in (None, "compiler") and filter_sub is None) else (0, 0)
+    n7, f7 = run_dead_code_checks(cevc_path, cc_path, repo_root, out_dir) if (only_cat in (None, "compiler") and filter_sub is None) else (0, 0)
+    n8, f8 = run_build_script_guard_checks(repo_root, out_dir) if (only_cat in (None, "compiler") and filter_sub is None) else (0, 0)
+    n9, f9 = run_pkg_discovery_checks(cevc_path, cc_path, out_dir, exe_ext) if (only_cat in (None, "pkg") and filter_sub is None) else (0, 0)
+    n10, f10 = run_diag_flood_checks(cevc_path, out_dir) if (only_cat in (None, "compiler") and filter_sub is None) else (0, 0)
 
     total = n1 + n2 + n3 + n4 + n5 + n6 + n7 + n8 + n9 + n10
     failures = f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8 + f9 + f10
