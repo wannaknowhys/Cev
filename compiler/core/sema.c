@@ -2085,31 +2085,22 @@ static bool check_stmt(Sema *s, CevStmt *st);
 
 static bool expr_diverges_from_arm(const CevExpr *body);
 
+static bool stmt_always_exits(const CevStmt *st) {
+    if (st == NULL) return false;
+    if (st->kind == STMT_RETURN || st->kind == STMT_BREAK || st->kind == STMT_CONTINUE) {
+        return true;
+    }
+    if (st->kind == STMT_EXPR && st->as.expr_stmt.expr != NULL) {
+        return expr_diverges_from_arm(st->as.expr_stmt.expr);
+    }
+    return false;
+}
+
 static bool block_always_exits(const CevExpr *block) {
     if (block == NULL || block->kind != EXPR_BLOCK) return false;
     for (size_t i = 0u; i < block->as.block.stmt_count; i++) {
-        const CevStmt *st = block->as.block.stmts[i];
-        if (st->kind == STMT_RETURN || st->kind == STMT_BREAK || st->kind == STMT_CONTINUE) {
+        if (stmt_always_exits(block->as.block.stmts[i])) {
             return true;
-        }
-        if (st->kind == STMT_EXPR && st->as.expr_stmt.expr->kind == EXPR_IF) {
-            const CevExpr *ie = st->as.expr_stmt.expr;
-            if (ie->as.if_expr.else_branch != NULL &&
-                block_always_exits(ie->as.if_expr.then_branch) &&
-                block_always_exits(ie->as.if_expr.else_branch)) {
-                return true;
-            }
-        }
-        if (st->kind == STMT_EXPR && st->as.expr_stmt.expr->kind == EXPR_SWITCH) {
-            const CevExpr *sw = st->as.expr_stmt.expr;
-            bool all_exit = sw->as.switch_expr.arm_count > 0u;
-            for (size_t j = 0u; j < sw->as.switch_expr.arm_count; j++) {
-                if (!expr_diverges_from_arm(sw->as.switch_expr.arms[j].body)) {
-                    all_exit = false;
-                    break;
-                }
-            }
-            if (all_exit) return true;
         }
     }
     return false;
@@ -2133,6 +2124,29 @@ static bool expr_diverges_from_arm(const CevExpr *body) {
         return true;
     }
     return false;
+}
+
+static bool check_stmt_seq_item(Sema *s, CevStmt *st, bool *terminated, bool *warned) {
+    if (*terminated && !*warned && s->poly_inst_depth == 0u) {
+        cev_diag_warningf(s->diags, st->span, "unreachable statement");
+        *warned = true;
+    }
+    bool pre_was_branch = (st->kind == STMT_EXPR && st->as.expr_stmt.expr != NULL &&
+                           (st->as.expr_stmt.expr->kind == EXPR_IF ||
+                            st->as.expr_stmt.expr->kind == EXPR_SWITCH));
+    CevExprKind pre_ek = pre_was_branch ? st->as.expr_stmt.expr->kind : EXPR_BLOCK;
+    if (!check_stmt(s, st)) {
+        return false;
+    }
+    if (!*terminated) {
+        bool ct_folded = (pre_was_branch && st->kind == STMT_EXPR &&
+                          st->as.expr_stmt.expr != NULL &&
+                          st->as.expr_stmt.expr->kind != pre_ek);
+        if (!ct_folded && stmt_always_exits(st)) {
+            *terminated = true;
+        }
+    }
+    return true;
 }
 
 static bool check_block_expr(Sema *s, CevExpr *block, bool allow_value_breaks) {
@@ -2168,8 +2182,10 @@ static bool check_block_expr(Sema *s, CevExpr *block, bool allow_value_breaks) {
     }
 
     bool ok = true;
+    bool terminated = false;
+    bool warned_unreachable = false;
     for (size_t i = 0u; i < block->as.block.stmt_count; i++) {
-        if (!check_stmt(s, block->as.block.stmts[i])) {
+        if (!check_stmt_seq_item(s, block->as.block.stmts[i], &terminated, &warned_unreachable)) {
             ok = false;
         }
     }
@@ -9884,6 +9900,8 @@ bool cev_sema_check(CevProgram *prog,
             }
         }
         if (fn->body != NULL) {
+            bool fn_terminated = false;
+            bool fn_warned_unreachable = false;
             for (size_t st_i = 0u; st_i < fn->body->as.block.stmt_count; st_i++) {
                 CevStmt *st = fn->body->as.block.stmts[st_i];
                 s.allow_mode_require_expr = NULL;
@@ -9892,7 +9910,7 @@ bool cev_sema_check(CevProgram *prog,
                     cev_str_eq_cstr(st->as.expr_stmt.expr->as.builtin.name, "@mode_require")) {
                     s.allow_mode_require_expr = st->as.expr_stmt.expr;
                 }
-                check_stmt(&s, st);
+                (void)check_stmt_seq_item(&s, st, &fn_terminated, &fn_warned_unreachable);
                 s.allow_mode_require_expr = NULL;
             }
             if (fn->is_reentrant) {

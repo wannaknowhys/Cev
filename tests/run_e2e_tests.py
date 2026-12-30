@@ -1095,6 +1095,69 @@ def run_versioning_checks(cevc_path: Path, cc_path: str | None, repo_root: Path,
         print(f"[FAIL] opt_ptr_return_warning_and_extern_clean (ow={ow_res.returncode}:{ow_res.stderr.strip()!r}, oe={oe_res.returncode}:{oe_res.stderr.strip()!r})")
         failures += 1
 
+    # 8d. Unreachable statement warning after return/break/continue/exhaustive branches; comptime-folded & labeled-block clean
+    total += 1
+    unreach_warn_src = out_dir / "unreachable_stmt_warn.cev"
+    unreach_warn_src.write_text(
+        "sync fn f_if(x: i32) i32 {\n"
+        "    if (x > 0) { return 1; } else { return 2; }\n"
+        "    return 3;\n"
+        "}\n"
+        "sync fn f_ret() i32 {\n"
+        "    return 1;\n"
+        "    var a: i32 = 2;\n"
+        "    return a;\n"
+        "}\n"
+        "sync fn f_sw(x: i32) i32 {\n"
+        "    switch (x) {\n"
+        "        case 0: { return 10; },\n"
+        "        else: { return 20; },\n"
+        "    }\n"
+        "    return 30;\n"
+        "}\n"
+        "sync fn f_loop(x: i32) i32 {\n"
+        "    var i: i32 = 0;\n"
+        "    while (i < x) {\n"
+        "        if (i == 2) { break; i = 99; }\n"
+        "        continue;\n"
+        "        i += 1;\n"
+        "    }\n"
+        "    return i;\n"
+        "}\n"
+        "fn main() i32 {\n"
+        "    return f_if(1) + f_ret() + f_sw(0) + f_loop(3);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    unreach_clean_src = out_dir / "unreachable_stmt_clean.cev"
+    unreach_clean_src.write_text(
+        "sync fn f_ct() i32 {\n"
+        "    if (true) { return 1; }\n"
+        "    return 2;\n"
+        "}\n"
+        "sync fn f_lbl() i32 {\n"
+        "    blk: {\n"
+        "        break :blk;\n"
+        "    }\n"
+        "    return 42;\n"
+        "}\n"
+        "fn main() i32 { return f_ct() + f_lbl(); }\n",
+        encoding="utf-8",
+    )
+    uw_res = run_cmd([str(cevc_path), "--emit-ll", str(unreach_warn_src)])
+    uc_res = run_cmd([str(cevc_path), "--emit-ll", str(unreach_clean_src)])
+    unreach_ok = (
+        uw_res.returncode == 0
+        and uw_res.stderr.count("warning: unreachable statement") == 5
+        and uc_res.returncode == 0
+        and "warning:" not in uc_res.stderr
+    )
+    if unreach_ok:
+        print("[PASS] unreachable_stmt_warning_and_comptime_clean")
+    else:
+        print(f"[FAIL] unreachable_stmt_warning_and_comptime_clean (uw={uw_res.returncode}:{uw_res.stderr.strip()!r}, uc={uc_res.returncode}:{uc_res.stderr.strip()!r})")
+        failures += 1
+
     # 9. Valid 64-bit little-endian target triples accepted in --emit-ll (including x86_64h, arm64e, bare-metal)
     total += 1
     bm_src = repo_root / "tests" / "e2e" / "compiler" / "18_freestanding_bare_metal.cev"
