@@ -1,0 +1,11 @@
+// EXPECT-ERROR: unaligned packed field
+struct Header packed {
+    a: u8,
+    len: i64,
+}
+
+fn main() i32 {
+    var h: Header = Header { a: 1, len: 2 };
+    const _p: .* i64 = h.len.&;
+    return 0;
+}

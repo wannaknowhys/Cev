@@ -72,7 +72,7 @@ pub sync fn arena_reset(self: .* ArenaAllocator) {
     self.*.end_index = @size(ArenaChunk);
 }
 
-sync fn arena_alloc(ctx: ?.* void, len: usize, align: usize) [] u8 ! AllocError {
+sync fn arena_alloc(ctx: ?.* anyopaque, len: usize, align: usize) [] u8 ! AllocError {
     const self: .* ArenaAllocator = ctx.?.@cast(.* ArenaAllocator);
     if (len == 0) {
         return .Ok(dangling_empty_slice(align));
@@ -141,7 +141,7 @@ sync fn arena_alloc(ctx: ?.* void, len: usize, align: usize) [] u8 ! AllocError 
     return .Ok(mem[payload_offset..(payload_offset + len)]);
 }
 
-sync fn arena_resize(ctx: ?.* void, buf: [] u8, _align: usize, new_len: usize) bool {
+sync fn arena_resize(ctx: ?.* anyopaque, buf: [] u8, _align: usize, new_len: usize) bool {
     const self: .* ArenaAllocator = ctx.?.@cast(.* ArenaAllocator);
     if (buf.len == 0) {
         return new_len == 0;
@@ -166,7 +166,7 @@ sync fn arena_resize(ctx: ?.* void, buf: [] u8, _align: usize, new_len: usize) b
     return true;
 }
 
-sync fn arena_free(ctx: ?.* void, buf: [] u8, _align: usize) {
+sync fn arena_free(ctx: ?.* anyopaque, buf: [] u8, _align: usize) {
     const self: .* ArenaAllocator = ctx.?.@cast(.* ArenaAllocator);
     if ((buf.len == 0) || (self.*.current == null)) {
         return;
@@ -191,7 +191,7 @@ global const ARENA_VTABLE: AllocatorVTable = AllocatorVTable {
 
 pub inline fn arena_allocator(self: .* ArenaAllocator) Allocator {
     return Allocator {
-        ctx: self.@cast(.* void),
+        ctx: self.@cast(.* anyopaque),
         vtable: ARENA_VTABLE.&,
     };
 }

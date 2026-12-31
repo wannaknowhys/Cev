@@ -1,0 +1,4 @@
+// EXPECT-ERROR: struct field cannot have opaque type 'anyopaque'
+struct Bad {
+    x: anyopaque,
+}

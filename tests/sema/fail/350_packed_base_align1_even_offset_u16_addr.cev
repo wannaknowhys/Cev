@@ -1,0 +1,14 @@
+// EXPECT-ERROR: unaligned packed field
+// Even though 'c' is at offset 2, base struct P only guarantees align 1,
+// so guaranteed alignment of p.c is min(1, 2) = 1 < 2.
+struct P packed {
+    a: u8,
+    b: u8,
+    c: u16,
+}
+
+fn main() i32 {
+    var p: P = P { a: 1, b: 2, c: 3 };
+    const _ptr: .* u16 = p.c.&;
+    return 0;
+}

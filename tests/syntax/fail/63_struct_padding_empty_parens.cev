@@ -1,0 +1,5 @@
+// EXPECT-ERROR: expected byte count expression inside 'padding(...)'
+struct Foo packed {
+    padding(),
+    a: u8,
+}

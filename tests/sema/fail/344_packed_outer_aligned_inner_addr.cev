@@ -1,0 +1,15 @@
+// EXPECT-ERROR: unaligned packed field
+struct Aligned align(8) {
+    x: i64,
+}
+
+struct Outer packed {
+    tag: u8,
+    a: Aligned,
+}
+
+fn main() i32 {
+    var o: Outer = Outer { tag: 1, a: Aligned { x: 42 } };
+    const _p: .* Aligned = o.a.&;
+    return 0;
+}

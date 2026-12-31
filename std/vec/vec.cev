@@ -15,8 +15,11 @@ pub enum VecError {
 }
 
 pub comptime fn Vec(T: type) type {
-    if (@size(T) == 0) {
-        @compile_error("std/vec.Vec(T) does not support zero-sized element types");
+    switch (@type_node(T).*) {
+        case .AnyOpaque: {
+            @compile_error("std/vec.Vec(T) does not support incomplete opaque type 'anyopaque'");
+        }
+        else: {}
     }
     return @emit struct {
         ptr: ?.* T,
@@ -27,6 +30,14 @@ pub comptime fn Vec(T: type) type {
 }
 
 pub inline fn new(comptime T: type, alloc: mem.Allocator) Vec(T) {
+    if (@size(T) == 0) {
+        return Vec(T){
+            ptr: (@align(T)).@cast(.* T),
+            len: 0,
+            cap: @bnot(0.@cast(usize)),
+            alloc: alloc,
+        };
+    }
     return Vec(T){
         ptr: null,
         len: 0,
@@ -36,7 +47,7 @@ pub inline fn new(comptime T: type, alloc: mem.Allocator) Vec(T) {
 }
 
 pub inline fn with_capacity(comptime T: type, alloc: mem.Allocator, initial_cap: usize) Vec(T) ! mem.AllocError {
-    if (initial_cap == 0) {
+    if ((initial_cap == 0) || (@size(T) == 0)) {
         return .Ok(new(T, alloc));
     }
     const elem_size: usize = @size(T);
@@ -55,6 +66,10 @@ pub inline fn with_capacity(comptime T: type, alloc: mem.Allocator, initial_cap:
 
 pub inline fn deinit(v) {
     const Elem: type = v.*.ptr.?.*.@type;
+    if (@size(Elem) == 0) {
+        v.*.len = 0;
+        return;
+    }
     if (v.*.cap > 0) {
         const raw_ptr: .* u8 = v.*.ptr.?.@cast(.* u8);
         const byte_len: usize = v.*.cap * @size(Elem);
@@ -83,15 +98,15 @@ pub inline fn capacity(v) usize {
 
 pub inline fn reserve(v, additional: usize) void ! mem.AllocError {
     const Elem: type = v.*.ptr.?.*.@type;
-    const elem_size: usize = @size(Elem);
-    const elem_align: usize = @align(Elem);
     const needed: usize = v.*.len +% additional;
     if (needed < v.*.len) {
         return .OutOfMemory;
     }
-    if (needed <= v.*.cap) {
+    if ((@size(Elem) == 0) || (needed <= v.*.cap)) {
         return .Ok;
     }
+    const elem_size: usize = @size(Elem);
+    const elem_align: usize = @align(Elem);
 
     var new_cap: usize = 8;
     if (v.*.cap > 0) {
@@ -168,10 +183,18 @@ pub inline fn pop(v) {
         return err_res;
     }
     v.*.len -= 1;
-    const base: .* Elem = v.*.ptr.?;
-    const elems: [] Elem = base[0..v.*.cap];
-    const ok_res: Elem ! VecError = .Ok(elems[v.*.len]);
-    return ok_res;
+    switch (@type_node(Elem).*) {
+        case .Void: {
+            const ok_void: void ! VecError = .Ok;
+            return ok_void;
+        }
+        else: {
+            const base: .* Elem = v.*.ptr.?;
+            const elems: [] Elem = base[0..v.*.cap];
+            const ok_res: Elem ! VecError = .Ok(elems[v.*.len]);
+            return ok_res;
+        }
+    }
 }
 
 pub inline fn as_slice(v) {

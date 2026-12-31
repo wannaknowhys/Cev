@@ -1,0 +1,4 @@
+// EXPECT-ERROR: cannot slice pointer to opaque type '.* anyopaque'
+fn bad(p: .* anyopaque) {
+    _ = p[0..1];
+}

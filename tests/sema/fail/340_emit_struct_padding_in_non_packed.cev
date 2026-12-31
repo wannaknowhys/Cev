@@ -1,0 +1,12 @@
+// EXPECT-ERROR: 'padding(...)' is only allowed inside a 'packed' struct
+comptime fn MakeBad() type {
+    return @emit struct {
+        padding(4),
+        x: u8,
+    };
+}
+
+fn main() i32 {
+    const _v: MakeBad() = MakeBad() { x: 1 };
+    return 0;
+}

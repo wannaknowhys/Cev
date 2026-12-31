@@ -10,6 +10,7 @@ typedef struct CevType CevType;
 typedef struct CevExpr CevExpr;
 typedef struct CevStmt CevStmt;
 typedef struct CevStructField CevStructField;
+typedef struct CevStructPadding CevStructPadding;
 typedef struct CevEnumVariant CevEnumVariant;
 typedef struct CevEnumDecl CevEnumDecl;
 typedef struct CevGlobalDecl CevGlobalDecl;
@@ -268,8 +269,12 @@ struct CevExpr {
             SemaType *resolved_type;
         } type_query;
         struct {
+            bool is_packed;
+            CevExpr *align_expr; /* optional 'align(N)', NULL if omitted */
             CevStructField *fields;
             size_t field_count;
+            CevStructPadding *paddings;
+            size_t padding_count;
         } emit_struct;
         struct {
             CevType *tag_type; /* optional ': IntType', NULL -> u32 */
@@ -556,6 +561,15 @@ struct CevStructField {
     CevStr name;
     CevType *type;
     SemaType *resolved_type;
+    uint64_t layout_offset; /* authoritative byte offset populated by cev_type_layout */
+    uint32_t ll_field_idx;  /* LLVM IR struct element index populated by codegen */
+    CevSpan span;
+};
+
+struct CevStructPadding {
+    size_t before_field;    /* 0..field_count (field_count = trailing padding) */
+    CevExpr *bytes_expr;
+    uint64_t resolved_bytes;
     CevSpan span;
 };
 
@@ -565,11 +579,17 @@ typedef struct {
     uint32_t pkg_id;
     uint32_t file_id;
     bool is_pub;
+    bool is_packed;
+    CevExpr *align_expr;    /* optional 'align(N)', NULL if omitted */
+    uint64_t explicit_align;/* 0 if omitted, else validated power of 2 in [1, 4096] */
     CevStructField *fields;
     size_t field_count;
+    CevStructPadding *paddings;
+    size_t padding_count;
     SemaType *resolved_type;
     uint8_t layout_state; /* 0 = unvisited, 1 = visiting, 2 = done, 3 = failed */
     uint8_t layout_err;
+    bool ll_is_packed_repr; /* true when LLVM IR uses explicit <{ ... }> layout */
     uint64_t layout_size;
     uint64_t layout_align;
     CevSpan span;
@@ -612,8 +632,10 @@ struct CevEnumDecl {
     SemaType *resolved_type;
     uint8_t layout_state;        /* 0 = unvisited, 1 = visiting, 2 = done, 3 = failed */
     uint8_t layout_err;
+    bool ll_is_packed_repr;      /* true when LLVM IR uses explicit <{ ... }> layout */
     uint64_t layout_size;
     uint64_t layout_align;
+    uint64_t payload_offset;     /* authoritative byte offset of payload when has_payload */
     CevSpan span;
 };
 

@@ -2,7 +2,7 @@
 //  - mem.set non-zero values & partial slices
 //  - mem.zero (inline calling inline mem.set)
 //  - zero-length slices including empty-slice literals and allocator sentinel pointers
-//  - direct @memset with .* void dst
+//  - direct @memset with .* anyopaque dst
 //  - mem.set / mem.zero inside async fn across @yield()
 //  - @comptime mem.set / mem.zero / @memset evaluation
 
@@ -33,13 +33,13 @@ sync fn test_set_and_zero() i32 {
         if (b != 0) { return 4; }
     }
 
-    // Direct @memset with .* void dst
+    // Direct @memset with .* anyopaque dst
     var vbuf: [6] u8 = [0, 0, 0, 0, 0, 0];
-    @memset(vbuf.ptr.@cast(.* void), 0x5A, 4);
+    @memset(vbuf.ptr.@cast(.* anyopaque), 0x5A, 4);
     if ((vbuf[0] != 0x5A) || (vbuf[3] != 0x5A) || (vbuf[4] != 0) || (vbuf[5] != 0)) {
         return 5;
     }
-    @memset(vbuf[1..5].ptr.@cast(.* void), 0, 2);
+    @memset(vbuf[1..5].ptr.@cast(.* anyopaque), 0, 2);
     if ((vbuf[0] != 0x5A) || (vbuf[1] != 0) || (vbuf[2] != 0) || (vbuf[3] != 0x5A)) {
         return 6;
     }
@@ -63,7 +63,7 @@ sync fn test_zero_len_and_sentinels() i32 {
     mem.zero(empty_alloc);
     mem.set(empty_lit, 0xEE);
     mem.zero(empty_lit);
-    @memset(empty_alloc.ptr.@cast(.* void), 0x77, 0);
+    @memset(empty_alloc.ptr.@cast(.* anyopaque), 0x77, 0);
 
     return 0;
 }
@@ -89,7 +89,7 @@ sync fn ct_build_checksum() u64 {
     var buf: [12] u8 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
     mem.set(buf[0..12], 0x20);
     mem.zero(buf[2..6]);
-    @memset(buf[8..10].ptr.@cast(.* void), 0x05, 2);
+    @memset(buf[8..10].ptr.@cast(.* anyopaque), 0x05, 2);
     // Zero-length comptime memset must be a no-op
     var empty: [] u8 = [];
     mem.set(empty, 0x99);

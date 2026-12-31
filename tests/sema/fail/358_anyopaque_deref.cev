@@ -1,0 +1,4 @@
+// EXPECT-ERROR: cannot dereference pointer to opaque type '.* anyopaque'
+fn bad(p: .* anyopaque) {
+    _ = p.*;
+}

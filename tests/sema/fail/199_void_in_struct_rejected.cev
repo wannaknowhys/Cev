@@ -1,8 +1,4 @@
-// EXPECT-ERROR: struct field cannot have type 'void'
-struct Bad {
-    u: (),
-}
-
-fn main() i32 {
-    return 0;
+// EXPECT-ERROR: tuple element cannot have opaque type 'anyopaque'
+fn bad(p: .* (i32, anyopaque)) {
+    _ = p;
 }

@@ -1,4 +1,4 @@
-// EXPECT-ERROR: arg 1 (dst) expects '.* u8' or '.* void'
+// EXPECT-ERROR: arg 1 (dst) expects '.* u8' or '.* anyopaque'
 sync fn bad(dst: .* i32, src: .* const u8) {
     @memcpy(dst, src, 4);
 }

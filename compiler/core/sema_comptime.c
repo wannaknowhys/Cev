@@ -1235,7 +1235,11 @@ static bool ct_emit_struct(Sema *s, CtEvalCtx *ctx, const CevExpr *e, CtVal *out
     sd->pkg_id = ctx->fn->pkg_id;
     sd->file_id = ctx->fn->file_id;
     sd->is_pub = ctx->fn->is_pub;
+    sd->is_packed = e->as.emit_struct.is_packed;
+    sd->align_expr = e->as.emit_struct.align_expr;
+    sd->explicit_align = 0u;
     sd->field_count = e->as.emit_struct.field_count;
+    sd->padding_count = e->as.emit_struct.padding_count;
     sd->span = e->span;
     if (sd->field_count > 0u) {
         sd->fields = cev_arena_alloc(s->arena, sd->field_count * sizeof(CevStructField), sizeof(void *));
@@ -1247,7 +1251,52 @@ static bool ct_emit_struct(Sema *s, CtEvalCtx *ctx, const CevExpr *e, CtVal *out
         memcpy(sd->fields, e->as.emit_struct.fields, sd->field_count * sizeof(CevStructField));
         for (size_t j = 0u; j < sd->field_count; j++) {
             sd->fields[j].resolved_type = NULL;
+            sd->fields[j].layout_offset = 0u;
+            sd->fields[j].ll_field_idx = 0u;
         }
+    }
+    if (sd->padding_count > 0u) {
+        if (!sd->is_packed) {
+            cev_diag_errorf(s->diags, e->as.emit_struct.paddings[0].span,
+                            "'padding(...)' is only allowed inside a 'packed' struct");
+            ctx->failed = true;
+            return false;
+        }
+        sd->paddings = cev_arena_alloc(s->arena, sd->padding_count * sizeof(CevStructPadding), sizeof(void *));
+        if (sd->paddings == NULL) {
+            s->diags->oom = true;
+            ctx->failed = true;
+            return false;
+        }
+        memcpy(sd->paddings, e->as.emit_struct.paddings, sd->padding_count * sizeof(CevStructPadding));
+        for (size_t pi = 0u; pi < sd->padding_count; pi++) {
+            CtVal pv;
+            memset(&pv, 0, sizeof(pv));
+            if (!ct_eval_expr(s, ctx, sd->paddings[pi].bytes_expr, s->ty_usize, &pv) ||
+                pv.kind != CTV_INT || (pv.is_signed && pv.i64 < 0)) {
+                cev_diag_errorf(s->diags, sd->paddings[pi].bytes_expr->span,
+                                "struct 'padding(...)' size must be a non-negative compile-time 'usize' constant");
+                ctx->failed = true;
+                return false;
+            }
+            sd->paddings[pi].resolved_bytes = pv.u64;
+        }
+    }
+    if (sd->align_expr != NULL) {
+        CtVal av;
+        memset(&av, 0, sizeof(av));
+        if (!ct_eval_expr(s, ctx, sd->align_expr, s->ty_usize, &av) ||
+            av.kind != CTV_INT || (av.is_signed && av.i64 < 0)) {
+            cev_diag_errorf(s->diags, sd->align_expr->span,
+                            "struct 'align(...)' must be a compile-time 'usize' constant");
+            ctx->failed = true;
+            return false;
+        }
+        if (!cev_sema_validate_explicit_align(s, av.u64, sd->align_expr->span)) {
+            ctx->failed = true;
+            return false;
+        }
+        sd->explicit_align = av.u64;
     }
 
     SemaType *st = make_type(s, STY_STRUCT);
@@ -1310,8 +1359,9 @@ static bool ct_emit_struct(Sema *s, CtEvalCtx *ctx, const CevExpr *e, CtVal *out
             ctx->in_tail_return = saved_tail;
             return false;
         }
-        if (ft->kind == STY_VOID) {
-            cev_diag_errorf(s->diags, sd->fields[j].span, "struct field cannot have type 'void'");
+        if (ft->kind == STY_ANYOPAQUE) {
+            cev_diag_errorf(s->diags, sd->fields[j].span,
+                            "struct field cannot have opaque type 'anyopaque'; use '.* anyopaque'");
             sd->layout_state = 3u;
             sd->layout_err = (uint8_t)CEV_LAYOUT_ERR_INVALID;
             ctx->failed = true;
@@ -1450,8 +1500,9 @@ static bool ct_emit_enum(Sema *s, CtEvalCtx *ctx, const CevExpr *e, CtVal *out) 
                 ctx->in_tail_return = saved_tail;
                 return false;
             }
-            if (pt->kind == STY_VOID) {
-                cev_diag_errorf(s->diags, v->span, "enum variant payload cannot have type 'void'");
+            if (pt->kind == STY_ANYOPAQUE) {
+                cev_diag_errorf(s->diags, v->span,
+                                "enum variant payload cannot have opaque type 'anyopaque'; use '.* anyopaque'");
                 ctx->failed = true;
                 ctx->in_tail_return = saved_tail;
                 return false;
@@ -1529,6 +1580,12 @@ static bool ct_eval_refl_member(Sema *s, const CtVal *base, CevStr fld, CtVal *o
             out->ty = s->ty_str;
             out->sbytes = (const uint8_t *)sd->name.ptr;
             out->slen = sd->name.len;
+            return true;
+        }
+        if (cev_str_eq_cstr(fld, "packed")) {
+            out->kind = CTV_BOOL;
+            out->ty = s->ty_bool;
+            out->bval = sd->is_packed;
             return true;
         }
         if (cev_str_eq_cstr(fld, "size") || cev_str_eq_cstr(fld, "align")) {
@@ -2107,14 +2164,7 @@ static bool ct_eval_expr(Sema *s, CtEvalCtx *ctx, const CevExpr *e, SemaType *hi
                                         k, sd->field_count);
                         return false;
                     }
-                    uint64_t running = 0u, cur_off = 0u;
-                    for (size_t fi = 0u; fi <= k; fi++) {
-                        CevTypeLayout flo = { 0u, 1u };
-                        (void)cev_type_layout(sd->fields[fi].resolved_type, &s->arena->allocator, &flo);
-                        uint64_t al = flo.align == 0u ? 1u : flo.align;
-                        cur_off = (running + (al - 1u)) & ~(al - 1u);
-                        running = cur_off + flo.size;
-                    }
+                    uint64_t cur_off = cev_struct_field_offset(sd, k);
                     (void)lookup_var(s, rname);
                     out->kind = CTV_FIELD_INFO;
                     out->type_val = lv->val.type_val;
@@ -3090,18 +3140,13 @@ static bool ct_eval_stmt(Sema *s, CtEvalCtx *ctx, const CevStmt *st) {
                         cnt = lv->val.type_val->as.fn.param_count;
                     }
                     if (rkind != 0) {
-                        uint64_t running = 0u;
                         for (size_t k = 0u; k < cnt; k++) {
                             if (!ct_step(s, ctx, st->span)) return false;
                             CtVal elem;
                             memset(&elem, 0, sizeof(elem));
                             if (rkind == 1) {
                                 const CevStructDecl *sd = lv->val.type_val->as.strct.decl;
-                                CevTypeLayout flo = { 0u, 1u };
-                                (void)cev_type_layout(sd->fields[k].resolved_type, &s->arena->allocator, &flo);
-                                uint64_t al = flo.align == 0u ? 1u : flo.align;
-                                uint64_t off = (running + (al - 1u)) & ~(al - 1u);
-                                running = off + flo.size;
+                                uint64_t off = cev_struct_field_offset(sd, k);
                                 elem.kind = CTV_FIELD_INFO;
                                 elem.type_val = lv->val.type_val;
                                 elem.u64 = (uint64_t)k;
@@ -3111,12 +3156,7 @@ static bool ct_eval_stmt(Sema *s, CtEvalCtx *ctx, const CevStmt *st) {
                                 elem.type_val = lv->val.type_val;
                                 elem.u64 = (uint64_t)k;
                             } else if (rkind == 3) {
-                                const SemaType *tt = lv->val.type_val;
-                                CevTypeLayout elo = { 0u, 1u };
-                                (void)cev_type_layout(tt->as.tuple.elems[k], &s->arena->allocator, &elo);
-                                uint64_t al = elo.align == 0u ? 1u : elo.align;
-                                uint64_t off = (running + (al - 1u)) & ~(al - 1u);
-                                running = off + elo.size;
+                                uint64_t off = cev_tuple_elem_offset(lv->val.type_val, k);
                                 elem.kind = CTV_TUPLE_ELEM_INFO;
                                 elem.type_val = lv->val.type_val;
                                 elem.u64 = (uint64_t)k;

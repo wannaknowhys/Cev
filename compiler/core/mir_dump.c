@@ -12,6 +12,7 @@ static void dump_type(CevBuf *out, const SemaType *t) {
     }
     switch (t->kind) {
     case STY_VOID: cev_buf_puts(out, "void"); break;
+    case STY_ANYOPAQUE: cev_buf_puts(out, "anyopaque"); break;
     case STY_BOOL: cev_buf_puts(out, "bool"); break;
     case STY_STR:  cev_buf_puts(out, "str"); break;
     case STY_UNTYPED_EMPTY_SLICE: cev_buf_puts(out, "empty-slice"); break;

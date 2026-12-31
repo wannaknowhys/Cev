@@ -30,7 +30,7 @@ pub inline fn fixed_buffer_reset(self: .* FixedBufferAllocator) {
     self.*.last_freed_ptr = 0;
 }
 
-sync fn fba_alloc(ctx: ?.* void, len: usize, align: usize) [] u8 ! AllocError {
+sync fn fba_alloc(ctx: ?.* anyopaque, len: usize, align: usize) [] u8 ! AllocError {
     const self: .* FixedBufferAllocator = ctx.?.@cast(.* FixedBufferAllocator);
     if (len == 0) {
         return .Ok(dangling_empty_slice(align));
@@ -48,7 +48,7 @@ sync fn fba_alloc(ctx: ?.* void, len: usize, align: usize) [] u8 ! AllocError {
     return .Ok(self.*.buf[offset..new_end]);
 }
 
-sync fn fba_resize(ctx: ?.* void, buf: [] u8, _align: usize, new_len: usize) bool {
+sync fn fba_resize(ctx: ?.* anyopaque, buf: [] u8, _align: usize, new_len: usize) bool {
     const self: .* FixedBufferAllocator = ctx.?.@cast(.* FixedBufferAllocator);
     if (buf.len == 0) {
         return new_len == 0;
@@ -70,7 +70,7 @@ sync fn fba_resize(ctx: ?.* void, buf: [] u8, _align: usize, new_len: usize) boo
     return true;
 }
 
-sync fn fba_free(ctx: ?.* void, buf: [] u8, _align: usize) {
+sync fn fba_free(ctx: ?.* anyopaque, buf: [] u8, _align: usize) {
     const self: .* FixedBufferAllocator = ctx.?.@cast(.* FixedBufferAllocator);
     if (buf.len == 0) {
         return;
@@ -104,7 +104,7 @@ global const FBA_VTABLE: AllocatorVTable = AllocatorVTable {
 
 pub inline fn fixed_buffer_allocator(self: .* FixedBufferAllocator) Allocator {
     return Allocator {
-        ctx: self.@cast(.* void),
+        ctx: self.@cast(.* anyopaque),
         vtable: FBA_VTABLE.&,
     };
 }

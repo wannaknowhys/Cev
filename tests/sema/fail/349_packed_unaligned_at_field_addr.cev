@@ -1,0 +1,11 @@
+// EXPECT-ERROR: unaligned packed field
+struct Bad packed {
+    tag: u8,
+    len: i64,
+}
+
+fn main() i32 {
+    var b: Bad = Bad { tag: 1, len: 10 };
+    const _p: .* i64 = b.@field("len").&;
+    return 0;
+}

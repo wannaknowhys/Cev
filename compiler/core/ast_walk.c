@@ -123,8 +123,22 @@ bool cev_ast_walk_expr(CevAstWalkCtx *ctx,
         case EXPR_TYPE_ALIGN:
         case EXPR_TYPE_INFO:
         case EXPR_TYPE_ARG:
-        case EXPR_EMIT_STRUCT:
         case EXPR_EMIT_ENUM:
+            break;
+
+        case EXPR_EMIT_STRUCT:
+            if (e->as.emit_struct.align_expr != NULL) {
+                if (!cev_ast_walk_expr(ctx, e->as.emit_struct.align_expr, cb, user)) {
+                    walk_pop_frame(ctx);
+                    return false;
+                }
+            }
+            for (size_t i = 0u; i < e->as.emit_struct.padding_count && !ctx->stopped; i++) {
+                if (!cev_ast_walk_expr(ctx, e->as.emit_struct.paddings[i].bytes_expr, cb, user)) {
+                    walk_pop_frame(ctx);
+                    return false;
+                }
+            }
             break;
 
         case EXPR_DOT_VARIANT:

@@ -99,7 +99,7 @@ CQE { result, userdata/frame }
 
 - **总体立场（无 GC、显式传递、双层正交）**：Cev 不引入垃圾回收（与 slab frame、completion buffer 所有权、确定性 drain、freestanding 零 CRT 冲突），而采用**显式分配器模型**。设计上将「接口与组合层」和「默认通用后端」解耦，分别借鉴 Zig 与 mimalloc（两者均为 MIT License，衍生或参考实现须完整保留相应许可证与归属声明）：
   - **接口与组合层（借鉴 Zig `Allocator`）**：
-    - 统一使用显式传递的 `Allocator` 胖句柄（`ctx: .* void` + `vtable: .* const AllocatorVTable`），零隐藏全局分配，天然兼容 `--runtime=none` / `--freestanding`。
+    - 统一使用显式传递的 `Allocator` 胖句柄（`ctx: ?.* anyopaque` + `vtable: .* const AllocatorVTable`），零隐藏全局分配，天然兼容 `--runtime=none` / `--freestanding`。
     - VTable 核心原语显式携带长度与对齐：`alloc(ctx, len, align) [] u8 ! AllocError`、`resize(ctx, buf, align, new_len) bool`（**严格仅做原地伸缩，绝不搬迁数据、绝不使旧指针失效**；返回 `false` 时由调用方自行 `alloc + copy + free`）、`free(ctx, buf, align) void`。因 `free` 显式传入 `len` 与 `align`，底层可省去传统 `malloc` 为反推块大小付出的额外查表与 padding 开销，并原生支持 `std/fs` Direct I/O 所需的扇区/页对齐缓冲分配。
     - **并发、零长与生命周期契约（2026-12-23 冻结）**：
       1. **并发与 `sync fn` 约束**：所有 vtable 原语均为 `sync fn`（绝不挂起；托管 OS 分配器可调用阻塞型 OS 原语）。`Allocator` 接口**默认不承诺并发安全（not concurrency-safe）**：`FixedBufferAllocator` / `ArenaAllocator` 不依赖 OS TLS，可随单个 async frame 按 §14.1 happens-before 边安全跨 worker 迁移，但禁止无同步并发调用；`PageAllocator` / `MiAllocator` 为**并发安全（thread-safe）**，可从任意 worker、`@offload` 线程或 C 回调线程安全并发调用。

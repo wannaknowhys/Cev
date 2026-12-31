@@ -1,0 +1,203 @@
+// E2E test for std/vec.Vec(ZST) and std/json ZST completeness:
+//   - Vec(Empty), Vec(void), Vec(Align64): zero heap allocation, cap == usize::MAX,
+//     aligned non-null sentinel ptr, push/pop/get/get_ptr/as_slice/reserve/deinit,
+//     @comptime parity
+//   - std/json write & parse for Empty, void, struct with ZST fields (incl. packed),
+//     [N] ZST, [] ZST, and ?.* ZST with zero heap allocation verified via counting allocator
+
+const mem = import "std/mem";
+const vec = import "std/vec";
+const buf = import "std/buf";
+const str_mod = import "std/str";
+const json = import "std/json";
+
+struct Empty {}
+struct Align64 align(64) {}
+
+struct WithZstFields {
+    id: i32,
+    tag: Empty,
+    u: void,
+    wedge: Align64,
+}
+
+struct PackedWithZst packed {
+    a: u8,
+    e: Empty,
+    u: void,
+    b: i32,
+}
+
+struct ZeroAllocChecker {
+    inner: mem.Allocator,
+    alloc_calls: usize,
+    free_calls: usize,
+}
+
+sync fn zc_alloc(ctx: ?.* anyopaque, len: usize, align: usize) [] u8 ! mem.AllocError {
+    const self: .* ZeroAllocChecker = ctx.?.@cast(.* ZeroAllocChecker);
+    self.*.alloc_calls += 1;
+    return mem.alloc(self.*.inner, len, align);
+}
+
+sync fn zc_resize(ctx: ?.* anyopaque, b: [] u8, align: usize, new_len: usize) bool {
+    const self: .* ZeroAllocChecker = ctx.?.@cast(.* ZeroAllocChecker);
+    return mem.resize(self.*.inner, b, align, new_len);
+}
+
+sync fn zc_free(ctx: ?.* anyopaque, b: [] u8, align: usize) {
+    const self: .* ZeroAllocChecker = ctx.?.@cast(.* ZeroAllocChecker);
+    self.*.free_calls += 1;
+    mem.free(self.*.inner, b, align);
+}
+
+global const ZC_VTABLE: mem.AllocatorVTable = mem.AllocatorVTable {
+    alloc: zc_alloc,
+    resize: zc_resize,
+    free: zc_free,
+};
+
+sync fn checker_allocator(self: .* ZeroAllocChecker) mem.Allocator {
+    return mem.Allocator {
+        ctx: self.@cast(.* anyopaque),
+        vtable: ZC_VTABLE.&,
+    };
+}
+
+sync fn fail(code: i32) i32 {
+    @println("FAIL", code);
+    return code;
+}
+
+sync fn ct_vec_zst(alloc: mem.Allocator) usize {
+    var ve = vec.new(Empty, alloc);
+    defer vec.deinit(ve.&);
+    vec.push(ve.&, Empty {}).@unwrap();
+    vec.push(ve.&, Empty {}).@unwrap();
+    vec.push(ve.&, Empty {}).@unwrap();
+    _ = vec.pop(ve.&).@unwrap();
+
+    var vv = vec.new(void, alloc);
+    defer vec.deinit(vv.&);
+    vec.push(vv.&, ()).@unwrap();
+    vec.push(vv.&, ()).@unwrap();
+    vec.pop(vv.&).@unwrap();
+
+    return vec.len(ve.&) + vec.len(vv.&);
+}
+
+fn main() i32 {
+    var backing: [4096] u8;
+    var fba = mem.fixed_buffer_init(backing[0..4096]);
+    var zc = ZeroAllocChecker {
+        inner: mem.fixed_buffer_allocator(fba.&),
+        alloc_calls: 0,
+        free_calls: 0,
+    };
+    const alloc: mem.Allocator = checker_allocator(zc.&);
+    const max_u: usize = @bnot(0.@cast(usize));
+
+    // 1. Vec(Empty): zero heap allocation, cap == usize::MAX
+    var ve = vec.with_capacity(Empty, alloc, 1000).@unwrap();
+    defer vec.deinit(ve.&);
+    if (vec.capacity(ve.&) != max_u || vec.len(ve.&) != 0) { return fail(1); }
+    for (i in 0..10) {
+        _ = i;
+        vec.push(ve.&, Empty {}).@unwrap();
+    }
+    if (vec.len(ve.&) != 10) { return fail(2); }
+    const pe = vec.get_ptr(ve.&, 5);
+    if (pe == null || pe.?.@cast(usize) == 0) { return fail(3); }
+    if (vec.get_ptr(ve.&, 10) != null) { return fail(4); }
+    if (vec.as_slice(ve.&).len != 10 || vec.as_const_slice(ve.&).len != 10) { return fail(5); }
+    _ = vec.get(ve.&, 9);
+    _ = vec.pop(ve.&).@unwrap();
+    if (vec.len(ve.&) != 9) { return fail(6); }
+
+    // Overflow protection in reserve on ZST Vec
+    const ovf_res = vec.reserve(ve.&, max_u);
+    switch (ovf_res) {
+        case .OutOfMemory: {}
+        else: { return fail(7); }
+    }
+
+    // 2. Vec(void) & Vec(Align64): alignment preserved & zero heap allocation
+    var vv = vec.new(void, alloc);
+    defer vec.deinit(vv.&);
+    vec.push(vv.&, ()).@unwrap();
+    vec.push(vv.&, ()).@unwrap();
+    if (vec.len(vv.&) != 2) { return fail(8); }
+    vec.pop(vv.&).@unwrap();
+    if (vec.len(vv.&) != 1) { return fail(9); }
+
+    var va = vec.new(Align64, alloc);
+    defer vec.deinit(va.&);
+    vec.push(va.&, Align64 {}).@unwrap();
+    const pa = vec.get_ptr(va.&, 0);
+    if (pa == null || ((pa.?.@cast(usize) & 63) != 0)) { return fail(10); }
+    const sla = vec.as_slice(va.&);
+    if (sla.len != 1 || ((sla.ptr.@cast(usize) & 63) != 0)) { return fail(11); }
+
+    if (zc.alloc_calls != 0 || zc.free_calls != 0) { return fail(12); }
+
+    // 3. @comptime Vec(ZST)
+    if (@comptime(ct_vec_zst(mem.comptime_alloc)) != 3) { return fail(13); }
+
+    // 4. std/json parse ZSTs with ZERO heap allocations
+    const parsed_e = json.parse_strict(Empty, alloc, "{}").@unwrap();
+    _ = parsed_e;
+    json.parse_strict(void, alloc, "null").@unwrap();
+
+    const parsed_arr = json.parse_strict([2] Empty, alloc, "[{}, {}]").@unwrap();
+    _ = parsed_arr;
+
+    const parsed_sl = json.parse_strict([] Empty, alloc, "[{}, {}, {}]").@unwrap();
+    if (parsed_sl.len != 3 || parsed_sl.ptr.@cast(usize) == 0) { return fail(20); }
+
+    const parsed_vsl = json.parse_strict([] void, alloc, "[null, null]").@unwrap();
+    if (parsed_vsl.len != 2 || parsed_vsl.ptr.@cast(usize) == 0) { return fail(21); }
+
+    const parsed_opt_null = json.parse_strict(?.* Align64, alloc, "null").@unwrap();
+    if (parsed_opt_null != null) { return fail(22); }
+
+    const parsed_opt_some = json.parse_strict(?.* Align64, alloc, "{}").@unwrap();
+    if (parsed_opt_some == null || ((parsed_opt_some.?.@cast(usize) & 63) != 0)) { return fail(23); }
+
+    // Verify all pure-ZST json parses above made ZERO heap allocations!
+    if (zc.alloc_calls != 0 || zc.free_calls != 0) { return fail(24); }
+
+    // 5. std/json round-trip for structs with ZST fields (normal & packed)
+    const wz = WithZstFields { id: 7, tag: Empty {}, u: (), wedge: Align64 {} };
+    var out_b = buf.new(alloc);
+    defer buf.deinit(out_b.&);
+    json.write(out_b.&, wz).@unwrap();
+    if (@not(str_mod.eql(buf.as_str(out_b.&), "{\"id\":7,\"tag\":{},\"u\":null,\"wedge\":{}}"))) {
+        return fail(30);
+    }
+    const wz_back = json.parse_strict(WithZstFields, alloc, buf.as_str(out_b.&)).@unwrap();
+    if (wz_back.id != 7) { return fail(31); }
+
+    const pz = PackedWithZst { a: 3, e: Empty {}, u: (), b: -99 };
+    var out_p = buf.new(alloc);
+    defer buf.deinit(out_p.&);
+    json.write(out_p.&, pz).@unwrap();
+    if (@not(str_mod.eql(buf.as_str(out_p.&), "{\"a\":3,\"e\":{},\"u\":null,\"b\":-99}"))) {
+        return fail(32);
+    }
+    const pz_back = json.parse_strict(PackedWithZst, alloc, buf.as_str(out_p.&)).@unwrap();
+    if (pz_back.a != 3 || pz_back.b != -99) { return fail(33); }
+
+    // 6. std/json write for [] Empty and ?.* Align64
+    var out_sl = buf.new(alloc);
+    defer buf.deinit(out_sl.&);
+    json.write(out_sl.&, parsed_sl).@unwrap();
+    if (@not(str_mod.eql(buf.as_str(out_sl.&), "[{},{},{}]"))) { return fail(34); }
+
+    var out_opt = buf.new(alloc);
+    defer buf.deinit(out_opt.&);
+    json.write(out_opt.&, parsed_opt_some).@unwrap();
+    if (@not(str_mod.eql(buf.as_str(out_opt.&), "{}"))) { return fail(35); }
+
+    @println("std_vec_json_zst_ok");
+    return 0;
+}

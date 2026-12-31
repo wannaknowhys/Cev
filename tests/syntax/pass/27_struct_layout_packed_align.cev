@@ -1,0 +1,75 @@
+// Syntax test: struct layout control (packed, align(N), padding(N), @emit struct)
+
+global const LINE_SIZE: usize = 64;
+
+pub struct Header packed {
+    magic: u8,
+    version: u8,
+    len: i64,
+}
+
+pub struct HeaderPadded packed {
+    magic: u8,
+    version: u8,
+    padding(6),
+    len: i64,
+    padding(0),
+    padding(2),
+}
+
+pub struct Counter align(64) {
+    hits: u8,
+    misses: u8,
+}
+
+pub struct Wire packed align(8) {
+    kind: u8,
+    len: i64,
+}
+
+pub struct WireRev align(8) packed {
+    kind: u8,
+    len: i64,
+}
+
+pub struct align {}
+pub struct packed {}
+
+pub struct FieldNames {
+    align: usize,
+    packed: bool,
+    padding: u32,
+}
+
+pub struct OnlyPad packed {
+    padding(16),
+}
+
+pub comptime fn CachePadded(T: type, line: usize) type {
+    return @emit struct align(line) {
+        val: T,
+    };
+}
+
+pub comptime fn EmitPacked(pad: usize) type {
+    return @emit struct packed align(8) {
+        a: u8,
+        padding(pad),
+        b: i64,
+    };
+}
+
+fn main() i32 {
+    const _h: Header = Header { magic: 1, version: 2, len: 3 };
+    const _p: HeaderPadded = HeaderPadded { magic: 1, version: 2, len: 3 };
+    const _c: Counter = Counter { hits: 1, misses: 2 };
+    const _w: Wire = Wire { kind: 1, len: 2 };
+    const _wr: WireRev = WireRev { kind: 1, len: 2 };
+    const _a: align = align {};
+    const _pk: packed = packed {};
+    const _fn: FieldNames = FieldNames { align: LINE_SIZE, packed: true, padding: 0 };
+    const _op: OnlyPad = OnlyPad {};
+    const _cp: CachePadded(u64, LINE_SIZE) = CachePadded(u64, LINE_SIZE) { val: 7 };
+    const _ep: EmitPacked(0) = EmitPacked(0) { a: 1, b: 2 };
+    return 0;
+}

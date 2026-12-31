@@ -1,0 +1,4 @@
+// EXPECT-ERROR: cannot evaluate '@size(anyopaque)'
+fn bad() usize {
+    return @size(anyopaque);
+}

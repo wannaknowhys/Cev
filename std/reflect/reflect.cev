@@ -47,6 +47,7 @@ pub struct StructType {
     fields: [] const TypeField,
     size: usize,
     align: usize,
+    packed: bool,
 }
 
 pub struct TypeVariant {
@@ -101,6 +102,7 @@ pub struct TupleType {
 
 pub enum TypeNode {
     Void,
+    AnyOpaque,
     Bool,
     Int: IntType,
     Float: u16,

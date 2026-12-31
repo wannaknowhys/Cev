@@ -1,7 +1,3 @@
-// EXPECT-ERROR: cannot take address '.&' of 'void' ('()') value
-fn main() i32 {
-    const u: () = ();
-    const p = u.&;
-    _ = p;
-    return 0;
+// EXPECT-ERROR: function return type cannot be opaque type 'anyopaque'
+fn bad() anyopaque {
 }

@@ -1,0 +1,4 @@
+// EXPECT-ERROR: cannot discard 'const' qualifier without explicit .@cast(...)
+sync fn bad(p: .* const anyopaque) .* anyopaque {
+    return p;
+}

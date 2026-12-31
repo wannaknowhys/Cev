@@ -1,0 +1,8 @@
+// EXPECT-ERROR: explicit align(4) cannot be smaller than natural alignment 8
+struct Bad align(4) {
+    x: i64,
+}
+
+fn main() i32 {
+    return 0;
+}

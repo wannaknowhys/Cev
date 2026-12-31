@@ -1,0 +1,4 @@
+// EXPECT-ERROR: duplicate 'align(...)' modifier on struct
+struct Foo align(8) align(16) {
+    a: u8,
+}

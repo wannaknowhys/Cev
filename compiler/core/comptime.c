@@ -17,11 +17,6 @@ enum {
     CEV_COMPTIME_MAX_MEM   = 16u * 1024u * 1024u
 };
 
-static uint64_t ct_align_up(uint64_t v, uint64_t a) {
-    if (a <= 1u) return v;
-    return (v + (a - 1u)) & ~(a - 1u);
-}
-
 static void ct_write_u16_le(uint8_t *dst, uint16_t v) {
     dst[0] = (uint8_t)(v & 0xFFu);
     dst[1] = (uint8_t)((v >> 8) & 0xFFu);
@@ -92,45 +87,15 @@ static CevTypeLayout ct_layout(const SemaType *ty) {
 }
 
 static uint64_t ct_struct_field_offset(const CevStructDecl *sd, uint32_t field_idx) {
-    uint64_t off = 0u;
-    for (uint32_t i = 0u; i < field_idx && i < (uint32_t)sd->field_count; i++) {
-        CevTypeLayout fl = ct_layout(sd->fields[i].resolved_type);
-        off = ct_align_up(off, fl.align);
-        off += fl.size;
-    }
-    if (field_idx < (uint32_t)sd->field_count) {
-        CevTypeLayout fl = ct_layout(sd->fields[field_idx].resolved_type);
-        off = ct_align_up(off, fl.align);
-    }
-    return off;
+    return cev_struct_field_offset(sd, (size_t)field_idx);
 }
 
 static uint64_t ct_tuple_elem_offset(const SemaType *tup_ty, uint32_t idx) {
-    uint64_t off = 0u;
-    for (uint32_t i = 0u; i < idx && i < (uint32_t)tup_ty->as.tuple.elem_count; i++) {
-        CevTypeLayout el = ct_layout(tup_ty->as.tuple.elems[i]);
-        off = ct_align_up(off, el.align);
-        off += el.size;
-    }
-    if (idx < (uint32_t)tup_ty->as.tuple.elem_count) {
-        CevTypeLayout el = ct_layout(tup_ty->as.tuple.elems[idx]);
-        off = ct_align_up(off, el.align);
-    }
-    return off;
+    return cev_tuple_elem_offset(tup_ty, (size_t)idx);
 }
 
 static uint64_t ct_enum_payload_offset(const CevEnumDecl *ed) {
-    if (ed == NULL || !ed->has_payload) return 0u;
-    CevTypeLayout tl = ct_layout(ed->resolved_tag_type);
-    uint64_t max_a = 1u;
-    for (size_t i = 0u; i < ed->variant_count; i++) {
-        if (ed->variants[i].resolved_payload != NULL) {
-            CevTypeLayout pl = ct_layout(ed->variants[i].resolved_payload);
-            if (pl.align > max_a) max_a = pl.align;
-        }
-    }
-    if (max_a > 8u) max_a = 8u;
-    return ct_align_up(tl.size, max_a);
+    return cev_enum_payload_offset(ed);
 }
 
 static uint64_t ct_enum_payload_max_size(const CevEnumDecl *ed) {
@@ -155,6 +120,7 @@ bool cev_type_canonical_eq(const SemaType *a, const SemaType *b) {
     if (a->kind != b->kind) return false;
     switch (a->kind) {
     case STY_VOID:
+    case STY_ANYOPAQUE:
     case STY_BOOL:
     case STY_STR:
         return true;
@@ -386,6 +352,9 @@ bool cev_reflect_build_type_node_val(const CevProgram *prog,
     case STY_VOID:
         vname = "Void";
         break;
+    case STY_ANYOPAQUE:
+        vname = "AnyOpaque";
+        break;
     case STY_BOOL:
         vname = "Bool";
         break;
@@ -444,10 +413,12 @@ bool cev_reflect_build_type_node_val(const CevProgram *prog,
         uint64_t f_fields = ct_struct_field_offset(st_sd, find_struct_field_idx_cstr(st_sd, "fields"));
         uint64_t f_size = ct_struct_field_offset(st_sd, find_struct_field_idx_cstr(st_sd, "size"));
         uint64_t f_align = ct_struct_field_offset(st_sd, find_struct_field_idx_cstr(st_sd, "align"));
+        uint64_t f_packed = ct_struct_field_offset(st_sd, find_struct_field_idx_cstr(st_sd, "packed"));
 
         if (!bb_write_str_at(&root_bb, pay_off + f_name, t_sd->name)) return false;
         ct_write_u64_le(root_bb.bytes + pay_off + f_size, t_lo.size);
         ct_write_u64_le(root_bb.bytes + pay_off + f_align, t_lo.align);
+        root_bb.bytes[pay_off + f_packed] = t_sd->is_packed ? 1u : 0u;
 
         if (t_sd->field_count > 0u) {
             BlobBuilder fb;
@@ -2339,6 +2310,11 @@ static bool vm_exec_fn(ComptimeVm *vm,
             case MIR_INST_STRUCT_INIT: {
                 const CevStructDecl *sd = in->as.struct_init.decl;
                 uint32_t did = local_allocs[in->as.struct_init.dst];
+                VmAlloc *da = vm_get_alloc(vm, did);
+                if (da != NULL && da->bytes != NULL && da->size > 0u) {
+                    memset(da->bytes, 0, (size_t)da->size);
+                    da->reloc_count = 0u;
+                }
                 for (uint32_t fi = 0u; fi < in->as.struct_init.field_count; fi++) {
                     uint64_t foff = ct_struct_field_offset(sd, fi);
                     if (!vm_eval_operand_into(vm, local_allocs, &in->as.struct_init.fields[fi],
@@ -2352,7 +2328,18 @@ static bool vm_exec_fn(ComptimeVm *vm,
             case MIR_INST_ARRAY_INIT: {
                 const SemaType *aty = fn->locals[in->as.array_init.dst].type;
                 uint32_t did = local_allocs[in->as.array_init.dst];
+                if (aty->kind == STY_SLICE) {
+                    CevTypeLayout elo = ct_layout(aty->as.slice.elem);
+                    uint64_t al = elo.align > 0u ? elo.align : 1u;
+                    if (!vm_write_ptr(vm, did, 0u, (VmPtr){ 0u, al, false, NULL }, in->span)) {
+                        ok = false;
+                        break;
+                    }
+                    ct_write_u64_le(vm_get_alloc(vm, did)->bytes + 8u, 0u);
+                    break;
+                }
                 CevTypeLayout elo = ct_layout(aty->as.array.elem);
+                if (elo.size == 0u) break;
                 for (uint32_t ei = 0u; ei < in->as.array_init.elem_count; ei++) {
                     if (!vm_eval_operand_into(vm, local_allocs, &in->as.array_init.elems[ei],
                                               did, elo.size * (uint64_t)ei, in->span)) {
@@ -2849,6 +2836,9 @@ static bool ct_ser_validate_type(CtSerializer *ser,
     case STY_INT:
     case STY_FLOAT:
         return true;
+    case STY_ANYOPAQUE:
+        vm_fail(ser->vm, ser->span, "comptime result cannot materialize opaque type 'anyopaque'");
+        return false;
     case STY_FN:
     case STY_REENTRANT:
         vm_fail(ser->vm, ser->span,
@@ -2877,6 +2867,11 @@ static bool ct_ser_validate_type(CtSerializer *ser,
             return false;
         }
         CevTypeLayout elo = ct_layout(ty->as.slice.elem);
+        if (elo.size == 0u) {
+            uint64_t al = elo.align > 0u ? elo.align : 1u;
+            (void)vm_write_ptr(ser->vm, alloc_id, off, (VmPtr){ 0u, al, false, NULL }, ser->span);
+            return true;
+        }
         if (!vm_check_range(ser->vm, p.alloc_id, p.offset, len * elo.size, ser->span)) return false;
         VmAlloc *ba = vm_get_alloc(ser->vm, p.alloc_id);
         if (ba->kind == VM_ALLOC_STACK) {
@@ -2896,6 +2891,12 @@ static bool ct_ser_validate_type(CtSerializer *ser,
             vm_fail(ser->vm, ser->span,
                     "comptime result cannot expose mutable pointer '.* T' to read-only comptime memory; return '.* const T' or a value type");
             return false;
+        }
+        if (cev_type_is_zst(ty->as.ptr.inner)) {
+            CevTypeLayout ilo = ct_layout(ty->as.ptr.inner);
+            uint64_t al = ilo.align > 0u ? ilo.align : 1u;
+            (void)vm_write_ptr(ser->vm, alloc_id, off, (VmPtr){ 0u, al, false, NULL }, ser->span);
+            return true;
         }
         if (p.alloc_id == 0u) {
             vm_fail(ser->vm, ser->span, "comptime result contains invalid or raw integer pointer");

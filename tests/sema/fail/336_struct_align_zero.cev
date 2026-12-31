@@ -1,0 +1,8 @@
+// EXPECT-ERROR: must be a power of 2
+struct Bad align(0) {
+    a: u8,
+}
+
+fn main() i32 {
+    return 0;
+}

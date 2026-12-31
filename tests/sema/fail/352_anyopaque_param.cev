@@ -1,0 +1,4 @@
+// EXPECT-ERROR: function parameter cannot have opaque type 'anyopaque'
+fn bad(x: anyopaque) {
+    _ = x;
+}

@@ -1,0 +1,21 @@
+// EXPECT-ERROR: unaligned packed field/payload
+enum Ev {
+    None,
+    Val: i64,
+}
+
+struct Bad packed {
+    tag: u8,
+    ev: Ev,
+}
+
+fn main() i32 {
+    var b: Bad = Bad { tag: 1, ev: Ev.Val(9) };
+    switch (b.ev) {
+        case .None: {}
+        case .Val(v.&): {
+            v.* += 1;
+        }
+    }
+    return 0;
+}

@@ -1246,6 +1246,96 @@
       "expect_stdout": "mem_set_zero_ok\n"
     },
     {
+      "name": "100_struct_layout_packed_align",
+      "file": "tests/e2e/lang/100_struct_layout_packed_align.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "struct_layout_ok\n"
+    },
+    {
+      "name": "101_struct_align_4096_runtime",
+      "file": "tests/e2e/lang/101_struct_align_4096_runtime.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "align_4096_runtime_ok\n"
+    },
+    {
+      "name": "102_struct_layout_clang_diff",
+      "file": "tests/e2e/lang/102_struct_layout_clang_diff.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "extra_args": [
+        "--c-src",
+        "@repo/tests/e2e/lang/102_struct_layout_clang_diff_c.c"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "clang_diff_layout_ok\n"
+    },
+    {
+      "name": "103_anyopaque",
+      "file": "tests/e2e/lang/103_anyopaque.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "extra_args": [
+        "--c-src",
+        "@repo/tests/e2e/lang/103_anyopaque_c.c"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "anyopaque_ok\n"
+    },
+    {
+      "name": "104_zst_complete",
+      "file": "tests/e2e/lang/104_zst_complete.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "zst_complete_ok\n"
+    },
+    {
+      "name": "104_zst_slice_oob_trap",
+      "file": "tests/e2e/compiler/104_zst_slice_oob_trap.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe"
+      ],
+      "expect_nonzero": true,
+      "expect_stderr_sub": "index out of bounds"
+    },
+    {
+      "name": "105_std_vec_json_zst",
+      "file": "tests/e2e/lang/105_std_vec_json_zst.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "std_vec_json_zst_ok\n"
+    },
+    {
       "name": "example_duplex_actor",
       "file": "examples/duplex_actor.cev",
       "opt_modes": [

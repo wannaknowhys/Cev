@@ -1,0 +1,5 @@
+// EXPECT-ERROR: variable cannot have opaque type 'anyopaque'
+fn bad() {
+    var x: anyopaque;
+    _ = x;
+}

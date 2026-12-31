@@ -1,0 +1,358 @@
+// E2E test: struct packed, padding(N), align(N), @emit struct, reflection,
+// @comptime, std/json, penetrating alignment, zero-filled padding, and enum/tuple nesting.
+
+const reflect = import "std/reflect";
+const mem = import "std/mem";
+const buf = import "std/buf";
+const json = import "std/json";
+
+global const LINE64: usize = 64;
+global const LINE128: usize = 128;
+
+struct Header packed {
+    magic: u8,
+    version: u8,
+    len: i64,
+}
+
+struct HeaderPadded packed {
+    magic: u8,
+    version: u8,
+    padding(6),
+    len: i64,
+}
+
+struct HeaderZeroPad packed {
+    a: u8,
+    padding(0),
+    b: u16,
+    padding(1),
+}
+
+struct OnlyPad packed {
+    padding(16),
+}
+
+struct Counter align(64) {
+    hits: u8,
+    misses: u8,
+}
+
+struct Wire packed align(8) {
+    kind: u8,
+    len: i64,
+}
+
+struct WireRev align(2) packed {
+    kind: u8,
+    len: i64,
+}
+
+struct WireAligned packed align(8) {
+    a: u8,
+    b: u8,
+    padding(6),
+    len: i64,
+}
+
+struct Packet packed {
+    tag: u8,
+    payload: [16] u8,
+}
+
+struct Normal {
+    x: i64,
+}
+
+struct PtrHolder packed {
+    tag: u8,
+    p: .* Normal,
+}
+
+struct Outer {
+    tag: u8,
+    inner: Wire,
+}
+
+struct OuterCounter {
+    tag: u8,
+    c: Counter,
+}
+
+struct PackedHoldingAligned packed {
+    head: u8,
+    wire: Wire,
+    c: Counter,
+    tail: u8,
+}
+
+enum BigEnum {
+    Small: u8,
+    Big: Counter,
+}
+
+enum WireErr {
+    Bad,
+}
+
+struct align {}
+struct packed {}
+
+global const G_PAD: HeaderPadded = HeaderPadded { magic: 0xAA, version: 0xBB, len: 0x1122334455667788 };
+global const G_COUNTER: Counter = Counter { hits: 7, misses: 9 };
+global const G_WIRE: Wire = Wire { kind: 3, len: 999 };
+global var G_ZERO_WIRE: Wire;
+
+comptime fn CachePadded(T: type, line: usize) type {
+    return @emit struct align(line) {
+        val: T,
+    };
+}
+
+comptime fn EmitPacked(pad: usize) type {
+    return @emit struct packed align(8) {
+        tag: u8,
+        padding(pad),
+        val: i64,
+    };
+}
+
+typedef Cp64 = CachePadded(u64, LINE64);
+typedef Cp128 = CachePadded(u64, LINE128);
+typedef Ep0 = EmitPacked(0);
+typedef Ep7 = EmitPacked(7);
+
+sync fn fail(code: i32) i32 {
+    @println("FAIL", code);
+    return code;
+}
+
+sync fn check_struct_info(tn: .* const reflect.TypeNode,
+                          exp_size: usize,
+                          exp_align: usize,
+                          exp_packed: bool,
+                          exp_fields: usize) bool {
+    switch (tn.*) {
+        case .Struct(st): {
+            return (st.size == exp_size) &&
+                   (st.align == exp_align) &&
+                   (st.packed == exp_packed) &&
+                   (st.fields.len == exp_fields);
+        }
+        else: {
+            return false;
+        }
+    }
+}
+
+sync fn get_field_off(tn: .* const reflect.TypeNode, idx: usize) usize {
+    switch (tn.*) {
+        case .Struct(st): {
+            return st.fields[idx].offset;
+        }
+        else: {
+            return 999999;
+        }
+    }
+}
+
+sync fn sum_comptime_offsets() usize {
+    const tn = @type_node(HeaderPadded);
+    const o0 = get_field_off(tn, 0);
+    const o1 = get_field_off(tn, 1);
+    const o2 = get_field_off(tn, 2);
+    const w = Wire { kind: 5, len: 1234 };
+    return o0 + o1 + o2 + w.kind.@cast(usize) + w.len.@cast(usize);
+}
+
+fn make_wire_ok(k: u8, v: i64) Wire ! WireErr {
+    @yield();
+    return .Ok(Wire { kind: k, len: v });
+}
+
+fn make_counter_ok(h: u8, m: u8) Counter ! WireErr {
+    @yield();
+    return .Ok(Counter { hits: h, misses: m });
+}
+
+fn main() i32 {
+    // 1. Core @size and @align checks
+    if (@size(Header) != 10 || @align(Header) != 1) { return fail(1); }
+    if (@size(HeaderPadded) != 16 || @align(HeaderPadded) != 1) { return fail(2); }
+    if (@size(HeaderZeroPad) != 4 || @align(HeaderZeroPad) != 1) { return fail(3); }
+    if (@size(OnlyPad) != 16 || @align(OnlyPad) != 1) { return fail(4); }
+    if (@size(Counter) != 64 || @align(Counter) != 64) { return fail(5); }
+    if (@size(Wire) != 16 || @align(Wire) != 8) { return fail(6); }
+    if (@size(WireRev) != 10 || @align(WireRev) != 2) { return fail(7); }
+    if (@size([3] WireRev) != 30 || @align([3] WireRev) != 2) { return fail(8); }
+    if (@size(Outer) != 24 || @align(Outer) != 8) { return fail(9); }
+    if (@size(OuterCounter) != 128 || @align(OuterCounter) != 64) { return fail(10); }
+    if (@size(PackedHoldingAligned) != 82 || @align(PackedHoldingAligned) != 1) { return fail(101); }
+    if (get_field_off(@type_node(PackedHoldingAligned), 1) != 1 ||
+        get_field_off(@type_node(PackedHoldingAligned), 2) != 17 ||
+        get_field_off(@type_node(PackedHoldingAligned), 3) != 81) { return fail(102); }
+    if (@size((u8, Counter)) != 128 || @align((u8, Counter)) != 64) { return fail(11); }
+    if (@size(BigEnum) != 128 || @align(BigEnum) != 64) { return fail(12); }
+    if (@size(?BigEnum) != 128 || @align(?BigEnum) != 64) { return fail(13); }
+    if (@size(align) != 0 || @size(packed) != 0) { return fail(14); }
+
+    // 2. @emit struct with comptime N and padding(0)
+    if (@size(Cp64) != 64 || @align(Cp64) != 64) { return fail(15); }
+    if (@size(Cp128) != 128 || @align(Cp128) != 128) { return fail(16); }
+    if (@size(Ep0) != 16 || @align(Ep0) != 8) { return fail(17); }
+    if (@size(Ep7) != 16 || @align(Ep7) != 8) { return fail(18); }
+
+    // 3. Static reflection (runtime DOM + @comptime parity)
+    if (@not(check_struct_info(@type_node(Header), 10, 1, true, 3))) { return fail(20); }
+    if (get_field_off(@type_node(Header), 0) != 0) { return fail(21); }
+    if (get_field_off(@type_node(Header), 1) != 1) { return fail(22); }
+    if (get_field_off(@type_node(Header), 2) != 2) { return fail(23); }
+
+    if (@not(check_struct_info(@type_node(HeaderPadded), 16, 1, true, 3))) { return fail(24); }
+    if (get_field_off(@type_node(HeaderPadded), 2) != 8) { return fail(25); }
+
+    if (@not(check_struct_info(@type_node(OnlyPad), 16, 1, true, 0))) { return fail(26); }
+    if (@not(check_struct_info(@type_node(Counter), 64, 64, false, 2))) { return fail(27); }
+    if (@not(check_struct_info(@type_node(Wire), 16, 8, true, 2))) { return fail(28); }
+    if (get_field_off(@type_node(Wire), 1) != 1) { return fail(29); }
+    if (get_field_off(@type_node(Outer), 1) != 8) { return fail(30); }
+    if (get_field_off(@type_node(OuterCounter), 1) != 64) { return fail(31); }
+    if (get_field_off(@type_node(Ep0), 1) != 1) { return fail(32); }
+    if (get_field_off(@type_node(Ep7), 1) != 8) { return fail(33); }
+
+    const ct_sum: usize = @comptime(sum_comptime_offsets());
+    if (ct_sum != (0 + 1 + 8 + 5 + 1234)) { return fail(34); }
+
+    // 4. Zero-initialized padding bytes in struct literals and globals
+    const hp: HeaderPadded = HeaderPadded { magic: 0x11, version: 0x22, len: 0x33 };
+    const hp_bytes: [] const u8 = hp.&.@cast(.* const u8)[0..@size(HeaderPadded)];
+    for (i in 2..8) {
+        if (hp_bytes[i] != 0) { return fail(40); }
+    }
+    const g_bytes: [] const u8 = G_PAD.&.@cast(.* const u8)[0..@size(HeaderPadded)];
+    for (i in 2..8) {
+        if (g_bytes[i] != 0) { return fail(41); }
+    }
+    const c_loc: Counter = Counter { hits: 5, misses: 6 };
+    const c_bytes: [] const u8 = c_loc.&.@cast(.* const u8)[0..@size(Counter)];
+    for (i in 2..64) {
+        if (c_bytes[i] != 0) { return fail(42); }
+    }
+    const gc_bytes: [] const u8 = G_COUNTER.&.@cast(.* const u8)[0..@size(Counter)];
+    for (i in 2..64) {
+        if (gc_bytes[i] != 0) { return fail(43); }
+    }
+    const gw_bytes: [] const u8 = G_WIRE.&.@cast(.* const u8)[0..@size(Wire)];
+    for (i in 9..16) {
+        if (gw_bytes[i] != 0) { return fail(44); }
+    }
+    if (G_ZERO_WIRE.kind != 0 || G_ZERO_WIRE.len != 0) { return fail(45); }
+
+    // 5. Unaligned read / write / compound assignment on packed structs & arrays
+    var arr: [3] WireRev = [
+        WireRev { kind: 1, len: 100 },
+        WireRev { kind: 2, len: 200 },
+        WireRev { kind: 3, len: 300 },
+    ];
+    arr[1].len += 55;
+    if (arr[0].len != 100 || arr[1].len != 255 || arr[2].len != 300) { return fail(50); }
+
+    var o: Outer = Outer { tag: 9, inner: Wire { kind: 4, len: -77 } };
+    o.inner.len += 100;
+    if (o.inner.len != 23) { return fail(51); }
+
+    // 6. Penetrating alignment allowed cases
+    var wa: WireAligned = WireAligned { a: 1, b: 2, len: 10 };
+    const wa_len_p: .* i64 = wa.len.&;
+    if ((wa_len_p.@cast(usize) % 8) != 0) { return fail(60); }
+    const old_v: i64 = @atomic_fetch_add(wa_len_p, 5);
+    if (old_v != 10 || wa.len != 15) { return fail(61); }
+
+    var pkt: Packet = Packet { tag: 7, payload: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] };
+    const psl: [] u8 = pkt.payload[2..6];
+    const pptr: .* u8 = pkt.payload.ptr;
+    const pfull: [] u8 = pptr[0..16];
+    if (psl.len != 4 || psl[0] != 2 || pfull[15] != 15) { return fail(62); }
+    for (b.& in pkt.payload) {
+        b.* += 1;
+    }
+    if (pkt.payload[0] != 1 || pkt.payload[15] != 16) { return fail(63); }
+
+    var norm: Normal = Normal { x: 41 };
+    var ph: PtrHolder = PtrHolder { tag: 1, p: norm.& };
+    const nx_p: .* i64 = ph.p.*.x.&;
+    nx_p.* += 1;
+    if (norm.x != 42) { return fail(64); }
+
+    // 7. Nested tuple / enum / optional / Result (inline CQE & sret) with aligned/packed structs
+    const tup: (u8, Counter) = (3, Counter { hits: 11, misses: 22 });
+    if (tup.0 != 3 || tup.1.hits != 11 || tup.1.misses != 22) { return fail(70); }
+
+    var opt_e: ?BigEnum = null;
+    if (opt_e != null) { return fail(71); }
+    opt_e = BigEnum.Big(Counter { hits: 33, misses: 44 });
+    switch (opt_e) {
+        case null: { return fail(72); }
+        case .Some(ev): {
+            switch (ev) {
+                case .Small(_): { return fail(73); }
+                case .Big(cv): {
+                    if (cv.hits != 33 || cv.misses != 44) { return fail(74); }
+                }
+            }
+        }
+    }
+
+    const rw = make_wire_ok(8, 8888);
+    switch (rw) {
+        case .Ok(wv): {
+            if (wv.kind != 8 || wv.len != 8888) { return fail(75); }
+        }
+        case .Bad: { return fail(76); }
+    }
+    const rc = make_counter_ok(12, 34);
+    switch (rc) {
+        case .Ok(cv): {
+            if (cv.hits != 12 || cv.misses != 34) { return fail(77); }
+        }
+        case .Bad: { return fail(78); }
+    }
+
+    // 8. std/json stringify + parse round-trip on packed and aligned structs
+    var backing: [4096] u8;
+    var fba: mem.FixedBufferAllocator = mem.fixed_buffer_init(backing[..]);
+    const alloc: mem.Allocator = mem.fixed_buffer_allocator(fba.&);
+
+    const w_src: Wire = Wire { kind: 42, len: -123456789 };
+    const w_json = json.stringify(alloc, w_src);
+    switch (w_json) {
+        case .Ok(js): {
+            const w_parsed = json.parse_strict(Wire, alloc, buf.as_str(js.&));
+            switch (w_parsed) {
+                case .Ok(wp): {
+                    if (wp.kind != 42 || wp.len != -123456789) { return fail(80); }
+                }
+                else: { return fail(81); }
+            }
+        }
+        else: { return fail(82); }
+    }
+
+    const c_src: Counter = Counter { hits: 99, misses: 1 };
+    const c_json = json.stringify(alloc, c_src);
+    switch (c_json) {
+        case .Ok(js): {
+            const c_parsed = json.parse_strict(Counter, alloc, buf.as_str(js.&));
+            switch (c_parsed) {
+                case .Ok(cp): {
+                    if (cp.hits != 99 || cp.misses != 1) { return fail(83); }
+                }
+                else: { return fail(84); }
+            }
+        }
+        else: { return fail(85); }
+    }
+
+    @println("struct_layout_ok");
+    return 0;
+}

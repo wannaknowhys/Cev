@@ -1,0 +1,16 @@
+// EXPECT-ERROR: unaligned packed field
+struct Inner packed align(8) {
+    kind: u8,
+    len: i64,
+}
+
+struct Outer {
+    tag: u8,
+    inner: Inner,
+}
+
+fn main() i32 {
+    var o: Outer = Outer { tag: 1, inner: Inner { kind: 2, len: 3 } };
+    const _p: .* i64 = o.inner.len.&;
+    return 0;
+}

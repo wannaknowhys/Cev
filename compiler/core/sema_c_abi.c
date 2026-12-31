@@ -22,6 +22,7 @@ static bool check_c_abi_pointee(CevArena *arena,
         if (t == NULL) continue;
         switch (t->kind) {
         case STY_VOID:
+        case STY_ANYOPAQUE:
         case STY_BOOL:
         case STY_INT:
         case STY_FLOAT:
@@ -141,6 +142,10 @@ bool cev_sema_check_c_abi_type(CevArena *arena,
             return false;
         }
         return true;
+    case STY_ANYOPAQUE:
+        cev_diag_errorf(diags, span,
+                        "C ABI 'extern' cannot pass or return opaque type 'anyopaque' by value; use '.* anyopaque'");
+        return false;
     case STY_BOOL:
     case STY_INT:
     case STY_FLOAT:

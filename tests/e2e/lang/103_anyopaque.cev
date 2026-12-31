@@ -1,0 +1,88 @@
+// E2E test for `anyopaque` incomplete opaque pointer type:
+//   - .* anyopaque / .* const anyopaque / ?.* [const] anyopaque
+//   - passing, null checks, pointer equality, .@cast round-trips
+//   - C FFI `void*` / `const void*` interop
+//   - @memcpy / @memmove / @memset with .* [const] anyopaque
+//   - std/reflect TypeNode.AnyOpaque at runtime and @comptime
+
+const reflect = import "std/reflect";
+
+extern sync fn cev_test_anyopaque_roundtrip(dst: .* anyopaque, src: .* const anyopaque, n: u64) .* const anyopaque;
+
+typedef OpaqueAlias = anyopaque;
+
+sync fn is_anyopaque_node(tn: .* const reflect.TypeNode) bool {
+    switch (tn.*) {
+        case .AnyOpaque: { return true; }
+        else: { return false; }
+    }
+}
+
+sync fn is_ptr_to_anyopaque(tn: .* const reflect.TypeNode, want_const: bool) bool {
+    switch (tn.*) {
+        case .Pointer(pt): {
+            return (pt.pointee_const == want_const) && is_anyopaque_node(pt.pointee);
+        }
+        else: { return false; }
+    }
+}
+
+sync fn ct_check_reflect() bool {
+    const a: bool = is_anyopaque_node(@type_node(anyopaque));
+    const b: bool = is_anyopaque_node(@type_node(OpaqueAlias));
+    const c: bool = is_ptr_to_anyopaque(@type_node(.* anyopaque), false);
+    const d: bool = is_ptr_to_anyopaque(@type_node(.* const anyopaque), true);
+    return a && b && c && d;
+}
+
+sync fn accept_opt_opaque(p: ?.* const anyopaque) bool {
+    return p != null;
+}
+
+fn main() i32 {
+    // 1. Reflection at @comptime and runtime
+    const ct_ok: bool = @comptime(ct_check_reflect());
+    if (@not(ct_ok)) { return 1; }
+    if (@not(is_anyopaque_node(@type_node(anyopaque)))) { return 2; }
+    if (@not(is_ptr_to_anyopaque(@type_node(.* anyopaque), false))) { return 3; }
+    if (@not(is_ptr_to_anyopaque(@type_node(.* const anyopaque), true))) { return 4; }
+    if (@size(.* anyopaque) != 8 || @align(.* anyopaque) != 8) { return 5; }
+    if (@size(?.* const anyopaque) != 8 || @align(?.* const anyopaque) != 8) { return 6; }
+
+    // 2. Round-trip casts & optional checks
+    var x: u64 = 0x1122334455667788;
+    const raw_mut: .* anyopaque = x.&.@cast(.* anyopaque);
+    const raw_const: .* const anyopaque = x.&.@cast(.* const anyopaque);
+    var opt_p: ?.* anyopaque = null;
+    if (accept_opt_opaque(null)) { return 7; }
+    if (@not(accept_opt_opaque(raw_const))) { return 8; }
+    opt_p = raw_mut;
+    if (opt_p == null) { return 9; }
+    const back: .* u64 = opt_p.?.@cast(.* u64);
+    if (back.* != 0x1122334455667788) { return 10; }
+    back.* = 0xAABBCCDDEEFF0011;
+    if (x != 0xAABBCCDDEEFF0011) { return 11; }
+
+    // 3. @memcpy / @memmove / @memset with .* [const] anyopaque
+    var dst_buf: [4] u8 = [0, 0, 0, 0];
+    const src_buf: [4] u8 = [10, 20, 30, 40];
+    @memcpy(dst_buf.ptr.@cast(.* anyopaque), src_buf.ptr.@cast(.* const anyopaque), 4);
+    if (dst_buf[0] != 10 || dst_buf[1] != 20 || dst_buf[2] != 30 || dst_buf[3] != 40) { return 12; }
+    @memmove(dst_buf[1..4].ptr.@cast(.* anyopaque), dst_buf[0..3].ptr.@cast(.* const anyopaque), 3);
+    if (dst_buf[0] != 10 || dst_buf[1] != 10 || dst_buf[2] != 20 || dst_buf[3] != 30) { return 13; }
+    @memset(dst_buf.ptr.@cast(.* anyopaque), 0x42, 4);
+    if (dst_buf[0] != 0x42 || dst_buf[3] != 0x42) { return 14; }
+
+    // 4. C FFI void* / const void* interop
+    var out_buf: [4] u8 = [0, 0, 0, 0];
+    const ret_p: .* const anyopaque = cev_test_anyopaque_roundtrip(
+        out_buf.ptr.@cast(.* anyopaque),
+        src_buf.ptr.@cast(.* const anyopaque),
+        4,
+    );
+    if (ret_p != out_buf.ptr.@cast(.* const anyopaque)) { return 15; }
+    if (out_buf[0] != 11 || out_buf[1] != 21 || out_buf[2] != 31 || out_buf[3] != 41) { return 16; }
+
+    @println("anyopaque_ok");
+    return 0;
+}

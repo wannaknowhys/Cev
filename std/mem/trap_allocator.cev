@@ -12,7 +12,7 @@ pub inline fn trap_init(child: Allocator) TrapAllocator {
     };
 }
 
-sync fn trap_alloc(ctx: ?.* void, len: usize, align: usize) [] u8 ! AllocError {
+sync fn trap_alloc(ctx: ?.* anyopaque, len: usize, align: usize) [] u8 ! AllocError {
     const self: .* TrapAllocator = ctx.?.@cast(.* TrapAllocator);
     const res: [] u8 ! AllocError = alloc(self.*.child, len, align);
     switch (res) {
@@ -29,12 +29,12 @@ sync fn trap_alloc(ctx: ?.* void, len: usize, align: usize) [] u8 ! AllocError {
     }
 }
 
-sync fn trap_resize(ctx: ?.* void, buf: [] u8, align: usize, new_len: usize) bool {
+sync fn trap_resize(ctx: ?.* anyopaque, buf: [] u8, align: usize, new_len: usize) bool {
     const self: .* TrapAllocator = ctx.?.@cast(.* TrapAllocator);
     return resize(self.*.child, buf, align, new_len);
 }
 
-sync fn trap_free(ctx: ?.* void, buf: [] u8, align: usize) {
+sync fn trap_free(ctx: ?.* anyopaque, buf: [] u8, align: usize) {
     const self: .* TrapAllocator = ctx.?.@cast(.* TrapAllocator);
     free(self.*.child, buf, align);
 }
@@ -47,7 +47,7 @@ global const TRAP_VTABLE: AllocatorVTable = AllocatorVTable {
 
 pub inline fn trap_allocator(self: .* TrapAllocator) Allocator {
     return Allocator {
-        ctx: self.@cast(.* void),
+        ctx: self.@cast(.* anyopaque),
         vtable: TRAP_VTABLE.&,
     };
 }

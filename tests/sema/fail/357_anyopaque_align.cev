@@ -1,0 +1,4 @@
+// EXPECT-ERROR: cannot evaluate '@align(anyopaque)'
+fn bad() usize {
+    return @align(anyopaque);
+}

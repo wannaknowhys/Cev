@@ -1,0 +1,298 @@
+// E2E test for complete ZST (Phase 2):
+//   - empty struct (size=0, align=1) and aligned empty struct (size=0, align=N)
+//   - Align64 zero-sized alignment wedge inside normal struct, tuple, and packed struct
+//   - void / () inside struct fields, [N] void, [] void, enum payloads, globals, and .& / .*
+//   - recursive all-ZST structs & [N] ZST arrays
+//   - ZST globals (const & var), aligned non-null sentinel pointers & ?.* ZST niche
+//   - enum with all-ZST payloads (no fake 1B payload) and Empty ! Err
+//   - async / sync / await.all / await.any / spawn / reentrant with ZST params & returns
+//   - @comptime parity
+
+const reflect = import "std/reflect";
+
+struct Empty {}
+struct Align64 align(64) {}
+struct Align4096 align(4096) {}
+struct ZeroPad packed {
+    padding(0),
+}
+struct AllZst {
+    a: Empty,
+    b: void,
+    c: [8] Empty,
+    d: ((), Empty),
+}
+struct AllZstAligned {
+    a: Empty,
+    w: Align64,
+    u: void,
+}
+struct WithWedge {
+    a: u8,
+    _w: Align64,
+    b: u8,
+}
+struct PackedWithWedge packed {
+    a: u8,
+    _w: Align64,
+    b: u8,
+}
+struct WithVoidField {
+    x: i32,
+    u: void,
+    y: i32,
+}
+
+enum ZstEnum {
+    A: Empty,
+    B: void,
+    C,
+}
+
+enum ZstAlignedEnum : u8 {
+    A: Align64,
+    B,
+}
+
+enum ZstErr : u8 {
+    Fail,
+}
+
+global var G_EMPTY: Empty = Empty {};
+global const G_ALIGN64: Align64 = Align64 {};
+global const G_ALIGN4096: Align4096 = Align4096 {};
+global var G_VOID: () = ();
+global const G_ZST_ARR: [4] Align64 = [Align64 {}, Align64 {}, Align64 {}, Align64 {}];
+global const G_ZST_SLICE: [] const Align64 = G_ZST_ARR[1..4];
+global const G_ZST_PTR: .* const Align64 = G_ALIGN64.&;
+global const G_WEDGE: WithWedge = WithWedge { a: 7, _w: Align64 {}, b: 9 };
+global const G_VOID_STRUCT: WithVoidField = WithVoidField { x: 11, u: (), y: 22 };
+global var G_SIDE_EFFECTS: i32 = 0;
+
+sync fn bump_and_empty() Empty {
+    G_SIDE_EFFECTS += 1;
+    return Empty {};
+}
+
+sync fn check_ptr_aligned(addr: usize, al: usize) bool {
+    return (addr != 0) && ((addr & (al - 1)) == 0);
+}
+
+sync fn get_struct_field_off(tn: .* const reflect.TypeNode, idx: usize) usize {
+    switch (tn.*) {
+        case .Struct(st): { return st.fields[idx].offset; }
+        else: { return 999999; }
+    }
+}
+
+sync fn get_tuple_elem_off(tn: .* const reflect.TypeNode, idx: usize) usize {
+    switch (tn.*) {
+        case .Tuple(tt): { return tt.elems[idx].offset; }
+        else: { return 999999; }
+    }
+}
+
+sync fn sync_zst_roundtrip(e: Empty, a: Align64, u: void, n: i32) (Empty, i32) {
+    _ = e;
+    _ = a;
+    _ = u;
+    return (Empty {}, n + 1);
+}
+
+fn async_zst_return(e: Empty, a: Align64, u: void, x: i32) Empty {
+    _ = e;
+    _ = a;
+    _ = u;
+    @yield();
+    _ = @atomic_fetch_add(G_SIDE_EFFECTS.&, x);
+    return Empty {};
+}
+
+fn async_zst_noop(e: Empty) Empty {
+    _ = e;
+    @yield();
+    return Empty {};
+}
+
+fn async_zst_result(ok_flag: bool) Empty ! ZstErr {
+    @yield();
+    if (ok_flag) {
+        return .Ok(Empty {});
+    }
+    return .Fail;
+}
+
+reentrant fn zst_actor(seed: Empty) (Empty) Empty {
+    _ = seed;
+    while (true) {
+        const req: Empty = receive;
+        G_SIDE_EFFECTS += 10;
+        reply req;
+        break;
+    }
+}
+
+sync fn ct_zst_check() usize {
+    var e: Empty = Empty {};
+    const ep: .* Empty = e.&;
+    ep.* = Empty {};
+    var u: void = ();
+    const up: .* void = u.&;
+    up.* = ();
+    var a: [3] Align64 = [Align64 {}, Align64 {}, Align64 {}];
+    const sl: [] Align64 = a[1..3];
+    const w: WithWedge = WithWedge { a: 3, _w: Align64 {}, b: 5 };
+    const off_b: usize = get_struct_field_off(@type_node(WithWedge), 2);
+    const toff_b: usize = get_tuple_elem_off(@type_node((u8, Align64, u8)), 2);
+    return sl.len + w.a.@cast(usize) + w.b.@cast(usize) + off_b + toff_b;
+}
+
+sync fn fail(code: i32) i32 {
+    @println("FAIL", code);
+    return code;
+}
+
+fn main() i32 {
+    // 1. Core @size and @align invariants
+    if (@size(void) != 0 || @align(void) != 1) { return fail(1); }
+    if (@size(Empty) != 0 || @align(Empty) != 1) { return fail(2); }
+    if (@size(Align64) != 0 || @align(Align64) != 64) { return fail(3); }
+    if (@size(Align4096) != 0 || @align(Align4096) != 4096) { return fail(4); }
+    if (@size(ZeroPad) != 0 || @align(ZeroPad) != 1) { return fail(5); }
+    if (@size(AllZst) != 0 || @align(AllZst) != 1) { return fail(6); }
+    if (@size(AllZstAligned) != 0 || @align(AllZstAligned) != 64) { return fail(7); }
+    if (@size([16] void) != 0 || @align([16] void) != 1) { return fail(8); }
+    if (@size([16] Align64) != 0 || @align([16] Align64) != 64) { return fail(9); }
+
+    // 2. Align64 wedge in normal struct, tuple, and packed struct
+    if (@size(WithWedge) != 128 || @align(WithWedge) != 64) { return fail(10); }
+    if (get_struct_field_off(@type_node(WithWedge), 0) != 0 ||
+        get_struct_field_off(@type_node(WithWedge), 1) != 64 ||
+        get_struct_field_off(@type_node(WithWedge), 2) != 64) { return fail(11); }
+
+    if (@size((u8, Align64, u8)) != 128 || @align((u8, Align64, u8)) != 64) { return fail(12); }
+    if (get_tuple_elem_off(@type_node((u8, Align64, u8)), 0) != 0 ||
+        get_tuple_elem_off(@type_node((u8, Align64, u8)), 1) != 64 ||
+        get_tuple_elem_off(@type_node((u8, Align64, u8)), 2) != 64) { return fail(13); }
+
+    if (@size(PackedWithWedge) != 2 || @align(PackedWithWedge) != 1) { return fail(14); }
+    if (get_struct_field_off(@type_node(PackedWithWedge), 2) != 1) { return fail(15); }
+
+    if (@size(WithVoidField) != 8 || @align(WithVoidField) != 4) { return fail(16); }
+    if (G_WEDGE.a != 7 || G_WEDGE.b != 9) { return fail(17); }
+    if (G_VOID_STRUCT.x != 11 || G_VOID_STRUCT.y != 22) { return fail(18); }
+
+    // 3. Enums with all-ZST payloads (no fake 1B payload) and Empty ! ZstErr
+    if (@size(ZstEnum) != 4 || @align(ZstEnum) != 4) { return fail(20); }
+    if (@size(ZstAlignedEnum) != 64 || @align(ZstAlignedEnum) != 64) { return fail(21); }
+    if (@size(Empty ! ZstErr) != 4 || @align(Empty ! ZstErr) != 4) { return fail(22); }
+
+    var ze: ZstEnum = .A(Empty {});
+    switch (ze) {
+        case .A(v): { _ = v; }
+        else: { return fail(23); }
+    }
+    ze = .B(());
+    switch (ze) {
+        case .B(v): { _ = v; }
+        else: { return fail(24); }
+    }
+
+    // 4. Standalone ZST local/global addresses (aligned non-null sentinels) & ?.* ZST niche
+    var loc_e: Empty = Empty {};
+    var loc_64: Align64 = Align64 {};
+    var loc_4096: Align4096 = Align4096 {};
+    const loc_u: () = ();
+
+    const p_e: .* Empty = loc_e.&;
+    const p_64: .* Align64 = loc_64.&;
+    const p_4096: .* Align4096 = loc_4096.&;
+    const p_u: .* const void = loc_u.&;
+    if (@not(check_ptr_aligned(p_e.@cast(usize), 1))) { return fail(30); }
+    if (@not(check_ptr_aligned(p_64.@cast(usize), 64))) { return fail(31); }
+    if (@not(check_ptr_aligned(p_4096.@cast(usize), 4096))) { return fail(32); }
+    if (@not(check_ptr_aligned(p_u.@cast(usize), 1))) { return fail(33); }
+    if (@not(check_ptr_aligned(G_EMPTY.&.@cast(usize), 1))) { return fail(34); }
+    if (@not(check_ptr_aligned(G_ALIGN64.&.@cast(usize), 64))) { return fail(35); }
+    if (@not(check_ptr_aligned(G_ALIGN4096.&.@cast(usize), 4096))) { return fail(36); }
+    if (@not(check_ptr_aligned(G_VOID.&.@cast(usize), 1))) { return fail(37); }
+    if (@not(check_ptr_aligned(G_ZST_PTR.@cast(usize), 64))) { return fail(38); }
+    if (G_ZST_SLICE.len != 3 || @not(check_ptr_aligned(G_ZST_SLICE.ptr.@cast(usize), 64))) { return fail(39); }
+
+    var opt_z: ?.* Align64 = null;
+    if (opt_z != null) { return fail(40); }
+    opt_z = p_64;
+    if (opt_z == null || opt_z.? != p_64) { return fail(41); }
+    p_e.* = Empty {};
+    p_64.* = Align64 {};
+    _ = p_u.*;
+
+    // 5. ZST field inside non-ZST host struct returns real host offset
+    var w: WithWedge = WithWedge { a: 1, _w: Align64 {}, b: 2 };
+    const w_base: usize = w.&.@cast(usize);
+    const w_wedge: usize = w._w.&.@cast(usize);
+    if (@not(check_ptr_aligned(w_base, 64))) { return fail(42); }
+    if (w_wedge != (w_base + 64)) { return fail(43); }
+
+    // 6. [N] ZST and [] ZST slicing, indexing, and side-effect preservation
+    G_SIDE_EFFECTS = 0;
+    var zarr: [4] Empty = [bump_and_empty(), bump_and_empty(), Empty {}, Empty {}];
+    if (G_SIDE_EFFECTS != 2) { return fail(50); }
+    const zsl: [] Empty = zarr[1..4];
+    if (zsl.len != 3) { return fail(51); }
+    zsl[2] = Empty {};
+    _ = zsl[0];
+
+    var varr: [3] void = [(), (), ()];
+    const vsl: [] void = varr[0..3];
+    if (vsl.len != 3) { return fail(52); }
+    vsl[1] = ();
+    const vp: .* void = varr.ptr;
+    const vsl2: [] void = vp[0..2];
+    if (vsl2.len != 2) { return fail(53); }
+
+    // 7. Sync / Async / Result / await.all / await.any / reentrant with ZST
+    const sr: (Empty, i32) = sync_zst_roundtrip(Empty {}, Align64 {}, (), 41);
+    if (sr.1 != 42) { return fail(60); }
+
+    G_SIDE_EFFECTS = 0;
+    const ar: Empty = await async_zst_return(Empty {}, Align64 {}, (), 5);
+    _ = ar;
+    if (G_SIDE_EFFECTS != 5) { return fail(61); }
+
+    const res_ok: Empty ! ZstErr = await async_zst_result(true);
+    switch (res_ok) {
+        case .Ok(v): { _ = v; }
+        case .Fail: { return fail(62); }
+    }
+    const res_err: Empty ! ZstErr = await async_zst_result(false);
+    switch (res_err) {
+        case .Ok(_): { return fail(63); }
+        case .Fail: {}
+    }
+
+    const all_r: (Empty, Empty) = await.all(
+        async_zst_return(Empty {}, Align64 {}, (), 3),
+        async_zst_return(Empty {}, Align64 {}, (), 4),
+    );
+    _ = all_r;
+    if (G_SIDE_EFFECTS != 12) { return fail(64); }
+
+    const any_r: Empty = await.any(
+        async_zst_noop(Empty {}),
+        async_zst_noop(Empty {}),
+    );
+    _ = any_r;
+
+    const act = await zst_actor(Empty {});
+    const rep: Empty = await act(Empty {});
+    _ = rep;
+    if (G_SIDE_EFFECTS != 22) { return fail(66); }
+
+    // 8. @comptime parity
+    const ct_v: usize = @comptime(ct_zst_check());
+    if (ct_v != (2 + 3 + 5 + 64 + 64)) { return fail(70); }
+
+    @println("zst_complete_ok");
+    return 0;
+}

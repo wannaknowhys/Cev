@@ -1,0 +1,207 @@
+// E2E test: verify real runtime pointer alignment (including 4096B, 128B, 64B,
+// 32B, 16B) across globals, Track 1 stack, Track 2 async frames across suspends,
+// by-value params/sret, await.all, await.any, spawn, defer, and reentrant fn.
+
+struct PageBuf align(4096) {
+    tag: u64,
+    data: [16] u8,
+}
+
+struct Line128 align(128) {
+    a: u64,
+    b: u64,
+}
+
+struct Small16 align(16) {
+    a: u8,
+    b: u8,
+}
+
+struct Small32 align(32) {
+    v: u64,
+}
+
+enum AlignErr {
+    Misaligned,
+}
+
+global var G_PAGE: PageBuf = PageBuf { tag: 101, data: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] };
+global const G_PAGE_CONST: PageBuf = PageBuf { tag: 202, data: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1] };
+global var G_PAGES: [2] PageBuf;
+global var G_LINE128: Line128 = Line128 { a: 11, b: 22 };
+global var G_SPAWN_OK: i64 = 0;
+
+sync fn is_aligned(ptr_addr: usize, al: usize) bool {
+    return (ptr_addr % al) == 0;
+}
+
+sync fn check_sync_stack(seed: u64) bool {
+    var b0: u8 = 1;
+    var p: PageBuf = PageBuf { tag: seed, data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+    var b1: u8 = 2;
+    var l128: Line128 = Line128 { a: seed, b: seed + 1 };
+    var s16: Small16 = Small16 { a: 3, b: 4 };
+    var s32: Small32 = Small32 { v: 99 };
+    var arr: [2] PageBuf;
+    arr[0].tag = seed;
+    arr[1].tag = seed + 1;
+    var tup: (u8, PageBuf) = (7, PageBuf { tag: 55, data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] });
+
+    if (b0 != 1 || b1 != 2) { return false; }
+    if (@not(is_aligned(p.&.@cast(usize), 4096))) { return false; }
+    if (@not(is_aligned(l128.&.@cast(usize), 128))) { return false; }
+    if (@not(is_aligned(s16.&.@cast(usize), 16))) { return false; }
+    if (@not(is_aligned(s32.&.@cast(usize), 32))) { return false; }
+    if (@not(is_aligned(arr[0].&.@cast(usize), 4096))) { return false; }
+    if (@not(is_aligned(arr[1].&.@cast(usize), 4096))) { return false; }
+    if (@not(is_aligned(tup.1.&.@cast(usize), 4096))) { return false; }
+    return (tup.0 == 7) && (tup.1.tag == 55) && (s16.b == 4) && (s32.v == 99) && (l128.b == seed + 1);
+}
+
+fn async_return_page(tag_val: u64) PageBuf {
+    var pad: u8 = 1;
+    var out: PageBuf = PageBuf { tag: tag_val, data: [9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0, 0, 0] };
+    @yield();
+    if (pad != 1 || @not(is_aligned(out.&.@cast(usize), 4096))) {
+        out.tag = 0;
+    }
+    return out;
+}
+
+fn async_return_line128(v: u64) Line128 {
+    @yield();
+    return Line128 { a: v, b: v + 10 };
+}
+
+fn async_return_u8(v: u8) u8 {
+    @yield();
+    return v;
+}
+
+fn async_take_and_return(pre: u8, p_in: PageBuf, l_in: Line128) PageBuf ! AlignErr {
+    var s16: Small16 = Small16 { a: pre, b: 2 };
+    var s32: Small32 = Small32 { v: 77 };
+    const p_addr_before: usize = p_in.&.@cast(usize);
+    const l_addr_before: usize = l_in.&.@cast(usize);
+    const s16_addr_before: usize = s16.&.@cast(usize);
+    const s32_addr_before: usize = s32.&.@cast(usize);
+
+    var defer_ok: bool = false;
+    defer {
+        if ((p_in.&.@cast(usize) == p_addr_before) && is_aligned(p_in.&.@cast(usize), 4096)) {
+            defer_ok = true;
+        }
+    }
+
+    if (@not(is_aligned(p_addr_before, 4096))) { return .Misaligned; }
+    if (@not(is_aligned(l_addr_before, 128))) { return .Misaligned; }
+    if (@not(is_aligned(s16_addr_before, 16))) { return .Misaligned; }
+    if (@not(is_aligned(s32_addr_before, 32))) { return .Misaligned; }
+
+    @yield();
+    const sub: PageBuf = async_return_page(p_in.tag + l_in.a);
+    @yield();
+
+    if (p_in.&.@cast(usize) != p_addr_before) { return .Misaligned; }
+    if (l_in.&.@cast(usize) != l_addr_before) { return .Misaligned; }
+    if (s16.&.@cast(usize) != s16_addr_before) { return .Misaligned; }
+    if (s32.&.@cast(usize) != s32_addr_before) { return .Misaligned; }
+    if (@not(is_aligned(sub.&.@cast(usize), 4096))) { return .Misaligned; }
+    if (s16.a != pre || s32.v != 77) { return .Misaligned; }
+
+    var res: PageBuf = sub;
+    res.tag += l_in.b;
+    if (defer_ok) {
+        res.tag += 0;
+    }
+    return .Ok(res);
+}
+
+fn spawn_worker(pre: u8, p: PageBuf) {
+    @yield();
+    if ((pre == 5) && is_aligned(p.&.@cast(usize), 4096) && (p.tag == 777)) {
+        _ = @atomic_fetch_add(G_SPAWN_OK.&, 1);
+    }
+}
+
+reentrant fn page_actor() (PageBuf) PageBuf {
+    var local_p: PageBuf = PageBuf { tag: 1, data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+    while (true) {
+        const req: PageBuf = receive;
+        if (req.tag == 0) {
+            reply local_p;
+            break;
+        }
+        @yield();
+        var ans: PageBuf = req;
+        if (is_aligned(req.&.@cast(usize), 4096) && is_aligned(local_p.&.@cast(usize), 4096)) {
+            ans.tag += 1000;
+        } else {
+            ans.tag = 0;
+        }
+        reply ans;
+    }
+}
+
+fn main() i32 {
+    // 1. Globals
+    if (@not(is_aligned(G_PAGE.&.@cast(usize), 4096))) { return 1; }
+    if (@not(is_aligned(G_PAGE_CONST.&.@cast(usize), 4096))) { return 2; }
+    if (@not(is_aligned(G_PAGES[0].&.@cast(usize), 4096))) { return 3; }
+    if (@not(is_aligned(G_PAGES[1].&.@cast(usize), 4096))) { return 4; }
+    if (@not(is_aligned(G_LINE128.&.@cast(usize), 128))) { return 5; }
+    if (G_PAGE.tag != 101 || G_PAGE_CONST.tag != 202) { return 6; }
+
+    // 2. Track 1 sync stack
+    if (@not(check_sync_stack(42))) { return 10; }
+
+    // 3. Track 2 async locals across suspend + param/sret + Result
+    var p0: PageBuf = PageBuf { tag: 10, data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+    var l0: Line128 = Line128 { a: 20, b: 30 };
+    if (@not(is_aligned(p0.&.@cast(usize), 4096))) { return 20; }
+    if (@not(is_aligned(l0.&.@cast(usize), 128))) { return 21; }
+
+    const r = async_take_and_return(3, p0, l0);
+    switch (r) {
+        case .Ok(got): {
+            if (@not(is_aligned(got.&.@cast(usize), 4096))) { return 22; }
+            if (got.tag != 60) { return 23; }
+        }
+        case .Misaligned: { return 24; }
+    }
+
+    // 4. await.all tuple form + destructuring form
+    const all_tup = await.all(async_return_u8(9), async_return_page(333), async_return_line128(44));
+    if (@not(is_aligned(all_tup.1.&.@cast(usize), 4096))) { return 30; }
+    if (@not(is_aligned(all_tup.2.&.@cast(usize), 128))) { return 31; }
+    if (all_tup.0 != 9 || all_tup.1.tag != 333 || all_tup.2.b != 54) { return 32; }
+
+    const (da, dp, dl) = await.all(async_return_u8(7), async_return_page(444), async_return_line128(55));
+    if (@not(is_aligned(dp.&.@cast(usize), 4096))) { return 33; }
+    if (@not(is_aligned(dl.&.@cast(usize), 128))) { return 34; }
+    if (da != 7 || dp.tag != 444 || dl.b != 65) { return 35; }
+
+    // 5. await.any returning align(4096) PageBuf
+    const any_p: PageBuf = await.any(async_return_page(555), async_return_page(555));
+    if (@not(is_aligned(any_p.&.@cast(usize), 4096))) { return 40; }
+    if (any_p.tag != 555) { return 41; }
+
+    // 6. spawn passing PageBuf by value
+    const sp_arg: PageBuf = PageBuf { tag: 777, data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+    spawn spawn_worker(5, sp_arg);
+    while (@atomic_load(G_SPAWN_OK.&) == 0) {
+        @yield();
+    }
+
+    // 7. reentrant fn receiving and replying align(4096) PageBuf
+    const actor = page_actor();
+    const req: PageBuf = PageBuf { tag: 88, data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+    const rep: PageBuf = actor(req);
+    if (@not(is_aligned(rep.&.@cast(usize), 4096))) { return 50; }
+    if (rep.tag != 1088) { return 51; }
+    const stop_req: PageBuf = PageBuf { tag: 0, data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+    const _done: PageBuf = actor(stop_req);
+
+    @println("align_4096_runtime_ok");
+    return 0;
+}

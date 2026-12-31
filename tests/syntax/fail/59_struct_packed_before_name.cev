@@ -1,0 +1,4 @@
+// EXPECT-ERROR: unexpected identifier 'Foo' after struct name 'packed'
+struct packed Foo {
+    a: u8,
+}

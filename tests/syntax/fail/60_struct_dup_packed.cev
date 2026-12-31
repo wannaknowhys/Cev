@@ -1,0 +1,4 @@
+// EXPECT-ERROR: duplicate 'packed' modifier on struct
+struct Foo packed packed {
+    a: u8,
+}

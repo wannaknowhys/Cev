@@ -1,8 +1,5 @@
-// EXPECT-ERROR: array element cannot be 'void'
-fn take(a: [4] ()) void {
-    _ = a;
-}
-
-fn main() i32 {
-    return 0;
+// EXPECT-ERROR: enum variant payload cannot have opaque type 'anyopaque'
+enum Bad {
+    A: anyopaque,
+    B,
 }

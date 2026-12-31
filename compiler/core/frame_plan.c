@@ -938,6 +938,10 @@ bool cev_frame_plan_build_mir(const MirFn *mir_fn,
 
     for (size_t u = 0u; u < lc; u++) {
         const MirLocal *loc = &mir_fn->locals[u];
+        if (loc->type == NULL || cev_type_is_zst(loc->type)) {
+            out->local_kinds[u] = CEV_SLOT_ALLOCA_ONLY;
+            continue;
+        }
         CevLlLayout lo = cev_ll_type_layout(loc->type);
         if (lo.size == 0u) {
             out->local_kinds[u] = CEV_SLOT_ALLOCA_ONLY;
@@ -950,11 +954,11 @@ bool cev_frame_plan_build_mir(const MirFn *mir_fn,
         bool live_across_cut = (need_frame != NULL && active_id[u] != UINT32_MAX &&
                                 bs_test(need_frame, active_id[u]));
         if (live_across_cut) {
-            if (lo.size <= bud->shadow_max_slot_size) {
+            if (lo.size <= bud->shadow_max_slot_size && lo.align <= 8u) {
                 out->local_kinds[u] = CEV_SLOT_SHADOW;
                 shadow_items[shadow_count].local_id = u;
                 shadow_items[shadow_count].size = lo.size;
-                shadow_items[shadow_count].align = (lo.align > 8u) ? 8u : lo.align;
+                shadow_items[shadow_count].align = lo.align;
                 shadow_count++;
             } else {
                 out->local_kinds[u] = CEV_SLOT_FRAME_ONLY;

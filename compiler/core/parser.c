@@ -92,9 +92,15 @@ static CevExpr *parse_expr(Parser *p);
 static CevExpr *parse_block(Parser *p);
 static CevStmt *parse_stmt(Parser *p);
 static CevExpr **parse_comptime_arg_list(Parser *p, size_t *out_count, CevSpan *out_end_span);
+static bool parse_struct_modifiers(Parser *p,
+                                   bool *out_is_packed,
+                                   CevExpr **out_align_expr,
+                                   const CevToken *opt_name_tok);
 static bool parse_struct_fields_body(Parser *p,
                                      CevStructField **out_fields,
                                      size_t *out_count,
+                                     CevStructPadding **out_paddings,
+                                     size_t *out_padding_count,
                                      CevSpan *out_end_span);
 static bool parse_enum_variants_body(Parser *p,
                                      CevSpan kw_span,
@@ -1745,16 +1751,25 @@ static CevExpr *parse_primary(Parser *p) {
         if (cev_str_eq_cstr(t->text, "@emit")) {
             if (cur(p)->kind == TOK_KW_STRUCT) {
                 advance(p);
+                bool is_packed = false;
+                CevExpr *align_expr = NULL;
+                if (!parse_struct_modifiers(p, &is_packed, &align_expr, NULL)) return NULL;
                 CevStructField *fields = NULL;
                 size_t fcount = 0u;
+                CevStructPadding *paddings = NULL;
+                size_t pcount = 0u;
                 CevSpan end_sp = prev_tok(p)->span;
-                if (!parse_struct_fields_body(p, &fields, &fcount, &end_sp)) return NULL;
+                if (!parse_struct_fields_body(p, &fields, &fcount, &paddings, &pcount, &end_sp)) return NULL;
                 CevExpr *node = alloc_node(p, sizeof(CevExpr));
                 if (node == NULL) return NULL;
                 node->kind = EXPR_EMIT_STRUCT;
                 node->span = span_cover(t->span, end_sp);
+                node->as.emit_struct.is_packed = is_packed;
+                node->as.emit_struct.align_expr = align_expr;
                 node->as.emit_struct.fields = fields;
                 node->as.emit_struct.field_count = fcount;
+                node->as.emit_struct.paddings = paddings;
+                node->as.emit_struct.padding_count = pcount;
                 return node;
             }
             if (cur(p)->kind == TOK_KW_ENUM) {
@@ -3400,19 +3415,119 @@ static CevFnDecl *parse_fn_decl(Parser *p) {
     return fn;
 }
 
+static bool parse_struct_modifiers(Parser *p,
+                                   bool *out_is_packed,
+                                   CevExpr **out_align_expr,
+                                   const CevToken *opt_name_tok) {
+    bool is_packed = false;
+    CevExpr *align_expr = NULL;
+
+    for (;;) {
+        const CevToken *tok = cur(p);
+        if (tok->kind == TOK_LBRACE) {
+            break;
+        }
+        if (tok->kind == TOK_LPAREN && opt_name_tok != NULL &&
+            cev_str_eq_cstr(opt_name_tok->text, "align") &&
+            !is_packed && align_expr == NULL) {
+            cev_diag_errorf(p->diags, tok->span,
+                            "missing struct name before 'align(...)'; place modifiers after the struct name, e.g. 'struct Name align(64) { ... }'");
+            return false;
+        }
+        if (tok->kind == TOK_IDENT && cev_str_eq_cstr(tok->text, "packed")) {
+            if (is_packed) {
+                cev_diag_errorf(p->diags, tok->span, "duplicate 'packed' modifier on struct");
+                return false;
+            }
+            is_packed = true;
+            advance(p);
+            continue;
+        }
+        if (tok->kind == TOK_IDENT && cev_str_eq_cstr(tok->text, "align")) {
+            if (align_expr != NULL) {
+                cev_diag_errorf(p->diags, tok->span, "duplicate 'align(...)' modifier on struct");
+                return false;
+            }
+            advance(p);
+            if (!expect(p, TOK_LPAREN, "'(' after 'align' modifier")) return false;
+            if (cur(p)->kind == TOK_RPAREN) {
+                cev_diag_errorf(p->diags, cur(p)->span, "expected alignment expression inside 'align(...)'");
+                return false;
+            }
+            align_expr = parse_expr(p);
+            if (align_expr == NULL) return false;
+            if (!expect(p, TOK_RPAREN, "')' after alignment expression")) return false;
+            continue;
+        }
+        if (tok->kind == TOK_IDENT && opt_name_tok != NULL &&
+            cev_str_eq_cstr(opt_name_tok->text, "packed") &&
+            !is_packed && align_expr == NULL) {
+            cev_diag_errorf(p->diags, tok->span,
+                            "unexpected identifier '%.*s' after struct name 'packed'; place 'packed' after the struct name, e.g. 'struct %.*s packed { ... }'",
+                            (int)tok->text.len, tok->text.ptr,
+                            (int)tok->text.len, tok->text.ptr);
+            return false;
+        }
+        break;
+    }
+
+    *out_is_packed = is_packed;
+    *out_align_expr = align_expr;
+    return true;
+}
+
 static bool parse_struct_fields_body(Parser *p,
                                      CevStructField **out_fields,
                                      size_t *out_count,
+                                     CevStructPadding **out_paddings,
+                                     size_t *out_padding_count,
                                      CevSpan *out_end_span) {
     if (!expect(p, TOK_LBRACE, "'{' before struct fields")) return false;
     size_t cap = 4u;
     size_t count = 0u;
     CevStructField *fields = NULL;
+    size_t pcap = 0u;
+    size_t pcount = 0u;
+    CevStructPadding *paddings = NULL;
     if (cur(p)->kind != TOK_RBRACE) {
         fields = alloc_node(p, cap * sizeof(CevStructField));
         if (fields == NULL) return false;
         for (;;) {
             const CevToken *fname = cur(p);
+            if (fname->kind == TOK_IDENT &&
+                cev_str_eq_cstr(fname->text, "padding") &&
+                peek(p, 1u)->kind == TOK_LPAREN) {
+                advance(p); /* 'padding' */
+                advance(p); /* '(' */
+                if (cur(p)->kind == TOK_RPAREN) {
+                    cev_diag_errorf(p->diags, cur(p)->span,
+                                    "expected byte count expression inside 'padding(...)'");
+                    return false;
+                }
+                CevExpr *bexpr = parse_expr(p);
+                if (bexpr == NULL) return false;
+                if (!expect(p, TOK_RPAREN, "')' after padding byte count")) return false;
+                if (pcount == pcap) {
+                    size_t new_pcap = pcap == 0u ? 4u : pcap * 2u;
+                    CevStructPadding *next_p = alloc_node(p, new_pcap * sizeof(CevStructPadding));
+                    if (next_p == NULL) return false;
+                    if (pcount > 0u) {
+                        memcpy(next_p, paddings, pcount * sizeof(CevStructPadding));
+                    }
+                    paddings = next_p;
+                    pcap = new_pcap;
+                }
+                paddings[pcount].before_field = count;
+                paddings[pcount].bytes_expr = bexpr;
+                paddings[pcount].resolved_bytes = 0u;
+                paddings[pcount].span = span_cover(fname->span, prev_tok(p)->span);
+                pcount++;
+                if (match(p, TOK_COMMA)) {
+                    if (cur(p)->kind == TOK_RBRACE) break;
+                    continue;
+                }
+                break;
+            }
             if (fname->kind != TOK_IDENT) {
                 cev_diag_errorf(p->diags, fname->span, "expected field name in struct");
                 return false;
@@ -3432,6 +3547,8 @@ static bool parse_struct_fields_body(Parser *p,
             fields[count].name = fname->text;
             fields[count].type = ftype;
             fields[count].resolved_type = NULL;
+            fields[count].layout_offset = 0u;
+            fields[count].ll_field_idx = 0u;
             fields[count].span = span_cover(fname->span, ftype->span);
             count++;
             if (match(p, TOK_COMMA)) {
@@ -3444,6 +3561,8 @@ static bool parse_struct_fields_body(Parser *p,
     if (!expect(p, TOK_RBRACE, "'}' after struct fields")) return false;
     *out_fields = fields;
     *out_count = count;
+    *out_paddings = paddings;
+    *out_padding_count = pcount;
     *out_end_span = prev_tok(p)->span;
     return true;
 }
@@ -3457,15 +3576,25 @@ static CevStructDecl *parse_struct_decl(Parser *p) {
         return NULL;
     }
     advance(p);
+    bool is_packed = false;
+    CevExpr *align_expr = NULL;
+    if (!parse_struct_modifiers(p, &is_packed, &align_expr, name)) return NULL;
     CevStructField *fields = NULL;
     size_t count = 0u;
+    CevStructPadding *paddings = NULL;
+    size_t pcount = 0u;
     CevSpan end_sp = name->span;
-    if (!parse_struct_fields_body(p, &fields, &count, &end_sp)) return NULL;
+    if (!parse_struct_fields_body(p, &fields, &count, &paddings, &pcount, &end_sp)) return NULL;
     CevStructDecl *st = alloc_node(p, sizeof(CevStructDecl));
     if (st == NULL) return NULL;
     st->name = name->text;
+    st->is_packed = is_packed;
+    st->align_expr = align_expr;
+    st->explicit_align = 0u;
     st->fields = fields;
     st->field_count = count;
+    st->paddings = paddings;
+    st->padding_count = pcount;
     st->resolved_type = NULL;
     st->span = span_cover(kw->span, end_sp);
     return st;

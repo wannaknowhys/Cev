@@ -1,0 +1,4 @@
+// EXPECT-ERROR: slice element cannot be opaque type 'anyopaque'
+fn bad(s: [] anyopaque) {
+    _ = s;
+}

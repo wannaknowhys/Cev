@@ -1,0 +1,10 @@
+// Verify [] ZST still enforces out-of-bounds traps in Debug/ReleaseSafe.
+struct Empty {}
+
+fn main() i32 {
+    var arr: [3] Empty = [Empty {}, Empty {}, Empty {}];
+    const sl: [] Empty = arr[0..3];
+    var idx: usize = 3;
+    _ = sl[idx];
+    return 0;
+}

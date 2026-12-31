@@ -39,7 +39,7 @@ struct LeakTracker {
     live_allocs: i64,
 }
 
-sync fn track_alloc(ctx: ?.* void, len: usize, align: usize) [] u8 ! mem.AllocError {
+sync fn track_alloc(ctx: ?.* anyopaque, len: usize, align: usize) [] u8 ! mem.AllocError {
     const t: .* LeakTracker = ctx.?.@cast(.* LeakTracker);
     const s: [] u8 = mem.alloc(t.*.inner, len, align)!;
     if (len > 0) {
@@ -48,12 +48,12 @@ sync fn track_alloc(ctx: ?.* void, len: usize, align: usize) [] u8 ! mem.AllocEr
     return .Ok(s);
 }
 
-sync fn track_resize(ctx: ?.* void, mem_buf: [] u8, align: usize, new_len: usize) bool {
+sync fn track_resize(ctx: ?.* anyopaque, mem_buf: [] u8, align: usize, new_len: usize) bool {
     const t: .* LeakTracker = ctx.?.@cast(.* LeakTracker);
     return mem.resize(t.*.inner, mem_buf, align, new_len);
 }
 
-sync fn track_free(ctx: ?.* void, mem_buf: [] u8, align: usize) {
+sync fn track_free(ctx: ?.* anyopaque, mem_buf: [] u8, align: usize) {
     const t: .* LeakTracker = ctx.?.@cast(.* LeakTracker);
     if (mem_buf.len > 0) {
         t.*.live_allocs -= 1;
@@ -69,7 +69,7 @@ global const TRACK_VTABLE: mem.AllocatorVTable = mem.AllocatorVTable {
 
 inline fn tracked_allocator(t: .* LeakTracker) mem.Allocator {
     return mem.Allocator {
-        ctx: t.@cast(.* void),
+        ctx: t.@cast(.* anyopaque),
         vtable: TRACK_VTABLE.&,
     };
 }

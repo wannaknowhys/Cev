@@ -57,6 +57,7 @@ static SemaType *with_const(Sema *s, SemaType *base) {
 
 static void init_builtin_types(Sema *s) {
     s->ty_void = make_type(s, STY_VOID);
+    s->ty_anyopaque = make_type(s, STY_ANYOPAQUE);
     s->ty_bool = make_type(s, STY_BOOL);
     s->ty_i8 = make_int_type(s, 8u, true, false);
     s->ty_i16 = make_int_type(s, 16u, true, false);
@@ -113,6 +114,7 @@ static void format_type_name(const SemaType *t, char *buf, size_t cap, size_t *p
     int n = 0;
     switch (t->kind) {
     case STY_VOID: n = snprintf(buf + *pos, cap - *pos, "void"); break;
+    case STY_ANYOPAQUE: n = snprintf(buf + *pos, cap - *pos, "anyopaque"); break;
     case STY_BOOL: n = snprintf(buf + *pos, cap - *pos, "bool"); break;
     case STY_STR: n = snprintf(buf + *pos, cap - *pos, "str"); break;
     case STY_TYPE: n = snprintf(buf + *pos, cap - *pos, "type"); break;
@@ -240,6 +242,7 @@ static bool same_base_type(const SemaType *a, const SemaType *b, bool check_cons
     if (a->kind != b->kind) return false;
     switch (a->kind) {
     case STY_VOID:
+    case STY_ANYOPAQUE:
     case STY_BOOL:
     case STY_STR:
     case STY_TYPE:
@@ -737,7 +740,8 @@ static bool find_enum_variant(const CevEnumDecl *ed, CevStr vname, size_t *out_i
 }
 
 static bool is_builtin_type_name(CevStr n) {
-    return cev_str_eq_cstr(n, "void") || cev_str_eq_cstr(n, "bool") ||
+    return cev_str_eq_cstr(n, "void") || cev_str_eq_cstr(n, "anyopaque") ||
+           cev_str_eq_cstr(n, "bool") ||
            cev_str_eq_cstr(n, "i8") || cev_str_eq_cstr(n, "i16") ||
            cev_str_eq_cstr(n, "i32") || cev_str_eq_cstr(n, "i64") ||
            cev_str_eq_cstr(n, "isize") || cev_str_eq_cstr(n, "u8") ||
@@ -877,6 +881,11 @@ static SemaType *make_opt_type(Sema *s, SemaType *inner, CevSpan span) {
                         type_str(s, inner));
         return NULL;
     }
+    if (inner->kind == STY_ANYOPAQUE) {
+        cev_diag_errorf(s->diags, span,
+                        "optional '?anyopaque' is not allowed; use '?.* anyopaque'");
+        return NULL;
+    }
     if (inner->kind != STY_PTR && inner->kind != STY_FN &&
         inner->kind != STY_REENTRANT && inner->kind != STY_ENUM) {
         cev_diag_errorf(s->diags, span,
@@ -902,6 +911,11 @@ static SemaType *make_result_type(Sema *s,
                                   CevSpan ok_span,
                                   CevSpan err_span) {
     if (ok_ty == NULL || err_ty == NULL) return NULL;
+    if (ok_ty->kind == STY_ANYOPAQUE) {
+        cev_diag_errorf(s->diags, ok_span,
+                        "error union success type cannot be opaque type 'anyopaque'; use '.* anyopaque'");
+        return NULL;
+    }
     if (ok_ty->kind == STY_ENUM && ok_ty->as.enm.decl != NULL && ok_ty->as.enm.decl->is_result) {
         cev_diag_errorf(s->diags, span,
                         "nested error union '(%s) ! %s' is not allowed",
@@ -1106,6 +1120,7 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
             }
         }
         if (cev_str_eq_cstr(n, "void")) return s->ty_void;
+        if (cev_str_eq_cstr(n, "anyopaque")) return s->ty_anyopaque;
         if (cev_str_eq_cstr(n, "bool")) return s->ty_bool;
         if (cev_str_eq_cstr(n, "i8")) return s->ty_i8;
         if (cev_str_eq_cstr(n, "i16")) return s->ty_i16;
@@ -1203,10 +1218,6 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
         SemaType *inner = resolve_type(s, t->as.const_qual.inner);
         s->allow_type_type = saved_allow;
         if (inner == NULL) return NULL;
-        if (inner->kind == STY_VOID) {
-            cev_diag_errorf(s->diags, t->span, "'const void' is not allowed");
-            return NULL;
-        }
         return with_const(s, inner);
     }
     case TY_PTR: {
@@ -1227,8 +1238,9 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
             SemaType *elem = resolve_type(s, t->as.array.elem);
             s->allow_type_type = saved_allow;
             if (elem == NULL) return NULL;
-            if (elem->kind == STY_VOID) {
-                cev_diag_errorf(s->diags, t->span, "slice element cannot be 'void'");
+            if (elem->kind == STY_ANYOPAQUE) {
+                cev_diag_errorf(s->diags, t->span,
+                                "slice element cannot be opaque type 'anyopaque'; use '.* anyopaque'");
                 return NULL;
             }
             SemaType *sl = make_type(s, STY_SLICE);
@@ -1250,8 +1262,9 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
         SemaType *elem = resolve_type(s, t->as.array.elem);
         s->allow_type_type = saved_allow;
         if (elem == NULL) return NULL;
-        if (elem->kind == STY_VOID) {
-            cev_diag_errorf(s->diags, t->span, "array element cannot be 'void'");
+        if (elem->kind == STY_ANYOPAQUE) {
+            cev_diag_errorf(s->diags, t->span,
+                            "array element cannot be opaque type 'anyopaque'; use '.* anyopaque'");
             return NULL;
         }
         SemaType *arr = make_type(s, STY_ARRAY);
@@ -1300,6 +1313,12 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
                     s->allow_type_type = saved_allow;
                     return NULL;
                 }
+                if (pt->kind == STY_ANYOPAQUE) {
+                    cev_diag_errorf(s->diags, t->as.fn_type.param_types[i]->span,
+                                    "function parameter cannot have opaque type 'anyopaque'; use '.* anyopaque'");
+                    s->allow_type_type = saved_allow;
+                    return NULL;
+                }
                 if (ft->as.fn.is_extern &&
                     !check_c_abi_type(s, pt, false, t->as.fn_type.param_types[i]->span)) {
                     s->allow_type_type = saved_allow;
@@ -1311,6 +1330,12 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
         ft->as.fn.ret_type = resolve_type(s, t->as.fn_type.ret_type);
         s->allow_type_type = saved_allow;
         if (ft->as.fn.ret_type == NULL) return NULL;
+        if (ft->as.fn.ret_type->kind == STY_ANYOPAQUE) {
+            cev_diag_errorf(s->diags,
+                            t->as.fn_type.ret_type != NULL ? t->as.fn_type.ret_type->span : t->span,
+                            "function return type cannot be opaque type 'anyopaque'; use '.* anyopaque'");
+            return NULL;
+        }
         if (ft->as.fn.is_extern &&
             !check_c_abi_type(s, ft->as.fn.ret_type, true,
                               t->as.fn_type.ret_type != NULL ? t->as.fn_type.ret_type->span : t->span)) {
@@ -1333,11 +1358,22 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
             s->allow_type_type = saved_allow;
             return NULL;
         }
+        if (rt->as.reentrant.qe_type->kind == STY_ANYOPAQUE) {
+            cev_diag_errorf(s->diags, t->as.reentrant_type.qe_type->span,
+                            "reentrant queue element cannot have opaque type 'anyopaque'; use '.* anyopaque'");
+            s->allow_type_type = saved_allow;
+            return NULL;
+        }
         rt->as.reentrant.reply_type = (t->as.reentrant_type.reply_type != NULL)
                                           ? resolve_type(s, t->as.reentrant_type.reply_type)
                                           : s->ty_void;
         s->allow_type_type = saved_allow;
         if (rt->as.reentrant.reply_type == NULL) return NULL;
+        if (rt->as.reentrant.reply_type->kind == STY_ANYOPAQUE) {
+            cev_diag_errorf(s->diags, t->as.reentrant_type.reply_type->span,
+                            "reentrant reply type cannot have opaque type 'anyopaque'; use '.* anyopaque'");
+            return NULL;
+        }
         return rt;
     }
     case TY_RESULT: {
@@ -1384,6 +1420,12 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
         for (size_t i = 0u; i < t->as.tuple.elem_count; i++) {
             elems[i] = resolve_type(s, t->as.tuple.elems[i]);
             if (elems[i] == NULL) {
+                s->allow_type_type = saved_allow;
+                return NULL;
+            }
+            if (elems[i]->kind == STY_ANYOPAQUE) {
+                cev_diag_errorf(s->diags, t->as.tuple.elems[i]->span,
+                                "tuple element cannot have opaque type 'anyopaque'; use '.* anyopaque'");
                 s->allow_type_type = saved_allow;
                 return NULL;
             }
@@ -2587,6 +2629,110 @@ static bool resolve_switch_const_bool(Sema *s, CevExpr *expr, bool *out_b) {
     return true;
 }
 
+bool cev_sema_validate_explicit_align(Sema *s, uint64_t val, CevSpan span) {
+    if (val == 0u || (val & (val - 1u)) != 0u) {
+        cev_diag_errorf(s->diags, span,
+                        "struct 'align(%llu)' must be a power of 2",
+                        (unsigned long long)val);
+        return false;
+    }
+    if (val > (uint64_t)CEV_MAX_STRUCT_ALIGN) {
+        cev_diag_errorf(s->diags, span,
+                        "struct 'align(%llu)' exceeds maximum supported alignment (%u)",
+                        (unsigned long long)val, (unsigned)CEV_MAX_STRUCT_ALIGN);
+        return false;
+    }
+    return true;
+}
+
+static uint64_t sema_type_align(Sema *s, const SemaType *ty) {
+    if (ty == NULL) return 1u;
+    CevTypeLayout lo = { 0u, 1u };
+    if (cev_type_layout(ty, &s->arena->allocator, &lo) != CEV_LAYOUT_OK) {
+        return 1u;
+    }
+    return lo.align > 0u ? lo.align : 1u;
+}
+
+static uint64_t combine_guaranteed_align(uint64_t base_align, uint64_t off) {
+    if (base_align == 0u) base_align = 1u;
+    if (off == 0u) return base_align;
+    uint64_t lb = off & (0u - off);
+    return lb < base_align ? lb : base_align;
+}
+
+static uint64_t compute_lvalue_guaranteed_align(Sema *s, const CevExpr *e) {
+    if (e == NULL || e->sema_type == NULL) return 1u;
+    switch (e->kind) {
+    case EXPR_IDENT:
+    case EXPR_POSTFIX_DEREF:
+        return sema_type_align(s, e->sema_type);
+    case EXPR_POSTFIX_FIELD: {
+        if (e->as.field.is_pkg_global) {
+            return sema_type_align(s, e->sema_type);
+        }
+        const CevExpr *base = e->as.field.target;
+        if (base != NULL && base->sema_type != NULL && base->sema_type->kind == STY_STRUCT) {
+            const CevStructDecl *sd = base->sema_type->as.strct.decl;
+            if (sd != NULL) {
+                uint64_t base_al = compute_lvalue_guaranteed_align(s, base);
+                for (size_t fi = 0u; fi < sd->field_count; fi++) {
+                    if (cev_str_eq(sd->fields[fi].name, e->as.field.field)) {
+                        uint64_t off = cev_struct_field_offset(sd, fi);
+                        return combine_guaranteed_align(base_al, off);
+                    }
+                }
+            }
+        }
+        return sema_type_align(s, e->sema_type);
+    }
+    case EXPR_POSTFIX_TUPLE_INDEX: {
+        const CevExpr *base = e->as.tuple_index.target;
+        if (base != NULL && base->sema_type != NULL && base->sema_type->kind == STY_TUPLE) {
+            uint64_t base_al = compute_lvalue_guaranteed_align(s, base);
+            uint64_t off = cev_tuple_elem_offset(base->sema_type, e->as.tuple_index.index);
+            return combine_guaranteed_align(base_al, off);
+        }
+        return sema_type_align(s, e->sema_type);
+    }
+    case EXPR_POSTFIX_INDEX: {
+        const CevExpr *base = e->as.index.target;
+        if (base != NULL && base->sema_type != NULL && base->sema_type->kind == STY_ARRAY) {
+            uint64_t base_al = compute_lvalue_guaranteed_align(s, base);
+            CevTypeLayout elo = { 0u, 1u };
+            if (cev_type_layout(base->sema_type->as.array.elem, &s->arena->allocator, &elo) == CEV_LAYOUT_OK) {
+                uint64_t al = elo.align > 0u ? elo.align : 1u;
+                uint64_t stride = (elo.size + (al - 1u)) & ~(al - 1u);
+                return combine_guaranteed_align(base_al, stride);
+            }
+            return base_al;
+        }
+        return sema_type_align(s, e->sema_type);
+    }
+    default:
+        return sema_type_align(s, e->sema_type);
+    }
+}
+
+static bool check_lvalue_aligned_for_ptr(Sema *s,
+                                         const CevExpr *target,
+                                         const SemaType *pointee_ty,
+                                         CevSpan span,
+                                         const char *op_desc) {
+    uint64_t req = sema_type_align(s, pointee_ty);
+    if (req <= 1u) return true;
+    uint64_t guar = compute_lvalue_guaranteed_align(s, target);
+    if (guar < req) {
+        cev_diag_errorf(s->diags, span,
+                        "cannot %s of unaligned packed field of type '%s' "
+                        "(guaranteed alignment %llu < required %llu); copy to a local variable first",
+                        op_desc, type_str(s, pointee_ty),
+                        (unsigned long long)guar, (unsigned long long)req);
+        return false;
+    }
+    return true;
+}
+
 static bool check_switch_pat_rec(Sema *s,
                                  CevSwitchPat *pat,
                                  SemaType *target_ty,
@@ -2594,6 +2740,7 @@ static bool check_switch_pat_rec(Sema *s,
                                  bool target_is_ptr,
                                  bool can_take_ptr,
                                  bool root_is_mut,
+                                 uint64_t cur_guaranteed_align,
                                  bool is_top_level,
                                  PatBindList *binds,
                                  bool *out_needs_matrix) {
@@ -2655,6 +2802,16 @@ static bool check_switch_pat_rec(Sema *s,
                                 "cannot take pointer binding '.&' on non-lvalue switch target");
                 return false;
             }
+            uint64_t req = sema_type_align(s, target_ty);
+            if (req > 1u && cur_guaranteed_align < req) {
+                cev_diag_errorf(s->diags, pat->bind_span,
+                                "cannot take pointer binding '.&' of unaligned packed field/payload of type '%s' "
+                                "(guaranteed alignment %llu < required %llu); copy to a local variable first",
+                                type_str(s, target_ty),
+                                (unsigned long long)cur_guaranteed_align,
+                                (unsigned long long)req);
+                return false;
+            }
             mark_lvalue_root_addr_taken(s, root_cond);
             bool mut = root_is_mut && !target_ty->is_const;
             SemaType *ptr_ty = make_type(s, STY_PTR);
@@ -2700,9 +2857,11 @@ static bool check_switch_pat_rec(Sema *s,
         }
         for (size_t i = 0u; i < pat->elem_count; i++) {
             bool elem_mut = root_is_mut && !target_ty->is_const;
+            uint64_t elem_off = cev_tuple_elem_offset(target_ty, i);
+            uint64_t elem_al = combine_guaranteed_align(cur_guaranteed_align, elem_off);
             if (!check_switch_pat_rec(s, &pat->elems[i], target_ty->as.tuple.elems[i],
                                       root_cond, target_is_ptr, can_take_ptr, elem_mut,
-                                      false, binds, out_needs_matrix)) {
+                                      elem_al, false, binds, out_needs_matrix)) {
                 return false;
             }
         }
@@ -2827,7 +2986,7 @@ static bool check_switch_pat_rec(Sema *s,
         bool inner_mut = root_is_mut && !target_ty->is_const;
         if (!check_switch_pat_rec(s, pat->payload_pat, target_ty->as.opt.inner,
                                   root_cond, target_is_ptr, can_take_ptr, inner_mut,
-                                  false, binds, out_needs_matrix)) {
+                                  cur_guaranteed_align, false, binds, out_needs_matrix)) {
             return false;
         }
         if (pat->payload_pat->kind == SPAT_BIND) {
@@ -2910,9 +3069,11 @@ static bool check_switch_pat_rec(Sema *s,
         *out_needs_matrix = true;
     }
     bool pay_mut = root_is_mut && !target_ty->is_const;
+    uint64_t pay_off = cev_enum_payload_offset(ed);
+    uint64_t pay_al = combine_guaranteed_align(cur_guaranteed_align, pay_off);
     if (!check_switch_pat_rec(s, pat->payload_pat, pay, root_cond,
                               target_is_ptr, can_take_ptr, pay_mut,
-                              false, binds, out_needs_matrix)) {
+                              pay_al, false, binds, out_needs_matrix)) {
         return false;
     }
     if (pat->payload_pat->kind == SPAT_BIND) {
@@ -3016,10 +3177,13 @@ static SemaType *check_switch_expr(Sema *s, CevExpr *e) {
             if (alt_binds == NULL) { s->diags->oom = true; return NULL; }
             memset(alt_binds, 0, arm->pat_count * sizeof(PatBindList));
 
+            uint64_t root_guar_al = cond_is_ptr
+                                        ? sema_type_align(s, val_ty)
+                                        : (cond->is_lvalue ? compute_lvalue_guaranteed_align(s, cond) : 1u);
             for (size_t j = 0u; j < arm->pat_count; j++) {
                 CevSwitchPat *pat = &arm->pats[j];
                 if (!check_switch_pat_rec(s, pat, val_ty, cond, cond_is_ptr,
-                                          cond->is_lvalue, root_is_mut, true,
+                                          cond->is_lvalue, root_is_mut, root_guar_al, true,
                                           &alt_binds[j], &needs_matrix)) {
                     return NULL;
                 }
@@ -3554,6 +3718,7 @@ const char *cev_sema_type_node_variant_name(const SemaType *t) {
     if (t == NULL) return NULL;
     switch (t->kind) {
     case STY_VOID:      return "Void";
+    case STY_ANYOPAQUE: return "AnyOpaque";
     case STY_BOOL:      return "Bool";
     case STY_INT:       return "Int";
     case STY_FLOAT:     return "Float";
@@ -3631,7 +3796,7 @@ static bool ct_expr_needs_runtime_refl(const CevExpr *e, CevStr bname, const Sem
             CevStr f = e->as.field.field;
             if (target_ty->kind == STY_STRUCT) {
                 return !(cev_str_eq_cstr(f, "name") || cev_str_eq_cstr(f, "size") ||
-                         cev_str_eq_cstr(f, "align"));
+                         cev_str_eq_cstr(f, "align") || cev_str_eq_cstr(f, "packed"));
             }
             if (target_ty->kind == STY_ENUM) {
                 return !(cev_str_eq_cstr(f, "name") || cev_str_eq_cstr(f, "size") ||
@@ -4298,22 +4463,12 @@ static bool ct_try_unroll_for(Sema *s, CevStmt *st, bool *out_ok) {
         s->targets = &outer_tf;
 
         bool ok = true;
-        uint64_t running_off = 0u;
         for (size_t k = 0u; k < refl_count && ok; k++) {
             uint64_t cur_off = 0u;
             if (refl_kind == 1) {
-                CevTypeLayout flo = { 0u, 1u };
-                (void)cev_type_layout(refl_ty->as.strct.decl->fields[k].resolved_type,
-                                      &s->arena->allocator, &flo);
-                uint64_t al = flo.align == 0u ? 1u : flo.align;
-                cur_off = (running_off + (al - 1u)) & ~(al - 1u);
-                running_off = cur_off + flo.size;
+                cur_off = cev_struct_field_offset(refl_ty->as.strct.decl, k);
             } else if (refl_kind == 3) {
-                CevTypeLayout elo = { 0u, 1u };
-                (void)cev_type_layout(refl_ty->as.tuple.elems[k], &s->arena->allocator, &elo);
-                uint64_t al = elo.align == 0u ? 1u : elo.align;
-                cur_off = (running_off + (al - 1u)) & ~(al - 1u);
-                running_off = cur_off + elo.size;
+                cur_off = cev_tuple_elem_offset(refl_ty, k);
             }
 
             size_t iid = s->next_target_id++;
@@ -5807,6 +5962,12 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                             type_str(s, tt));
             return NULL;
         }
+        if (tt->as.ptr.inner->kind == STY_ANYOPAQUE) {
+            cev_diag_errorf(s->diags, e->span,
+                            "cannot dereference pointer to opaque type '%s'; .@cast to a concrete pointer first",
+                            type_str(s, tt));
+            return NULL;
+        }
         e->sema_type = tt->as.ptr.inner;
         e->is_lvalue = true;
         e->is_mutable = !tt->as.ptr.inner->is_const;
@@ -5816,14 +5977,11 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         CevExpr *target = e->as.unary.target;
         SemaType *tt = check_expr(s, target);
         if (tt == NULL) return NULL;
-        if (tt->kind == STY_VOID) {
-            cev_diag_errorf(
-                s->diags, e->span,
-                "cannot take address '.&' of 'void' ('()') value; '.* void' is an opaque pointer type");
-            return NULL;
-        }
         if (!target->is_lvalue) {
             cev_diag_errorf(s->diags, e->span, "cannot take address '.&' of non-lvalue");
+            return NULL;
+        }
+        if (!check_lvalue_aligned_for_ptr(s, target, tt, e->span, "take address '.&'")) {
             return NULL;
         }
         mark_lvalue_root_addr_taken(s, target);
@@ -6134,6 +6292,9 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                                 "cannot slice temporary/non-addressable array value; bind it to a variable first");
                 return NULL;
             }
+            if (!check_lvalue_aligned_for_ptr(s, target, tt->as.array.elem, e->span, "slice array")) {
+                return NULL;
+            }
             mark_lvalue_root_addr_taken(s, target);
             uint64_t arr_len = tt->as.array.len;
             if (has_lo_const && lo_val > arr_len) {
@@ -6175,8 +6336,10 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                                 type_str(s, tt));
                 return NULL;
             }
-            if (tt->as.ptr.inner->kind == STY_VOID) {
-                cev_diag_errorf(s->diags, e->span, "cannot slice pointer to 'void'");
+            if (tt->as.ptr.inner->kind == STY_ANYOPAQUE) {
+                cev_diag_errorf(s->diags, e->span,
+                                "cannot slice pointer to opaque type '%s'; .@cast to a concrete pointer first",
+                                type_str(s, tt));
                 return NULL;
             }
             SemaType *sl = make_type(s, STY_SLICE);
@@ -6495,6 +6658,9 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                     cev_diag_errorf(s->diags, e->span, "cannot take '.ptr' of non-lvalue array");
                     return NULL;
                 }
+                if (!check_lvalue_aligned_for_ptr(s, target, tt->as.array.elem, e->span, "take '.ptr'")) {
+                    return NULL;
+                }
                 mark_lvalue_root_addr_taken(s, target);
                 SemaType *elem = tt->as.array.elem;
                 bool mut = target->is_mutable && !elem->is_const;
@@ -6719,6 +6885,12 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         SemaType *tt = check_expr(s, e->as.unary.target);
         if (tt == NULL) return NULL;
         if (!finalize_default_type(s, e->as.unary.target)) return NULL;
+        if (e->as.unary.target->sema_type->kind == STY_ANYOPAQUE) {
+            cev_diag_errorf(s->diags, e->span,
+                            "cannot evaluate '%s' on opaque type 'anyopaque'",
+                            e->kind == EXPR_POSTFIX_SIZE ? ".@size" : ".@align");
+            return NULL;
+        }
         e->sema_type = s->ty_usize;
         return e->sema_type;
     }
@@ -6727,6 +6899,12 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         SemaType *qt = resolve_type(s, e->as.type_query.type);
         if (qt == NULL) return NULL;
         e->as.type_query.resolved_type = qt;
+        if (qt->kind == STY_ANYOPAQUE) {
+            cev_diag_errorf(s->diags, e->span,
+                            "cannot evaluate '%s(anyopaque)': 'anyopaque' is an incomplete opaque type",
+                            e->kind == EXPR_TYPE_SIZE ? "@size" : "@align");
+            return NULL;
+        }
         if (s->decl_types_ready) {
             CevTypeLayout qlo = { 0u, 1u };
             CevLayoutStatus qst = cev_type_layout(qt, &s->arena->allocator, &qlo);
@@ -6755,7 +6933,7 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                            : resolve_type(s, e->as.type_query.type);
         if (qt == NULL) return NULL;
         e->as.type_query.resolved_type = qt;
-        if (s->decl_types_ready) {
+        if (s->decl_types_ready && qt->kind != STY_ANYOPAQUE) {
             CevTypeLayout qlo = { 0u, 1u };
             CevLayoutStatus qst = cev_type_layout(qt, &s->arena->allocator, &qlo);
             if (qst == CEV_LAYOUT_ERR_OOM) {
@@ -7466,7 +7644,7 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
 
             if (at0->kind != STY_PTR || at0->as.ptr.inner == NULL) {
                 cev_diag_errorf(s->diags, e->as.builtin.args[0]->span,
-                                "builtin '%.*s' arg 1 (dst) expects '.* u8' or '.* void', got '%s'",
+                                "builtin '%.*s' arg 1 (dst) expects '.* u8' or '.* anyopaque', got '%s'",
                                 (int)name.len, name.ptr, type_str(s, at0));
                 return NULL;
             }
@@ -7477,28 +7655,28 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                 return NULL;
             }
             const SemaType *d_in = at0->as.ptr.inner;
-            bool dst_ok = (d_in->kind == STY_VOID) ||
+            bool dst_ok = (d_in->kind == STY_ANYOPAQUE) ||
                           (d_in->kind == STY_INT && !d_in->as.int_ty.is_signed &&
                            !d_in->as.int_ty.is_size && d_in->as.int_ty.bits == 8u);
             if (!dst_ok) {
                 cev_diag_errorf(s->diags, e->as.builtin.args[0]->span,
-                                "builtin '%.*s' arg 1 (dst) expects '.* u8' or '.* void', got '%s'",
+                                "builtin '%.*s' arg 1 (dst) expects '.* u8' or '.* anyopaque', got '%s'",
                                 (int)name.len, name.ptr, type_str(s, at0));
                 return NULL;
             }
             if (at1->kind != STY_PTR || at1->as.ptr.inner == NULL) {
                 cev_diag_errorf(s->diags, e->as.builtin.args[1]->span,
-                                "builtin '%.*s' arg 2 (src) expects '.* u8', '.* const u8', or '.* void', got '%s'",
+                                "builtin '%.*s' arg 2 (src) expects '.* u8', '.* const u8', '.* anyopaque', or '.* const anyopaque', got '%s'",
                                 (int)name.len, name.ptr, type_str(s, at1));
                 return NULL;
             }
             const SemaType *s_in = at1->as.ptr.inner;
-            bool src_ok = (s_in->kind == STY_VOID) ||
+            bool src_ok = (s_in->kind == STY_ANYOPAQUE) ||
                           (s_in->kind == STY_INT && !s_in->as.int_ty.is_signed &&
                            !s_in->as.int_ty.is_size && s_in->as.int_ty.bits == 8u);
             if (!src_ok) {
                 cev_diag_errorf(s->diags, e->as.builtin.args[1]->span,
-                                "builtin '%.*s' arg 2 (src) expects '.* u8', '.* const u8', or '.* void', got '%s'",
+                                "builtin '%.*s' arg 2 (src) expects '.* u8', '.* const u8', '.* anyopaque', or '.* const anyopaque', got '%s'",
                                 (int)name.len, name.ptr, type_str(s, at1));
                 return NULL;
             }
@@ -7522,7 +7700,7 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
 
             if (at0->kind != STY_PTR || at0->as.ptr.inner == NULL) {
                 cev_diag_errorf(s->diags, e->as.builtin.args[0]->span,
-                                "builtin '@memset' arg 1 (dst) expects '.* u8' or '.* void', got '%s'",
+                                "builtin '@memset' arg 1 (dst) expects '.* u8' or '.* anyopaque', got '%s'",
                                 type_str(s, at0));
                 return NULL;
             }
@@ -7533,12 +7711,12 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                 return NULL;
             }
             const SemaType *d_in = at0->as.ptr.inner;
-            bool dst_ok = (d_in->kind == STY_VOID) ||
+            bool dst_ok = (d_in->kind == STY_ANYOPAQUE) ||
                           (d_in->kind == STY_INT && !d_in->as.int_ty.is_signed &&
                            !d_in->as.int_ty.is_size && d_in->as.int_ty.bits == 8u);
             if (!dst_ok) {
                 cev_diag_errorf(s->diags, e->as.builtin.args[0]->span,
-                                "builtin '@memset' arg 1 (dst) expects '.* u8' or '.* void', got '%s'",
+                                "builtin '@memset' arg 1 (dst) expects '.* u8' or '.* anyopaque', got '%s'",
                                 type_str(s, at0));
                 return NULL;
             }
@@ -8212,6 +8390,11 @@ static bool check_stmt(Sema *s, CevStmt *st) {
         if (st->as.var_decl.type != NULL) {
             ann = resolve_type(s, st->as.var_decl.type);
             if (ann == NULL) return false;
+            if (ann->kind == STY_ANYOPAQUE) {
+                cev_diag_errorf(s->diags, st->as.var_decl.type->span,
+                                "variable cannot have opaque type 'anyopaque'; use '.* anyopaque'");
+                return false;
+            }
         }
         if (init != NULL) {
             if (check_expr(s, init) == NULL) {
@@ -8669,6 +8852,10 @@ static bool check_stmt(Sema *s, CevStmt *st) {
                     if (!iter->is_lvalue) {
                         cev_diag_errorf(s->diags, iter->span,
                                         "cannot take element pointer '.&' over temporary array rvalue");
+                        return false;
+                    }
+                    if (!check_lvalue_aligned_for_ptr(s, iter, et, st->as.for_stmt.val_span,
+                                                      "take element pointer '.&'")) {
                         return false;
                     }
                     mark_lvalue_root_addr_taken(s, iter);
@@ -9248,10 +9435,34 @@ bool cev_sema_check(CevProgram *prog,
                 }
             }
             SemaType *ft = resolve_type(&s, sd->fields[j].type);
-            if (ft != NULL && ft->kind == STY_VOID) {
-                cev_diag_errorf(diags, sd->fields[j].span, "struct field cannot have type 'void'");
+            if (ft != NULL && ft->kind == STY_ANYOPAQUE) {
+                cev_diag_errorf(diags, sd->fields[j].span,
+                                "struct field cannot have opaque type 'anyopaque'; use '.* anyopaque'");
+                ft = NULL;
             }
             sd->fields[j].resolved_type = ft;
+        }
+        if (sd->padding_count > 0u) {
+            if (!sd->is_packed) {
+                cev_diag_errorf(diags, sd->paddings[0].span,
+                                "'padding(...)' is only allowed inside a 'packed' struct");
+            } else {
+                for (size_t pi = 0u; pi < sd->padding_count; pi++) {
+                    uint64_t pb = 0u;
+                    if (!cev_sema_eval_comptime_usize(&s, sd->paddings[pi].bytes_expr, &pb)) {
+                        continue;
+                    }
+                    sd->paddings[pi].resolved_bytes = pb;
+                }
+            }
+        }
+        if (sd->align_expr != NULL) {
+            uint64_t al = 0u;
+            if (cev_sema_eval_comptime_usize(&s, sd->align_expr, &al)) {
+                if (cev_sema_validate_explicit_align(&s, al, sd->align_expr->span)) {
+                    sd->explicit_align = al;
+                }
+            }
         }
     }
     for (size_t i = 0u; i < orig_enum_count; i++) {
@@ -9299,8 +9510,10 @@ bool cev_sema_check(CevProgram *prog,
             }
             if (v->payload_type != NULL) {
                 SemaType *pt = resolve_type(&s, v->payload_type);
-                if (pt != NULL && pt->kind == STY_VOID) {
-                    cev_diag_errorf(diags, v->span, "enum variant payload cannot have type 'void'");
+                if (pt != NULL && pt->kind == STY_ANYOPAQUE) {
+                    cev_diag_errorf(diags, v->span,
+                                    "enum variant payload cannot have opaque type 'anyopaque'; use '.* anyopaque'");
+                    pt = NULL;
                 }
                 v->resolved_payload = pt;
                 ed->has_payload = true;
@@ -9378,7 +9591,15 @@ bool cev_sema_check(CevProgram *prog,
             diags->oom = true;
             break;
         }
-        if (st == CEV_LAYOUT_ERR_CYCLE) {
+        if (st == CEV_LAYOUT_ERR_ALIGN_TOO_SMALL) {
+            if (sd->explicit_align > 0u && sd->explicit_align < sd->layout_align) {
+                cev_diag_errorf(diags, sd->align_expr != NULL ? sd->align_expr->span : sd->span,
+                                "struct '%.*s' explicit align(%llu) cannot be smaller than natural alignment %llu",
+                                (int)sd->name.len, sd->name.ptr,
+                                (unsigned long long)sd->explicit_align,
+                                (unsigned long long)sd->layout_align);
+            }
+        } else if (st == CEV_LAYOUT_ERR_CYCLE) {
             for (size_t j = 0u; j < sd->field_count && !diags->oom; j++) {
                 bool oom = false;
                 if (cev_type_contains_by_value(sd->fields[j].resolved_type, STY_STRUCT, sd,
@@ -9388,6 +9609,14 @@ bool cev_sema_check(CevProgram *prog,
                                     (int)sd->name.len, sd->name.ptr);
                 }
                 if (oom) diags->oom = true;
+            }
+        } else if (st == CEV_LAYOUT_ERR_ALIGN_TOO_SMALL) {
+            if (sd->explicit_align > 0u && sd->explicit_align < sd->layout_align) {
+                cev_diag_errorf(diags, sd->align_expr != NULL ? sd->align_expr->span : sd->span,
+                                "struct '%.*s' explicit align(%llu) cannot be smaller than natural alignment %llu",
+                                (int)sd->name.len, sd->name.ptr,
+                                (unsigned long long)sd->explicit_align,
+                                (unsigned long long)sd->layout_align);
             }
         } else if (st == CEV_LAYOUT_ERR_OVERFLOW) {
             cev_diag_errorf(diags, sd->span,
@@ -9411,7 +9640,9 @@ bool cev_sema_check(CevProgram *prog,
             diags->oom = true;
             break;
         }
-        if (st == CEV_LAYOUT_ERR_CYCLE) {
+        if (st == CEV_LAYOUT_ERR_ALIGN_TOO_SMALL) {
+            /* Already diagnosed on the offending struct declaration. */
+        } else if (st == CEV_LAYOUT_ERR_CYCLE) {
             for (size_t j = 0u; j < ed->variant_count && !diags->oom; j++) {
                 if (ed->variants[j].resolved_payload == NULL) continue;
                 bool oom = false;
@@ -9590,6 +9821,16 @@ bool cev_sema_check(CevProgram *prog,
         if (fn->is_reentrant) {
             fn->resolved_qe_type = (fn->qe_type != NULL) ? resolve_type(&s, fn->qe_type) : s.ty_void;
             fn->resolved_reply_type = (fn->reply_type != NULL) ? resolve_type(&s, fn->reply_type) : s.ty_void;
+            if (fn->resolved_qe_type != NULL && fn->resolved_qe_type->kind == STY_ANYOPAQUE) {
+                cev_diag_errorf(diags, fn->qe_type->span,
+                                "reentrant queue element cannot have opaque type 'anyopaque'; use '.* anyopaque'");
+                fn->resolved_qe_type = NULL;
+            }
+            if (fn->resolved_reply_type != NULL && fn->resolved_reply_type->kind == STY_ANYOPAQUE) {
+                cev_diag_errorf(diags, fn->reply_type->span,
+                                "reentrant reply type cannot have opaque type 'anyopaque'; use '.* anyopaque'");
+                fn->resolved_reply_type = NULL;
+            }
             if (fn->init_err_type != NULL) {
                 fn->resolved_init_err = resolve_type(&s, fn->init_err_type);
             }
@@ -9610,6 +9851,13 @@ bool cev_sema_check(CevProgram *prog,
             }
         } else {
             fn->resolved_ret_type = resolve_type(&s, fn->return_type);
+            if (!fn->is_extern && fn->resolved_ret_type != NULL &&
+                fn->resolved_ret_type->kind == STY_ANYOPAQUE) {
+                cev_diag_errorf(diags,
+                                fn->return_type != NULL ? fn->return_type->span : fn->span,
+                                "function return type cannot be opaque type 'anyopaque'; use '.* anyopaque'");
+                fn->resolved_ret_type = NULL;
+            }
         }
         if (fn->is_extern && fn->resolved_ret_type != NULL) {
             check_c_abi_type(&s, fn->resolved_ret_type, true,
@@ -9625,6 +9873,12 @@ bool cev_sema_check(CevProgram *prog,
         }
         for (size_t k = 0u; k < fn->param_count; k++) {
             fn->params[k].resolved_type = resolve_type(&s, fn->params[k].type);
+            if (!fn->is_extern && fn->params[k].resolved_type != NULL &&
+                fn->params[k].resolved_type->kind == STY_ANYOPAQUE) {
+                cev_diag_errorf(diags, fn->params[k].span,
+                                "function parameter cannot have opaque type 'anyopaque'; use '.* anyopaque'");
+                fn->params[k].resolved_type = NULL;
+            }
             if (fn->is_extern && fn->params[k].resolved_type != NULL) {
                 check_c_abi_type(&s, fn->params[k].resolved_type, false, fn->params[k].span);
             }
@@ -9807,12 +10061,9 @@ bool cev_sema_check(CevProgram *prog,
         SemaType *ann = NULL;
         if (gd->type != NULL) {
             ann = resolve_type(&s, gd->type);
-            if (ann != NULL && ann->kind == STY_VOID) {
-                cev_diag_errorf(diags, gd->span, "global variable cannot have type 'void'");
-                ann = NULL;
-            } else if (ann != NULL && cev_type_is_zst(ann)) {
-                cev_diag_errorf(diags, gd->span, "global variable cannot have zero-sized type '%s'",
-                                type_str(&s, ann));
+            if (ann != NULL && ann->kind == STY_ANYOPAQUE) {
+                cev_diag_errorf(diags, gd->span,
+                                "global variable cannot have opaque type 'anyopaque'; use '.* anyopaque'");
                 ann = NULL;
             }
         }
@@ -9837,14 +10088,9 @@ bool cev_sema_check(CevProgram *prog,
                         (void)coerce_expr(&s, gd->init, ann);
                     } else if (finalize_default_type(&s, gd->init)) {
                         ann = gd->init->sema_type;
-                        if (ann->kind == STY_VOID) {
+                        if (ann->kind == STY_ANYOPAQUE) {
                             cev_diag_errorf(diags, gd->init->span,
-                                            "cannot initialize global with 'void' expression");
-                            ann = NULL;
-                        } else if (cev_type_is_zst(ann)) {
-                            cev_diag_errorf(diags, gd->init->span,
-                                            "cannot initialize global with zero-sized type '%s'",
-                                            type_str(&s, ann));
+                                            "cannot initialize global with opaque type 'anyopaque'");
                             ann = NULL;
                         }
                     }
@@ -9974,7 +10220,15 @@ bool cev_sema_check(CevProgram *prog,
             diags->oom = true;
             break;
         }
-        if (st == CEV_LAYOUT_ERR_CYCLE) {
+        if (st == CEV_LAYOUT_ERR_ALIGN_TOO_SMALL) {
+            if (sd->explicit_align > 0u && sd->explicit_align < sd->layout_align) {
+                cev_diag_errorf(diags, sd->align_expr != NULL ? sd->align_expr->span : sd->span,
+                                "struct '%.*s' explicit align(%llu) cannot be smaller than natural alignment %llu",
+                                (int)sd->name.len, sd->name.ptr,
+                                (unsigned long long)sd->explicit_align,
+                                (unsigned long long)sd->layout_align);
+            }
+        } else if (st == CEV_LAYOUT_ERR_CYCLE) {
             for (size_t j = 0u; j < sd->field_count && !diags->oom; j++) {
                 bool oom = false;
                 if (cev_type_contains_by_value(sd->fields[j].resolved_type, STY_STRUCT, sd,
@@ -10008,7 +10262,9 @@ bool cev_sema_check(CevProgram *prog,
             diags->oom = true;
             break;
         }
-        if (st == CEV_LAYOUT_ERR_CYCLE) {
+        if (st == CEV_LAYOUT_ERR_ALIGN_TOO_SMALL) {
+            /* Already diagnosed on the offending struct declaration. */
+        } else if (st == CEV_LAYOUT_ERR_CYCLE) {
             for (size_t j = 0u; j < ed->variant_count && !diags->oom; j++) {
                 if (ed->variants[j].resolved_payload == NULL) continue;
                 bool oom = false;

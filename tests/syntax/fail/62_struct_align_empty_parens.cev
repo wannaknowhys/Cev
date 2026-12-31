@@ -1,0 +1,4 @@
+// EXPECT-ERROR: expected alignment expression inside 'align(...)'
+struct Foo align() {
+    a: u8,
+}

@@ -191,6 +191,7 @@ typedef struct {
     bool decl_types_ready;  /* true once Pass 0 has resolved all struct/enum/typedef decls */
 
     SemaType *ty_void;
+    SemaType *ty_anyopaque;
     SemaType *ty_bool;
     SemaType *ty_i8;
     SemaType *ty_i16;
@@ -270,6 +271,7 @@ CevFnDecl *cev_sema_lookup_fn_in_pkg(const Sema *s, uint32_t pkg_id, CevStr name
 CevGlobalDecl *cev_sema_lookup_global(const Sema *s, CevStr name);
 CevGlobalDecl *cev_sema_lookup_global_in_pkg(const Sema *s, uint32_t pkg_id, CevStr name);
 const char *cev_sema_type_node_variant_name(const SemaType *t);
+bool cev_sema_validate_explicit_align(Sema *s, uint64_t val, CevSpan span);
 
 /* Frontend comptime evaluator entry points provided by sema_comptime.c */
 bool cev_sema_ct_type_is_supported_val(const Sema *s, const SemaType *t);

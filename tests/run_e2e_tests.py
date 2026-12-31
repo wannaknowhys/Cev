@@ -1077,7 +1077,7 @@ def run_versioning_checks(cevc_path: Path, cc_path: str | None, repo_root: Path,
     )
     opt_ext_src = out_dir / "opt_ptr_ret_extern_clean.cev"
     opt_ext_src.write_text(
-        "extern sync fn ext_maybe_ptr() ?.* void;\n"
+        "extern sync fn ext_maybe_ptr() ?.* anyopaque;\n"
         "fn main() i32 { return 0; }\n",
         encoding="utf-8",
     )

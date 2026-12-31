@@ -1,4 +1,4 @@
-// EXPECT-ERROR: compile error: std/vec.Vec(T) does not support zero-sized element types
+// EXPECT-ERROR: compile error: std/vec.Vec(T) does not support incomplete opaque type 'anyopaque'
 const vec = import "std/vec";
 
-typedef BadVec = vec.Vec(void);
+typedef BadVec = vec.Vec(anyopaque);

@@ -62,13 +62,13 @@ pub enum AllocError {
 }
 
 pub struct AllocatorVTable {
-    alloc: sync fn(?.* void, usize, usize) [] u8 ! AllocError,
-    resize: sync fn(?.* void, [] u8, usize, usize) bool,
-    free: sync fn(?.* void, [] u8, usize),
+    alloc: sync fn(?.* anyopaque, usize, usize) [] u8 ! AllocError,
+    resize: sync fn(?.* anyopaque, [] u8, usize, usize) bool,
+    free: sync fn(?.* anyopaque, [] u8, usize),
 }
 
 pub struct Allocator {
-    ctx: ?.* void,
+    ctx: ?.* anyopaque,
     vtable: .* const AllocatorVTable,
 }
 
@@ -177,7 +177,7 @@ pub inline fn copy_overlapping(dst: [] u8, src: [] const u8) usize {
 // Compile-time allocator handle recognized by the @comptime MIR interpreter.
 // Sema rejects direct references to `comptime_alloc` outside `@comptime(...)`;
 // the vtable stubs trap unconditionally in all build modes as defense-in-depth.
-sync fn comptime_vtable_alloc(ctx: ?.* void, len: usize, align: usize) [] u8 ! AllocError {
+sync fn comptime_vtable_alloc(ctx: ?.* anyopaque, len: usize, align: usize) [] u8 ! AllocError {
     _ = ctx;
     _ = len;
     _ = align;
@@ -185,7 +185,7 @@ sync fn comptime_vtable_alloc(ctx: ?.* void, len: usize, align: usize) [] u8 ! A
     return .Ok(fail.@unwrap());
 }
 
-sync fn comptime_vtable_resize(ctx: ?.* void, buf: [] u8, align: usize, new_len: usize) bool {
+sync fn comptime_vtable_resize(ctx: ?.* anyopaque, buf: [] u8, align: usize, new_len: usize) bool {
     _ = ctx;
     _ = buf;
     _ = align;
@@ -194,7 +194,7 @@ sync fn comptime_vtable_resize(ctx: ?.* void, buf: [] u8, align: usize, new_len:
     return fail.@unwrap();
 }
 
-sync fn comptime_vtable_free(ctx: ?.* void, buf: [] u8, align: usize) {
+sync fn comptime_vtable_free(ctx: ?.* anyopaque, buf: [] u8, align: usize) {
     _ = ctx;
     _ = buf;
     _ = align;

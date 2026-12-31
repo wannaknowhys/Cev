@@ -1,0 +1,11 @@
+// EXPECT-ERROR: explicit align(4) cannot be smaller than natural alignment 8
+comptime fn MakeBad() type {
+    return @emit struct align(4) {
+        x: i64,
+    };
+}
+
+fn main() i32 {
+    const _v: MakeBad() = MakeBad() { x: 1 };
+    return 0;
+}

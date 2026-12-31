@@ -5,6 +5,7 @@
 
 typedef enum {
     STY_VOID = 0,
+    STY_ANYOPAQUE,
     STY_BOOL,
     STY_INT,
     STY_FLOAT,

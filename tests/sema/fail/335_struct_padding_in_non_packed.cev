@@ -1,0 +1,10 @@
+// EXPECT-ERROR: 'padding(...)' is only allowed inside a 'packed' struct
+struct Bad {
+    a: u8,
+    padding(3),
+    b: u32,
+}
+
+fn main() i32 {
+    return 0;
+}

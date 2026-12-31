@@ -1,0 +1,171 @@
+// E2E differential layout test: compare Cev's struct layout (size, align,
+// reflection offsets, and live FFI pointer read/write) directly against Clang's
+// __attribute__((packed, aligned(N))) oracle.
+
+const reflect = import "std/reflect";
+
+struct CLayoutTriple {
+    size: u64,
+    align: u64,
+    off0: u64,
+    off1: u64,
+    off2: u64,
+    off3: u64,
+}
+
+struct Header packed {
+    magic: u8,
+    version: u8,
+    len: i64,
+}
+
+struct HeaderPadded packed {
+    magic: u8,
+    version: u8,
+    padding(6),
+    len: i64,
+}
+
+struct Counter align(64) {
+    hits: u8,
+    misses: u8,
+}
+
+struct Wire packed align(8) {
+    kind: u8,
+    len: i64,
+}
+
+struct Wire2 packed align(2) {
+    kind: u8,
+    len: i64,
+}
+
+struct Outer {
+    tag: u8,
+    wire: Wire,
+    mid: u8,
+    counter: Counter,
+}
+
+struct Normal {
+    a: u8,
+    b: i64,
+}
+
+struct NestedPacked packed {
+    head: u8,
+    norm: Normal,
+    hdr: Header,
+    tail: u8,
+}
+
+struct Line128 align(128) {
+    a: u64,
+    b: u64,
+}
+
+struct Page4096 align(4096) {
+    tag: u64,
+    data: [16] u8,
+}
+
+struct DeepMix {
+    a: u8,
+    arr: [3] Wire2,
+    line: Line128,
+    page: Page4096,
+}
+
+extern sync fn cev_diff_header(out: .* CLayoutTriple);
+extern sync fn cev_diff_header_padded(out: .* CLayoutTriple);
+extern sync fn cev_diff_counter(out: .* CLayoutTriple);
+extern sync fn cev_diff_wire(out: .* CLayoutTriple);
+extern sync fn cev_diff_wire2_arr(out: .* CLayoutTriple);
+extern sync fn cev_diff_outer(out: .* CLayoutTriple);
+extern sync fn cev_diff_nested_packed(out: .* CLayoutTriple);
+extern sync fn cev_diff_deep_mix(out: .* CLayoutTriple);
+extern sync fn cev_diff_ffi_read_wire_len(w: .* const Wire) i64;
+extern sync fn cev_diff_ffi_mutate_outer(o: .* Outer);
+
+sync fn foff(tn: .* const reflect.TypeNode, idx: usize) u64 {
+    switch (tn.*) {
+        case .Struct(st): {
+            return st.fields[idx].offset.@cast(u64);
+        }
+        else: {
+            return 999999;
+        }
+    }
+}
+
+sync fn check_match(tn: .* const reflect.TypeNode,
+                    sz: usize,
+                    al: usize,
+                    nfields: usize,
+                    c: CLayoutTriple) bool {
+    if (sz.@cast(u64) != c.size || al.@cast(u64) != c.align) { return false; }
+    if (nfields >= 1 && foff(tn, 0) != c.off0) { return false; }
+    if (nfields >= 2 && foff(tn, 1) != c.off1) { return false; }
+    if (nfields >= 3 && foff(tn, 2) != c.off2) { return false; }
+    if (nfields >= 4 && foff(tn, 3) != c.off3) { return false; }
+    return true;
+}
+
+fn main() i32 {
+    var c: CLayoutTriple = CLayoutTriple { size: 0, align: 0, off0: 0, off1: 0, off2: 0, off3: 0 };
+
+    cev_diff_header(c.&);
+    if (@not(check_match(@type_node(Header), @size(Header), @align(Header), 3, c))) { return 1; }
+
+    cev_diff_header_padded(c.&);
+    if (@not(check_match(@type_node(HeaderPadded), @size(HeaderPadded), @align(HeaderPadded), 3, c))) { return 2; }
+
+    cev_diff_counter(c.&);
+    if (@not(check_match(@type_node(Counter), @size(Counter), @align(Counter), 2, c))) { return 3; }
+
+    cev_diff_wire(c.&);
+    if (@not(check_match(@type_node(Wire), @size(Wire), @align(Wire), 2, c))) { return 4; }
+
+    cev_diff_wire2_arr(c.&);
+    if (@size(Wire2).@cast(u64) != c.size || @align(Wire2).@cast(u64) != c.align) { return 5; }
+    if (foff(@type_node(Wire2), 0) != c.off0 || foff(@type_node(Wire2), 1) != c.off1) { return 6; }
+    if (@size([3] Wire2).@cast(u64) != c.off2 || @align([3] Wire2).@cast(u64) != c.off3) { return 7; }
+
+    cev_diff_outer(c.&);
+    if (@not(check_match(@type_node(Outer), @size(Outer), @align(Outer), 4, c))) { return 8; }
+
+    cev_diff_nested_packed(c.&);
+    if (@not(check_match(@type_node(NestedPacked), @size(NestedPacked), @align(NestedPacked), 4, c))) { return 9; }
+
+    cev_diff_deep_mix(c.&);
+    if (@not(check_match(@type_node(DeepMix), @size(DeepMix), @align(DeepMix), 4, c))) { return 10; }
+
+    // Live FFI pointer binary compatibility test
+    const w: Wire = Wire { kind: 7, len: 123456789 };
+    if (cev_diff_ffi_read_wire_len(w.&) != 123456796) { return 11; }
+
+    var o: Outer = Outer {
+        tag: 0,
+        wire: Wire { kind: 0, len: 0 },
+        mid: 0,
+        counter: Counter { hits: 0, misses: 0 },
+    };
+    cev_diff_ffi_mutate_outer(o.&);
+    if (o.tag != 77 || o.wire.kind != 9 || o.wire.len != 9876543210 ||
+        o.mid != 55 || o.counter.hits != 12 || o.counter.misses != 34) {
+        return 12;
+    }
+
+    // Verify real runtime field pointer deltas match Clang offsetof
+    var dm: DeepMix;
+    const base_a: usize = dm.&.@cast(usize);
+    if ((base_a % 4096) != 0) { return 13; }
+    if ((dm.a.&.@cast(usize) - base_a).@cast(u64) != c.off0) { return 14; }
+    if ((dm.arr.&.@cast(usize) - base_a).@cast(u64) != c.off1) { return 15; }
+    if ((dm.line.&.@cast(usize) - base_a).@cast(u64) != c.off2) { return 16; }
+    if ((dm.page.&.@cast(usize) - base_a).@cast(u64) != c.off3) { return 17; }
+
+    @println("clang_diff_layout_ok");
+    return 0;
+}

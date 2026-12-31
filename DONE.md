@@ -123,3 +123,10 @@
 
 - [x] **测试文档卫生（P2，不阻断主线）**（完成日期：2026-12-30）
   - 已落地：补齐 `14`/`15`/`19`/`23`/`27` 五个 e2e 用例的 `Language guarantee` / `Compiler implementation note` 双段头注释；`run_e2e_tests.py` 已新增 `--only=<lang|compiler|pkg>` 与 `--filter=<substr>` 过滤参数。
+
+## 2026-12-30 — `anyopaque` 与 ZST 档 2 完备体系（2026-12-30 从 `TODO.md` 原文归档）
+
+- [x] **ZST 档 2：空 `struct` 改为 `size = 0, align = 1` 并全量打通零大小聚合/数组/切片语义**（`compiler/core/type_layout.c`、`codegen_ll*.c`、`comptime.c`、`std/vec`、`DESIGN.md` §13.5 / §13.12）（完成日期：2026-12-30）
+  - 现状：v1 档 1 已放行 `void`/`()` 与全 `void` 元组（`size = 0, align = 1`）；空 `struct Empty {}` 当前处于过渡状态，维持 `size = 1, align = 1`（`struct Empty align(64) {}` 过渡期为 `size = 64, align = 64`）。
+  - 待办：将空 `struct` 统一改为 `size = 0, align = 1`（`struct Empty align(N) {}` 随之变为 `size = 0, align = N`，与 Clang C 扩展 / Rust / Zig 一致；注意文档须如实说明：不做字段级 `align` 语法，但零大小高对齐空结构体嵌进普通 `struct` 时可通过类型组合达成只升不降的字段级对齐），并系统补齐 `cev_type_is_zst` 递归判断、零字节 `struct`/`[N] ZST`/`[] ZST`/`.* ZST` 的对齐哨兵取址与 codegen/comptime 跳过逻辑。
+  - *落地实录（2026-12-30）*：分三阶段完整收口——Stage 1 引入 Zig 风格不完整类型 `anyopaque`（含 `TypeNode.AnyOpaque`）并将 `std/mem`、`@memcpy`/`@memmove`/`@memset` 及 C FFI `void*` 全仓迁离 `.* void`；Stage 2 统一 `void`（含 `const void`）与空/全 ZST `struct`、`[N] ZST`、`[] ZST`、`enum` 全 ZST 载荷、`global` ZST 及对齐非空哨兵取址/零访存语义；Stage 3 打通 `std/vec.Vec(ZST)` 零堆分配（`cap = usize::MAX`）与 `std/json` 全形态 ZST 编解码。

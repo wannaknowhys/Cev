@@ -1,5 +1,6 @@
 #include "ll_emit.h"
 #include "num_lit.h"
+#include "type_layout.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -73,7 +74,7 @@ void cev_ll_emit_type_to(CevBuf *out, const SemaType *t) {
         break;
     case STY_ARRAY:
         cev_buf_printf(out, "[%llu x ", (unsigned long long)t->as.array.len);
-        cev_ll_emit_type_to(out, t->as.array.elem);
+        cev_ll_emit_value_type_to(out, t->as.array.elem);
         cev_buf_putc(out, ']');
         break;
     case STY_STRUCT: {
@@ -95,12 +96,49 @@ void cev_ll_emit_type_to(CevBuf *out, const SemaType *t) {
         cev_ll_emit_type_to(out, t->as.opt.inner);
         break;
     case STY_TUPLE:
-        cev_buf_puts(out, "{ ");
-        for (size_t i = 0u; i < t->as.tuple.elem_count; i++) {
-            if (i > 0u) cev_buf_puts(out, ", ");
-            cev_ll_emit_value_type_to(out, t->as.tuple.elems[i]);
+        if (cev_type_is_zst(t)) {
+            cev_buf_puts(out, "{}");
+        } else if (!cev_type_has_custom_layout(t)) {
+            cev_buf_puts(out, "{ ");
+            for (size_t i = 0u; i < t->as.tuple.elem_count; i++) {
+                if (i > 0u) cev_buf_puts(out, ", ");
+                cev_ll_emit_value_type_to(out, t->as.tuple.elems[i]);
+            }
+            cev_buf_puts(out, " }");
+        } else {
+            CevTypeLayout tlo = { 0u, 1u };
+            (void)cev_type_layout(t, NULL, &tlo);
+            cev_buf_puts(out, "<{ ");
+            uint64_t pos = 0u;
+            bool first = true;
+            for (size_t i = 0u; i < t->as.tuple.elem_count; i++) {
+                const SemaType *et = t->as.tuple.elems[i];
+                if (et == NULL || cev_type_is_zst(et)) {
+                    if (!first) cev_buf_puts(out, ", ");
+                    cev_buf_puts(out, "{}");
+                    first = false;
+                    continue;
+                }
+                CevTypeLayout elo = { 0u, 1u };
+                (void)cev_type_layout(et, NULL, &elo);
+                uint64_t off = cev_tuple_elem_offset(t, i);
+                if (off > pos) {
+                    if (!first) cev_buf_puts(out, ", ");
+                    cev_buf_printf(out, "[%llu x i8]", (unsigned long long)(off - pos));
+                    first = false;
+                    pos = off;
+                }
+                if (!first) cev_buf_puts(out, ", ");
+                cev_ll_emit_value_type_to(out, et);
+                first = false;
+                pos += elo.size;
+            }
+            if (tlo.size > pos) {
+                if (!first) cev_buf_puts(out, ", ");
+                cev_buf_printf(out, "[%llu x i8]", (unsigned long long)(tlo.size - pos));
+            }
+            cev_buf_puts(out, " }>");
         }
-        cev_buf_puts(out, " }");
         break;
     default:
         cev_buf_puts(out, "i64");

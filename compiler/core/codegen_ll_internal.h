@@ -31,8 +31,9 @@ typedef struct {
     const char *ll_ty;
     uint64_t size;
     uint64_t align;
-    size_t frame_field_idx; /* valid for LL_SLOT_FRAME_FIXED */
-    uint64_t pool_offset;   /* valid for LL_SLOT_SHADOW */
+    size_t frame_field_idx;    /* valid for LL_SLOT_FRAME_FIXED */
+    uint64_t pool_offset;      /* valid for LL_SLOT_SHADOW */
+    bool is_overaligned_frame; /* true when align > 64 inside %Frame_ (Route A dynamic align) */
 } LlSlotInfo;
 
 typedef struct {
@@ -65,6 +66,8 @@ typedef struct {
 
     CevFramePlan frame_plan;
     bool has_shadow_pool;
+    bool frame_needs_packed;
+    uint64_t frame_byte_off;
 
     const char **frame_fields;
     size_t frame_field_count;
@@ -101,6 +104,7 @@ void cev_llcg_emit_label(LlCg *cg, const char *lbl);
 void cev_llcg_emit_br(LlCg *cg, const char *lbl);
 void cev_llcg_emit_cond_br(LlCg *cg, const char *cond_i1, const char *t_lbl, const char *f_lbl);
 const char *cev_llcg_ll_type(LlCg *cg, const SemaType *t);
+const char *cev_llcg_ll_val_type(LlCg *cg, const SemaType *t);
 uint64_t cev_llcg_enum_payload_size_bytes(const CevEnumDecl *ed);
 bool cev_llcg_is_result_type(const SemaType *ty);
 bool cev_llcg_ret_type_uses_sret(const SemaType *rt);
@@ -109,6 +113,10 @@ uint64_t cev_llcg_fn_args_layout_size(const SemaType *fn_ty, bool *out_uses_sret
 const char *cev_llcg_build_args_ll_type(LlCg *cg, const SemaType *fn_ty);
 uint64_t cev_llcg_reentrant_qe_offset(const SemaType *qe_ty, uint64_t *out_node_size);
 uint64_t cev_llcg_emit_enum_pay_unit_bytes(const CevEnumDecl *ed);
+uint32_t cev_llcg_enum_payload_ll_idx(const CevEnumDecl *ed);
+const char *cev_llcg_enum_payload_ll_ty(LlCg *cg, const CevEnumDecl *ed);
+const char *cev_llcg_emit_enum_payload_ptr(LlCg *cg, const CevEnumDecl *ed, const char *enum_ptr);
+const char *cev_llcg_emit_tuple_elem_ptr(LlCg *cg, const SemaType *tup_ty, const char *tup_ptr, size_t elem_idx);
 size_t cev_llcg_alloc_alloca_slot_ll(LlCg *cg, const char *lty, uint64_t size, uint64_t align);
 size_t cev_llcg_alloc_frame_fixed_slot_ll(LlCg *cg, const char *lty, uint64_t size, uint64_t align);
 size_t cev_llcg_alloc_frame_fixed_slot(LlCg *cg, const SemaType *ty);
@@ -121,7 +129,10 @@ const char *cev_llcg_intern_type_node(LlCg *cg, const SemaType *ty);
 const char *cev_llcg_emit_comptime_val_global(LlCg *cg, const CevComptimeVal *val);
 void cev_llcg_emit_trap_bb(LlCg *cg, const char *trap_sym);
 void cev_llcg_emit_memcpy_bytes(LlCg *cg, const char *dst, const char *src, uint64_t bytes);
+void cev_llcg_emit_memmove_bytes(LlCg *cg, const char *dst, const char *src, uint64_t bytes);
 void cev_llcg_emit_memset_zero(LlCg *cg, const char *dst, uint64_t bytes);
+bool cev_llcg_is_large_aggregate(const SemaType *ty);
+void cev_llcg_emit_copy_operand_to_ptr(LlCg *cg, const char *dst_ptr, const SemaType *dst_ty, const MirOperand *src);
 void cev_llcg_emit_store_val(LlCg *cg, const char *dst_ptr, const SemaType *ty, const char *val);
 const char *cev_llcg_emit_load_val(LlCg *cg, const char *src_ptr, const SemaType *ty);
 

@@ -1,0 +1,4 @@
+// EXPECT-ERROR: missing struct name before 'align(...)'
+struct align(64) {
+    a: u8,
+}

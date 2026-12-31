@@ -1,7 +1,9 @@
-// EXPECT-ERROR: global variable cannot have zero-sized type '(void, void)'
-global var z: ((), ()) = ((), ());
-
-fn main() i32 {
-    _ = z;
-    return 0;
+// EXPECT-ERROR: cannot take address '.&' of unaligned packed field
+struct Align64 align(64) {}
+struct PackedWedge packed {
+    a: u8,
+    w: Align64,
+}
+fn bad(p: .* PackedWedge) .* Align64 {
+    return p.*.w.&;
 }

@@ -58,6 +58,8 @@ typedef struct {
     uint64_t acc_align;
     uint64_t tag_size;
     uint64_t pay_align;
+    bool child_custom;
+    bool pad_applied_for_step;
 } LayoutFrame;
 
 typedef struct {
@@ -123,6 +125,7 @@ static bool try_eval_immediate(const SemaType *t,
     switch (t->kind) {
     case STY_TYPE:
     case STY_ERROR:
+    case STY_ANYOPAQUE:
         *out_status = CEV_LAYOUT_ERR_INVALID;
         return true;
     case STY_VOID:
@@ -220,12 +223,14 @@ static bool try_eval_immediate(const SemaType *t,
             *out_status = CEV_LAYOUT_ERR_CYCLE;
             return true;
         }
-        if (sd->field_count == 0u) {
+        if (sd->field_count == 0u && sd->padding_count == 0u) {
+            uint64_t al = sd->explicit_align > 0u ? sd->explicit_align : 1u;
+            sd->ll_is_packed_repr = sd->is_packed || (sd->explicit_align > 0u);
             sd->layout_state = 2u;
-            sd->layout_size = 1u;
-            sd->layout_align = 1u;
-            out->size = 1u;
-            out->align = 1u;
+            sd->layout_size = 0u;
+            sd->layout_align = al;
+            out->size = 0u;
+            out->align = al;
             *out_status = CEV_LAYOUT_OK;
             return true;
         }
@@ -331,6 +336,7 @@ CevLayoutStatus cev_type_layout(const SemaType *t,
 
     bool has_child = false;
     CevTypeLayout child_res = { 0u, 1u };
+    bool child_custom_flag = false;
 
     while (st.count > 0u) {
         LayoutFrame *cur = &st.items[st.count - 1u];
@@ -345,6 +351,7 @@ CevLayoutStatus cev_type_layout(const SemaType *t,
                         layout_stack_free(&st);
                         return status;
                     }
+                    child_custom_flag = cev_type_has_custom_layout(elem);
                     has_child = true;
                     continue;
                 }
@@ -364,7 +371,7 @@ CevLayoutStatus cev_type_layout(const SemaType *t,
                 return CEV_LAYOUT_ERR_OVERFLOW;
             }
             child_res.size = total;
-            /* child_res.align preserved as element alignment */
+            /* child_res.align and child_custom_flag preserved from element */
             st.count--;
             has_child = true;
             continue;
@@ -372,16 +379,17 @@ CevLayoutStatus cev_type_layout(const SemaType *t,
 
         if (ct->kind == STY_TUPLE) {
             if (has_child) {
-                if (child_res.size > 0u) {
-                    if (child_res.align > cur->acc_align) {
-                        cur->acc_align = child_res.align;
-                    }
-                    if (!checked_align_up_u64(cur->acc_size, child_res.align, &cur->acc_size) ||
-                        !checked_add_u64(cur->acc_size, child_res.size, &cur->acc_size)) {
-                        unwind_on_error(&st, CEV_LAYOUT_ERR_OVERFLOW);
-                        layout_stack_free(&st);
-                        return CEV_LAYOUT_ERR_OVERFLOW;
-                    }
+                if (child_custom_flag || (child_res.size == 0u && child_res.align > 1u)) {
+                    cur->child_custom = true;
+                }
+                if (child_res.align > cur->acc_align) {
+                    cur->acc_align = child_res.align;
+                }
+                if (!checked_align_up_u64(cur->acc_size, child_res.align, &cur->acc_size) ||
+                    !checked_add_u64(cur->acc_size, child_res.size, &cur->acc_size)) {
+                    unwind_on_error(&st, CEV_LAYOUT_ERR_OVERFLOW);
+                    layout_stack_free(&st);
+                    return CEV_LAYOUT_ERR_OVERFLOW;
                 }
                 cur->step++;
                 has_child = false;
@@ -399,6 +407,7 @@ CevLayoutStatus cev_type_layout(const SemaType *t,
                         layout_stack_free(&st);
                         return status;
                     }
+                    child_custom_flag = cev_type_has_custom_layout(et);
                     has_child = true;
                     continue;
                 }
@@ -417,6 +426,7 @@ CevLayoutStatus cev_type_layout(const SemaType *t,
             }
             child_res.size = final_size;
             child_res.align = cur->acc_align;
+            child_custom_flag = cur->child_custom;
             st.count--;
             has_child = true;
             continue;
@@ -425,17 +435,48 @@ CevLayoutStatus cev_type_layout(const SemaType *t,
         if (ct->kind == STY_STRUCT) {
             CevStructDecl *sd = ct->as.strct.decl;
             if (has_child) {
-                if (child_res.align > cur->acc_align) {
-                    cur->acc_align = child_res.align;
-                }
-                if (!checked_align_up_u64(cur->acc_size, child_res.align, &cur->acc_size) ||
-                    !checked_add_u64(cur->acc_size, child_res.size, &cur->acc_size)) {
-                    unwind_on_error(&st, CEV_LAYOUT_ERR_OVERFLOW);
-                    layout_stack_free(&st);
-                    return CEV_LAYOUT_ERR_OVERFLOW;
+                if (child_custom_flag) cur->child_custom = true;
+                if (sd->is_packed) {
+                    sd->fields[cur->step].layout_offset = cur->acc_size;
+                    if (!checked_add_u64(cur->acc_size, child_res.size, &cur->acc_size)) {
+                        unwind_on_error(&st, CEV_LAYOUT_ERR_OVERFLOW);
+                        layout_stack_free(&st);
+                        return CEV_LAYOUT_ERR_OVERFLOW;
+                    }
+                } else {
+                    if (child_res.size == 0u && child_res.align > 1u) {
+                        cur->child_custom = true;
+                    }
+                    if (child_res.align > cur->acc_align) {
+                        cur->acc_align = child_res.align;
+                    }
+                    if (!checked_align_up_u64(cur->acc_size, child_res.align, &cur->acc_size)) {
+                        unwind_on_error(&st, CEV_LAYOUT_ERR_OVERFLOW);
+                        layout_stack_free(&st);
+                        return CEV_LAYOUT_ERR_OVERFLOW;
+                    }
+                    sd->fields[cur->step].layout_offset = cur->acc_size;
+                    if (!checked_add_u64(cur->acc_size, child_res.size, &cur->acc_size)) {
+                        unwind_on_error(&st, CEV_LAYOUT_ERR_OVERFLOW);
+                        layout_stack_free(&st);
+                        return CEV_LAYOUT_ERR_OVERFLOW;
+                    }
                 }
                 cur->step++;
+                cur->pad_applied_for_step = false;
                 has_child = false;
+            }
+            if (!cur->pad_applied_for_step) {
+                for (size_t pi = 0u; pi < sd->padding_count; pi++) {
+                    if (sd->paddings[pi].before_field == cur->step) {
+                        if (!checked_add_u64(cur->acc_size, sd->paddings[pi].resolved_bytes, &cur->acc_size)) {
+                            unwind_on_error(&st, CEV_LAYOUT_ERR_OVERFLOW);
+                            layout_stack_free(&st);
+                            return CEV_LAYOUT_ERR_OVERFLOW;
+                        }
+                    }
+                }
+                cur->pad_applied_for_step = true;
             }
             if (cur->step < sd->field_count) {
                 const SemaType *ft = sd->fields[cur->step].resolved_type;
@@ -450,6 +491,7 @@ CevLayoutStatus cev_type_layout(const SemaType *t,
                         layout_stack_free(&st);
                         return status;
                     }
+                    child_custom_flag = cev_type_has_custom_layout(ft);
                     has_child = true;
                     continue;
                 }
@@ -460,17 +502,29 @@ CevLayoutStatus cev_type_layout(const SemaType *t,
                 }
                 continue;
             }
+            uint64_t final_align = cur->acc_align;
+            if (sd->explicit_align > 0u) {
+                if (sd->explicit_align < final_align) {
+                    sd->layout_align = final_align;
+                    unwind_on_error(&st, CEV_LAYOUT_ERR_ALIGN_TOO_SMALL);
+                    layout_stack_free(&st);
+                    return CEV_LAYOUT_ERR_ALIGN_TOO_SMALL;
+                }
+                final_align = sd->explicit_align;
+            }
             uint64_t final_size = 0u;
-            if (!checked_align_up_u64(cur->acc_size, cur->acc_align, &final_size)) {
+            if (!checked_align_up_u64(cur->acc_size, final_align, &final_size)) {
                 unwind_on_error(&st, CEV_LAYOUT_ERR_OVERFLOW);
                 layout_stack_free(&st);
                 return CEV_LAYOUT_ERR_OVERFLOW;
             }
+            sd->ll_is_packed_repr = sd->is_packed || (sd->explicit_align > 0u) || cur->child_custom;
             sd->layout_state = 2u;
             sd->layout_size = final_size;
-            sd->layout_align = cur->acc_align;
+            sd->layout_align = final_align;
             child_res.size = final_size;
-            child_res.align = cur->acc_align;
+            child_res.align = final_align;
+            child_custom_flag = sd->ll_is_packed_repr;
             st.count--;
             has_child = true;
             continue;
@@ -487,6 +541,7 @@ CevLayoutStatus cev_type_layout(const SemaType *t,
                             layout_stack_free(&st);
                             return status;
                         }
+                        child_custom_flag = false;
                         has_child = true;
                         continue;
                     }
@@ -501,19 +556,23 @@ CevLayoutStatus cev_type_layout(const SemaType *t,
                 cur->acc_align = child_res.align;
                 has_child = false;
                 if (!ed->has_payload) {
+                    ed->ll_is_packed_repr = false;
+                    ed->payload_offset = 0u;
                     ed->layout_state = 2u;
                     ed->layout_size = cur->tag_size;
                     ed->layout_align = cur->acc_align;
                     child_res.size = cur->tag_size;
                     child_res.align = cur->acc_align;
+                    child_custom_flag = false;
                     st.count--;
                     has_child = true;
                     continue;
                 }
-                cur->acc_size = 1u;
+                cur->acc_size = 0u;
                 cur->pay_align = 1u;
                 cur->step = 1u;
             } else if (has_child) {
+                if (child_custom_flag) cur->child_custom = true;
                 if (child_res.size > cur->acc_size) {
                     cur->acc_size = child_res.size;
                 }
@@ -540,6 +599,7 @@ CevLayoutStatus cev_type_layout(const SemaType *t,
                         layout_stack_free(&st);
                         return status;
                     }
+                    child_custom_flag = cev_type_has_custom_layout(pt);
                     has_child = true;
                     continue;
                 }
@@ -551,24 +611,27 @@ CevLayoutStatus cev_type_layout(const SemaType *t,
                 continue;
             }
 
-            uint64_t pay_unit = cur->pay_align > 8u ? 8u : cur->pay_align;
             uint64_t pay_bytes = 0u;
             uint64_t pay_off = 0u;
             uint64_t tot = 0u;
             uint64_t final_size = 0u;
-            if (!checked_align_up_u64(cur->acc_size, pay_unit, &pay_bytes) ||
-                !checked_align_up_u64(cur->tag_size, cur->acc_align, &pay_off) ||
+            if (!checked_align_up_u64(cur->acc_size, cur->pay_align, &pay_bytes) ||
+                !checked_align_up_u64(cur->tag_size, cur->pay_align, &pay_off) ||
                 !checked_add_u64(pay_off, pay_bytes, &tot) ||
                 !checked_align_up_u64(tot, cur->acc_align, &final_size)) {
                 unwind_on_error(&st, CEV_LAYOUT_ERR_OVERFLOW);
                 layout_stack_free(&st);
                 return CEV_LAYOUT_ERR_OVERFLOW;
             }
+            ed->ll_is_packed_repr = cur->child_custom || (cur->pay_align > 8u) ||
+                                    (cur->acc_size == 0u && final_size > cur->tag_size);
+            ed->payload_offset = pay_off;
             ed->layout_state = 2u;
             ed->layout_size = final_size;
             ed->layout_align = cur->acc_align;
             child_res.size = final_size;
             child_res.align = cur->acc_align;
+            child_custom_flag = ed->ll_is_packed_repr;
             st.count--;
             has_child = true;
             continue;
@@ -777,16 +840,112 @@ bool cev_type_contains_by_value(const SemaType *root,
     return found;
 }
 
+bool cev_type_has_custom_layout(const SemaType *t) {
+    while (t != NULL && t->kind == STY_OPT) {
+        t = t->as.opt.inner;
+    }
+    if (t == NULL) return false;
+    switch (t->kind) {
+    case STY_STRUCT:
+        if (t->as.strct.decl == NULL) return false;
+        if (t->as.strct.decl->layout_state != 2u) {
+            CevTypeLayout lo = { 0u, 1u };
+            (void)cev_type_layout(t, NULL, &lo);
+        }
+        return t->as.strct.decl->ll_is_packed_repr;
+    case STY_ENUM:
+        if (t->as.enm.decl == NULL) return false;
+        if (t->as.enm.decl->layout_state != 2u) {
+            CevTypeLayout lo = { 0u, 1u };
+            (void)cev_type_layout(t, NULL, &lo);
+        }
+        return t->as.enm.decl->ll_is_packed_repr;
+    case STY_ARRAY:
+        return cev_type_has_custom_layout(t->as.array.elem);
+    case STY_TUPLE:
+        for (size_t i = 0u; i < t->as.tuple.elem_count; i++) {
+            const SemaType *et = t->as.tuple.elems[i];
+            if (cev_type_has_custom_layout(et)) return true;
+            CevTypeLayout elo = { 0u, 1u };
+            if (cev_type_layout(et, NULL, &elo) == CEV_LAYOUT_OK &&
+                elo.size == 0u && elo.align > 1u) {
+                return true;
+            }
+        }
+        return false;
+    default:
+        return false;
+    }
+}
+
+uint64_t cev_struct_field_offset(const CevStructDecl *sd, size_t field_idx) {
+    if (sd == NULL || field_idx >= sd->field_count) return 0u;
+    if (sd->layout_state != 2u) {
+        SemaType tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        tmp.kind = STY_STRUCT;
+        tmp.as.strct.decl = (CevStructDecl *)sd;
+        CevTypeLayout lo = { 0u, 1u };
+        (void)cev_type_layout(&tmp, NULL, &lo);
+    }
+    return sd->fields[field_idx].layout_offset;
+}
+
+uint64_t cev_tuple_elem_offset(const SemaType *tup_ty, size_t idx) {
+    if (tup_ty == NULL || tup_ty->kind != STY_TUPLE || idx >= tup_ty->as.tuple.elem_count) {
+        return 0u;
+    }
+    uint64_t off = 0u;
+    for (size_t i = 0u; i <= idx; i++) {
+        CevTypeLayout el = { 0u, 1u };
+        (void)cev_type_layout(tup_ty->as.tuple.elems[i], NULL, &el);
+        uint64_t aligned = off;
+        (void)checked_align_up_u64(off, el.align, &aligned);
+        if (i == idx) return aligned;
+        off = aligned + el.size;
+    }
+    return off;
+}
+
+uint64_t cev_enum_payload_offset(const CevEnumDecl *ed) {
+    if (ed == NULL || !ed->has_payload) return 0u;
+    if (ed->layout_state != 2u) {
+        SemaType tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        tmp.kind = STY_ENUM;
+        tmp.as.enm.decl = (CevEnumDecl *)ed;
+        CevTypeLayout lo = { 0u, 1u };
+        (void)cev_type_layout(&tmp, NULL, &lo);
+    }
+    return ed->payload_offset;
+}
+
 bool cev_type_is_zst(const SemaType *t) {
     if (t == NULL) return true;
-    if (t->kind == STY_VOID) return true;
-    if (t->kind == STY_TUPLE) {
+    switch (t->kind) {
+    case STY_VOID:
+        return true;
+    case STY_TUPLE:
         for (size_t i = 0u; i < t->as.tuple.elem_count; i++) {
             if (!cev_type_is_zst(t->as.tuple.elems[i])) return false;
         }
         return true;
+    case STY_ARRAY:
+        return cev_type_is_zst(t->as.array.elem);
+    case STY_STRUCT: {
+        CevStructDecl *sd = t->as.strct.decl;
+        if (sd == NULL) return false;
+        if (sd->layout_state == 2u) return sd->layout_size == 0u;
+        if (sd->layout_state == 1u || sd->layout_state == 3u) return false;
+        CevTypeLayout lo = { 0u, 1u };
+        if (cev_type_layout(t, NULL, &lo) == CEV_LAYOUT_OK) {
+            return lo.size == 0u;
+        }
+        return false;
     }
-    return false;
+    default:
+        return false;
+    }
 }
 
 const char *cev_layout_status_name(CevLayoutStatus st) {
@@ -796,6 +955,7 @@ const char *cev_layout_status_name(CevLayoutStatus st) {
     case CEV_LAYOUT_ERR_CYCLE: return "recursive value cycle";
     case CEV_LAYOUT_ERR_OVERFLOW: return "size overflow";
     case CEV_LAYOUT_ERR_OOM: return "out of memory";
+    case CEV_LAYOUT_ERR_ALIGN_TOO_SMALL: return "explicit alignment smaller than natural alignment";
     }
     return "unknown";
 }

@@ -701,12 +701,34 @@ static void dump_expr(const CevExpr *e, CevBuf *out, int depth) {
         break;
     case EXPR_EMIT_STRUCT:
         cev_buf_puts(out, "(emit-struct");
+        if (e->as.emit_struct.is_packed) {
+            cev_buf_puts(out, " packed");
+        }
+        if (e->as.emit_struct.align_expr != NULL) {
+            cev_buf_puts(out, " (align ");
+            dump_expr(e->as.emit_struct.align_expr, out, depth + 1);
+            cev_buf_putc(out, ')');
+        }
         for (size_t i = 0u; i < e->as.emit_struct.field_count; i++) {
+            for (size_t pi = 0u; pi < e->as.emit_struct.padding_count; pi++) {
+                if (e->as.emit_struct.paddings[pi].before_field == i) {
+                    cev_buf_puts(out, " (padding ");
+                    dump_expr(e->as.emit_struct.paddings[pi].bytes_expr, out, depth + 1);
+                    cev_buf_putc(out, ')');
+                }
+            }
             cev_buf_puts(out, " (");
             cev_buf_put_str(out, e->as.emit_struct.fields[i].name);
             cev_buf_puts(out, ": ");
             dump_type(e->as.emit_struct.fields[i].type, out);
             cev_buf_putc(out, ')');
+        }
+        for (size_t pi = 0u; pi < e->as.emit_struct.padding_count; pi++) {
+            if (e->as.emit_struct.paddings[pi].before_field == e->as.emit_struct.field_count) {
+                cev_buf_puts(out, " (padding ");
+                dump_expr(e->as.emit_struct.paddings[pi].bytes_expr, out, depth + 1);
+                cev_buf_putc(out, ')');
+            }
         }
         cev_buf_putc(out, ')');
         break;
@@ -765,14 +787,32 @@ void cev_ast_dump_buf(const CevProgram *prog, CevBuf *out) {
         indent(out, 1);
         cev_buf_puts(out, "(struct ");
         cev_buf_put_str(out, st->name);
+        if (st->is_packed) {
+            cev_buf_puts(out, " packed");
+        }
+        if (st->align_expr != NULL) {
+            cev_buf_puts(out, " align");
+        }
         cev_buf_putc(out, '\n');
         for (size_t j = 0u; j < st->field_count; j++) {
+            for (size_t pi = 0u; pi < st->padding_count; pi++) {
+                if (st->paddings[pi].before_field == j) {
+                    indent(out, 2);
+                    cev_buf_puts(out, "(padding)\n");
+                }
+            }
             indent(out, 2);
             cev_buf_putc(out, '(');
             cev_buf_put_str(out, st->fields[j].name);
             cev_buf_puts(out, ": ");
             dump_type(st->fields[j].type, out);
             cev_buf_puts(out, ")\n");
+        }
+        for (size_t pi = 0u; pi < st->padding_count; pi++) {
+            if (st->paddings[pi].before_field == st->field_count) {
+                indent(out, 2);
+                cev_buf_puts(out, "(padding)\n");
+            }
         }
         indent(out, 1);
         cev_buf_puts(out, ")\n");
@@ -1132,6 +1172,8 @@ CevExpr *cev_ast_clone_expr(const CevExpr *e, CevArena *arena, CevDiagList *diag
         c->as.type_query.resolved_type = NULL;
         break;
     case EXPR_EMIT_STRUCT:
+        c->as.emit_struct.is_packed = e->as.emit_struct.is_packed;
+        c->as.emit_struct.align_expr = cev_ast_clone_expr(e->as.emit_struct.align_expr, arena, diags);
         if (e->as.emit_struct.field_count > 0u) {
             c->as.emit_struct.fields = ast_clone_alloc(
                 arena, diags, e->as.emit_struct.field_count * sizeof(CevStructField));
@@ -1141,6 +1183,19 @@ CevExpr *cev_ast_clone_expr(const CevExpr *e, CevArena *arena, CevDiagList *diag
                 c->as.emit_struct.fields[i].type = cev_ast_clone_type(
                     e->as.emit_struct.fields[i].type, arena, diags);
                 c->as.emit_struct.fields[i].resolved_type = NULL;
+                c->as.emit_struct.fields[i].layout_offset = 0u;
+                c->as.emit_struct.fields[i].ll_field_idx = 0u;
+            }
+        }
+        if (e->as.emit_struct.padding_count > 0u) {
+            c->as.emit_struct.paddings = ast_clone_alloc(
+                arena, diags, e->as.emit_struct.padding_count * sizeof(CevStructPadding));
+            if (c->as.emit_struct.paddings == NULL) return NULL;
+            for (size_t i = 0u; i < e->as.emit_struct.padding_count; i++) {
+                c->as.emit_struct.paddings[i] = e->as.emit_struct.paddings[i];
+                c->as.emit_struct.paddings[i].bytes_expr = cev_ast_clone_expr(
+                    e->as.emit_struct.paddings[i].bytes_expr, arena, diags);
+                c->as.emit_struct.paddings[i].resolved_bytes = 0u;
             }
         }
         break;

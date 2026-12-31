@@ -1,0 +1,2 @@
+// EXPECT-ERROR: global variable cannot have opaque type 'anyopaque'
+global var g: anyopaque;

@@ -4,7 +4,7 @@
 //  - self-copy (dst == src with n > 0)
 //  - zero-length copies including empty-slice dangling sentinel pointers
 //  - overlapping left-shift & right-shift via mem.copy_overlapping
-//  - direct @memcpy / @memmove with .* void pointers
+//  - direct @memcpy / @memmove with .* anyopaque pointers
 
 const mem = import "std/mem";
 
@@ -107,12 +107,12 @@ sync fn test_overlapping_shifts() i32 {
         return 33;
     }
 
-    // Direct @memcpy / @memmove via .* void and .* const u8
+    // Direct @memcpy / @memmove via .* anyopaque and .* const u8
     var vd: [4] u8 = [0, 0, 0, 0];
     const vs: [4] u8 = [41, 42, 43, 44];
-    @memcpy(vd.ptr.@cast(.* void), vs.ptr, 4);
+    @memcpy(vd.ptr.@cast(.* anyopaque), vs.ptr, 4);
     if ((vd[0] != 41) || (vd[3] != 44)) { return 34; }
-    @memmove(vd[1..4].ptr.@cast(.* void), vd[0..3].ptr.@cast(.* void), 3);
+    @memmove(vd[1..4].ptr.@cast(.* anyopaque), vd[0..3].ptr.@cast(.* anyopaque), 3);
     if ((vd[0] != 41) || (vd[1] != 41) || (vd[2] != 42) || (vd[3] != 43)) { return 35; }
 
     return 0;

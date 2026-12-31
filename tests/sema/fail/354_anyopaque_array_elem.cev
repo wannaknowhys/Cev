@@ -1,0 +1,4 @@
+// EXPECT-ERROR: array element cannot be opaque type 'anyopaque'
+fn bad(p: .* [4] anyopaque) {
+    _ = p;
+}

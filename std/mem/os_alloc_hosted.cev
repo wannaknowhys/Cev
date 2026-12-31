@@ -3,35 +3,35 @@
 //
 // Concurrency: BOTH PageAllocator and MiAllocator are concurrency-safe (thread-safe).
 
-extern sync fn cev_os_page_alloc_aligned(len: usize, align: usize) ?.* void;
-extern sync fn cev_os_page_resize_aligned(ptr: .* void, old_len: usize, align: usize, new_len: usize) i32;
-extern sync fn cev_os_page_free_aligned(ptr: .* void, len: usize, align: usize);
+extern sync fn cev_os_page_alloc_aligned(len: usize, align: usize) ?.* anyopaque;
+extern sync fn cev_os_page_resize_aligned(ptr: .* anyopaque, old_len: usize, align: usize, new_len: usize) i32;
+extern sync fn cev_os_page_free_aligned(ptr: .* anyopaque, len: usize, align: usize);
 
-extern sync fn cev_mi_alloc(len: usize, align: usize) ?.* void;
-extern sync fn cev_mi_resize(ptr: .* void, old_len: usize, align: usize, new_len: usize) i32;
-extern sync fn cev_mi_free(ptr: .* void, len: usize, align: usize);
+extern sync fn cev_mi_alloc(len: usize, align: usize) ?.* anyopaque;
+extern sync fn cev_mi_resize(ptr: .* anyopaque, old_len: usize, align: usize, new_len: usize) i32;
+extern sync fn cev_mi_free(ptr: .* anyopaque, len: usize, align: usize);
 
-sync fn page_alloc_fn(_ctx: ?.* void, len: usize, align: usize) [] u8 ! AllocError {
+sync fn page_alloc_fn(_ctx: ?.* anyopaque, len: usize, align: usize) [] u8 ! AllocError {
     if (len == 0) {
         return .Ok(dangling_empty_slice(align));
     }
-    const raw: .* void = cev_os_page_alloc_aligned(len, align).@ok_or(.OutOfMemory)!;
+    const raw: .* anyopaque = cev_os_page_alloc_aligned(len, align).@ok_or(.OutOfMemory)!;
     const bytes: .* u8 = raw.@cast(.* u8);
     return .Ok(bytes[0..len]);
 }
 
-sync fn page_resize_fn(_ctx: ?.* void, buf: [] u8, align: usize, new_len: usize) bool {
+sync fn page_resize_fn(_ctx: ?.* anyopaque, buf: [] u8, align: usize, new_len: usize) bool {
     if (buf.len == 0) {
         return new_len == 0;
     }
-    return cev_os_page_resize_aligned(buf.ptr.@cast(.* void), buf.len, align, new_len) != 0;
+    return cev_os_page_resize_aligned(buf.ptr.@cast(.* anyopaque), buf.len, align, new_len) != 0;
 }
 
-sync fn page_free_fn(_ctx: ?.* void, buf: [] u8, align: usize) {
+sync fn page_free_fn(_ctx: ?.* anyopaque, buf: [] u8, align: usize) {
     if (buf.len == 0) {
         return;
     }
-    cev_os_page_free_aligned(buf.ptr.@cast(.* void), buf.len, align);
+    cev_os_page_free_aligned(buf.ptr.@cast(.* anyopaque), buf.len, align);
 }
 
 global const PAGE_VTABLE: AllocatorVTable = AllocatorVTable {
@@ -47,27 +47,27 @@ pub inline fn page_allocator() Allocator {
     };
 }
 
-sync fn mi_alloc_fn(_ctx: ?.* void, len: usize, align: usize) [] u8 ! AllocError {
+sync fn mi_alloc_fn(_ctx: ?.* anyopaque, len: usize, align: usize) [] u8 ! AllocError {
     if (len == 0) {
         return .Ok(dangling_empty_slice(align));
     }
-    const raw: .* void = cev_mi_alloc(len, align).@ok_or(.OutOfMemory)!;
+    const raw: .* anyopaque = cev_mi_alloc(len, align).@ok_or(.OutOfMemory)!;
     const bytes: .* u8 = raw.@cast(.* u8);
     return .Ok(bytes[0..len]);
 }
 
-sync fn mi_resize_fn(_ctx: ?.* void, buf: [] u8, align: usize, new_len: usize) bool {
+sync fn mi_resize_fn(_ctx: ?.* anyopaque, buf: [] u8, align: usize, new_len: usize) bool {
     if (buf.len == 0) {
         return new_len == 0;
     }
-    return cev_mi_resize(buf.ptr.@cast(.* void), buf.len, align, new_len) != 0;
+    return cev_mi_resize(buf.ptr.@cast(.* anyopaque), buf.len, align, new_len) != 0;
 }
 
-sync fn mi_free_fn(_ctx: ?.* void, buf: [] u8, align: usize) {
+sync fn mi_free_fn(_ctx: ?.* anyopaque, buf: [] u8, align: usize) {
     if (buf.len == 0) {
         return;
     }
-    cev_mi_free(buf.ptr.@cast(.* void), buf.len, align);
+    cev_mi_free(buf.ptr.@cast(.* anyopaque), buf.len, align);
 }
 
 global const MI_VTABLE: AllocatorVTable = AllocatorVTable {

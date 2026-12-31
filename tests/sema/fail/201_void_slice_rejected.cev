@@ -1,8 +1,4 @@
-// EXPECT-ERROR: slice element cannot be 'void'
-fn take(s: [] ()) void {
-    _ = s;
-}
-
-fn main() i32 {
-    return 0;
+// EXPECT-ERROR: optional '?anyopaque' is not allowed
+fn bad(x: ?anyopaque) {
+    _ = x;
 }
