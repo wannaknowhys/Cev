@@ -9,7 +9,7 @@
 回答后我会把结论写回对应章节，并在这里标记已解决。
 
 - [x] **Q1 名字**（2026-12-12 拍板）：正式定名 **Cev**（扩展名 `.cev`），取代原暂定名「Jav」，评估见 §0。
-- [ ] **Q2 目标平台**：首要目标是 Linux（io_uring）吗？Windows IOCP / macOS kqueue
+- [x] **Q2 目标平台**（现状已定型，2026-12-31 文档同步）：Linux io_uring + Windows IOCP 双原生完成路径，macOS arm64 / Alpine musl 进 CI；kqueue/readiness 适配与裸机嵌入式未做，属后续平台扩展。原问：首要目标是 Linux（io_uring）吗？Windows IOCP / macOS kqueue
       进不进首版？裸机 / 嵌入式在不在 scope 里？
 - [x] **Q3 `await` / `await.all` / `await.any` 语义**（2026-12-22 最终定型，砍掉 `start` 关键字；2026-12-27 修订 `await.all` 返回形态）：
       `await.any` = 首个完成胜出（原样返回 `T ! E`，输家由自持有 `any-frame` 静默吸收，详见 Q13）；`await.all` = 并发等待全部完成。2026-12-22 早期版曾按同构返回 `[N]T`、异构走路线 A 解构分裂；**2026-12-27 拍板废止同构/异构分裂**，`await.all(...)` 统一返回一等匿名元组 `(T0, T1, ...)`（全 `void` 返回 `(void, void, ...)` 不折叠，动态数量同构并发收集归后续动态任务组，详见 §5 与 §13.5）。
@@ -21,7 +21,7 @@
 - [x] **Q5 Frame 内存**（2026-10-07 已定）：每次 `await` 在**堆上新建 frame**，
       frame 即栈帧；worker thread 栈只是临时"大 register file"（scratch）。
       剩余：分配器策略（per-module arena？全局堆？frame 池化？）对性能的影响评估。
-- [ ] **Q6 调度器**：每个 module 自带 scheduler，还是全局 work-stealing 线程池？
+- [x] **Q6 调度器**（v1 基线定型、余项后置，2026-12-31 文档同步）：单 `CevRt` 实例全局 MPMC SQ/CQ + worker 池，auto 逻辑核数 + 两级 blocking pool 已落地；两级队列、亲和性/绑核、§15 控制旋钮仍未定案，后续按实测推进。原问：每个 module 自带 scheduler，还是全局 work-stealing 线程池？
       用户能否自定义调度策略（比如 affinity）？§15 要求的"控制旋钮"
       具体是哪些？（2026-12-20 基线补充见 §11.1：首版单 `CevRt` 实例一对原子 MPMC SQ/CQ 环；未来两级队列位置偏好按 `Caller SQE flags > 目标资源/实例亲和 > Runtime 默认局域优先` 叠落，且 `Local SQ -> Global SQ` 单向批量上溢、`Global SQ -> Local SQ` 空时回填。）
 - [x] **Q7 类型系统**（2026-12-28 定调泛型/元编程；2026-12-30 `struct` 显式布局控制定案并落地，本项闭环）：不做宏、不做 C++ `<T>` 模板语法，走 `§13.6` 纯前端展开 `inline fn` + `§13.7–§13.11` 只读 `TypeNode` / MIR `@comptime` / 局部显式绑定与 `comptime fn` 类型合成，拒绝隐式顶层声明注入；`struct` 默认兼容 C 布局，显式布局控制落为二选一 `packed` + `padding(N)` + 类型级 `align(N)`（`1..=4096`，只升不降，可正交组合，穿透保证对齐安全边界，详见 `§13.12`）。
@@ -50,9 +50,9 @@
       已决（2026-10-08）：语言不提供 abort/exit 原语（平台库的事）；
       不对普通值做 must-use 强制，但 `T ! E` 禁止裸语句静默丢弃、显式丢弃须写 `_ = expr;`（裸丢弃是不显式，`_ =` 才是显式选择，详见 §13.3；
        accidental 漏检留给 linter）。
-- [ ] **Q9 Module 间通信**：只有 mailbox 吗？是否允许共享内存？
+- [x] **Q9 Module 间通信**（现状已定型，2026-12-31 文档同步）：mailbox/reentrant 为主通道，指针/切片借用共享内存允许，靠 Route A 逃逸检查 + 所有权契约（noncopyable-linear 落地后加强），不用 mutex 做默认同步。原问：只有 mailbox 吗？是否允许共享内存？
       如果允许，同步原语是什么（还是坚持"事件+资源"，不用 mutex）？
-- [ ] **Q10 内存回收**：有没有 GC（哪怕只在 dynamic world）？
+- [x] **Q10 内存回收**（现状已定型，2026-12-31 文档同步）：无 GC，确定性 owner + arena 粗回收 + 显式 deinit；线性资源由 must_consume 设计收口（见 TODO move 条目）。原问：有没有 GC（哪怕只在 dynamic world）？
       frame / buffer 的释放是确定性的（owner 负责）还是需要某种回收机制？
 - [x] **Q11 MVP 范围**（2026-10-17 用户拍板，三档路线）：
       **v0**（hello world）：同步子集 + builtin `print` + C 转译后端 +
@@ -177,7 +177,7 @@
       本质复杂（挂起 × 控制流 × 清理 × liveness 的组合），但 Cev 比 C++
       coroutine 简单（无析构、无异常、无闭包、无取消），且可增量做
       （先只做 await，再加 break/continue，再加 goto，再加可重入 frame）。
-- [ ] **Q26 Pipe 接口与 start 写法**（2026-11-18 名字已拍板：
+- [x] **Q26 Pipe 接口与 start 写法**（现状已定型，2026-12-31 文档同步）：`std/pipe` 统一 `pipe.Node = reentrant(Cmd) Reply ! io.IoError` Push/Pull 双向背压协议已落地，source/tap/transform/drain 模板 + duplex_actor 范式；膨胀型 codec 模板与 `stream.stop()` 在 TODO 登记。原问：（2026-11-18 名字已拍板：
       就是 `on_data` 和 `next`；语义与背压待定）：① 已定：`on_data`
       与 `next` 语义上都是 async（见 §5.2）；`on_data`/`next` 的
       剩余名字（`on_eof`/`on_error`/`pause`/`resume`/`close` 等）
@@ -191,7 +191,7 @@
       `next()` 如何收尾？⑤ Push 遇满的默认策略：block（挂起）为默认？
       drop / 报错为显式选项？buffer 归谁、大小多少、满了谁负责？
       ⑥ Filter 一头 push、一头 pull 时的适配 buffer 归谁、大小与满策略？
-- [ ] **Q27 Pipe 的驱动与持有**（2026-11-18 已定 pipe 无 loop、纯事件
+- [x] **Q27 Pipe 的驱动与持有**（现状已定型，2026-12-31 文档同步）：组件即 reentrant frame、pipe 为接线+持有+等完成，`pipe.build` 级联退出已落地；io 单向句柄（SourceHandle/DrainHandle）与 pipe.Node 的协调、raw handle 边界另行推进；组件 ownership 显式转移见 Q16 与 TODO move 条目。原问：（2026-11-18 已定 pipe 无 loop、纯事件
       触发；同日追加：每个组件就是一个 frame、frame 一次只处理一个 chunk、
       小锁由前端搞定）：已定：组件即 frame，pipe 组装按顺序把上下游地址
       记进 frame，SQE/CQE 按地址流动；pipe 本身是接线记录 + 持有 + 等完成，
@@ -228,7 +228,7 @@
       何时用悲观、何时用 channel/message，文档怎么写？④ 锁只管变更
       互斥、不管寿命：session/window 提前死时，借用它的 pipe 如何以
       `Err(CLOSED)` 收尾、不得留悬垂指针？
-- [ ] **Q29 可重入 frame 的语法形态（QE 模型，方案 A）**（2026-11-18
+- [x] **Q29 可重入 frame 的语法形态（QE 模型，方案 A）**（软件 QE 已落地，2026-12-27 reentrant fn + std 服务层；硬件直通 QE 子项 ⑥–⑨——io_uring SQE/CQE 直通、NVMe、RDMA QP——仍开放，2026-12-31 文档同步）：（2026-11-18
       用户拍板 A、handler 概念撤回；语法与编号待定）：① 可重入 frame
       是 `init` + **唯一入口函数**（参数即一个 QE，体内 `switch` 分发），
       没有按 tag 分到不同 handler 的一层；`on_data` / `next` 等是

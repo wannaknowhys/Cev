@@ -37,7 +37,7 @@
 ## 2. 后续核心演进路线
 
 - [ ] **`move` 语义（与线性资源边界联动）**（`DESIGN.md` §8–§9）
-  - 已有 `std/mem` 分配器与 `std/fs.File`（当前按单所有权契约约定、未引入借用检查器）；待扩展 `stream` / socket 等更多线性资源句柄时，统一在 `spawn` / `await.any` 与所有权转移边界落地 `move` 语义及 use-after-move 静态检查。
+  - 设计已收敛（2026-12-31）：两档 `noncopyable`（仿射，内存资源）/ `must_consume`（线性，File/Socket/子进程）、纯按位 destructive move、opacity 挂显式等级、std `Opt(T)` + `@replace`、MIR 4 态 use-after-move 检查。ZST 前置已于 `f364b26` 落地，Phase 1（仿射档 + 内存资源 deinit 切 move 签名，`fs.close` 暂保借用）在拍板 4 个前置小项后可派发：整体解构与 `switch (move ...)` 表面语法、comptime 等级查询形态、`@replace` 仿射返回值丢弃报错还是 warning、不透明资源空态清单；Phase 2 线性档与 `close(move f)` 无 `Busy` 同期切换。分类清单须在 `std/net` / `std/process` API 锁死前定稿。
 
 - [ ] **同步世界反向阻塞桥 `rt.block_on(...)`**（`DESIGN.md` §11.2）
   - 在非核心 Worker OS 线程上投递 SQE 并阻塞等 CQE（带核心异步 Worker TLS 自锁检测 panic）。
