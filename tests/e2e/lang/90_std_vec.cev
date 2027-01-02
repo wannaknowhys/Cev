@@ -12,7 +12,7 @@ struct Point {
 
 sync fn comptime_vec_sum(alloc: mem.Allocator) u64 ! mem.AllocError {
     var v = vec.new(u64, alloc);
-    defer { vec.deinit(v.&); }
+    defer { vec.deinit(move v); }
     for (i in 1..=10) {
         vec.push(v.&, i.@cast(u64))!;
     }
@@ -32,7 +32,7 @@ fn main() i32 {
 
     // 1. Vec(u64) with untyped literal forwarding, growth, get/get_ptr, slice mutation, pop -> !VecError
     var nums = vec.new(u64, a);
-    defer { vec.deinit(nums.&); }
+    defer { vec.deinit(move nums); }
     if (@not(vec.is_empty(nums.&)) || vec.len(nums.&) != 0 || vec.capacity(nums.&) != 0) {
         return 2;
     }
@@ -70,7 +70,7 @@ fn main() i32 {
 
     // 2. Vec(Point) with with_capacity + reserve
     var pts = vec.with_capacity(Point, a, 4).@unwrap();
-    defer { vec.deinit(pts.&); }
+    defer { vec.deinit(move pts); }
     if (vec.capacity(pts.&) != 4) { return 12; }
     vec.reserve(pts.&, 20).@unwrap();
     if (vec.capacity(pts.&) < 20) { return 13; }
@@ -81,7 +81,7 @@ fn main() i32 {
 
     // 3. Vec(str) fat-slice elements
     var names = vec.new(str, a);
-    defer { vec.deinit(names.&); }
+    defer { vec.deinit(move names); }
     vec.push(names.&, "alpha").@unwrap();
     vec.push(names.&, "beta").@unwrap();
     const ns: [] const str = vec.as_const_slice(names.&);

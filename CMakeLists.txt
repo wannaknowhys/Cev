@@ -62,6 +62,7 @@ add_library(cev_core STATIC
     ${CEV_COMPILER_DIR}/core/sema_comptime.c
     ${CEV_COMPILER_DIR}/core/sema.c
     ${CEV_COMPILER_DIR}/core/mir_lower.c
+    ${CEV_COMPILER_DIR}/core/mir_move.c
     ${CEV_COMPILER_DIR}/core/mir_dump.c
     ${CEV_COMPILER_DIR}/core/frame_plan.c
     ${CEV_COMPILER_DIR}/core/ll_emit.c

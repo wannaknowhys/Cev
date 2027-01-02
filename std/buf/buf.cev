@@ -2,14 +2,14 @@
 // Pure sync and 100% freestanding-compatible.
 //
 // Ownership:
-//   Callers own the Buf and must call deinit(b.&) to release its backing slice
+//   Callers own the Buf and must call deinit(move b) to release its backing slice
 //   (unless backed by an ArenaAllocator freed in bulk).
-//   as_slice(b.&) and as_str(b.&) return borrowed views into b's backing buffer
-//   and remain valid until the next mutating reserve/push/deinit call.
+//   as_slice(b.&), as_mut_slice(b.&), and as_str(b.&) return borrowed views into
+//   b's backing buffer and remain valid until the next mutating reserve/push/deinit call.
 
 const mem = import "std/mem";
 
-pub struct Buf {
+pub struct Buf opaque noncopyable {
     data: [] u8,
     len: usize,
     alloc: mem.Allocator,
@@ -35,12 +35,35 @@ pub sync fn with_capacity(alloc: mem.Allocator, cap: usize) Buf ! mem.AllocError
     });
 }
 
-pub sync fn deinit(b: .* Buf) {
-    if (b.*.data.len > 0) {
-        mem.free(b.*.alloc, b.*.data, 1);
+pub sync fn deinit(b: Buf) {
+    const { data, len: _, alloc } = move b;
+    if (data.len > 0) {
+        mem.free(alloc, data, 1);
     }
-    b.*.data = [];
-    b.*.len = 0;
+}
+
+pub inline fn len(b: .* const Buf) usize {
+    return b.*.len;
+}
+
+pub inline fn capacity(b: .* const Buf) usize {
+    return b.*.data.len;
+}
+
+pub inline fn is_empty(b: .* const Buf) bool {
+    return b.*.len == 0;
+}
+
+pub inline fn as_mut_slice(b: .* Buf) [] u8 {
+    return b.*.data[0..b.*.len];
+}
+
+pub inline fn spare_mut(b: .* Buf) [] u8 {
+    return b.*.data[b.*.len..b.*.data.len];
+}
+
+pub inline fn set_len(b: .* Buf, new_len: usize) {
+    b.*.len = new_len;
 }
 
 pub inline fn clear(b: .* Buf) {

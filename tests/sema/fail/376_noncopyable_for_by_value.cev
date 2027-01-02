@@ -1,0 +1,9 @@
+// EXPECT-ERROR: cannot iterate by value over noncopyable element type
+struct Handle noncopyable { fd: i32 }
+fn main() i32 {
+    const arr: [2]Handle = [Handle{ fd: 1 }, Handle{ fd: 2 }];
+    for (h in arr) {
+        @forget(move h);
+    }
+    return 0;
+}

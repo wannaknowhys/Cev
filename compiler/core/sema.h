@@ -80,6 +80,8 @@ struct SemaType {
     } as;
 };
 
+CevOwnership cev_type_ownership(const SemaType *t);
+
 bool cev_sema_check(CevProgram *prog,
                     CevArena *arena,
                     CevDiagList *diags,

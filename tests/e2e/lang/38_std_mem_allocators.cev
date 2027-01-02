@@ -115,9 +115,9 @@ fn test_fixed_buffer() i32 {
     if (@not(mem.resize(a, s2.ptr[0..128], 64, 32))) { return 22; }
 
     // Tail free reclaims space
-    const end_before_free: usize = fba.end_index;
+    const end_before_free: usize = mem.fixed_buffer_used(fba.&);
     mem.free(a, s2.ptr[0..32], 64);
-    if (fba.end_index >= end_before_free) { return 23; }
+    if (mem.fixed_buffer_used(fba.&) >= end_before_free) { return 23; }
 
     // High alignment (512B)
     const s3_res: [] u8 ! mem.AllocError = mem.alloc(a, 512, 512);
@@ -140,7 +140,7 @@ fn test_fixed_buffer() i32 {
 
     // Reset allows reuse
     mem.fixed_buffer_reset(fba.&);
-    if (fba.end_index != 0) { return 29; }
+    if (mem.fixed_buffer_used(fba.&) != 0) { return 29; }
     const again: [] u8 ! mem.AllocError = mem.alloc(a, 1024, 16);
     switch (again) {
         case .Ok(v): {
@@ -212,7 +212,7 @@ fn test_arena() i32 {
     if (cnt.free_count == 0) { return 47; }
 
     // Deinit frees all remaining chunks -> zero live bytes
-    mem.arena_deinit(arena.&);
+    mem.arena_deinit(move arena);
     if (cnt.alloc_count != cnt.free_count) { return 48; }
     if (cnt.live_bytes != 0) { return 49; }
 

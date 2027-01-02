@@ -420,7 +420,7 @@ bool cev_reflect_build_type_node_val(const CevProgram *prog,
         ct_write_u64_le(root_bb.bytes + pay_off + f_align, t_lo.align);
         root_bb.bytes[pay_off + f_packed] = t_sd->is_packed ? 1u : 0u;
 
-        if (t_sd->field_count > 0u) {
+        if (t_sd->field_count > 0u && !t_sd->is_opaque) {
             BlobBuilder fb;
             if (!bb_init(&fb, arena, diags, tf_lo.size * (uint64_t)t_sd->field_count, tf_lo.align)) {
                 return false;
@@ -1322,6 +1322,10 @@ static bool vm_eval_const_ast_into(ComptimeVm *vm,
         ct_write_u64_le(da->bytes + dst_off, val);
         return true;
     }
+    case EXPR_TYPE_OWNERSHIP: {
+        da->bytes[dst_off] = (uint8_t)cev_type_ownership(e->as.type_query.resolved_type);
+        return true;
+    }
     case EXPR_TYPE_INFO:
     case EXPR_TYPE_OF: {
         const SemaType *qt = (e->kind == EXPR_TYPE_INFO) ? e->as.type_query.resolved_type
@@ -2221,6 +2225,14 @@ static bool vm_exec_fn(ComptimeVm *vm,
                 }
                 break;
             }
+            case MIR_INST_MOVE: {
+                CevTypeLayout lo = ct_layout(fn->locals[in->as.move_op.dst].type);
+                if (!vm_copy_bytes(vm, local_allocs[in->as.move_op.dst], 0u,
+                                   local_allocs[in->as.move_op.src], 0u, lo.size, false, in->span)) {
+                    ok = false;
+                }
+                break;
+            }
             case MIR_INST_LOAD: {
                 uint32_t pa = 0u;
                 uint64_t po = 0u;
@@ -2695,6 +2707,22 @@ static bool vm_exec_fn(ComptimeVm *vm,
                     }
                     break;
                 }
+                case MIR_BUILTIN_REPLACE: {
+                    uint32_t pt = vm_new_alloc(vm, VM_ALLOC_STACK, 8u, 8u, in->span);
+                    if (pt == 0u || !vm_eval_operand_into(vm, local_allocs, &in->as.builtin.args[0], pt, 0u, in->span)) {
+                        ok = false;
+                        break;
+                    }
+                    VmPtr p = vm_read_ptr(vm, pt, 0u, in->span);
+                    CevTypeLayout dlo = ct_layout(fn->locals[in->as.builtin.dst].type);
+                    if (!vm_copy_bytes(vm, local_allocs[in->as.builtin.dst], 0u, p.alloc_id, p.offset, dlo.size, false, in->span) ||
+                        !vm_eval_operand_into(vm, local_allocs, &in->as.builtin.args[1], p.alloc_id, p.offset, in->span)) {
+                        ok = false;
+                    }
+                    break;
+                }
+                case MIR_BUILTIN_FORGET:
+                    break;
                 case MIR_BUILTIN_ATOMIC_LOAD: {
                     uint32_t pt = vm_new_alloc(vm, VM_ALLOC_STACK, 8u, 8u, in->span);
                     if (pt == 0u || !vm_eval_operand_into(vm, local_allocs, &in->as.builtin.args[0], pt, 0u, in->span)) {

@@ -150,7 +150,7 @@ fn main() i32 {
     //         pipe.transform (1:1 upper, buf_size = 4), pipe.transform (shrinking strip 'X', buf_size = 4),
     //         pipe.tap (infallible void), and pipe.drain (custom flush_fn).
     var out_push: buf.Buf = buf.new(a);
-    defer { buf.deinit(out_push.&); }
+    defer { buf.deinit(move out_push); }
     var tap_push_bytes: usize = 0;
     var flush_count: u32 = 0;
     {
@@ -171,7 +171,7 @@ fn main() i32 {
     //         transform (upper + shrinking strip 'X', including an all-'X' 4-byte chunk!),
     //         tap, and buf_drain (derived from pipe.drain + noop_flush).
     var out_pull: buf.Buf = buf.new(a);
-    defer { buf.deinit(out_pull.&); }
+    defer { buf.deinit(move out_pull); }
     var tap_pull_bytes: usize = 0;
     {
         const nodes: [5] pipe.Node = [

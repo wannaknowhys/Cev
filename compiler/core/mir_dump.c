@@ -171,6 +171,8 @@ static const char *builtin_name(MirBuiltinKind k) {
     case MIR_BUILTIN_MEMMOVE:          return "@memmove";
     case MIR_BUILTIN_MEMSET:           return "@memset";
     case MIR_BUILTIN_MBOX_EMPTY:       return "@mbox_empty";
+    case MIR_BUILTIN_REPLACE:          return "@replace";
+    case MIR_BUILTIN_FORGET:           return "@forget";
     }
     return "@builtin";
 }
@@ -192,8 +194,12 @@ static void dump_inst(CevBuf *out, const MirInst *in) {
         cev_buf_puts(out, " = ");
         dump_operand(out, &in->as.assign.src);
         break;
+    case MIR_INST_MOVE:
+        cev_buf_printf(out, "_%u = move _%u", in->as.move_op.dst, in->as.move_op.src);
+        break;
     case MIR_INST_LOAD:
-        cev_buf_printf(out, "_%u = load ", in->as.load.dst);
+        cev_buf_printf(out, "_%u = %s ", in->as.load.dst,
+                       in->as.load.is_borrow ? "load.borrow" : "load");
         dump_place(out, &in->as.load.src);
         break;
     case MIR_INST_ADDR_OF:

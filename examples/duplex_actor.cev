@@ -58,11 +58,26 @@ fn engine_init(alloc: mem.Allocator, key: u8, wait_for_rx: bool) PeerEngine {
     };
 }
 
-inline fn engine_deinit(e: .* PeerEngine) {
-    buf.deinit(e.*.tx_plain.&);
-    buf.deinit(e.*.tx_wire.&);
-    buf.deinit(e.*.rx_wire.&);
-    buf.deinit(e.*.rx_plain.&);
+inline fn engine_deinit(e: PeerEngine) {
+    const {
+        key: _,
+        wait_for_rx_before_tx: _,
+        rx_frames: _,
+        tx_plain,
+        tx_wire,
+        tx_wire_pos: _,
+        rx_wire,
+        rx_wire_pos: _,
+        rx_plain,
+        rx_plain_pos: _,
+        tx_eof: _,
+        tx_close_emitted: _,
+        rx_closed: _,
+    } = move e;
+    buf.deinit(move tx_plain);
+    buf.deinit(move tx_wire);
+    buf.deinit(move rx_wire);
+    buf.deinit(move rx_plain);
 }
 
 // Pure sans-IO state machine pump: only ever called inside the owner peer_actor.
@@ -70,17 +85,18 @@ sync fn engine_pump(e: .* PeerEngine) bool {
     var progressed: bool = false;
 
     // 1. Decode complete wire frames [tag: u8, len: u8, payload ^ key].
-    while ((e.*.rx_wire.len - e.*.rx_wire_pos) >= 2) {
-        const tag: u8 = e.*.rx_wire.data[e.*.rx_wire_pos];
-        const flen: usize = e.*.rx_wire.data[e.*.rx_wire_pos + 1].@cast(usize);
-        const avail: usize = e.*.rx_wire.len - e.*.rx_wire_pos;
+    while ((buf.len(e.*.rx_wire.&) - e.*.rx_wire_pos) >= 2) {
+        const rx_bytes: [] const u8 = buf.as_slice(e.*.rx_wire.&);
+        const tag: u8 = rx_bytes[e.*.rx_wire_pos];
+        const flen: usize = rx_bytes[e.*.rx_wire_pos + 1].@cast(usize);
+        const avail: usize = rx_bytes.len - e.*.rx_wire_pos;
         if (avail < (2 + flen)) {
             break;
         }
         e.*.rx_wire_pos += 2;
         if (tag == FRAME_DATA) {
             for (i in 0..flen) {
-                const b: u8 = e.*.rx_wire.data[e.*.rx_wire_pos + i] ^ e.*.key;
+                const b: u8 = rx_bytes[e.*.rx_wire_pos + i] ^ e.*.key;
                 buf.push_byte(e.*.rx_plain.&, b).@unwrap();
             }
             e.*.rx_wire_pos += flen;
@@ -91,12 +107,12 @@ sync fn engine_pump(e: .* PeerEngine) bool {
             e.*.rx_closed = true;
             progressed = true;
         } else {
-            e.*.rx_wire_pos = e.*.rx_wire.len;
+            e.*.rx_wire_pos = rx_bytes.len;
             e.*.rx_closed = true;
             break;
         }
     }
-    if (e.*.rx_wire_pos == e.*.rx_wire.len) {
+    if (e.*.rx_wire_pos == buf.len(e.*.rx_wire.&)) {
         buf.clear(e.*.rx_wire.&);
         e.*.rx_wire_pos = 0;
     }
@@ -105,15 +121,16 @@ sync fn engine_pump(e: .* PeerEngine) bool {
     const tx_ready: bool = @not(e.*.wait_for_rx_before_tx) || (e.*.rx_frames > 0);
     if (tx_ready) {
         var off: usize = 0;
-        while (off < e.*.tx_plain.len) {
-            var n: usize = e.*.tx_plain.len - off;
+        const tx_bytes: [] const u8 = buf.as_slice(e.*.tx_plain.&);
+        while (off < tx_bytes.len) {
+            var n: usize = tx_bytes.len - off;
             if (n > 12) {
                 n = 12;
             }
             buf.push_byte(e.*.tx_wire.&, FRAME_DATA).@unwrap();
             buf.push_byte(e.*.tx_wire.&, n.@cast(u8)).@unwrap();
             for (i in 0..n) {
-                buf.push_byte(e.*.tx_wire.&, e.*.tx_plain.data[off + i] ^ e.*.key).@unwrap();
+                buf.push_byte(e.*.tx_wire.&, tx_bytes[off + i] ^ e.*.key).@unwrap();
             }
             off += n;
             progressed = true;
@@ -335,7 +352,7 @@ fn drive_round(dir: u8,
                tail: pipe.Node,
                first: bool,
                out_buf: .* const buf.Buf) {
-    const before_len: usize = out_buf.*.len;
+    const before_len: usize = buf.len(out_buf);
     if (first) {
         _ = head(.Start);
     }
@@ -344,7 +361,7 @@ fn drive_round(dir: u8,
         case .Ok(.Continue): { pipe_done = true; }
         else: {}
     }
-    const made_progress: bool = (out_buf.*.len != before_len) || first;
+    const made_progress: bool = (buf.len(out_buf) != before_len) || first;
     joiner(.RoundDone((dir, made_progress, pipe_done)));
 }
 
@@ -370,13 +387,14 @@ reentrant fn peer_actor(alloc: mem.Allocator,
             }
             case .TxPull(dst): {
                 _ = engine_pump(eng.&);
-                const avail: usize = eng.tx_wire.len - eng.tx_wire_pos;
+                const wire: [] const u8 = buf.as_slice(eng.tx_wire.&);
+                const avail: usize = wire.len - eng.tx_wire_pos;
                 if (avail > 0) {
                     var n: usize = avail;
                     if (n > dst.len) { n = dst.len; }
-                    _ = mem.copy(dst[0..n], eng.tx_wire.data[eng.tx_wire_pos..(eng.tx_wire_pos + n)]);
+                    _ = mem.copy(dst[0..n], wire[eng.tx_wire_pos..(eng.tx_wire_pos + n)]);
                     eng.tx_wire_pos += n;
-                    if (eng.tx_wire_pos == eng.tx_wire.len) {
+                    if (eng.tx_wire_pos == wire.len) {
                         buf.clear(eng.tx_wire.&);
                         eng.tx_wire_pos = 0;
                     }
@@ -394,13 +412,14 @@ reentrant fn peer_actor(alloc: mem.Allocator,
                     buf.push(eng.rx_wire.&, wire_in).@unwrap();
                 }
                 _ = engine_pump(eng.&);
-                const avail: usize = eng.rx_plain.len - eng.rx_plain_pos;
+                const plain: [] const u8 = buf.as_slice(eng.rx_plain.&);
+                const avail: usize = plain.len - eng.rx_plain_pos;
                 if (avail > 0) {
                     var n: usize = avail;
                     if (n > app_dst.len) { n = app_dst.len; }
-                    _ = mem.copy(app_dst[0..n], eng.rx_plain.data[eng.rx_plain_pos..(eng.rx_plain_pos + n)]);
+                    _ = mem.copy(app_dst[0..n], plain[eng.rx_plain_pos..(eng.rx_plain_pos + n)]);
                     eng.rx_plain_pos += n;
-                    if (eng.rx_plain_pos == eng.rx_plain.len) {
+                    if (eng.rx_plain_pos == plain.len) {
                         buf.clear(eng.rx_plain.&);
                         eng.rx_plain_pos = 0;
                     }
@@ -412,7 +431,7 @@ reentrant fn peer_actor(alloc: mem.Allocator,
                 }
             }
             case .Shutdown: {
-                engine_deinit(eng.&);
+                engine_deinit(move eng);
                 reply .Ok;
                 break;
             }
@@ -490,8 +509,8 @@ reentrant fn session_joiner(sess: .* Session) (JoinCmd) void {
                     const ab_ok: bool = str_mod.eql(buf.as_str(sess.*.bob_got.&), sess.*.alice_msg);
                     const ba_ok: bool = str_mod.eql(buf.as_str(sess.*.alice_got.&), sess.*.bob_msg);
                     const alloc: mem.Allocator = sess.*.alloc;
-                    buf.deinit(sess.*.alice_got.&);
-                    buf.deinit(sess.*.bob_got.&);
+                    buf.deinit(@replace(sess.*.alice_got.&, buf.new(alloc)));
+                    buf.deinit(@replace(sess.*.bob_got.&, buf.new(alloc)));
                     const raw_ptr: .* u8 = sess.@cast(.* u8);
                     mem.free(alloc, raw_ptr[0..@size(Session)], @align(Session));
 

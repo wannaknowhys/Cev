@@ -134,7 +134,7 @@ fn main() i32 {
     if (ex0) { return 11; }
 
     var nested: buf.Buf = path.join(a, root, "sub/deep").@unwrap();
-    defer { buf.deinit(nested.&); }
+    defer { buf.deinit(move nested); }
     switch (await fs.mkdir_all(buf.as_str(nested.&))) {
         case .Ok: {}
         else: { return 12; }
@@ -163,16 +163,16 @@ fn main() i32 {
 
     // 2. write_file + read_file + stat + lstat + truncate
     var f1p: buf.Buf = path.join(a, buf.as_str(nested.&), "hello.txt").@unwrap();
-    defer { buf.deinit(f1p.&); }
+    defer { buf.deinit(move f1p); }
     switch (await fs.write_file(buf.as_str(f1p.&), "hello cev fs!")) {
         case .Ok: {}
         else: { return 20; }
     }
     var got1: buf.Buf = switch (await fs.read_file(a, buf.as_str(f1p.&))) {
-        case .Ok(b): b,
+        case .Ok(b): move b,
         else: { return 21; }
     };
-    defer { buf.deinit(got1.&); }
+    defer { buf.deinit(move got1); }
     if (@not(s.eql(buf.as_str(got1.&), "hello cev fs!"))) { return 22; }
 
     const fst: fs.Stat = switch (await fs.lstat(buf.as_str(f1p.&))) {
@@ -194,7 +194,7 @@ fn main() i32 {
 
     // 3. rename (including overwrite) + read_dir
     var f2p: buf.Buf = path.join(a, buf.as_str(nested.&), "renamed.txt").@unwrap();
-    defer { buf.deinit(f2p.&); }
+    defer { buf.deinit(move f2p); }
     switch (await fs.rename(buf.as_str(f1p.&), buf.as_str(f2p.&))) {
         case .Ok: {}
         else: { return 30; }
@@ -203,29 +203,31 @@ fn main() i32 {
     if (@not(fs.exists(buf.as_str(f2p.&)).@unwrap())) { return 32; }
 
     var dlist: fs.DirList = switch (await fs.read_dir(a, buf.as_str(nested.&))) {
-        case .Ok(l): l,
+        case .Ok(l): move l,
         else: { return 33; }
     };
-    defer { fs.free_dir(dlist.&); }
-    if ((dlist.items.len != 1) || @not(s.eql(dlist.items[0].name, "renamed.txt"))) {
+    defer { fs.free_dir(move dlist); }
+    const entries: [] const fs.DirEntry = fs.dir_entries(dlist.&);
+    if ((entries.len != 1) || @not(s.eql(entries[0].name, "renamed.txt"))) {
         return 34;
     }
 
     // 4. DIO copy_file with > 64 KiB unaligned tail size (70001 bytes = 65536 + 4465)
     //    Verifies full 64 KiB aligned DIO transfer + padded tail write + exact truncate!
     var big_src: buf.Buf = path.join(a, root, "big_src.bin").@unwrap();
-    defer { buf.deinit(big_src.&); }
+    defer { buf.deinit(move big_src); }
     var big_dst: buf.Buf = path.join(a, root, "big_dst.bin").@unwrap();
-    defer { buf.deinit(big_dst.&); }
+    defer { buf.deinit(move big_dst); }
 
     var payload: buf.Buf = buf.with_capacity(a, 70001).@unwrap();
-    defer { buf.deinit(payload.&); }
+    defer { buf.deinit(move payload); }
+    const payload_spare: [] u8 = buf.spare_mut(payload.&);
     var bi: usize = 0;
     while (bi < 70001) {
-        payload.data[bi] = ((bi * 31 + 7) & 255).@cast(u8);
+        payload_spare[bi] = ((bi * 31 + 7) & 255).@cast(u8);
         bi += 1;
     }
-    payload.len = 70001;
+    buf.set_len(payload.&, 70001);
     switch (await fs.write_file(buf.as_str(big_src.&), buf.as_slice(payload.&))) {
         case .Ok: {}
         else: { return 40; }
@@ -240,19 +242,21 @@ fn main() i32 {
     if (dst_big_st.size != 70001) { return 43; }
 
     var verify_big: buf.Buf = fs.read_file(a, buf.as_str(big_dst.&)).@unwrap();
-    defer { buf.deinit(verify_big.&); }
-    if (verify_big.len != 70001) { return 44; }
+    defer { buf.deinit(move verify_big); }
+    const verify_bytes: [] const u8 = buf.as_slice(verify_big.&);
+    const payload_bytes: [] const u8 = buf.as_slice(payload.&);
+    if (verify_bytes.len != 70001) { return 44; }
     bi = 0;
     while (bi < 70001) {
-        if (verify_big.data[bi] != payload.data[bi]) { return 45; }
+        if (verify_bytes[bi] != payload_bytes[bi]) { return 45; }
         bi += 1;
     }
 
     // Also test 0-byte empty file copy_file
     var empty_src: buf.Buf = path.join(a, root, "empty_src.bin").@unwrap();
-    defer { buf.deinit(empty_src.&); }
+    defer { buf.deinit(move empty_src); }
     var empty_dst: buf.Buf = path.join(a, root, "empty_dst.bin").@unwrap();
-    defer { buf.deinit(empty_dst.&); }
+    defer { buf.deinit(move empty_dst); }
     fs.write_file(buf.as_str(empty_src.&), "").@unwrap();
     if (fs.copy_file(buf.as_str(empty_src.&), buf.as_str(empty_dst.&)).@unwrap() != 0) {
         return 46;
@@ -263,7 +267,7 @@ fn main() i32 {
 
     // Direct fs.truncate verification on a newly written file
     var trunc_p: buf.Buf = path.join(a, root, "trunc.bin").@unwrap();
-    defer { buf.deinit(trunc_p.&); }
+    defer { buf.deinit(move trunc_p); }
     {
         var tf: fs.File = fs.open_mode(buf.as_str(trunc_p.&), .WriteCreateTrunc).@unwrap();
         defer { _ = fs.close(tf.&); }
@@ -271,7 +275,7 @@ fn main() i32 {
         fs.truncate(tf.&, 6).@unwrap();
     }
     var trunc_got: buf.Buf = fs.read_file(a, buf.as_str(trunc_p.&)).@unwrap();
-    defer { buf.deinit(trunc_got.&); }
+    defer { buf.deinit(move trunc_got); }
     if (@not(s.eql(buf.as_str(trunc_got.&), "012345"))) {
         return 48;
     }
@@ -280,9 +284,9 @@ fn main() i32 {
     //    5a. Push mode: file_node(f2p, 5) -> xor_codec(0x5A) -> file_node(enc_path, 0)
     //    5b. Pull mode: file_node(enc_path, 0) -> xor_codec(0x5A) -> file_node(dec_path, 0)
     var enc_path: buf.Buf = path.join(a, root, "enc.bin").@unwrap();
-    defer { buf.deinit(enc_path.&); }
+    defer { buf.deinit(move enc_path); }
     var dec_path: buf.Buf = path.join(a, root, "dec.txt").@unwrap();
-    defer { buf.deinit(dec_path.&); }
+    defer { buf.deinit(move dec_path); }
 
     {
         var sf: fs.File = fs.open_mode(buf.as_str(f2p.&), .ReadOnly).@unwrap();
@@ -317,7 +321,7 @@ fn main() i32 {
     }
 
     var dec: buf.Buf = fs.read_file(a, buf.as_str(dec_path.&)).@unwrap();
-    defer { buf.deinit(dec.&); }
+    defer { buf.deinit(move dec); }
     if (@not(s.eql(buf.as_str(dec.&), "hello cev fs!"))) {
         return 50;
     }

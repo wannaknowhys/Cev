@@ -1,0 +1,38 @@
+// std/opt: General tagged optional enum Opt(T) for any sized type T,
+// including structs, arrays, tuples, and noncopyable / must_consume values.
+// Freestanding-safe (zero runtime or allocator dependency).
+
+pub comptime fn Opt(T: type) type {
+    switch (@type_node(T).*) {
+        case .AnyOpaque: {
+            @compile_error("std/opt.Opt(T) does not support incomplete opaque type 'anyopaque'");
+        }
+        else: {}
+    }
+    return @emit enum {
+        None,
+        Some: T,
+    };
+}
+
+pub inline fn is_some(o) bool {
+    switch (o.*) {
+        case .None: { return false; }
+        case .Some(_): { return true; }
+    }
+}
+
+pub inline fn is_none(o) bool {
+    switch (o.*) {
+        case .None: { return true; }
+        case .Some(_): { return false; }
+    }
+}
+
+pub inline fn take(comptime T: type, o: .* Opt(T)) Opt(T) {
+    return @replace(o, .None);
+}
+
+pub inline fn replace(comptime T: type, o: .* Opt(T), val: T) Opt(T) {
+    return @replace(o, .Some(move val));
+}

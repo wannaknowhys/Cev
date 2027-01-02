@@ -11,7 +11,7 @@
 //   ABA same-address reuse (alloc p -> free p -> alloc q at same addr -> free p);
 //   callers must not rely on it as a complete safety net.
 
-pub struct FixedBufferAllocator {
+pub struct FixedBufferAllocator opaque noncopyable {
     buf: [] u8,
     end_index: usize,
     last_freed_ptr: usize,
@@ -28,6 +28,10 @@ pub inline fn fixed_buffer_init(buf: [] u8) FixedBufferAllocator {
 pub inline fn fixed_buffer_reset(self: .* FixedBufferAllocator) {
     self.*.end_index = 0;
     self.*.last_freed_ptr = 0;
+}
+
+pub inline fn fixed_buffer_used(self: .* const FixedBufferAllocator) usize {
+    return self.*.end_index;
 }
 
 sync fn fba_alloc(ctx: ?.* anyopaque, len: usize, align: usize) [] u8 ! AllocError {

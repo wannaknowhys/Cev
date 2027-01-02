@@ -408,7 +408,7 @@ fn main() i32 {
         @print("arena_mi_fail\n");
         return 6;
     }
-    mem.arena_deinit(arena.&);
+    mem.arena_deinit(move arena);
 
     // 6. Multi-task concurrent alloc + cross-worker remote free stress (4 rounds)
     var round: usize = 0;

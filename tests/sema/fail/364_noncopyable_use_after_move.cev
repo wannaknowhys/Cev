@@ -1,0 +1,9 @@
+// EXPECT-ERROR: use of moved value 'h'
+struct Handle noncopyable { fd: i32 }
+sync fn close(h: Handle) { @forget(move h); }
+fn main() i32 {
+    const h = Handle{ fd: 1 };
+    close(move h);
+    close(move h);
+    return 0;
+}

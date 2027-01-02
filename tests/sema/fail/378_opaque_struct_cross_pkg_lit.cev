@@ -1,0 +1,6 @@
+// EXPECT-ERROR: cannot construct opaque struct 'Token'
+const ot = import "./pkg_fixtures/opaque_types";
+fn main() i32 {
+    const t = ot.Token{ id: 5 };
+    return ot.token_id(t.&);
+}

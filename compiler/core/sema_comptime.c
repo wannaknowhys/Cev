@@ -1236,6 +1236,8 @@ static bool ct_emit_struct(Sema *s, CtEvalCtx *ctx, const CevExpr *e, CtVal *out
     sd->file_id = ctx->fn->file_id;
     sd->is_pub = ctx->fn->is_pub;
     sd->is_packed = e->as.emit_struct.is_packed;
+    sd->is_opaque = e->as.emit_struct.is_opaque;
+    sd->declared_ownership = e->as.emit_struct.declared_ownership;
     sd->align_expr = e->as.emit_struct.align_expr;
     sd->explicit_align = 0u;
     sd->field_count = e->as.emit_struct.field_count;
@@ -1395,6 +1397,8 @@ static bool ct_emit_enum(Sema *s, CtEvalCtx *ctx, const CevExpr *e, CtVal *out) 
     ed->pkg_id = ctx->fn->pkg_id;
     ed->file_id = ctx->fn->file_id;
     ed->is_pub = ctx->fn->is_pub;
+    ed->is_opaque = e->as.emit_enum.is_opaque;
+    ed->declared_ownership = e->as.emit_enum.declared_ownership;
     ed->tag_type = e->as.emit_enum.tag_type;
     ed->variant_count = e->as.emit_enum.variant_count;
     ed->span = e->span;
@@ -2158,10 +2162,11 @@ static bool ct_eval_expr(Sema *s, CtEvalCtx *ctx, const CevExpr *e, SemaType *hi
                 CevStr sub = tgt->as.field.field;
                 if (lv->val.kind == CTV_STRUCT_INFO && cev_str_eq_cstr(sub, "fields")) {
                     const CevStructDecl *sd = lv->val.type_val->as.strct.decl;
-                    if (k >= sd->field_count) {
+                    size_t visible_count = (sd->is_opaque && sd->pkg_id != s->cur_pkg_id) ? 0u : sd->field_count;
+                    if (k >= visible_count) {
                         cev_diag_errorf(s->diags, e->as.index.index->span,
                                         "struct field index %zu out of bounds for length %zu",
-                                        k, sd->field_count);
+                                        k, visible_count);
                         return false;
                     }
                     uint64_t cur_off = cev_struct_field_offset(sd, k);
@@ -2368,7 +2373,8 @@ static bool ct_eval_expr(Sema *s, CtEvalCtx *ctx, const CevExpr *e, SemaType *hi
                 CevStr sub = e->as.field.target->as.field.field;
                 size_t cnt = SIZE_MAX;
                 if (lv->val.kind == CTV_STRUCT_INFO && cev_str_eq_cstr(sub, "fields")) {
-                    cnt = lv->val.type_val->as.strct.decl->field_count;
+                    const CevStructDecl *sd = lv->val.type_val->as.strct.decl;
+                    cnt = (sd->is_opaque && sd->pkg_id != s->cur_pkg_id) ? 0u : sd->field_count;
                 } else if (lv->val.kind == CTV_ENUM_INFO && cev_str_eq_cstr(sub, "variants")) {
                     cnt = lv->val.type_val->as.enm.decl->variant_count;
                 } else if (lv->val.kind == CTV_TUPLE_INFO && cev_str_eq_cstr(sub, "elems")) {
@@ -2425,6 +2431,21 @@ static bool ct_eval_expr(Sema *s, CtEvalCtx *ctx, const CevExpr *e, SemaType *hi
                     return true;
                 }
                 return false;
+            }
+            if (s->prog->builtin_ownership_enum != NULL &&
+                cev_str_eq_cstr(e->as.field.target->as.ident.name, "Ownership")) {
+                const CevEnumDecl *ed = s->prog->builtin_ownership_enum;
+                for (size_t vi = 0u; vi < ed->variant_count; vi++) {
+                    if (cev_str_eq(ed->variants[vi].name, e->as.field.field)) {
+                        memset(out, 0, sizeof(*out));
+                        out->kind = CTV_INT;
+                        out->ty = ed->resolved_type;
+                        out->is_signed = false;
+                        out->u64 = (uint64_t)vi;
+                        out->i64 = (int64_t)vi;
+                        return true;
+                    }
+                }
             }
         }
         if (can_probe_rt_len) {
@@ -2535,6 +2556,63 @@ static bool ct_eval_expr(Sema *s, CtEvalCtx *ctx, const CevExpr *e, SemaType *hi
         out->u64 = val;
         out->i64 = (int64_t)val;
         return true;
+    }
+    case EXPR_TYPE_OWNERSHIP: {
+        SemaType *qt = resolve_type(s, e->as.type_query.type);
+        if (qt == NULL) return false;
+        CevOwnership own = cev_type_ownership(qt);
+        out->kind = CTV_INT;
+        out->ty = s->prog->builtin_ownership_enum->resolved_type;
+        out->is_signed = false;
+        out->u64 = (uint64_t)own;
+        out->i64 = (int64_t)own;
+        return true;
+    }
+    case EXPR_DOT_VARIANT: {
+        if (e->as.dot_variant.has_arg) {
+            cev_diag_errorf(s->diags, e->span, "payload enum variant is not supported in comptime expression");
+            return false;
+        }
+        if (hint == NULL || hint->kind != STY_ENUM || hint->as.enm.decl == NULL) {
+            cev_diag_errorf(s->diags, e->span, "cannot infer enum type for '.%.*s' in comptime expression",
+                            (int)e->as.dot_variant.variant_name.len, e->as.dot_variant.variant_name.ptr);
+            return false;
+        }
+        const CevEnumDecl *ed = hint->as.enm.decl;
+        for (size_t vi = 0u; vi < ed->variant_count; vi++) {
+            if (cev_str_eq(ed->variants[vi].name, e->as.dot_variant.variant_name)) {
+                if (ed->variants[vi].resolved_payload != NULL) {
+                    cev_diag_errorf(s->diags, e->span, "payload enum variant is not supported in comptime expression");
+                    return false;
+                }
+                bool is_s = (ed->resolved_tag_type != NULL && ed->resolved_tag_type->kind == STY_INT &&
+                             ed->resolved_tag_type->as.int_ty.is_signed);
+                out->kind = CTV_INT;
+                out->ty = hint;
+                out->is_signed = is_s;
+                out->u64 = ed->variants[vi].tag_unsigned;
+                out->i64 = ed->variants[vi].tag_signed;
+                return true;
+            }
+        }
+        cev_diag_errorf(s->diags, e->span, "enum '%.*s' has no variant '%.*s'",
+                        (int)ed->name.len, ed->name.ptr,
+                        (int)e->as.dot_variant.variant_name.len, e->as.dot_variant.variant_name.ptr);
+        return false;
+    }
+    case EXPR_POSTFIX_TAG: {
+        CtVal tv;
+        if (!ct_eval_expr(s, ctx, e->as.unary.target, NULL, &tv)) return false;
+        if (tv.kind == CTV_INT && tv.ty != NULL && tv.ty->kind == STY_ENUM && tv.ty->as.enm.decl != NULL) {
+            out->kind = CTV_INT;
+            out->ty = tv.ty->as.enm.decl->resolved_tag_type != NULL ? tv.ty->as.enm.decl->resolved_tag_type : s->ty_u32;
+            out->is_signed = out->ty->kind == STY_INT && out->ty->as.int_ty.is_signed;
+            out->u64 = tv.u64;
+            out->i64 = tv.i64;
+            return true;
+        }
+        cev_diag_errorf(s->diags, e->span, "'.@tag' requires an enum value in comptime expression");
+        return false;
     }
     case EXPR_POSTFIX_CAST: {
         SemaType *dst = resolve_type(s, e->as.cast.type);
@@ -2729,11 +2807,33 @@ static bool ct_eval_expr(Sema *s, CtEvalCtx *ctx, const CevExpr *e, SemaType *hi
                              op == TOK_LE || op == TOK_GT || op == TOK_GE)
                                 ? NULL
                                 : hint;
-        if (!ct_eval_expr(s, ctx, e->as.binary.lhs, op_hint, &lv)) return false;
-        SemaType *rhs_hint = (lv.kind == CTV_INT && lv.ty != NULL && lv.ty->kind == STY_INT)
-                                 ? lv.ty
-                                 : op_hint;
-        if (!ct_eval_expr(s, ctx, e->as.binary.rhs, rhs_hint, &rv)) return false;
+        if ((op == TOK_EQ_EQ || op == TOK_NEQ) &&
+            e->as.binary.lhs->kind == EXPR_DOT_VARIANT &&
+            e->as.binary.rhs->kind != EXPR_DOT_VARIANT) {
+            if (!ct_eval_expr(s, ctx, e->as.binary.rhs, NULL, &rv)) return false;
+            if (!ct_eval_expr(s, ctx, e->as.binary.lhs, rv.ty, &lv)) return false;
+        } else {
+            if (!ct_eval_expr(s, ctx, e->as.binary.lhs, op_hint, &lv)) return false;
+            SemaType *rhs_hint = (lv.kind == CTV_INT && lv.ty != NULL &&
+                                  (lv.ty->kind == STY_INT || lv.ty->kind == STY_ENUM))
+                                     ? lv.ty
+                                     : op_hint;
+            if (!ct_eval_expr(s, ctx, e->as.binary.rhs, rhs_hint, &rv)) return false;
+        }
+        if ((op == TOK_EQ_EQ || op == TOK_NEQ) &&
+            lv.kind == CTV_INT && rv.kind == CTV_INT &&
+            lv.ty != NULL && lv.ty->kind == STY_ENUM &&
+            rv.ty != NULL && rv.ty->kind == STY_ENUM) {
+            if (!same_base_type(lv.ty, rv.ty, false)) {
+                cev_diag_errorf(s->diags, e->span, "incompatible enum types in comptime comparison");
+                return false;
+            }
+            bool eq = lv.is_signed ? (lv.i64 == rv.i64) : (lv.u64 == rv.u64);
+            out->kind = CTV_BOOL;
+            out->ty = s->ty_bool;
+            out->bval = (op == TOK_EQ_EQ) ? eq : !eq;
+            return true;
+        }
         if ((op == TOK_EQ_EQ || op == TOK_NEQ) &&
             (lv.kind == CTV_BOOL || lv.kind == CTV_TYPE || lv.kind == CTV_STR ||
              lv.kind == CTV_TYPE_NODE)) {
@@ -2814,6 +2914,23 @@ static bool ct_eval_expr(Sema *s, CtEvalCtx *ctx, const CevExpr *e, SemaType *hi
             }
             for (size_t pi = 0u; pi < arm->pat_count; pi++) {
                 const CevSwitchPat *pat = &arm->pats[pi];
+                if (pat->kind == SPAT_ENUM_VARIANT &&
+                    cv.kind == CTV_INT && cv.ty != NULL && cv.ty->kind == STY_ENUM &&
+                    cv.ty->as.enm.decl != NULL) {
+                    const CevEnumDecl *ed = cv.ty->as.enm.decl;
+                    for (size_t vi = 0u; vi < ed->variant_count; vi++) {
+                        if (cev_str_eq(ed->variants[vi].name, pat->variant_name)) {
+                            bool eq = cv.is_signed ? (cv.i64 == ed->variants[vi].tag_signed)
+                                                   : (cv.u64 == ed->variants[vi].tag_unsigned);
+                            if (eq) {
+                                matched = arm;
+                                break;
+                            }
+                        }
+                    }
+                    if (matched != NULL) break;
+                    continue;
+                }
                 if (pat->kind != SPAT_EXPR || pat->lit_expr == NULL) continue;
                 CtVal pv;
                 if (!ct_eval_expr(s, ctx, pat->lit_expr, cv.ty, &pv)) return false;
@@ -3127,8 +3244,9 @@ static bool ct_eval_stmt(Sema *s, CtEvalCtx *ctx, const CevStmt *st) {
                     int rkind = 0; /* 1=fields, 2=variants, 3=elems, 4=params */
                     size_t cnt = 0u;
                     if (lv->val.kind == CTV_STRUCT_INFO && cev_str_eq_cstr(sub, "fields")) {
+                        const CevStructDecl *sd = lv->val.type_val->as.strct.decl;
                         rkind = 1;
-                        cnt = lv->val.type_val->as.strct.decl->field_count;
+                        cnt = (sd->is_opaque && sd->pkg_id != s->cur_pkg_id) ? 0u : sd->field_count;
                     } else if (lv->val.kind == CTV_ENUM_INFO && cev_str_eq_cstr(sub, "variants")) {
                         rkind = 2;
                         cnt = lv->val.type_val->as.enm.decl->variant_count;

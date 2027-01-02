@@ -1,0 +1,8 @@
+// EXPECT-ERROR: cannot 'move' from a global variable
+struct Handle noncopyable { fd: i32 }
+global var g: Handle = Handle{ fd: 7 };
+sync fn close(h: Handle) { @forget(move h); }
+fn main() i32 {
+    close(move g);
+    return 0;
+}

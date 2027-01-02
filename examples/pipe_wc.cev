@@ -48,11 +48,11 @@ fn main() i32 {
     }
 
     var copied: buf.Buf = fs.read_file(a, dst_path).@unwrap();
-    defer { buf.deinit(copied.&); }
+    defer { buf.deinit(move copied); }
     const content_ok: bool = str_mod.eql(buf.as_str(copied.&), expected);
 
     var out: buf.Buf = fmt.format(a, "lines: {}\n", lines).@unwrap();
-    defer { buf.deinit(out.&); }
+    defer { buf.deinit(move out); }
     stdio.stdout_write(buf.as_slice(out.&)).@unwrap();
 
     if ((lines == 3) && content_ok) { return 0; }

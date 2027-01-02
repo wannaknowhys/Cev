@@ -13,10 +13,10 @@ fn worker_env_roundtrip(a: mem.Allocator, key: str, val: str) i32 {
         else: { return 1; }
     }
     var got: buf.Buf = switch (os.env_get(a, key)) {
-        case .Ok(b): b,
+        case .Ok(b): move b,
         else: { return 2; }
     };
-    defer { buf.deinit(got.&); }
+    defer { buf.deinit(move got); }
     if (@not(s.eql(buf.as_str(got.&), val))) {
         return 3;
     }
@@ -31,26 +31,27 @@ fn main() i32 {
 
     // 2. args(alloc) must return argv[0] + exact CLI args (spaces, quotes, backslashes, UTF-8)
     var argv: os.Args = switch (os.args(a)) {
-        case .Ok(v): v,
+        case .Ok(v): move v,
         else: { return 11; }
     };
-    defer { os.free_args(argv.&); }
-    if ((argv.items.len != 5) || (argv.items[0].len == 0)) {
+    defer { os.free_args(move argv); }
+    const arg_items: [] const str = os.args_slice(argv.&);
+    if ((arg_items.len != 5) || (arg_items[0].len == 0)) {
         return 12;
     }
-    if (@not(s.eql(argv.items[1], "--flag")) ||
-        @not(s.eql(argv.items[2], "hello world")) ||
-        @not(s.eql(argv.items[3], "a\"b\\c")) ||
-        @not(s.eql(argv.items[4], "\xE4\xB8\xAD\xE6\x96\x87"))) {
+    if (@not(s.eql(arg_items[1], "--flag")) ||
+        @not(s.eql(arg_items[2], "hello world")) ||
+        @not(s.eql(arg_items[3], "a\"b\\c")) ||
+        @not(s.eql(arg_items[4], "\xE4\xB8\xAD\xE6\x96\x87"))) {
         return 120;
     }
 
     // 3. cwd(alloc) + set_cwd roundtrip (no-op to current directory keeps runner CWD clean)
     var cur: buf.Buf = switch (os.cwd(a)) {
-        case .Ok(b): b,
+        case .Ok(b): move b,
         else: { return 13; }
     };
-    defer { buf.deinit(cur.&); }
+    defer { buf.deinit(move cur); }
     if (buf.as_str(cur.&).len == 0) { return 14; }
     switch (os.set_cwd(buf.as_str(cur.&))) {
         case .Ok: {}
@@ -80,24 +81,25 @@ fn main() i32 {
         else: { return 19; }
     }
     var v1: buf.Buf = switch (os.env_get(a, "CEV_TEST_79_KEY")) {
-        case .Ok(b): b,
+        case .Ok(b): move b,
         else: { return 20; }
     };
-    defer { buf.deinit(v1.&); }
+    defer { buf.deinit(move v1); }
     if (@not(s.eql(buf.as_str(v1.&), "hello_cev_\xE4\xB8\xAD\xE6\x96\x87"))) {
         return 21;
     }
 
     var elist: os.EnvList = switch (os.env(a)) {
-        case .Ok(l): l,
+        case .Ok(l): move l,
         else: { return 22; }
     };
-    defer { os.free_env(elist.&); }
+    defer { os.free_env(move elist); }
+    const env_items: [] const os.EnvVar = os.env_slice(elist.&);
     var found_key: bool = false;
     var i: usize = 0;
-    while (i < elist.items.len) {
-        if (s.eql(elist.items[i].key, "CEV_TEST_79_KEY") &&
-            s.eql(elist.items[i].value, "hello_cev_\xE4\xB8\xAD\xE6\x96\x87")) {
+    while (i < env_items.len) {
+        if (s.eql(env_items[i].key, "CEV_TEST_79_KEY") &&
+            s.eql(env_items[i].value, "hello_cev_\xE4\xB8\xAD\xE6\x96\x87")) {
             found_key = true;
             break;
         }

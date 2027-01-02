@@ -1,0 +1,6 @@
+// EXPECT-ERROR: duplicate 'opaque' modifier on enum
+enum E opaque opaque {
+    A,
+    B,
+}
+fn main() i32 { return 0; }

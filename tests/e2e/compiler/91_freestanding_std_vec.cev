@@ -13,7 +13,7 @@ pub extern sync fn kmain() i32 {
     const a: mem.Allocator = mem.fixed_buffer_allocator(fba.&);
 
     var v = vec.with_capacity(u32, a, 4)!;
-    defer { vec.deinit(v.&); }
+    defer { vec.deinit(move v); }
 
     vec.push(v.&, 10)!;
     vec.push(v.&, 20)!;

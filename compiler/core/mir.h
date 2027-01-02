@@ -122,11 +122,14 @@ typedef enum {
     MIR_BUILTIN_MEMCPY,
     MIR_BUILTIN_MEMMOVE,
     MIR_BUILTIN_MEMSET,
-    MIR_BUILTIN_MBOX_EMPTY
+    MIR_BUILTIN_MBOX_EMPTY,
+    MIR_BUILTIN_REPLACE,
+    MIR_BUILTIN_FORGET
 } MirBuiltinKind;
 
 typedef enum {
     MIR_INST_ASSIGN = 0,      /* dst_place = src_op */
+    MIR_INST_MOVE,            /* dst_local = move src_local */
     MIR_INST_LOAD,            /* dst_local = load src_place */
     MIR_INST_ADDR_OF,         /* dst_local = &src_place */
     MIR_INST_UNARY,           /* dst_local = unop(op, a) */
@@ -157,7 +160,12 @@ typedef struct {
         } assign;
         struct {
             MirLocalId dst;
+            MirLocalId src;
+        } move_op;
+        struct {
+            MirLocalId dst;
             MirPlace src;
+            bool is_borrow;
         } load;
         struct {
             MirLocalId dst;
@@ -414,5 +422,13 @@ bool cev_mir_lower_program(const CevProgram *prog,
                            MirProgram *out_mir);
 
 void cev_mir_dump_buf(const MirProgram *mir, CevBuf *out);
+
+bool cev_mir_check_fn_moves(const MirFn *fn,
+                            CevArena *arena,
+                            CevDiagList *diags);
+
+bool cev_mir_check_program_moves(const CevProgram *prog,
+                                 CevArena *arena,
+                                 CevDiagList *diags);
 
 #endif /* CEV_MIR_H */

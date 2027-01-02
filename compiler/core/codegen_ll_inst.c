@@ -747,6 +747,22 @@ void cev_llcg_emit_mir_inst(LlCg *cg, const MirInst *in) {
         cev_llcg_emit_store_val(cg, dst_p, in->as.assign.dst.type, val);
         break;
     }
+    case MIR_INST_MOVE: {
+        const SemaType *dst_ty = cg->mir_fn->locals[in->as.move_op.dst].type;
+        if (dst_ty == NULL || cev_type_is_zst(dst_ty)) {
+            break;
+        }
+        const SemaType *src_ty = cg->mir_fn->locals[in->as.move_op.src].type;
+        const char *src_p = cev_llcg_slot_ptr(cg, in->as.move_op.src);
+        const char *dst_p = cev_llcg_slot_ptr(cg, in->as.move_op.dst);
+        if (cev_llcg_is_large_aggregate(dst_ty)) {
+            cev_llcg_emit_memmove_bytes(cg, dst_p, src_p, cev_ll_type_layout(dst_ty).size);
+            break;
+        }
+        const char *v = cev_llcg_emit_load_val(cg, src_p, src_ty != NULL ? src_ty : dst_ty);
+        cev_llcg_emit_store_val(cg, dst_p, dst_ty, v);
+        break;
+    }
     case MIR_INST_LOAD: {
         const SemaType *dst_ty = cg->mir_fn->locals[in->as.load.dst].type;
         if (dst_ty == NULL || cev_type_is_zst(dst_ty)) {
@@ -1691,6 +1707,27 @@ void cev_llcg_emit_mir_inst(LlCg *cg, const MirInst *in) {
             cev_llcg_emit_store_val(cg, cev_llcg_slot_ptr(cg, in->as.builtin.dst), dst_ty, b8);
             break;
         }
+        case MIR_BUILTIN_REPLACE: {
+            const SemaType *elem_ty = in->as.builtin.target_type;
+            if (elem_ty == NULL || cev_type_is_zst(elem_ty)) {
+                break;
+            }
+            const SemaType *dst_ty = cg->mir_fn->locals[in->as.builtin.dst].type;
+            const char *p = cev_llcg_emit_mir_operand(cg, &in->as.builtin.args[0]);
+            const char *dst_p = cev_llcg_slot_ptr(cg, in->as.builtin.dst);
+            if (cev_llcg_is_large_aggregate(elem_ty)) {
+                cev_llcg_emit_memmove_bytes(cg, dst_p, p, cev_ll_type_layout(elem_ty).size);
+                cev_llcg_emit_copy_operand_to_ptr(cg, p, elem_ty, &in->as.builtin.args[1]);
+            } else {
+                const char *old_v = cev_llcg_emit_load_val(cg, p, elem_ty);
+                const char *new_v = cev_llcg_emit_mir_operand(cg, &in->as.builtin.args[1]);
+                cev_llcg_emit_store_val(cg, p, elem_ty, new_v);
+                cev_llcg_emit_store_val(cg, dst_p, dst_ty, old_v);
+            }
+            break;
+        }
+        case MIR_BUILTIN_FORGET:
+            break;
 
         }
         break;

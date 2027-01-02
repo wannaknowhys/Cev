@@ -1,0 +1,11 @@
+// EXPECT-ERROR: use of possibly moved value 'h'
+struct Handle noncopyable { fd: i32 }
+sync fn close(h: Handle) { @forget(move h); }
+fn main() i32 {
+    const h = Handle{ fd: 1 };
+    for (i in 0..3) {
+        _ = i;
+        close(move h);
+    }
+    return 0;
+}

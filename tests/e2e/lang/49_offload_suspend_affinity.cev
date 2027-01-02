@@ -87,11 +87,10 @@ fn offload_full_suite() i32 {
     // 6. std/fs async write + read inside @offload preserves OS thread
     const path: str = "temp/e2e/49_offload_io.txt";
     const f_res: fs.File ! fs.IoError = fs.open_mode(path, .WriteCreateTrunc);
-    var wf: fs.File;
-    switch (f_res) {
-        case .Ok(v): { wf = v; }
+    var wf: fs.File = switch (move f_res) {
+        case .Ok(v): move v,
         else: { return 61; }
-    }
+    };
     var wbuf: [16] u8;
     var i: usize = 0;
     while (i < 16) {
@@ -114,11 +113,10 @@ fn offload_full_suite() i32 {
     }
 
     const r_res: fs.File ! fs.IoError = fs.open_mode(path, .ReadOnly);
-    var rf: fs.File;
-    switch (r_res) {
-        case .Ok(v): { rf = v; }
+    var rf: fs.File = switch (move r_res) {
+        case .Ok(v): move v,
         else: { return 65; }
-    }
+    };
     var rbuf: [16] u8;
     const rr: void ! fs.IoError = fs.read_exact_at(rf.&, rbuf[0..16], 0);
     switch (rr) {

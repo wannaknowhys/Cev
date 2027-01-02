@@ -54,7 +54,7 @@ fn test_arena_fallback_no_false_oom() i32 {
         case .OutOfMemory: {}
         else: { return 13; }
     }
-    mem.arena_deinit(ar.&);
+    mem.arena_deinit(move ar);
 
     // Also test first chunk when min_chunk_size (4096) > child capacity (512)
     var fba_tiny: mem.FixedBufferAllocator = mem.fixed_buffer_init(g_small[0..512]);
@@ -68,7 +68,7 @@ fn test_arena_fallback_no_false_oom() i32 {
         }
         else: { return 16; }
     }
-    mem.arena_deinit(ar_tiny.&);
+    mem.arena_deinit(move ar_tiny);
     return 0;
 }
 
@@ -89,7 +89,7 @@ fn test_zero_len_and_fba_reuse() i32 {
     var ar: mem.ArenaAllocator = mem.arena_init(mem.fixed_buffer_allocator(fba2.&));
     const aa: mem.Allocator = mem.arena_allocator(ar.&);
     if (check_zero_len_contract(aa, 64) != 0) { return 23; }
-    mem.arena_deinit(ar.&);
+    mem.arena_deinit(move ar);
 
     // Hosted PageAllocator & MiAllocator zero-len align=64 & 4096
     const pa: mem.Allocator = mem.page_allocator();

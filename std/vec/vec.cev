@@ -2,7 +2,7 @@
 // Pure comptime fn + polymorphic inline fn, 100% freestanding-compatible.
 //
 // Ownership:
-//   Callers own the Vec(T) and must call vec.deinit(v.&) to release its backing
+//   Callers own the Vec(T) and must call vec.deinit(move v) to release its backing
 //   buffer (unless backed by an ArenaAllocator freed in bulk).
 //   as_slice(v.&), as_const_slice(v.&), and get_ptr(v.&, idx) return borrowed
 //   views into v's backing buffer and remain valid until the next mutating
@@ -21,7 +21,7 @@ pub comptime fn Vec(T: type) type {
         }
         else: {}
     }
-    return @emit struct {
+    return @emit struct opaque noncopyable {
         ptr: ?.* T,
         len: usize,
         cap: usize,
@@ -65,19 +65,16 @@ pub inline fn with_capacity(comptime T: type, alloc: mem.Allocator, initial_cap:
 }
 
 pub inline fn deinit(v) {
-    const Elem: type = v.*.ptr.?.*.@type;
+    const { ptr, len: _, cap, alloc } = move v;
+    const Elem: type = ptr.?.*.@type;
     if (@size(Elem) == 0) {
-        v.*.len = 0;
         return;
     }
-    if (v.*.cap > 0) {
-        const raw_ptr: .* u8 = v.*.ptr.?.@cast(.* u8);
-        const byte_len: usize = v.*.cap * @size(Elem);
-        mem.free(v.*.alloc, raw_ptr[0..byte_len], @align(Elem));
+    if (cap > 0) {
+        const raw_ptr: .* u8 = ptr.?.@cast(.* u8);
+        const byte_len: usize = cap * @size(Elem);
+        mem.free(alloc, raw_ptr[0..byte_len], @align(Elem));
     }
-    v.*.ptr = null;
-    v.*.len = 0;
-    v.*.cap = 0;
 }
 
 pub inline fn clear(v) {

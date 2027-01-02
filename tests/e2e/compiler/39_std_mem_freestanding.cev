@@ -14,11 +14,11 @@ pub extern sync fn kmem_smoke() usize {
         case .Ok(s): {
             mem.zero(s);
             const len: usize = s.len;
-            mem.arena_deinit(arena.&);
+            mem.arena_deinit(move arena);
             return len;
         }
         else: {
-            mem.arena_deinit(arena.&);
+            mem.arena_deinit(move arena);
             return 0;
         }
     }

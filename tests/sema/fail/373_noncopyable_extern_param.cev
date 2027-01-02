@@ -1,0 +1,7 @@
+// EXPECT-ERROR: noncopyable type 'Handle' cannot be passed or returned by value across 'extern' boundary
+struct Handle noncopyable { fd: i32 }
+extern sync fn c_take(h: Handle) i32;
+fn main() i32 {
+    const h = Handle{ fd: 1 };
+    return c_take(move h);
+}

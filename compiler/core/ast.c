@@ -184,7 +184,7 @@ static void dump_type(const CevType *t, CevBuf *out) {
 }
 
 static void dump_destruct_pat(const CevDestructPat *pat, CevBuf *out) {
-    if (!pat->is_tuple) {
+    if (pat->kind == DESTRUCT_LEAF) {
         cev_buf_put_str(out, pat->name);
         if (pat->type != NULL) {
             cev_buf_puts(out, ": ");
@@ -192,15 +192,33 @@ static void dump_destruct_pat(const CevDestructPat *pat, CevBuf *out) {
         }
         return;
     }
-    cev_buf_putc(out, '(');
+    char open = '(';
+    char close = ')';
+    if (pat->kind == DESTRUCT_STRUCT) {
+        open = '{';
+        close = '}';
+    } else if (pat->kind == DESTRUCT_ARRAY) {
+        open = '[';
+        close = ']';
+    }
+    cev_buf_putc(out, open);
     for (size_t i = 0u; i < pat->elem_count; i++) {
         if (i > 0u) cev_buf_puts(out, ", ");
+        if (pat->kind == DESTRUCT_STRUCT && pat->elems[i].field_name.len > 0u) {
+            cev_buf_put_str(out, pat->elems[i].field_name);
+            if (pat->elems[i].kind != DESTRUCT_LEAF ||
+                !cev_str_eq(pat->elems[i].field_name, pat->elems[i].name)) {
+                cev_buf_puts(out, ": ");
+                dump_destruct_pat(&pat->elems[i], out);
+            }
+            continue;
+        }
         dump_destruct_pat(&pat->elems[i], out);
     }
-    if (pat->elem_count == 1u) {
+    if (pat->kind == DESTRUCT_TUPLE && pat->elem_count == 1u) {
         cev_buf_putc(out, ',');
     }
-    cev_buf_putc(out, ')');
+    cev_buf_putc(out, close);
 }
 
 static void dump_stmt(const CevStmt *s, CevBuf *out, int depth) {
@@ -532,6 +550,18 @@ static void dump_expr(const CevExpr *e, CevBuf *out, int depth) {
         dump_type(e->as.type_query.type, out);
         cev_buf_putc(out, ')');
         break;
+    case EXPR_TYPE_OWNERSHIP:
+        cev_buf_puts(out, "(type-ownership ");
+        dump_type(e->as.type_query.type, out);
+        cev_buf_putc(out, ')');
+        break;
+    case EXPR_MOVE:
+        cev_buf_puts(out, "(move\n");
+        dump_expr(e->as.unary.target, out, depth + 1);
+        cev_buf_putc(out, '\n');
+        indent(out, depth);
+        cev_buf_putc(out, ')');
+        break;
     case EXPR_TYPE_OF:
         cev_buf_puts(out, "(type-of\n");
         dump_expr(e->as.unary.target, out, depth + 1);
@@ -704,6 +734,14 @@ static void dump_expr(const CevExpr *e, CevBuf *out, int depth) {
         if (e->as.emit_struct.is_packed) {
             cev_buf_puts(out, " packed");
         }
+        if (e->as.emit_struct.is_opaque) {
+            cev_buf_puts(out, " opaque");
+        }
+        if (e->as.emit_struct.declared_ownership == CEV_OWN_NONCOPYABLE) {
+            cev_buf_puts(out, " noncopyable");
+        } else if (e->as.emit_struct.declared_ownership == CEV_OWN_MUST_CONSUME) {
+            cev_buf_puts(out, " must_consume");
+        }
         if (e->as.emit_struct.align_expr != NULL) {
             cev_buf_puts(out, " (align ");
             dump_expr(e->as.emit_struct.align_expr, out, depth + 1);
@@ -734,6 +772,14 @@ static void dump_expr(const CevExpr *e, CevBuf *out, int depth) {
         break;
     case EXPR_EMIT_ENUM:
         cev_buf_puts(out, "(emit-enum");
+        if (e->as.emit_enum.is_opaque) {
+            cev_buf_puts(out, " opaque");
+        }
+        if (e->as.emit_enum.declared_ownership == CEV_OWN_NONCOPYABLE) {
+            cev_buf_puts(out, " noncopyable");
+        } else if (e->as.emit_enum.declared_ownership == CEV_OWN_MUST_CONSUME) {
+            cev_buf_puts(out, " must_consume");
+        }
         if (e->as.emit_enum.tag_type != NULL) {
             cev_buf_puts(out, " : ");
             dump_type(e->as.emit_enum.tag_type, out);
@@ -789,6 +835,14 @@ void cev_ast_dump_buf(const CevProgram *prog, CevBuf *out) {
         cev_buf_put_str(out, st->name);
         if (st->is_packed) {
             cev_buf_puts(out, " packed");
+        }
+        if (st->is_opaque) {
+            cev_buf_puts(out, " opaque");
+        }
+        if (st->declared_ownership == CEV_OWN_NONCOPYABLE) {
+            cev_buf_puts(out, " noncopyable");
+        } else if (st->declared_ownership == CEV_OWN_MUST_CONSUME) {
+            cev_buf_puts(out, " must_consume");
         }
         if (st->align_expr != NULL) {
             cev_buf_puts(out, " align");
@@ -1011,8 +1065,9 @@ static bool clone_destruct_pat(const CevDestructPat *src,
     *dst = *src;
     dst->resolved_type = NULL;
     dst->local_id = 0u;
-    dst->resolved_tuple_type = NULL;
-    if (!src->is_tuple) {
+    dst->resolved_field_idx = 0u;
+    dst->resolved_agg_type = NULL;
+    if (src->kind == DESTRUCT_LEAF) {
         dst->type = cev_ast_clone_type(src->type, arena, diags);
         return !diags->oom;
     }
@@ -1126,6 +1181,7 @@ CevExpr *cev_ast_clone_expr(const CevExpr *e, CevArena *arena, CevDiagList *diag
     case EXPR_POSTFIX_TAG:
     case EXPR_POSTFIX_EXPR_TYPE:
     case EXPR_TYPE_OF:
+    case EXPR_MOVE:
         c->as.unary.target = cev_ast_clone_expr(e->as.unary.target, arena, diags);
         c->as.unary.resolved_handler = NULL;
         break;
@@ -1167,12 +1223,15 @@ CevExpr *cev_ast_clone_expr(const CevExpr *e, CevArena *arena, CevDiagList *diag
     case EXPR_TYPE_SIZE:
     case EXPR_TYPE_ALIGN:
     case EXPR_TYPE_INFO:
+    case EXPR_TYPE_OWNERSHIP:
     case EXPR_TYPE_ARG:
         c->as.type_query.type = cev_ast_clone_type(e->as.type_query.type, arena, diags);
         c->as.type_query.resolved_type = NULL;
         break;
     case EXPR_EMIT_STRUCT:
         c->as.emit_struct.is_packed = e->as.emit_struct.is_packed;
+        c->as.emit_struct.is_opaque = e->as.emit_struct.is_opaque;
+        c->as.emit_struct.declared_ownership = e->as.emit_struct.declared_ownership;
         c->as.emit_struct.align_expr = cev_ast_clone_expr(e->as.emit_struct.align_expr, arena, diags);
         if (e->as.emit_struct.field_count > 0u) {
             c->as.emit_struct.fields = ast_clone_alloc(
@@ -1200,6 +1259,8 @@ CevExpr *cev_ast_clone_expr(const CevExpr *e, CevArena *arena, CevDiagList *diag
         }
         break;
     case EXPR_EMIT_ENUM:
+        c->as.emit_enum.is_opaque = e->as.emit_enum.is_opaque;
+        c->as.emit_enum.declared_ownership = e->as.emit_enum.declared_ownership;
         c->as.emit_enum.tag_type = cev_ast_clone_type(e->as.emit_enum.tag_type, arena, diags);
         if (e->as.emit_enum.variant_count > 0u) {
             c->as.emit_enum.variants = ast_clone_alloc(

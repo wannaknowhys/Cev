@@ -746,7 +746,7 @@ pub reentrant fn buffered_filter(alloc: mem.Allocator, cap: usize) (Cmd) Reply !
                 } else {
                     switch (buf.push(push_buf.&, bytes)) {
                         case .Ok: {
-                            if (push_buf.len >= eff_cap) {
+                            if (buf.len(push_buf.&) >= eff_cap) {
                                 const res: Reply ! io.IoError = down.?(.OnChunk(buf.as_slice(push_buf.&)));
                                 buf.clear(push_buf.&);
                                 reply res;
@@ -761,7 +761,7 @@ pub reentrant fn buffered_filter(alloc: mem.Allocator, cap: usize) (Cmd) Reply !
             }
             case .Flush, .Eof: {
                 if (down != null) {
-                    if (push_buf.len > 0) {
+                    if (buf.len(push_buf.&) > 0) {
                         const res: Reply ! io.IoError = down.?(.OnChunk(buf.as_slice(push_buf.&)));
                         buf.clear(push_buf.&);
                         switch (res) {
@@ -786,19 +786,21 @@ pub reentrant fn buffered_filter(alloc: mem.Allocator, cap: usize) (Cmd) Reply !
                 } else if (dst.len == 0) {
                     reply .Ok(.Bytes(0));
                 } else {
-                    if (pull_pos >= pull_buf.len) {
+                    if (pull_pos >= buf.len(pull_buf.&)) {
                         pull_pos = 0;
                         buf.clear(pull_buf.&);
                         switch (buf.reserve(pull_buf.&, eff_cap)) {
                             case .Ok: {
-                                const r: Reply ! io.IoError = up.?(.Pull(pull_buf.data[0..eff_cap]));
+                                const spare: [] u8 = buf.spare_mut(pull_buf.&);
+                                const r: Reply ! io.IoError = up.?(.Pull(spare[0..eff_cap]));
                                 switch (r) {
                                     case .Ok(.Bytes(0)): { reply .Ok(.Bytes(0)); }
                                     case .Ok(.Bytes(n)): {
-                                        pull_buf.len = n;
+                                        buf.set_len(pull_buf.&, n);
                                         var take: usize = n;
                                         if (take > dst.len) { take = dst.len; }
-                                        _ = mem.copy(dst[0..take], pull_buf.data[0..take]);
+                                        const filled: [] const u8 = buf.as_slice(pull_buf.&);
+                                        _ = mem.copy(dst[0..take], filled[0..take]);
                                         pull_pos = take;
                                         reply .Ok(.Bytes(take));
                                     }
@@ -810,10 +812,11 @@ pub reentrant fn buffered_filter(alloc: mem.Allocator, cap: usize) (Cmd) Reply !
                             case .InvalidAlign: { reply .Invalid(0); }
                         }
                     } else {
-                        const avail: usize = pull_buf.len - pull_pos;
+                        const filled: [] const u8 = buf.as_slice(pull_buf.&);
+                        const avail: usize = filled.len - pull_pos;
                         var take: usize = avail;
                         if (take > dst.len) { take = dst.len; }
-                        _ = mem.copy(dst[0..take], pull_buf.data[pull_pos..(pull_pos + take)]);
+                        _ = mem.copy(dst[0..take], filled[pull_pos..(pull_pos + take)]);
                         pull_pos += take;
                         reply .Ok(.Bytes(take));
                     }
@@ -837,11 +840,11 @@ pub reentrant fn buffered_filter(alloc: mem.Allocator, cap: usize) (Cmd) Reply !
             }
             case .Start: { reply .Ok(.Continue); }
             case .Quit(dir): {
-                if ((down != null) && (push_buf.len > 0)) {
+                if ((down != null) && (buf.len(push_buf.&) > 0)) {
                     _ = down.?(.OnChunk(buf.as_slice(push_buf.&)));
                 }
-                buf.deinit(push_buf.&);
-                buf.deinit(pull_buf.&);
+                buf.deinit(move push_buf);
+                buf.deinit(move pull_buf);
                 propagate_quit(dir, up, down);
                 reply .Ok(.Continue);
                 break;

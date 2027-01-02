@@ -50,11 +50,10 @@ fn read_verify_chunk(f: .* fs.File, offset: u64, fill: u8) bool {
 
 fn test_basic_roundtrip(path: str) bool {
     const f_res: fs.File ! fs.IoError = fs.open_mode(path, .WriteCreateTrunc);
-    var f: fs.File;
-    switch (f_res) {
-        case .Ok(v): { f = v; }
+    var f: fs.File = switch (move f_res) {
+        case .Ok(v): move v,
         else: { return false; }
-    }
+    };
 
     var wbuf: [32] u8;
     var i: usize = 0;
@@ -74,11 +73,10 @@ fn test_basic_roundtrip(path: str) bool {
     }
 
     const r_res: fs.File ! fs.IoError = fs.open_mode(path, .ReadOnly);
-    var rf: fs.File;
-    switch (r_res) {
-        case .Ok(v): { rf = v; }
+    var rf: fs.File = switch (move r_res) {
+        case .Ok(v): move v,
         else: { return false; }
-    }
+    };
 
     var rbuf: [32] u8;
     const rr: void ! fs.IoError = fs.read_exact_at(rf.&, rbuf[0..32], 0);
@@ -138,11 +136,10 @@ fn test_orthogonal_open_options(path: str, perm_path: str) bool {
         write_through: false,
     };
     const wo_res: fs.File ! fs.IoError = fs.open(path, wo_opts);
-    var wf: fs.File;
-    switch (wo_res) {
-        case .Ok(v): { wf = v; }
+    var wf: fs.File = switch (move wo_res) {
+        case .Ok(v): move v,
         else: { return false; }
-    }
+    };
     var patch: [4] u8;
     patch[0] = 120;
     patch[1] = 121;
@@ -156,11 +153,10 @@ fn test_orthogonal_open_options(path: str, perm_path: str) bool {
     }
 
     const rd_res: fs.File ! fs.IoError = fs.open_mode(path, .ReadOnly);
-    var rf: fs.File;
-    switch (rd_res) {
-        case .Ok(v): { rf = v; }
+    var rf: fs.File = switch (move rd_res) {
+        case .Ok(v): move v,
         else: { return false; }
-    }
+    };
     defer { _ = fs.close(rf.&); }
     var check: [12] u8;
     const rr: void ! fs.IoError = fs.read_exact_at(rf.&, check[0..12], 0);
@@ -181,11 +177,10 @@ fn test_orthogonal_open_options(path: str, perm_path: str) bool {
         write_through: false,
     };
     const pf_res: fs.File ! fs.IoError = fs.open(perm_path, perm_opts);
-    var pf: fs.File;
-    switch (pf_res) {
-        case .Ok(v): { pf = v; }
+    var pf: fs.File = switch (move pf_res) {
+        case .Ok(v): move v,
         else: { return false; }
-    }
+    };
     const pc: void ! fs.IoError = fs.close(pf.&);
     switch (pc) {
         case .Ok: { return true; }
@@ -195,11 +190,10 @@ fn test_orthogonal_open_options(path: str, perm_path: str) bool {
 
 fn test_concurrent_out_of_order(path: str) bool {
     const f_res: fs.File ! fs.IoError = fs.open_mode(path, .ReadWriteCreate);
-    var f: fs.File;
-    switch (f_res) {
-        case .Ok(v): { f = v; }
+    var f: fs.File = switch (move f_res) {
+        case .Ok(v): move v,
         else: { return false; }
-    }
+    };
 
     const w_res = await.all(
         write_chunk(f.&, 192, 0x40),
@@ -228,11 +222,10 @@ fn test_concurrent_out_of_order(path: str) bool {
 
 fn test_zero_len_and_lifecycle(path: str) bool {
     const f_res: fs.File ! fs.IoError = fs.open_mode(path, .ReadWriteCreate);
-    var f: fs.File;
-    switch (f_res) {
-        case .Ok(v): { f = v; }
+    var f: fs.File = switch (move f_res) {
+        case .Ok(v): move v,
         else: { return false; }
-    }
+    };
 
     var dummy: [4] u8;
     // Zero-len IO at offset 0 AND non-zero offsets.
@@ -257,22 +250,7 @@ fn test_zero_len_and_lifecycle(path: str) bool {
         else: { return false; }
     }
 
-    // Simulate active inflight IO via embedded atomic state -> close must return .Busy(0).
-    if (@not(@atomic_cas(f.state.&, 0, 1))) {
-        return false;
-    }
-    const busy_c: void ! fs.IoError = fs.close(f.&);
-    var got_busy: bool = false;
-    switch (busy_c) {
-        case .Busy(c): {
-            if (c == 0) { got_busy = true; }
-        }
-        else: {}
-    }
-    _ = @atomic_fetch_sub(f.state.&, 1);
-    if (@not(got_busy)) {
-        return false;
-    }
+    // File is opaque noncopyable; internal inflight state is encapsulated inside std/fs.
 
     // ReadOnly + CreateAlways must be rejected without truncating existing file content.
     const ro_ca: fs.File ! fs.IoError = fs.open(path, fs.OpenOptions {
@@ -283,9 +261,9 @@ fn test_zero_len_and_lifecycle(path: str) bool {
         write_through: false,
     });
     var got_ro_ca_err: bool = false;
-    switch (ro_ca) {
+    switch (move ro_ca) {
         case .Ok(bad_f): {
-            var tmp_f: fs.File = bad_f;
+            var tmp_f: fs.File = move bad_f;
             _ = fs.close(tmp_f.&);
             return false;
         }
@@ -342,9 +320,8 @@ fn test_direct_aligned_and_misaligned(path: str) bool {
         write_through: true,
     };
     const f_res: fs.File ! fs.IoError = fs.open(path, opts);
-    var f: fs.File;
-    switch (f_res) {
-        case .Ok(v): { f = v; }
+    var f: fs.File = switch (move f_res) {
+        case .Ok(v): move v,
         case .Invalid(c): {
             // Only tolerate OS EINVAL(22) / ENOTSUP(95,45) on filesystems lacking O_DIRECT.
             if ((c == 22) || (c == 95) || (c == 45)) {
@@ -353,7 +330,7 @@ fn test_direct_aligned_and_misaligned(path: str) bool {
             return false;
         }
         else: { return false; }
-    }
+    };
 
     const alloc: mem.Allocator = mem.page_allocator();
     const w_res: [] u8 ! mem.AllocError = mem.alloc(alloc, 4096, 4096);
@@ -519,11 +496,10 @@ fn test_error_mapping() bool {
 
 fn detached_spawn_io(path: str) {
     const f_res: fs.File ! fs.IoError = fs.open_mode(path, .WriteCreateTrunc);
-    var f: fs.File;
-    switch (f_res) {
-        case .Ok(v): { f = v; }
+    var f: fs.File = switch (move f_res) {
+        case .Ok(v): move v,
         else: { return; }
-    }
+    };
     var buf: [16] u8;
     var i: usize = 0;
     while (i < 16) {

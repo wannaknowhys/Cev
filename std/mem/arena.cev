@@ -7,7 +7,7 @@ struct ArenaChunk {
     chunk_align: usize,
 }
 
-pub struct ArenaAllocator {
+pub struct ArenaAllocator opaque noncopyable {
     child: Allocator,
     current: ?.* ArenaChunk,
     end_index: usize,
@@ -36,19 +36,18 @@ pub inline fn arena_init_with_chunk_size(child: Allocator, min_chunk_size: usize
     };
 }
 
-pub sync fn arena_deinit(self: .* ArenaAllocator) {
-    var cur: ?.* ArenaChunk = self.*.current;
+pub sync fn arena_deinit(self: ArenaAllocator) {
+    const { child, current, end_index: _, min_chunk_size: _ } = move self;
+    var cur: ?.* ArenaChunk = current;
     while (cur != null) {
         const c: .* ArenaChunk = cur.?;
         const prev: ?.* ArenaChunk = c.*.prev;
         const c_len: usize = c.*.chunk_len;
         const c_align: usize = c.*.chunk_align;
         const raw: .* u8 = c.@cast(.* u8);
-        free(self.*.child, raw[0..c_len], c_align);
+        free(child, raw[0..c_len], c_align);
         cur = prev;
     }
-    self.*.current = null;
-    self.*.end_index = 0;
 }
 
 pub sync fn arena_reset(self: .* ArenaAllocator) {

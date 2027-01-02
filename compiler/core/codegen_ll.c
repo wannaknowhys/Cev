@@ -1784,6 +1784,12 @@ static const char *emit_ll_const_init(LlCg *cg, const CevExpr *e, const SemaType
         snprintf(buf, sizeof(buf), "%" PRIu64, val);
         return cev_llcg_arena_strdup(cg, buf);
     }
+    case EXPR_TYPE_OWNERSHIP: {
+        uint64_t val = (uint64_t)cev_type_ownership(e->as.type_query.resolved_type);
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%" PRIu64, val);
+        return cev_llcg_arena_strdup(cg, buf);
+    }
     case EXPR_TYPE_INFO:
     case EXPR_TYPE_OF: {
         const SemaType *qt = (e->kind == EXPR_TYPE_INFO)

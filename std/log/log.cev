@@ -17,6 +17,7 @@ const io = import "std/io";
 const stdio = import "std/stdio";
 const fs = import "std/fs";
 const mem = import "std/mem";
+const opt = import "std/opt";
 
 pub enum Level : u8 {
     Debug = 0,
@@ -63,7 +64,7 @@ typedef LogHandle = reentrant(LogCmd) void ! io.IoError;
 
 struct LogState {
     target: TargetKind,
-    file: fs.File,
+    file: opt.Opt(fs.File),
     off: u64,
     len: usize,
     flushes: u64,
@@ -98,11 +99,15 @@ fn write_stderr_best_effort(bytes: [] const u8) {
 }
 
 fn close_active_file(st: .* LogState) {
-    if (st.*.target == .File) {
-        _ = fs.close(st.*.file.&);
-        st.*.target = .Stderr;
-        st.*.off = 0;
+    switch (move opt.take(fs.File, st.*.file.&)) {
+        case .Some(f): {
+            var cf: fs.File = move f;
+            _ = fs.close(cf.&);
+        }
+        case .None: {}
     }
+    st.*.target = .Stderr;
+    st.*.off = 0;
 }
 
 fn write_direct(st: .* LogState, bytes: [] const u8) void ! io.IoError {
@@ -110,18 +115,23 @@ fn write_direct(st: .* LogState, bytes: [] const u8) void ! io.IoError {
         return .Ok;
     }
     if (st.*.target == .File) {
-        switch (fs.write_all_at(st.*.file.&, bytes, st.*.off)) {
-            case .Ok: {
-                st.*.off += bytes.len.@cast(u64);
-                return .Ok;
+        switch (st.*.file) {
+            case .Some(f.&): {
+                switch (fs.write_all_at(f, bytes, st.*.off)) {
+                    case .Ok: {
+                        st.*.off += bytes.len.@cast(u64);
+                        return .Ok;
+                    }
+                    else (e): {
+                        st.*.io_errors += 1;
+                        close_active_file(st);
+                        write_stderr_best_effort("[WARN][std/log] file write failed, falling back to stderr\n");
+                        write_stderr_best_effort(bytes);
+                        return e;
+                    }
+                }
             }
-            else (e): {
-                st.*.io_errors += 1;
-                close_active_file(st);
-                write_stderr_best_effort("[WARN][std/log] file write failed, falling back to stderr\n");
-                write_stderr_best_effort(bytes);
-                return e;
-            }
+            case .None: {}
         }
     }
     write_stderr_best_effort(bytes);
@@ -188,7 +198,7 @@ fn append_hex_data(st: .* LogState, buf: [] u8, data: [] const u8) {
 reentrant fn log_server() (LogCmd) void ! io.IoError {
     var st: LogState = LogState {
         target: .Stderr,
-        file: fs.File { handle: -1, state: 0, flags: 0 },
+        file: .None,
         off: 0,
         len: 0,
         flushes: 0,
@@ -218,13 +228,13 @@ reentrant fn log_server() (LogCmd) void ! io.IoError {
             case .SetFile(path): {
                 _ = await flush_state(st.&, buf[0..LOG_BUF_CAP]);
                 close_active_file(st.&);
-                switch (fs.open_mode(path, .ReadWriteCreate)) {
+                switch (move fs.open_mode(path, .ReadWriteCreate)) {
                     case .Ok(new_f): {
-                        var nf: fs.File = new_f;
+                        var nf: fs.File = move new_f;
                         switch (fs.file_size(nf.&)) {
                             case .Ok(sz): {
                                 st.target = .File;
-                                st.file = nf;
+                                _ = opt.replace(fs.File, st.file.&, move nf);
                                 st.off = sz;
                                 reply .Ok;
                             }

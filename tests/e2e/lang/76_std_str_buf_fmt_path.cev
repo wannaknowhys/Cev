@@ -93,13 +93,13 @@ fn test_str() i32 {
 
 fn test_buf_fmt(a: mem.Allocator) i32 {
     var arena: mem.ArenaAllocator = mem.arena_init(a);
-    defer { mem.arena_deinit(arena.&); }
+    defer { mem.arena_deinit(move arena); }
     const aa: mem.Allocator = mem.arena_allocator(arena.&);
     const greet: str = build_greeting(aa, "cev")!;
     if (@not(s.eql(greet, "hi, cev!"))) { return 30; }
 
     var b: buf.Buf = buf.with_capacity(a, 128)!;
-    defer { buf.deinit(b.&); }
+    defer { buf.deinit(move b); }
 
     fmt.append_str(b.&, "b=")!;
     fmt.append_bool(b.&, true)!;
@@ -177,43 +177,43 @@ fn test_path(a: mem.Allocator) i32 {
 
     // Normalize & join (POSIX)
     var p1: buf.Buf = path.normalize_posix(a, "/../a/./b/../c//")!;
-    defer { buf.deinit(p1.&); }
+    defer { buf.deinit(move p1); }
     if (@not(s.eql(buf.as_str(p1.&), "/a/c"))) { return 48; }
 
     var p2: buf.Buf = path.normalize_posix(a, "../a/b/../../..")!;
-    defer { buf.deinit(p2.&); }
+    defer { buf.deinit(move p2); }
     if (@not(s.eql(buf.as_str(p2.&), "../.."))) { return 49; }
 
     var p3: buf.Buf = path.join_posix(a, "/a/b", "/c/d")!;
-    defer { buf.deinit(p3.&); }
+    defer { buf.deinit(move p3); }
     if (@not(s.eql(buf.as_str(p3.&), "/c/d"))) { return 50; }
 
     var p4: buf.Buf = path.join_posix(a, "a/b", "../c")!;
-    defer { buf.deinit(p4.&); }
+    defer { buf.deinit(move p4); }
     if (@not(s.eql(buf.as_str(p4.&), "a/c"))) { return 51; }
 
     // Normalize & join (Windows)
     var p5: buf.Buf = path.join_windows(a, "C:/dir/sub", "../file.txt")!;
-    defer { buf.deinit(p5.&); }
+    defer { buf.deinit(move p5); }
     if (@not(s.eql(buf.as_str(p5.&), "C:\\dir\\file.txt"))) { return 52; }
 
     var p6: buf.Buf = path.join_windows(a, "C:\\dir", "D:/abs/x")!;
-    defer { buf.deinit(p6.&); }
+    defer { buf.deinit(move p6); }
     if (@not(s.eql(buf.as_str(p6.&), "D:\\abs\\x"))) { return 53; }
 
     // Relative (POSIX & Windows & error cases)
     var r_posix: buf.Buf = switch (path.relative_posix(a, "/a/b/c", "/a/d/e")) {
-        case .Ok(b): b,
+        case .Ok(b): move b,
         else: { return 54; }
     };
-    defer { buf.deinit(r_posix.&); }
+    defer { buf.deinit(move r_posix); }
     if (@not(s.eql(buf.as_str(r_posix.&), "../../d/e"))) { return 55; }
 
     var r_win: buf.Buf = switch (path.relative_windows(a, "C:\\Work\\Proj", "c:/work/other/f.cev")) {
-        case .Ok(b): b,
+        case .Ok(b): move b,
         else: { return 56; }
     };
-    defer { buf.deinit(r_win.&); }
+    defer { buf.deinit(move r_win); }
     if (@not(s.eql(buf.as_str(r_win.&), "..\\other\\f.cev"))) { return 57; }
 
     const diff_roots: bool = switch (path.relative_windows(a, "C:\\a", "D:\\a")) {

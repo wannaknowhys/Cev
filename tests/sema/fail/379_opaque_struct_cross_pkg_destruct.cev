@@ -1,0 +1,7 @@
+// EXPECT-ERROR: cannot destructure opaque struct 'Token'
+const ot = import "./pkg_fixtures/opaque_types";
+fn main() i32 {
+    const t = ot.make_token(5);
+    const { id } = move t;
+    return id;
+}

@@ -1336,6 +1336,30 @@
       "expect_stdout": "std_vec_json_zst_ok\n"
     },
     {
+      "name": "106_noncopyable_move_destruct_replace",
+      "file": "tests/e2e/lang/106_noncopyable_move_destruct_replace.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "PASS\n"
+    },
+    {
+      "name": "107_std_opt_noncopyable",
+      "file": "tests/e2e/lang/107_std_opt_noncopyable.cev",
+      "opt_modes": [
+        "Debug",
+        "ReleaseSafe",
+        "ReleaseFast",
+        "ReleaseSmall"
+      ],
+      "expect_rc": 0,
+      "expect_stdout": "PASS\n"
+    },
+    {
       "name": "example_duplex_actor",
       "file": "examples/duplex_actor.cev",
       "opt_modes": [

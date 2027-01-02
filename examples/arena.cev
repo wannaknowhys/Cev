@@ -19,7 +19,7 @@ fn main() i32 {
     var fba: mem.FixedBufferAllocator = mem.fixed_buffer_init(g_buf[0..8192]);
     const child: mem.Allocator = mem.fixed_buffer_allocator(fba.&);
     var arena: mem.ArenaAllocator = mem.arena_init(child);
-    defer { mem.arena_deinit(arena.&); }
+    defer { mem.arena_deinit(move arena); }
 
     const a: mem.Allocator = mem.arena_allocator(arena.&);
     const bytes: [] u8 = mem.alloc(a, 100, 1)!;

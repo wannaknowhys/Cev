@@ -1,0 +1,8 @@
+// EXPECT-ERROR: cannot implicitly copy noncopyable value 'h'
+struct Handle noncopyable { fd: i32 }
+sync fn close(h: Handle) { @forget(move h); }
+fn main() i32 {
+    const h = Handle{ fd: 1 };
+    close(h);
+    return 0;
+}

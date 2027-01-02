@@ -599,7 +599,7 @@ pub inline fn append_format(b: .* buf.Buf, comptime tmpl: str, args...) void ! m
 
 pub inline fn format(alloc: mem.Allocator, comptime tmpl: str, args...) buf.Buf ! mem.AllocError {
     var b: buf.Buf = buf.new(alloc);
-    errdefer buf.deinit(b.&);
+    errdefer buf.deinit(move b);
     append_format_tuple(b.&, tmpl, args)!;
-    return .Ok(b);
+    return .Ok(move b);
 }

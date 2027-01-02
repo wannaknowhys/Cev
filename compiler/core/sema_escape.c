@@ -293,6 +293,7 @@ static bool collect_alias_targets_from(CevArena *arena,
         case EXPR_POSTFIX_RESULT_TRAP:
         case EXPR_RESULT_LIFT:
         case EXPR_OPT_LIFT:
+        case EXPR_MOVE:
             ok = cev_small_ptr_vec_push(&work, e->as.unary.target);
             break;
         case EXPR_POSTFIX_OK_OR:
@@ -451,6 +452,7 @@ static FnEscapeSummary sum_place_flow(SummaryCtx *sc, const CevExpr *e) {
     case EXPR_POSTFIX_RESULT_TRAP:
     case EXPR_RESULT_LIFT:
     case EXPR_OPT_LIFT:
+    case EXPR_MOVE:
         return sum_place_flow(sc, e->as.unary.target);
     case EXPR_POSTFIX_FIELD:
         if (e->as.field.is_pkg_global || e->as.field.is_pkg_fn || e->as.field.is_enum_val) {
@@ -525,6 +527,7 @@ static FnEscapeSummary sum_val_flow(SummaryCtx *sc, const CevExpr *e) {
     case EXPR_POSTFIX_RESULT_TRAP:
     case EXPR_RESULT_LIFT:
     case EXPR_OPT_LIFT:
+    case EXPR_MOVE:
         return sum_val_flow(sc, e->as.unary.target);
     case EXPR_POSTFIX_OK_OR:
         return flow_or(sum_val_flow(sc, e->as.ok_or.target),
@@ -646,7 +649,7 @@ static void sum_propagate_destruct(SummaryCtx *sc,
                                    const CevExpr *init,
                                    FnEscapeSummary fallback) {
     if (pat == NULL || sc->diags->oom) return;
-    if (!pat->is_tuple) {
+    if (pat->kind == DESTRUCT_LEAF) {
         if (pat->name.len == 1u && pat->name.ptr[0] == '_') return;
         FnEscapeSummary fl = (init != NULL) ? sum_val_flow(sc, init) : fallback;
         if (mark_local_flow_changed(sc, pat->local_id, fl)) {
@@ -928,6 +931,7 @@ static uint8_t expr_place_taint(EscapeCtx *ec, const CevExpr *e) {
     case EXPR_POSTFIX_RESULT_TRAP:
     case EXPR_RESULT_LIFT:
     case EXPR_OPT_LIFT:
+    case EXPR_MOVE:
         return expr_place_taint(ec, e->as.unary.target);
     case EXPR_POSTFIX_FIELD:
         if (e->as.field.is_pkg_global || e->as.field.is_pkg_fn || e->as.field.is_enum_val) {
@@ -996,6 +1000,7 @@ static uint8_t expr_ptr_taint(EscapeCtx *ec, const CevExpr *e) {
     case EXPR_POSTFIX_RESULT_TRAP:
     case EXPR_RESULT_LIFT:
     case EXPR_OPT_LIFT:
+    case EXPR_MOVE:
         return expr_ptr_taint(ec, e->as.unary.target);
     case EXPR_POSTFIX_OK_OR:
         return expr_ptr_taint(ec, e->as.ok_or.target) |
@@ -1182,7 +1187,7 @@ static void propagate_destruct_pat(EscapeCtx *ec,
                                    const CevExpr *init,
                                    uint8_t fallback_taint) {
     if (pat == NULL || ec->diags->oom) return;
-    if (!pat->is_tuple) {
+    if (pat->kind == DESTRUCT_LEAF) {
         if (pat->name.len == 1u && pat->name.ptr[0] == '_') return;
         uint8_t taint = (init != NULL) ? expr_ptr_taint(ec, init) : fallback_taint;
         if (mark_local_ptr_taint_changed(ec, pat->local_id, taint)) {

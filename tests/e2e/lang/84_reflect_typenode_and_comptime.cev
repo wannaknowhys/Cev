@@ -231,7 +231,7 @@ fn main() i32 {
     const ct_desc: str = @comptime(describe_struct(mem.comptime_alloc, @type_node(User)).@unwrap());
     const ct_rep: str = @comptime(format_report(mem.comptime_alloc).@unwrap());
     var arena = mem.arena_init(mem.mi_allocator());
-    defer { mem.arena_deinit(arena.&); }
+    defer { mem.arena_deinit(move arena); }
     const aa = mem.arena_allocator(arena.&);
     const rt_desc: str = describe_struct(aa, @type_node(User)).@unwrap();
     const rt_rep: str = format_report(aa).@unwrap();

@@ -1,0 +1,20 @@
+pub struct Token opaque noncopyable {
+    id: i32,
+}
+
+pub enum SecretEnum opaque {
+    A,
+    B: i32,
+}
+
+pub sync fn make_token(id: i32) Token {
+    return Token{ id: id };
+}
+
+pub sync fn token_id(t: .* const Token) i32 {
+    return t.*.id;
+}
+
+pub sync fn make_secret() SecretEnum {
+    return SecretEnum.B(42);
+}

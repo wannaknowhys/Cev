@@ -1,0 +1,48 @@
+struct Handle opaque noncopyable {
+    fd: i32,
+}
+
+struct Ticket must_consume {
+    id: u64,
+}
+
+enum State opaque noncopyable {
+    Empty,
+    Full: Handle,
+}
+
+comptime fn Box(T: type) type {
+    return @emit struct noncopyable {
+        val: T,
+    };
+}
+
+comptime fn Maybe(T: type) type {
+    return @emit enum {
+        None,
+        Some: T,
+    };
+}
+
+sync fn consume(h: Handle) {
+    @forget(move h);
+}
+
+fn main() i32 {
+    var h = Handle{ fd: 3 };
+    const { fd } = move h;
+    var arr: [2]i32 = [10, 20];
+    const [a, b] = move arr;
+    var st = State.Full(Handle{ fd: fd + a + b });
+    switch (move st) {
+        case .Empty: {}
+        case .Full(x): { consume(move x); }
+    }
+    const own = @ownership_of(Handle);
+    _ = own;
+    var slot = Handle{ fd: 1 };
+    const old = @replace(slot.&, Handle{ fd: 2 });
+    consume(move old);
+    consume(move slot);
+    return 0;
+}

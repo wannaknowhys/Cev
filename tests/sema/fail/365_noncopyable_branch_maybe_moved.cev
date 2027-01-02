@@ -1,0 +1,14 @@
+// EXPECT-ERROR: use of possibly moved value 'h'
+struct Handle noncopyable { fd: i32 }
+sync fn close(h: Handle) { @forget(move h); }
+sync fn test_branch(cond: bool) {
+    const h = Handle{ fd: 1 };
+    if (cond) {
+        close(move h);
+    }
+    close(move h);
+}
+fn main() i32 {
+    test_branch(true);
+    return 0;
+}

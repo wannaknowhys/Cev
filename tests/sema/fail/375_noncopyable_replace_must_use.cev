@@ -1,0 +1,8 @@
+// EXPECT-ERROR: cannot be silently discarded
+struct Handle noncopyable { fd: i32 }
+fn main() i32 {
+    var h = Handle{ fd: 1 };
+    @replace(h.&, Handle{ fd: 2 });
+    @forget(move h);
+    return 0;
+}

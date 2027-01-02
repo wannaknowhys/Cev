@@ -94,8 +94,14 @@ static CevStmt *parse_stmt(Parser *p);
 static CevExpr **parse_comptime_arg_list(Parser *p, size_t *out_count, CevSpan *out_end_span);
 static bool parse_struct_modifiers(Parser *p,
                                    bool *out_is_packed,
+                                   bool *out_is_opaque,
+                                   CevOwnership *out_own,
                                    CevExpr **out_align_expr,
                                    const CevToken *opt_name_tok);
+static bool parse_enum_modifiers(Parser *p,
+                                 bool *out_is_opaque,
+                                 CevOwnership *out_own,
+                                 const CevToken *opt_name_tok);
 static bool parse_struct_fields_body(Parser *p,
                                      CevStructField **out_fields,
                                      size_t *out_count,
@@ -457,7 +463,9 @@ static bool is_prefix_builtin(CevStr name) {
            cev_str_eq_cstr(name, "@offload") ||
            cev_str_eq_cstr(name, "@mode_require") ||
            cev_str_eq_cstr(name, "@comptime") ||
-           cev_str_eq_cstr(name, "@compile_error");
+           cev_str_eq_cstr(name, "@compile_error") ||
+           cev_str_eq_cstr(name, "@replace") ||
+           cev_str_eq_cstr(name, "@forget");
 }
 
 static bool is_postfix_only_builtin_bare(CevStr name) {
@@ -1182,8 +1190,13 @@ static bool parse_switch_pat(Parser *p, CevSwitchPat *out) {
 static CevExpr *parse_switch_expr(Parser *p) {
     const CevToken *sw_tok = advance(p);
     if (!expect(p, TOK_LPAREN, "'(' after 'switch'")) return NULL;
+    bool is_move = match(p, TOK_KW_MOVE);
     CevExpr *cond = parse_expr(p);
     if (cond == NULL) return NULL;
+    if (!is_move && cond->kind == EXPR_MOVE) {
+        is_move = true;
+        cond = cond->as.unary.target;
+    }
     if (!expect(p, TOK_RPAREN, "')' after 'switch' condition")) return NULL;
     if (!expect(p, TOK_LBRACE, "'{' after 'switch' header")) return NULL;
 
@@ -1284,6 +1297,7 @@ static CevExpr *parse_switch_expr(Parser *p) {
     node->kind = EXPR_SWITCH;
     node->span = span_cover(sw_tok->span, prev_tok(p)->span);
     node->as.switch_expr.cond = cond;
+    node->as.switch_expr.is_move = is_move;
     node->as.switch_expr.arms = arms;
     node->as.switch_expr.arm_count = arm_count;
     return node;
@@ -1752,8 +1766,10 @@ static CevExpr *parse_primary(Parser *p) {
             if (cur(p)->kind == TOK_KW_STRUCT) {
                 advance(p);
                 bool is_packed = false;
+                bool is_opaque = false;
+                CevOwnership decl_own = CEV_OWN_COPYABLE;
                 CevExpr *align_expr = NULL;
-                if (!parse_struct_modifiers(p, &is_packed, &align_expr, NULL)) return NULL;
+                if (!parse_struct_modifiers(p, &is_packed, &is_opaque, &decl_own, &align_expr, NULL)) return NULL;
                 CevStructField *fields = NULL;
                 size_t fcount = 0u;
                 CevStructPadding *paddings = NULL;
@@ -1765,6 +1781,8 @@ static CevExpr *parse_primary(Parser *p) {
                 node->kind = EXPR_EMIT_STRUCT;
                 node->span = span_cover(t->span, end_sp);
                 node->as.emit_struct.is_packed = is_packed;
+                node->as.emit_struct.is_opaque = is_opaque;
+                node->as.emit_struct.declared_ownership = decl_own;
                 node->as.emit_struct.align_expr = align_expr;
                 node->as.emit_struct.fields = fields;
                 node->as.emit_struct.field_count = fcount;
@@ -1774,6 +1792,9 @@ static CevExpr *parse_primary(Parser *p) {
             }
             if (cur(p)->kind == TOK_KW_ENUM) {
                 const CevToken *ekw = advance(p);
+                bool is_opaque = false;
+                CevOwnership decl_own = CEV_OWN_COPYABLE;
+                if (!parse_enum_modifiers(p, &is_opaque, &decl_own, NULL)) return NULL;
                 CevType *tag_ty = NULL;
                 if (match(p, TOK_COLON)) {
                     tag_ty = parse_type(p);
@@ -1790,6 +1811,8 @@ static CevExpr *parse_primary(Parser *p) {
                 if (node == NULL) return NULL;
                 node->kind = EXPR_EMIT_ENUM;
                 node->span = span_cover(t->span, end_sp);
+                node->as.emit_enum.is_opaque = is_opaque;
+                node->as.emit_enum.declared_ownership = decl_own;
                 node->as.emit_enum.tag_type = tag_ty;
                 node->as.emit_enum.variants = variants;
                 node->as.emit_enum.variant_count = vcount;
@@ -1801,13 +1824,17 @@ static CevExpr *parse_primary(Parser *p) {
         }
         if (cev_str_eq_cstr(t->text, "@size") ||
             cev_str_eq_cstr(t->text, "@align") ||
-            cev_str_eq_cstr(t->text, "@type_node")) {
+            cev_str_eq_cstr(t->text, "@type_node") ||
+            cev_str_eq_cstr(t->text, "@ownership_of")) {
             bool is_align = cev_str_eq_cstr(t->text, "@align");
             bool is_type = cev_str_eq_cstr(t->text, "@type_node");
-            const char *lp_msg = is_type ? "'(' after '@type_node'"
-                                         : (is_align ? "'(' after '@align'" : "'(' after '@size'");
-            const char *rp_msg = is_type ? "')' after '@type_node' type"
-                                         : (is_align ? "')' after '@align' type" : "')' after '@size' type");
+            bool is_own = cev_str_eq_cstr(t->text, "@ownership_of");
+            const char *lp_msg = is_own ? "'(' after '@ownership_of'"
+                                        : (is_type ? "'(' after '@type_node'"
+                                                   : (is_align ? "'(' after '@align'" : "'(' after '@size'"));
+            const char *rp_msg = is_own ? "')' after '@ownership_of' type"
+                                        : (is_type ? "')' after '@type_node' type"
+                                                   : (is_align ? "')' after '@align' type" : "')' after '@size' type"));
             if (!expect(p, TOK_LPAREN, lp_msg)) {
                 return NULL;
             }
@@ -1821,7 +1848,8 @@ static CevExpr *parse_primary(Parser *p) {
             }
             CevExpr *node = alloc_node(p, sizeof(CevExpr));
             if (node == NULL) return NULL;
-            node->kind = is_type ? EXPR_TYPE_INFO : (is_align ? EXPR_TYPE_ALIGN : EXPR_TYPE_SIZE);
+            node->kind = is_own ? EXPR_TYPE_OWNERSHIP
+                                : (is_type ? EXPR_TYPE_INFO : (is_align ? EXPR_TYPE_ALIGN : EXPR_TYPE_SIZE));
             node->span = span_cover(t->span, prev_tok(p)->span);
             node->as.type_query.type = ty;
             node->as.type_query.resolved_type = NULL;
@@ -2417,6 +2445,17 @@ static CevExpr *make_binary(Parser *p, CevTokenKind op, CevExpr *lhs, CevExpr *r
 
 static CevExpr *parse_unary(Parser *p) {
     const CevToken *t = cur(p);
+    if (t->kind == TOK_KW_MOVE) {
+        advance(p);
+        CevExpr *operand = parse_unary(p);
+        if (operand == NULL) return NULL;
+        CevExpr *node = alloc_node(p, sizeof(CevExpr));
+        if (node == NULL) return NULL;
+        node->kind = EXPR_MOVE;
+        node->span = span_cover(t->span, operand->span);
+        node->as.unary.target = operand;
+        return node;
+    }
     if (t->kind == TOK_MINUS) {
         const CevToken *next = peek(p, 1u);
         if ((next->kind == TOK_INT_LIT || next->kind == TOK_FLOAT_LIT) &&
@@ -2527,11 +2566,28 @@ static bool parse_destruct_pat(Parser *p, CevDestructPat *out, int depth) {
         cev_diag_errorf(p->diags, cur(p)->span, "destructuring pattern nesting too deep");
         return false;
     }
-    const CevToken *lp = cur(p);
-    if (!expect(p, TOK_LPAREN, "'(' to start destructuring pattern")) return false;
     memset(out, 0, sizeof(*out));
-    out->is_tuple = true;
-    if (cur(p)->kind == TOK_RPAREN) {
+    const CevToken *lp = cur(p);
+    CevTokenKind close_tok = TOK_RPAREN;
+    const char *close_msg = "')' after destructuring bindings";
+    if (lp->kind == TOK_LPAREN) {
+        out->kind = DESTRUCT_TUPLE;
+        close_tok = TOK_RPAREN;
+        close_msg = "')' after tuple destructuring bindings";
+    } else if (lp->kind == TOK_LBRACE) {
+        out->kind = DESTRUCT_STRUCT;
+        close_tok = TOK_RBRACE;
+        close_msg = "'}' after struct destructuring bindings";
+    } else if (lp->kind == TOK_LBRACKET) {
+        out->kind = DESTRUCT_ARRAY;
+        close_tok = TOK_RBRACKET;
+        close_msg = "']' after array destructuring bindings";
+    } else {
+        cev_diag_errorf(p->diags, lp->span, "expected '(', '{', or '[' to start destructuring pattern");
+        return false;
+    }
+    advance(p);
+    if (cur(p)->kind == close_tok) {
         advance(p);
         out->span = span_cover(lp->span, prev_tok(p)->span);
         out->elems = NULL;
@@ -2543,30 +2599,72 @@ static bool parse_destruct_pat(Parser *p, CevDestructPat *out, int depth) {
     size_t cap = 16u;
     size_t count = 0u;
     bool saw_comma = false;
-    while (cur(p)->kind != TOK_RPAREN && cur(p)->kind != TOK_EOF) {
+    while (cur(p)->kind != close_tok && cur(p)->kind != TOK_EOF) {
         CevDestructPat elem;
         memset(&elem, 0, sizeof(elem));
-        if (cur(p)->kind == TOK_LPAREN) {
-            if (!parse_destruct_pat(p, &elem, depth + 1)) return false;
-        } else {
-            const CevToken *bname = cur(p);
-            if (bname->kind != TOK_IDENT) {
-                cev_diag_errorf(p->diags, bname->span,
-                                "expected binding name or nested '(' in destructuring declaration");
+        if (out->kind == DESTRUCT_STRUCT) {
+            const CevToken *fname = cur(p);
+            if (fname->kind != TOK_IDENT) {
+                cev_diag_errorf(p->diags, fname->span,
+                                "expected field name in struct destructuring pattern");
                 return false;
             }
             advance(p);
-            CevType *bty = NULL;
-            CevSpan end_sp = bname->span;
             if (match(p, TOK_COLON)) {
-                bty = parse_type(p);
-                if (bty == NULL) return false;
-                end_sp = bty->span;
+                CevTokenKind nk = cur(p)->kind;
+                if (nk == TOK_LPAREN || nk == TOK_LBRACE || nk == TOK_LBRACKET) {
+                    if (!parse_destruct_pat(p, &elem, depth + 1)) return false;
+                    elem.field_name = fname->text;
+                    elem.span = span_cover(fname->span, elem.span);
+                } else {
+                    const CevToken *bname = cur(p);
+                    if (bname->kind != TOK_IDENT) {
+                        cev_diag_errorf(p->diags, bname->span,
+                                        "expected binding name or nested pattern after '%.*s:'",
+                                        (int)fname->text.len, fname->text.ptr);
+                        return false;
+                    }
+                    advance(p);
+                    elem.kind = DESTRUCT_LEAF;
+                    elem.field_name = fname->text;
+                    elem.name = bname->text;
+                    elem.span = span_cover(fname->span, bname->span);
+                }
+            } else {
+                if (fname->text.len == 1u && fname->text.ptr[0] == '_') {
+                    cev_diag_errorf(p->diags, fname->span,
+                                    "cannot use '_' without a field name in struct destructuring (write 'field: _')");
+                    return false;
+                }
+                elem.kind = DESTRUCT_LEAF;
+                elem.field_name = fname->text;
+                elem.name = fname->text;
+                elem.span = fname->span;
             }
-            elem.is_tuple = false;
-            elem.name = bname->text;
-            elem.span = span_cover(bname->span, end_sp);
-            elem.type = bty;
+        } else {
+            CevTokenKind nk = cur(p)->kind;
+            if (nk == TOK_LPAREN || nk == TOK_LBRACE || nk == TOK_LBRACKET) {
+                if (!parse_destruct_pat(p, &elem, depth + 1)) return false;
+            } else {
+                const CevToken *bname = cur(p);
+                if (bname->kind != TOK_IDENT) {
+                    cev_diag_errorf(p->diags, bname->span,
+                                    "expected binding name or nested pattern in destructuring declaration");
+                    return false;
+                }
+                advance(p);
+                CevType *bty = NULL;
+                CevSpan end_sp = bname->span;
+                if (match(p, TOK_COLON)) {
+                    bty = parse_type(p);
+                    if (bty == NULL) return false;
+                    end_sp = bty->span;
+                }
+                elem.kind = DESTRUCT_LEAF;
+                elem.name = bname->text;
+                elem.span = span_cover(bname->span, end_sp);
+                elem.type = bty;
+            }
         }
         if (count == cap) {
             size_t ncap = cap * 2u;
@@ -2583,8 +2681,8 @@ static bool parse_destruct_pat(Parser *p, CevDestructPat *out, int depth) {
         }
         break;
     }
-    if (!expect(p, TOK_RPAREN, "')' after destructuring bindings")) return false;
-    if (count == 1u && !saw_comma) {
+    if (!expect(p, close_tok, close_msg)) return false;
+    if (out->kind == DESTRUCT_TUPLE && count == 1u && !saw_comma) {
         cev_diag_errorf(p->diags, span_cover(lp->span, prev_tok(p)->span),
                         "single-element tuple destructuring requires a trailing comma (e.g. '(x,)')");
         return false;
@@ -2602,7 +2700,7 @@ static CevStmt *parse_var_stmt(Parser *p) {
     const CevToken *kw = advance(p);
     bool is_const = (kw->kind == TOK_KW_CONST);
 
-    if (cur(p)->kind == TOK_LPAREN) {
+    if (cur(p)->kind == TOK_LPAREN || cur(p)->kind == TOK_LBRACE || cur(p)->kind == TOK_LBRACKET) {
         CevDestructPat pat;
         if (!parse_destruct_pat(p, &pat, 0)) return NULL;
         if (!expect(p, TOK_ASSIGN, "'=' in destructuring declaration")) return NULL;
@@ -3417,10 +3515,29 @@ static CevFnDecl *parse_fn_decl(Parser *p) {
 
 static bool parse_struct_modifiers(Parser *p,
                                    bool *out_is_packed,
+                                   bool *out_is_opaque,
+                                   CevOwnership *out_own,
                                    CevExpr **out_align_expr,
                                    const CevToken *opt_name_tok) {
     bool is_packed = false;
+    bool is_opaque = false;
+    CevOwnership own = CEV_OWN_COPYABLE;
     CevExpr *align_expr = NULL;
+
+    if (opt_name_tok != NULL &&
+        (cev_str_eq_cstr(opt_name_tok->text, "opaque") ||
+         cev_str_eq_cstr(opt_name_tok->text, "noncopyable") ||
+         cev_str_eq_cstr(opt_name_tok->text, "must_consume")) &&
+        cur(p)->kind == TOK_IDENT) {
+        cev_diag_errorf(p->diags, cur(p)->span,
+                        "unexpected identifier '%.*s' after struct name '%.*s'; place '%.*s' after the struct name, e.g. 'struct %.*s %.*s { ... }'",
+                        (int)cur(p)->text.len, cur(p)->text.ptr,
+                        (int)opt_name_tok->text.len, opt_name_tok->text.ptr,
+                        (int)opt_name_tok->text.len, opt_name_tok->text.ptr,
+                        (int)cur(p)->text.len, cur(p)->text.ptr,
+                        (int)opt_name_tok->text.len, opt_name_tok->text.ptr);
+        return false;
+    }
 
     for (;;) {
         const CevToken *tok = cur(p);
@@ -3440,6 +3557,41 @@ static bool parse_struct_modifiers(Parser *p,
                 return false;
             }
             is_packed = true;
+            advance(p);
+            continue;
+        }
+        if (tok->kind == TOK_IDENT && cev_str_eq_cstr(tok->text, "opaque")) {
+            if (is_opaque) {
+                cev_diag_errorf(p->diags, tok->span, "duplicate 'opaque' modifier on struct");
+                return false;
+            }
+            is_opaque = true;
+            advance(p);
+            continue;
+        }
+        if (tok->kind == TOK_IDENT && cev_str_eq_cstr(tok->text, "noncopyable")) {
+            if (own == CEV_OWN_NONCOPYABLE) {
+                cev_diag_errorf(p->diags, tok->span, "duplicate 'noncopyable' modifier on struct");
+                return false;
+            }
+            if (own == CEV_OWN_MUST_CONSUME) {
+                cev_diag_errorf(p->diags, tok->span, "'must_consume' already implies 'noncopyable'; remove redundant 'noncopyable'");
+                return false;
+            }
+            own = CEV_OWN_NONCOPYABLE;
+            advance(p);
+            continue;
+        }
+        if (tok->kind == TOK_IDENT && cev_str_eq_cstr(tok->text, "must_consume")) {
+            if (own == CEV_OWN_MUST_CONSUME) {
+                cev_diag_errorf(p->diags, tok->span, "duplicate 'must_consume' modifier on struct");
+                return false;
+            }
+            if (own == CEV_OWN_NONCOPYABLE) {
+                cev_diag_errorf(p->diags, tok->span, "'must_consume' already implies 'noncopyable'; remove redundant 'noncopyable'");
+                return false;
+            }
+            own = CEV_OWN_MUST_CONSUME;
             advance(p);
             continue;
         }
@@ -3472,7 +3624,77 @@ static bool parse_struct_modifiers(Parser *p,
     }
 
     *out_is_packed = is_packed;
+    *out_is_opaque = is_opaque;
+    *out_own = own;
     *out_align_expr = align_expr;
+    return true;
+}
+
+static bool parse_enum_modifiers(Parser *p,
+                                 bool *out_is_opaque,
+                                 CevOwnership *out_own,
+                                 const CevToken *opt_name_tok) {
+    bool is_opaque = false;
+    CevOwnership own = CEV_OWN_COPYABLE;
+
+    if (opt_name_tok != NULL &&
+        (cev_str_eq_cstr(opt_name_tok->text, "opaque") ||
+         cev_str_eq_cstr(opt_name_tok->text, "noncopyable") ||
+         cev_str_eq_cstr(opt_name_tok->text, "must_consume")) &&
+        cur(p)->kind == TOK_IDENT) {
+        cev_diag_errorf(p->diags, cur(p)->span,
+                        "unexpected identifier '%.*s' after enum name '%.*s'; place '%.*s' after the enum name",
+                        (int)cur(p)->text.len, cur(p)->text.ptr,
+                        (int)opt_name_tok->text.len, opt_name_tok->text.ptr,
+                        (int)opt_name_tok->text.len, opt_name_tok->text.ptr);
+        return false;
+    }
+
+    for (;;) {
+        const CevToken *tok = cur(p);
+        if (tok->kind == TOK_LBRACE || tok->kind == TOK_COLON) {
+            break;
+        }
+        if (tok->kind == TOK_IDENT && cev_str_eq_cstr(tok->text, "opaque")) {
+            if (is_opaque) {
+                cev_diag_errorf(p->diags, tok->span, "duplicate 'opaque' modifier on enum");
+                return false;
+            }
+            is_opaque = true;
+            advance(p);
+            continue;
+        }
+        if (tok->kind == TOK_IDENT && cev_str_eq_cstr(tok->text, "noncopyable")) {
+            if (own == CEV_OWN_NONCOPYABLE) {
+                cev_diag_errorf(p->diags, tok->span, "duplicate 'noncopyable' modifier on enum");
+                return false;
+            }
+            if (own == CEV_OWN_MUST_CONSUME) {
+                cev_diag_errorf(p->diags, tok->span, "'must_consume' already implies 'noncopyable'; remove redundant 'noncopyable'");
+                return false;
+            }
+            own = CEV_OWN_NONCOPYABLE;
+            advance(p);
+            continue;
+        }
+        if (tok->kind == TOK_IDENT && cev_str_eq_cstr(tok->text, "must_consume")) {
+            if (own == CEV_OWN_MUST_CONSUME) {
+                cev_diag_errorf(p->diags, tok->span, "duplicate 'must_consume' modifier on enum");
+                return false;
+            }
+            if (own == CEV_OWN_NONCOPYABLE) {
+                cev_diag_errorf(p->diags, tok->span, "'must_consume' already implies 'noncopyable'; remove redundant 'noncopyable'");
+                return false;
+            }
+            own = CEV_OWN_MUST_CONSUME;
+            advance(p);
+            continue;
+        }
+        break;
+    }
+
+    *out_is_opaque = is_opaque;
+    *out_own = own;
     return true;
 }
 
@@ -3577,8 +3799,10 @@ static CevStructDecl *parse_struct_decl(Parser *p) {
     }
     advance(p);
     bool is_packed = false;
+    bool is_opaque = false;
+    CevOwnership decl_own = CEV_OWN_COPYABLE;
     CevExpr *align_expr = NULL;
-    if (!parse_struct_modifiers(p, &is_packed, &align_expr, name)) return NULL;
+    if (!parse_struct_modifiers(p, &is_packed, &is_opaque, &decl_own, &align_expr, name)) return NULL;
     CevStructField *fields = NULL;
     size_t count = 0u;
     CevStructPadding *paddings = NULL;
@@ -3589,6 +3813,8 @@ static CevStructDecl *parse_struct_decl(Parser *p) {
     if (st == NULL) return NULL;
     st->name = name->text;
     st->is_packed = is_packed;
+    st->is_opaque = is_opaque;
+    st->declared_ownership = decl_own;
     st->align_expr = align_expr;
     st->explicit_align = 0u;
     st->fields = fields;
@@ -3708,6 +3934,10 @@ static CevEnumDecl *parse_enum_decl(Parser *p) {
     }
     advance(p);
 
+    bool is_opaque = false;
+    CevOwnership decl_own = CEV_OWN_COPYABLE;
+    if (!parse_enum_modifiers(p, &is_opaque, &decl_own, name)) return NULL;
+
     CevType *tag_ty = NULL;
     if (match(p, TOK_COLON)) {
         tag_ty = parse_type(p);
@@ -3724,6 +3954,8 @@ static CevEnumDecl *parse_enum_decl(Parser *p) {
     CevEnumDecl *ed = alloc_node(p, sizeof(CevEnumDecl));
     if (ed == NULL) return NULL;
     ed->name = name->text;
+    ed->is_opaque = is_opaque;
+    ed->declared_ownership = decl_own;
     ed->tag_type = tag_ty;
     ed->resolved_tag_type = NULL;
     ed->variants = variants;

@@ -1,0 +1,9 @@
+// EXPECT-ERROR: 'await.any' cannot race branches returning noncopyable type
+struct Handle noncopyable { fd: i32 }
+fn make1() Handle { return Handle{ fd: 1 }; }
+fn make2() Handle { return Handle{ fd: 2 }; }
+fn main() i32 {
+    const h = await.any(make1(), make2());
+    @forget(move h);
+    return 0;
+}

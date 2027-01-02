@@ -326,8 +326,8 @@ fn main() i32 {
     const w_src: Wire = Wire { kind: 42, len: -123456789 };
     const w_json = json.stringify(alloc, w_src);
     switch (w_json) {
-        case .Ok(js): {
-            const w_parsed = json.parse_strict(Wire, alloc, buf.as_str(js.&));
+        case .Ok(js.&): {
+            const w_parsed = json.parse_strict(Wire, alloc, buf.as_str(js));
             switch (w_parsed) {
                 case .Ok(wp): {
                     if (wp.kind != 42 || wp.len != -123456789) { return fail(80); }
@@ -341,8 +341,8 @@ fn main() i32 {
     const c_src: Counter = Counter { hits: 99, misses: 1 };
     const c_json = json.stringify(alloc, c_src);
     switch (c_json) {
-        case .Ok(js): {
-            const c_parsed = json.parse_strict(Counter, alloc, buf.as_str(js.&));
+        case .Ok(js.&): {
+            const c_parsed = json.parse_strict(Counter, alloc, buf.as_str(js));
             switch (c_parsed) {
                 case .Ok(cp): {
                     if (cp.hits != 99 || cp.misses != 1) { return fail(83); }

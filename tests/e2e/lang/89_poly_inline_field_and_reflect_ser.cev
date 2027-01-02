@@ -141,9 +141,9 @@ sync fn count_user_ints(u: User) usize {
 
 sync fn serialize_user(alloc: mem.Allocator, u: User) buf.Buf ! mem.AllocError {
     var b: buf.Buf = buf.new(alloc);
-    errdefer { buf.deinit(b.&); }
+    errdefer { buf.deinit(move b); }
     dump_any(b.&, u)!;
-    return .Ok(b);
+    return .Ok(move b);
 }
 
 fn main() i32 {
@@ -175,13 +175,13 @@ fn main() i32 {
     // 4. Zero-DOM recursive reflection serializer
     const a: mem.Allocator = mem.mi_allocator();
     var sb: buf.Buf = serialize_user(a, u).@unwrap();
-    defer { buf.deinit(sb.&); }
+    defer { buf.deinit(move sb); }
     const expect_user: str = "User{name=ada,age=36,active=true,addr=Addr{city=sf,zip=94107}}";
     if (@not(str.eql(buf.as_str(sb.&), expect_user))) { return 7; }
 
     // 5. Heterogeneous args... tuple pack (multi-arg, 0-arg, nested tuple, in-place mutation)
     var fb: buf.Buf = buf.new(a);
-    defer { buf.deinit(fb.&); }
+    defer { buf.deinit(move fb); }
     format_all(fb.&).@unwrap();
     if (buf.as_str(fb.&).len != 0) { return 8; }
     const pair = (10.@cast(i32), 20.@cast(u16));

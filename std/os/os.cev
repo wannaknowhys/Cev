@@ -27,7 +27,7 @@ handler (mem.AllocError) OsError {
     return .OutOfMemory;
 }
 
-pub struct Args {
+pub struct Args opaque noncopyable {
     items: [] str,
     raw: [] u8,
     alloc: mem.Allocator,
@@ -38,7 +38,7 @@ pub struct EnvVar {
     value: str,
 }
 
-pub struct EnvList {
+pub struct EnvList opaque noncopyable {
     items: [] EnvVar,
     raw: [] u8,
     alloc: mem.Allocator,
@@ -61,6 +61,14 @@ enum EnvReply {
 typedef EnvHandle = reentrant(EnvCmd) EnvReply ! OsError;
 
 global var g_env_svc: ?EnvHandle = null;
+
+pub inline fn args_slice(a: .* const Args) [] const str {
+    return a.*.items;
+}
+
+pub inline fn env_slice(e: .* const EnvList) [] const EnvVar {
+    return e.*.items;
+}
 
 extern sync fn cev_os_io_err_kind(os_err: i32) i32;
 extern sync fn cev_os_args_pack(out_buf: ?.* u8, cap: u64, out_needed: .* u64, out_count: .* u64) i32;
@@ -110,15 +118,16 @@ sync fn env_get_impl(alloc: mem.Allocator, name: str) buf.Buf ! OsError {
     for (_ in 0..4) {
         const cap: usize = needed.@cast(usize);
         var b: buf.Buf = buf.with_capacity(alloc, cap)!;
-        errdefer { buf.deinit(b.&); }
+        errdefer { buf.deinit(move b); }
         var got_need: u64 = 0;
-        const rc: i32 = cev_os_env_get(name.ptr, name.len.@cast(u64), b.data.ptr, cap.@cast(u64), got_need.&);
+        const spare: [] u8 = buf.spare_mut(b.&);
+        const rc: i32 = cev_os_env_get(name.ptr, name.len.@cast(u64), spare.ptr, cap.@cast(u64), got_need.&);
         if (rc == 0) {
-            b.len = got_need.@cast(usize);
-            return .Ok(b);
+            buf.set_len(b.&, got_need.@cast(usize));
+            return .Ok(move b);
         }
         if (rc == -2) {
-            buf.deinit(b.&);
+            buf.deinit(move b);
             needed = got_need;
         } else {
             return map_proc_err(rc);
@@ -214,8 +223,8 @@ reentrant fn env_service() (EnvCmd) EnvReply ! OsError {
             case .Get(pair): {
                 const (alloc, name) = pair;
                 const res: buf.Buf ! OsError = env_get_impl(alloc, name);
-                switch (res) {
-                    case .Ok(b): { reply .Ok(.One(b)); }
+                switch (move res) {
+                    case .Ok(b): { reply .Ok(.One(move b)); }
                     case .NotFound: { reply .NotFound; }
                     case .Permission: { reply .Permission; }
                     case .Invalid: { reply .Invalid; }
@@ -226,8 +235,8 @@ reentrant fn env_service() (EnvCmd) EnvReply ! OsError {
             }
             case .All(alloc): {
                 const res: EnvList ! OsError = env_all_impl(alloc);
-                switch (res) {
-                    case .Ok(list): { reply .Ok(.List(list)); }
+                switch (move res) {
+                    case .Ok(list): { reply .Ok(.List(move list)); }
                     case .NotFound: { reply .NotFound; }
                     case .Permission: { reply .Permission; }
                     case .Invalid: { reply .Invalid; }
@@ -277,8 +286,8 @@ pub fn env_get(alloc: mem.Allocator, name: str) buf.Buf ! OsError {
         return .Invalid;
     }
     const r: EnvReply = g_env_svc.?(.Get((alloc, name)))!;
-    switch (r) {
-        case .One(b): { return .Ok(b); }
+    switch (move r) {
+        case .One(b): { return .Ok(move b); }
         else: { return .Invalid; }
     }
 }
@@ -288,22 +297,21 @@ pub fn env(alloc: mem.Allocator) EnvList ! OsError {
         return .Invalid;
     }
     const r: EnvReply = g_env_svc.?(.All(alloc))!;
-    switch (r) {
-        case .List(list): { return .Ok(list); }
+    switch (move r) {
+        case .List(list): { return .Ok(move list); }
         else: { return .Invalid; }
     }
 }
 
-pub inline fn free_env(e: .* EnvList) {
-    if (e.*.items.len > 0) {
-        const bytes: [] u8 = e.*.items.ptr.@cast(.* u8)[0..(e.*.items.len * @size(EnvVar))];
-        mem.free(e.*.alloc, bytes, @align(EnvVar));
+pub inline fn free_env(e: EnvList) {
+    const { items, raw, alloc } = move e;
+    if (items.len > 0) {
+        const bytes: [] u8 = items.ptr.@cast(.* u8)[0..(items.len * @size(EnvVar))];
+        mem.free(alloc, bytes, @align(EnvVar));
     }
-    if (e.*.raw.len > 0) {
-        mem.free(e.*.alloc, e.*.raw, 1);
+    if (raw.len > 0) {
+        mem.free(alloc, raw, 1);
     }
-    e.*.items = [];
-    e.*.raw = [];
 }
 
 pub inline fn set_env(name: str, val: str) void ! OsError {
@@ -390,16 +398,15 @@ pub sync fn args(alloc: mem.Allocator) Args ! OsError {
     });
 }
 
-pub inline fn free_args(a: .* Args) {
-    if (a.*.items.len > 0) {
-        const bytes: [] u8 = a.*.items.ptr.@cast(.* u8)[0..(a.*.items.len * @size(str))];
-        mem.free(a.*.alloc, bytes, @align(str));
+pub inline fn free_args(a: Args) {
+    const { items, raw, alloc } = move a;
+    if (items.len > 0) {
+        const bytes: [] u8 = items.ptr.@cast(.* u8)[0..(items.len * @size(str))];
+        mem.free(alloc, bytes, @align(str));
     }
-    if (a.*.raw.len > 0) {
-        mem.free(a.*.alloc, a.*.raw, 1);
+    if (raw.len > 0) {
+        mem.free(alloc, raw, 1);
     }
-    a.*.items = [];
-    a.*.raw = [];
 }
 
 pub sync fn cwd(alloc: mem.Allocator) buf.Buf ! OsError {
@@ -415,15 +422,16 @@ pub sync fn cwd(alloc: mem.Allocator) buf.Buf ! OsError {
     for (_ in 0..4) {
         const cap: usize = needed.@cast(usize);
         var b: buf.Buf = buf.with_capacity(alloc, cap)!;
-        errdefer { buf.deinit(b.&); }
+        errdefer { buf.deinit(move b); }
         var got_need: u64 = 0;
-        const rc: i32 = cev_os_cwd_get(b.data.ptr, cap.@cast(u64), got_need.&);
+        const spare: [] u8 = buf.spare_mut(b.&);
+        const rc: i32 = cev_os_cwd_get(spare.ptr, cap.@cast(u64), got_need.&);
         if (rc == 0) {
-            b.len = got_need.@cast(usize);
-            return .Ok(b);
+            buf.set_len(b.&, got_need.@cast(usize));
+            return .Ok(move b);
         }
         if (rc == -2) {
-            buf.deinit(b.&);
+            buf.deinit(move b);
             needed = got_need;
         } else {
             return map_proc_err(rc);

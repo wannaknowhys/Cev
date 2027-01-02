@@ -311,7 +311,7 @@ fn main() i32 {
         const rc: i32 = fuzz_allocator(fa, 123456789 + (round * 997), 500, 320);
         if (rc != 0) { return rc; }
         mem.fixed_buffer_reset(fba.&);
-        if (fba.end_index != 0) { return 50; }
+        if (mem.fixed_buffer_used(fba.&) != 0) { return 50; }
         round += 1;
     }
 
@@ -332,7 +332,7 @@ fn main() i32 {
         mem.arena_reset(arena.&);
         round += 1;
     }
-    mem.arena_deinit(arena.&);
+    mem.arena_deinit(move arena);
     if (cc.allocs != cc.frees) { return 51; }
     if (cc.live_bytes != 0) { return 52; }
 

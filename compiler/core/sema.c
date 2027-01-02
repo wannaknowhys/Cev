@@ -5,6 +5,7 @@
 #include "sema_pattern.h"
 #include "sema_callgraph.h"
 #include "comptime.h"
+#include "mir.h"
 #include "num_lit.h"
 #include "type_layout.h"
 
@@ -55,6 +56,151 @@ static SemaType *with_const(Sema *s, SemaType *base) {
     return copy;
 }
 
+static SemaType *without_const(Sema *s, SemaType *t) {
+    if (t == NULL || !t->is_const) return t;
+    SemaType *copy = cev_arena_alloc(s->arena, sizeof(SemaType), sizeof(void *));
+    if (copy == NULL) {
+        s->diags->oom = true;
+        return NULL;
+    }
+    *copy = *t;
+    copy->is_const = false;
+    return copy;
+}
+
+CevOwnership cev_type_ownership(const SemaType *t) {
+    if (t == NULL) return CEV_OWN_COPYABLE;
+    switch (t->kind) {
+    case STY_STRUCT: {
+        CevStructDecl *sd = t->as.strct.decl;
+        if (sd == NULL) return CEV_OWN_COPYABLE;
+        if (sd->own_state == 2u) return sd->effective_ownership;
+        if (sd->own_state == 1u) return sd->declared_ownership;
+        sd->own_state = 1u;
+        CevOwnership own = sd->declared_ownership;
+        bool all_ready = true;
+        for (size_t i = 0u; i < sd->field_count; i++) {
+            if (sd->fields[i].resolved_type == NULL) {
+                all_ready = false;
+                continue;
+            }
+            CevOwnership fo = cev_type_ownership(sd->fields[i].resolved_type);
+            if (fo > own) own = fo;
+        }
+        if (all_ready) {
+            sd->effective_ownership = own;
+            sd->own_state = 2u;
+        } else {
+            sd->own_state = 0u;
+        }
+        return own;
+    }
+    case STY_ENUM: {
+        CevEnumDecl *ed = t->as.enm.decl;
+        if (ed == NULL) return CEV_OWN_COPYABLE;
+        if (ed->own_state == 2u) return ed->effective_ownership;
+        if (ed->own_state == 1u) return ed->declared_ownership;
+        ed->own_state = 1u;
+        CevOwnership own = ed->declared_ownership;
+        bool all_ready = true;
+        if (ed->is_result) {
+            CevOwnership oko = cev_type_ownership(ed->result_ok_type);
+            CevOwnership ero = cev_type_ownership(ed->result_err_type);
+            if (oko > own) own = oko;
+            if (ero > own) own = ero;
+        } else {
+            for (size_t i = 0u; i < ed->variant_count; i++) {
+                if (ed->variants[i].payload_type != NULL &&
+                    ed->variants[i].resolved_payload == NULL) {
+                    all_ready = false;
+                    continue;
+                }
+                if (ed->variants[i].resolved_payload != NULL) {
+                    CevOwnership vo = cev_type_ownership(ed->variants[i].resolved_payload);
+                    if (vo > own) own = vo;
+                }
+            }
+        }
+        if (all_ready) {
+            ed->effective_ownership = own;
+            ed->own_state = 2u;
+        } else {
+            ed->own_state = 0u;
+        }
+        return own;
+    }
+    case STY_TUPLE: {
+        CevOwnership own = CEV_OWN_COPYABLE;
+        for (size_t i = 0u; i < t->as.tuple.elem_count; i++) {
+            CevOwnership eo = cev_type_ownership(t->as.tuple.elems[i]);
+            if (eo > own) own = eo;
+        }
+        return own;
+    }
+    case STY_ARRAY:
+        return cev_type_ownership(t->as.array.elem);
+    case STY_OPT:
+        return cev_type_ownership(t->as.opt.inner);
+    default:
+        return CEV_OWN_COPYABLE;
+    }
+}
+
+static bool sema_check_opaque_struct(Sema *s, const CevStructDecl *sd, CevSpan span, const char *action) {
+    if (sd == NULL || !sd->is_opaque || sd->pkg_id == s->cur_pkg_id) {
+        return true;
+    }
+    cev_diag_errorf(s->diags, span,
+                    "cannot %s opaque struct '%.*s' outside its defining package",
+                    action, (int)sd->name.len, sd->name.ptr);
+    return false;
+}
+
+static bool sema_check_opaque_enum(Sema *s, const CevEnumDecl *ed, CevSpan span, const char *action) {
+    if (ed == NULL || !ed->is_opaque || ed->pkg_id == s->cur_pkg_id) {
+        return true;
+    }
+    cev_diag_errorf(s->diags, span,
+                    "cannot %s opaque enum '%.*s' outside its defining package",
+                    action, (int)ed->name.len, ed->name.ptr);
+    return false;
+}
+
+static void init_builtin_ownership_enum(Sema *s) {
+    if (s->prog == NULL) return;
+    if (s->prog->builtin_ownership_enum != NULL) return;
+    CevEnumDecl *ed = cev_arena_alloc(s->arena, sizeof(CevEnumDecl), sizeof(void *));
+    CevEnumVariant *vars = cev_arena_alloc(s->arena, 3u * sizeof(CevEnumVariant), sizeof(void *));
+    if (ed == NULL || vars == NULL) {
+        s->diags->oom = true;
+        return;
+    }
+    memset(ed, 0, sizeof(*ed));
+    memset(vars, 0, 3u * sizeof(CevEnumVariant));
+    ed->name = cev_str_from("Ownership", 9u);
+    ed->link_name = cev_str_from("__cev_builtin_Ownership", 23u);
+    ed->is_pub = true;
+    ed->resolved_tag_type = s->ty_u8;
+    ed->variants = vars;
+    ed->variant_count = 3u;
+    ed->has_payload = false;
+    ed->layout_state = 2u;
+    ed->layout_size = 1u;
+    ed->layout_align = 1u;
+
+    static const char *const names[3] = { "Copyable", "NonCopyable", "MustConsume" };
+    for (size_t i = 0u; i < 3u; i++) {
+        vars[i].name = cev_str_from(names[i], strlen(names[i]));
+        vars[i].tag_signed = (int64_t)i;
+        vars[i].tag_unsigned = (uint64_t)i;
+    }
+    SemaType *et = make_type(s, STY_ENUM);
+    if (et == NULL) return;
+    et->as.enm.decl = ed;
+    ed->resolved_type = et;
+    s->prog->builtin_ownership_enum = ed;
+}
+
 static void init_builtin_types(Sema *s) {
     s->ty_void = make_type(s, STY_VOID);
     s->ty_anyopaque = make_type(s, STY_ANYOPAQUE);
@@ -80,6 +226,7 @@ static void init_builtin_types(Sema *s) {
     s->ty_null = make_type(s, STY_NULL);
     s->ty_untyped_dot_variant = make_type(s, STY_UNTYPED_DOT_VARIANT);
     s->ty_untyped_empty_slice = make_type(s, STY_UNTYPED_EMPTY_SLICE);
+    init_builtin_ownership_enum(s);
 }
 
 static bool is_untyped_kind(SemaTypeKind k) {
@@ -462,6 +609,11 @@ static bool declare_var(Sema *s,
 
     size_t lid = 0u;
     if (s->cur_fn != NULL) {
+        if (cev_type_ownership(type) > CEV_OWN_COPYABLE ||
+            (type != NULL && type->kind == STY_PTR && cev_type_ownership(type->as.ptr.inner) > CEV_OWN_COPYABLE) ||
+            (type != NULL && type->kind == STY_SLICE && cev_type_ownership(type->as.slice.elem) > CEV_OWN_COPYABLE)) {
+            s->cur_fn->uses_ownership_check = true;
+        }
         lid = s->cur_fn->local_count;
         size_t new_count = lid + 1u;
         size_t old_cap = 1u;
@@ -726,7 +878,12 @@ static CevEnumDecl *resolve_enum_name_in_pkg(Sema *s,
 }
 
 static CevEnumDecl *resolve_enum_name(Sema *s, CevStr name) {
-    return resolve_enum_name_in_pkg(s, s->cur_pkg_id, name, false, (CevSpan){0, 0, 0, 0, 0}, NULL);
+    CevEnumDecl *ed = resolve_enum_name_in_pkg(s, s->cur_pkg_id, name, false, (CevSpan){0, 0, 0, 0, 0}, NULL);
+    if (ed == NULL && s->prog->builtin_ownership_enum != NULL &&
+        cev_str_eq_cstr(name, "Ownership")) {
+        return s->prog->builtin_ownership_enum;
+    }
+    return ed;
 }
 
 static bool find_enum_variant(const CevEnumDecl *ed, CevStr vname, size_t *out_idx) {
@@ -1149,6 +1306,10 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
                 return resolve_typedef_idx(s, i);
             }
         }
+        if (s->prog->builtin_ownership_enum != NULL &&
+            cev_str_eq_cstr(n, "Ownership")) {
+            return s->prog->builtin_ownership_enum->resolved_type;
+        }
         cev_diag_errorf(s->diags, t->span, "unknown type '%.*s'", (int)n.len, n.ptr);
         return NULL;
     }
@@ -1453,6 +1614,12 @@ static SemaType *resolve_type(Sema *s, const CevType *t) {
 }
 
 static bool check_c_abi_type(Sema *s, const SemaType *t, bool allow_void, CevSpan span) {
+    if (t != NULL && cev_type_ownership(t) > CEV_OWN_COPYABLE) {
+        cev_diag_errorf(s->diags, span,
+                        "noncopyable type '%s' cannot be passed or returned by value across 'extern' boundary (use '.*')",
+                        type_str(s, t));
+        return false;
+    }
     return cev_sema_check_c_abi_type(s->arena, s->diags, t, allow_void, span);
 }
 
@@ -1691,6 +1858,7 @@ static bool coerce_expr(Sema *s, CevExpr *e, SemaType *target) {
         }
         if (e->kind == EXPR_DOT_VARIANT) {
             CevEnumDecl *ed = target->as.enm.decl;
+            if (!sema_check_opaque_enum(s, ed, e->span, "construct variant of")) return false;
             size_t vidx = ed->variant_count;
             for (size_t i = 0u; i < ed->variant_count; i++) {
                 if (cev_str_eq(ed->variants[i].name, e->as.dot_variant.variant_name)) {
@@ -3010,6 +3178,9 @@ static bool check_switch_pat_rec(Sema *s,
     }
 
     CevEnumDecl *ed = target_ty->as.enm.decl;
+    if (!sema_check_opaque_enum(s, ed, pat->span, "pattern-match variants of")) {
+        return false;
+    }
     if (pat->has_type_name) {
         CevEnumDecl *pd = NULL;
         if (pat->pkg_alias.len > 0u) {
@@ -3115,6 +3286,29 @@ static SemaType *check_switch_expr(Sema *s, CevExpr *e) {
     }
     e->as.switch_expr.cond_is_ptr = cond_is_ptr;
 
+    bool is_move_sw = e->as.switch_expr.is_move;
+    if (is_move_sw) {
+        if (s->cur_fn != NULL) s->cur_fn->uses_ownership_check = true;
+        if (cond_is_ptr) {
+            cev_diag_errorf(s->diags, cond->span,
+                            "cannot use 'switch (move ...)' on a pointer '%s'",
+                            type_str(s, ct));
+            return NULL;
+        }
+        if ((cond->kind == EXPR_IDENT && cond->as.ident.is_global) ||
+            (cond->kind == EXPR_POSTFIX_FIELD && cond->as.field.is_pkg_global)) {
+            cev_diag_errorf(s->diags, cond->span,
+                            "cannot move out of global variable in 'switch (move ...)' (use '@replace')");
+            return NULL;
+        }
+        if (cond->is_lvalue && cond->kind != EXPR_IDENT &&
+            cev_type_ownership(val_ty) > CEV_OWN_COPYABLE) {
+            cev_diag_errorf(s->diags, cond->span,
+                            "cannot partially move out of field/element/pointer in 'switch (move ...)' (use destructuring or '@replace')");
+            return NULL;
+        }
+    }
+
     bool needs_matrix = (val_ty->kind == STY_TUPLE || val_ty->kind == STY_BOOL || val_ty->kind == STY_VOID);
     CevPatMatrix *mat = cev_pat_matrix_create(s->arena, s->diags, val_ty);
     if (mat == NULL) return NULL;
@@ -3155,6 +3349,13 @@ static SemaType *check_switch_expr(Sema *s, CevExpr *e) {
                 }
                 arm->else_bind_type = with_const(s, val_ty->as.enm.decl->result_err_type);
                 if (arm->else_bind_type == NULL) return NULL;
+                if (!is_move_sw && cond->is_lvalue && !cond_is_ptr &&
+                    cev_type_ownership(arm->else_bind_type) > CEV_OWN_COPYABLE) {
+                    cev_diag_errorf(s->diags, arm->else_bind_span,
+                                    "cannot bind noncopyable value '%.*s' by value in borrowed 'switch'; use 'switch (move ...)'",
+                                    (int)arm->else_bind_name.len, arm->else_bind_name.ptr);
+                    return NULL;
+                }
                 has_else_bind = true;
                 else_bind_arm = arm;
             }
@@ -3248,6 +3449,21 @@ static SemaType *check_switch_expr(Sema *s, CevExpr *e) {
                 arm->arm_bind_count = b0->count;
                 for (size_t k = 0u; k < b0->count; k++) {
                     CevSwitchPat *p0 = b0->leaf_pats[k];
+                    if (is_move_sw && p0->bind_kind == SBIND_PTR) {
+                        cev_diag_errorf(s->diags, p0->bind_span,
+                                        "pointer binding '%.*s.&' is not allowed in consuming 'switch (move ...)'",
+                                        (int)p0->bind_name.len, p0->bind_name.ptr);
+                        return NULL;
+                    }
+                    if (!is_move_sw && cond->is_lvalue && !cond_is_ptr &&
+                        p0->bind_kind == SBIND_VAL &&
+                        cev_type_ownership(p0->resolved_bind_type) > CEV_OWN_COPYABLE) {
+                        cev_diag_errorf(s->diags, p0->bind_span,
+                                        "cannot bind noncopyable value '%.*s' by value in borrowed 'switch'; use pointer binding '%.*s.&' or 'switch (move ...)'",
+                                        (int)p0->bind_name.len, p0->bind_name.ptr,
+                                        (int)p0->bind_name.len, p0->bind_name.ptr);
+                        return NULL;
+                    }
                     arm->arm_binds[k].name = p0->bind_name;
                     arm->arm_binds[k].span = p0->bind_span;
                     arm->arm_binds[k].is_ptr = (p0->bind_kind == SBIND_PTR);
@@ -3432,6 +3648,7 @@ static bool is_const_global_init(const CevExpr *e) {
     case EXPR_NULL:
     case EXPR_TYPE_SIZE:
     case EXPR_TYPE_ALIGN:
+    case EXPR_TYPE_OWNERSHIP:
     case EXPR_TYPE_INFO:
     case EXPR_TYPE_OF:
     case EXPR_POSTFIX_SIZE:
@@ -3646,6 +3863,29 @@ static CevExpr *ct_make_type_info_expr(Sema *s, SemaType *target_ty, CevSpan spa
 
 static CevExpr *ct_make_const_expr_from_val(Sema *s, const CtVal *v, CevSpan span) {
     if (v->kind == CTV_INT) {
+        if (v->ty != NULL && v->ty->kind == STY_ENUM) {
+            CevEnumDecl *ed = v->ty->as.enm.decl;
+            if (ed != NULL && !ed->has_payload) {
+                for (size_t vi = 0u; vi < ed->variant_count; vi++) {
+                    bool match = ed->resolved_tag_type->as.int_ty.is_signed
+                                     ? (ed->variants[vi].tag_signed == v->i64)
+                                     : (ed->variants[vi].tag_unsigned == v->u64);
+                    if (match) {
+                        CevExpr *ee = cev_arena_alloc(s->arena, sizeof(CevExpr), sizeof(void *));
+                        if (ee == NULL) { s->diags->oom = true; return NULL; }
+                        memset(ee, 0, sizeof(*ee));
+                        ee->kind = EXPR_POSTFIX_FIELD;
+                        ee->span = span;
+                        ee->as.field.is_enum_val = true;
+                        ee->as.field.enum_decl = ed;
+                        ee->as.field.variant_idx = vi;
+                        ee->as.field.field = ed->variants[vi].name;
+                        ee->sema_type = v->ty;
+                        return ee;
+                    }
+                }
+            }
+        }
         CevExpr *ie = ct_make_int_expr(s, v->u64, v->i64, v->is_signed, span);
         if (ie == NULL) return NULL;
         if (v->ty != NULL && v->ty->kind == STY_INT) {
@@ -5686,7 +5926,8 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                     if (ce == NULL) return NULL;
                     *e = *ce;
                     if (ctv->val.kind == CTV_ARRAY ||
-                        (ctv->val.kind == CTV_TYPE_NODE && ctv->val.bval)) {
+                        (ctv->val.kind == CTV_TYPE_NODE && ctv->val.bval) ||
+                        (e->kind == EXPR_POSTFIX_FIELD && e->as.field.is_enum_val)) {
                         return e->sema_type;
                     }
                     SemaType *rt = check_expr(s, e);
@@ -5818,6 +6059,7 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                             (int)sd->name.len, sd->name.ptr, (int)pn.len, pn.ptr);
             return NULL;
         }
+        if (!sema_check_opaque_struct(s, sd, e->span, "construct")) return NULL;
         bool *seen = NULL;
         if (sd->field_count > 0u) {
             seen = cev_arena_alloc(s->arena, sd->field_count * sizeof(bool), 1u);
@@ -6125,7 +6367,9 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                 CevExpr *ce = ct_make_const_expr_from_val(s, &icv, e->span);
                 if (ce == NULL) return NULL;
                 *e = *ce;
-                if (icv.kind == CTV_ARRAY || (icv.kind == CTV_TYPE_NODE && icv.bval)) {
+                if (icv.kind == CTV_ARRAY ||
+                    (icv.kind == CTV_TYPE_NODE && icv.bval) ||
+                    (e->kind == EXPR_POSTFIX_FIELD && e->as.field.is_enum_val)) {
                     return e->sema_type;
                 }
                 SemaType *rt = check_expr(s, e);
@@ -6392,6 +6636,7 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                             (int)sd->name.len, sd->name.ptr, (int)pn.len, pn.ptr);
             return NULL;
         }
+        if (!sema_check_opaque_struct(s, sd, e->span, "access field of")) return NULL;
         size_t found_idx = SIZE_MAX;
         for (size_t fi = 0u; fi < sd->field_count; fi++) {
             if (cev_str_eq(sd->fields[fi].name, fname)) {
@@ -6429,7 +6674,8 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                 CevExpr *ce = ct_make_const_expr_from_val(s, &fcv, e->span);
                 if (ce == NULL) return NULL;
                 *e = *ce;
-                if (fcv.kind == CTV_TYPE_NODE && fcv.bval) {
+                if ((fcv.kind == CTV_TYPE_NODE && fcv.bval) ||
+                    (e->kind == EXPR_POSTFIX_FIELD && e->as.field.is_enum_val)) {
                     return e->sema_type;
                 }
                 SemaType *rt = check_expr(s, e);
@@ -6455,6 +6701,7 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                                                            true, target->span, &priv_err);
                 if (priv_err) return NULL;
                 if (ed != NULL) {
+                    if (!sema_check_opaque_enum(s, ed, e->span, "construct variant of")) return NULL;
                     size_t vidx = 0u;
                     if (!find_enum_variant(ed, e->as.field.field, &vidx)) {
                         cev_diag_errorf(s->diags, e->span,
@@ -6567,6 +6814,7 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             }
             CevEnumDecl *ed = resolve_enum_name(s, target->as.ident.name);
             if (ed != NULL) {
+                if (!sema_check_opaque_enum(s, ed, e->span, "construct variant of")) return NULL;
                 size_t vidx = 0u;
                 if (!find_enum_variant(ed, e->as.field.field, &vidx)) {
                     cev_diag_errorf(s->diags, e->span,
@@ -6718,6 +6966,7 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                                 (int)sd->name.len, sd->name.ptr, (int)pn.len, pn.ptr);
                 return NULL;
             }
+            if (!sema_check_opaque_struct(s, sd, e->span, "access field of")) return NULL;
             for (size_t i = 0u; i < sd->field_count; i++) {
                 if (cev_str_eq(sd->fields[i].name, e->as.field.field)) {
                     SemaType *ft = sd->fields[i].resolved_type;
@@ -6922,6 +7171,49 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
         e->sema_type = s->ty_usize;
         return e->sema_type;
     }
+    case EXPR_TYPE_OWNERSHIP: {
+        SemaType *qt = e->as.type_query.resolved_type != NULL
+                           ? e->as.type_query.resolved_type
+                           : resolve_type(s, e->as.type_query.type);
+        if (qt == NULL) return NULL;
+        e->as.type_query.resolved_type = qt;
+        if (s->prog->builtin_ownership_enum == NULL ||
+            s->prog->builtin_ownership_enum->resolved_type == NULL) {
+            cev_diag_errorf(s->diags, e->span,
+                            "internal error: builtin 'Ownership' enum not initialized");
+            return NULL;
+        }
+        e->sema_type = s->prog->builtin_ownership_enum->resolved_type;
+        return e->sema_type;
+    }
+    case EXPR_MOVE: {
+        CevExpr *target = e->as.unary.target;
+        SemaType *tt = check_expr(s, target);
+        if (tt == NULL) return NULL;
+        if (!finalize_default_type(s, target)) return NULL;
+        tt = target->sema_type;
+        if (!target->is_lvalue) {
+            cev_diag_errorf(s->diags, e->span,
+                            "'move' requires a local variable lvalue, got a non-lvalue expression");
+            return NULL;
+        }
+        if ((target->kind == EXPR_IDENT && target->as.ident.is_global) ||
+            (target->kind == EXPR_POSTFIX_FIELD && target->as.field.is_pkg_global)) {
+            cev_diag_errorf(s->diags, e->span,
+                            "cannot 'move' from a global variable; use '@replace' with a mutable pointer");
+            return NULL;
+        }
+        if (target->kind != EXPR_IDENT && cev_type_ownership(tt) > CEV_OWN_COPYABLE) {
+            cev_diag_errorf(s->diags, e->span,
+                            "cannot partially 'move' noncopyable value out of a field, element, or pointer; use '@replace' or whole-aggregate destructuring");
+            return NULL;
+        }
+        if (s->cur_fn != NULL) s->cur_fn->uses_ownership_check = true;
+        e->sema_type = without_const(s, tt);
+        e->is_lvalue = false;
+        e->is_mutable = false;
+        return e->sema_type;
+    }
     case EXPR_TYPE_INFO: {
         if (!s->prog->reflect.resolved || s->prog->reflect.type_node_ptr_ty == NULL) {
             cev_diag_errorf(s->diags, e->span,
@@ -7047,6 +7339,7 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                                                            &priv_err);
                 if (priv_err) return NULL;
                 if (ed != NULL) {
+                    if (!sema_check_opaque_enum(s, ed, e->span, "construct variant of")) return NULL;
                     size_t vidx = 0u;
                     if (!find_enum_variant(ed, callee->as.field.field, &vidx)) {
                         cev_diag_errorf(s->diags, callee->span,
@@ -7531,6 +7824,59 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
                 }
                 e->sema_type = ret_ty;
             }
+            return e->sema_type;
+        }
+        if (cev_str_eq_cstr(name, "@replace")) {
+            if (e->as.builtin.arg_count != 2u) {
+                cev_diag_errorf(s->diags, e->span,
+                                "builtin '@replace' expects 2 arguments (ptr, new_val), got %zu",
+                                e->as.builtin.arg_count);
+                return NULL;
+            }
+            SemaType *at0 = check_expr(s, e->as.builtin.args[0]);
+            if (at0 == NULL) return NULL;
+            if (at0->kind != STY_PTR || at0->as.ptr.inner == NULL) {
+                cev_diag_errorf(s->diags, e->as.builtin.args[0]->span,
+                                "builtin '@replace' arg 1 expects a mutable pointer '.* T', got '%s'",
+                                type_str(s, at0));
+                return NULL;
+            }
+            if (at0->as.ptr.inner->is_const) {
+                cev_diag_errorf(s->diags, e->as.builtin.args[0]->span,
+                                "builtin '@replace' arg 1 must be a mutable pointer, got '%s'",
+                                type_str(s, at0));
+                return NULL;
+            }
+            if (at0->as.ptr.inner->kind == STY_ANYOPAQUE) {
+                cev_diag_errorf(s->diags, e->as.builtin.args[0]->span,
+                                "cannot '@replace' opaque pointee 'anyopaque'");
+                return NULL;
+            }
+            SemaType *elem = without_const(s, at0->as.ptr.inner);
+            if (elem == NULL) return NULL;
+            if (check_expr(s, e->as.builtin.args[1]) == NULL) return NULL;
+            if (!coerce_expr(s, e->as.builtin.args[1], elem)) return NULL;
+            if (s->cur_fn != NULL) s->cur_fn->uses_ownership_check = true;
+            e->sema_type = elem;
+            return e->sema_type;
+        }
+        if (cev_str_eq_cstr(name, "@forget")) {
+            if (e->as.builtin.arg_count != 1u) {
+                cev_diag_errorf(s->diags, e->span,
+                                "builtin '@forget' expects 1 argument (val), got %zu",
+                                e->as.builtin.arg_count);
+                return NULL;
+            }
+            SemaType *at0 = check_expr(s, e->as.builtin.args[0]);
+            if (at0 == NULL) return NULL;
+            if (!finalize_default_type(s, e->as.builtin.args[0])) return NULL;
+            if (e->as.builtin.args[0]->sema_type->kind == STY_VOID) {
+                cev_diag_errorf(s->diags, e->as.builtin.args[0]->span,
+                                "builtin '@forget' cannot take a 'void' value");
+                return NULL;
+            }
+            if (s->cur_fn != NULL) s->cur_fn->uses_ownership_check = true;
+            e->sema_type = s->ty_void;
             return e->sema_type;
         }
         if (cev_str_eq_cstr(name, "@__sleep_ms")) {
@@ -8128,6 +8474,12 @@ static SemaType *check_expr(Sema *s, CevExpr *e) {
             }
         }
         if (is_any) {
+            if (cev_type_ownership(first_t) > CEV_OWN_COPYABLE) {
+                cev_diag_errorf(s->diags, e->span,
+                                "'await.any' cannot race branches returning noncopyable type '%s' (losing branch results would be discarded)",
+                                type_str(s, first_t));
+                return NULL;
+            }
             e->sema_type = first_t;
             return first_t;
         }
@@ -8165,7 +8517,7 @@ static bool resolve_destruct_pat_hint(Sema *s,
                                       CevDestructPat *pat,
                                       CevExpr *init_expr,
                                       SemaType **out_ty) {
-    if (!pat->is_tuple) {
+    if (pat->kind == DESTRUCT_LEAF) {
         if (pat->type != NULL) {
             SemaType *ann = resolve_type(s, pat->type);
             if (ann == NULL) return false;
@@ -8184,11 +8536,20 @@ static bool resolve_destruct_pat_hint(Sema *s,
         *out_ty = NULL;
         return true;
     }
+    if (pat->kind == DESTRUCT_STRUCT || pat->kind == DESTRUCT_ARRAY) {
+        if (init_expr != NULL) {
+            if (!finalize_default_type(s, init_expr)) return false;
+            *out_ty = init_expr->sema_type;
+            return true;
+        }
+        *out_ty = NULL;
+        return true;
+    }
     if (pat->elem_count == 0u) {
         if (init_expr != NULL) {
             if (!coerce_expr(s, init_expr, s->ty_void)) return false;
         }
-        pat->resolved_tuple_type = s->ty_void;
+        pat->resolved_agg_type = s->ty_void;
         *out_ty = s->ty_void;
         return true;
     }
@@ -8211,7 +8572,7 @@ static bool resolve_destruct_pat_hint(Sema *s,
         tup->as.tuple.elems = elems;
         tup->as.tuple.elem_count = pat->elem_count;
         init_expr->sema_type = tup;
-        pat->resolved_tuple_type = tup;
+        pat->resolved_agg_type = tup;
         *out_ty = tup;
         return true;
     }
@@ -8229,7 +8590,7 @@ static bool bind_destruct_pat(Sema *s,
                               SemaType *val_ty,
                               bool is_const) {
     if (val_ty == NULL) return false;
-    if (!pat->is_tuple) {
+    if (pat->kind == DESTRUCT_LEAF) {
         SemaType *ann = val_ty;
         if (pat->type != NULL) {
             ann = pat->resolved_type != NULL ? pat->resolved_type : resolve_type(s, pat->type);
@@ -8262,6 +8623,92 @@ static bool bind_destruct_pat(Sema *s,
         s->scope->vars[s->scope->count - 1u].check_unused = true;
         return true;
     }
+    if (pat->kind == DESTRUCT_STRUCT) {
+        if (val_ty->kind != STY_STRUCT) {
+            cev_diag_errorf(s->diags, pat->span,
+                            "struct destructuring requires a struct value, got '%s'",
+                            type_str(s, val_ty));
+            return false;
+        }
+        const CevStructDecl *sd = val_ty->as.strct.decl;
+        if (sd->pkg_id != s->cur_pkg_id && !sd->is_pub) {
+            CevStr pn = pkg_display_name(s, sd->pkg_id);
+            cev_diag_errorf(s->diags, pat->span,
+                            "cannot destructure private struct '%.*s' from package '%.*s'",
+                            (int)sd->name.len, sd->name.ptr, (int)pn.len, pn.ptr);
+            return false;
+        }
+        if (!sema_check_opaque_struct(s, sd, pat->span, "destructure")) return false;
+        bool *seen = NULL;
+        if (sd->field_count > 0u) {
+            seen = cev_arena_alloc(s->arena, sd->field_count * sizeof(bool), 1u);
+            if (seen == NULL) {
+                s->diags->oom = true;
+                return false;
+            }
+        }
+        pat->resolved_agg_type = val_ty;
+        for (size_t i = 0u; i < pat->elem_count; i++) {
+            CevDestructPat *fp = &pat->elems[i];
+            size_t found_idx = SIZE_MAX;
+            for (size_t j = 0u; j < sd->field_count; j++) {
+                if (cev_str_eq(sd->fields[j].name, fp->field_name)) {
+                    found_idx = j;
+                    break;
+                }
+            }
+            if (found_idx == SIZE_MAX) {
+                cev_diag_errorf(s->diags, fp->span,
+                                "struct '%.*s' has no field '%.*s'",
+                                (int)sd->name.len, sd->name.ptr,
+                                (int)fp->field_name.len, fp->field_name.ptr);
+                return false;
+            }
+            if (seen[found_idx]) {
+                cev_diag_errorf(s->diags, fp->span,
+                                "duplicate field '%.*s' in struct destructuring",
+                                (int)fp->field_name.len, fp->field_name.ptr);
+                return false;
+            }
+            seen[found_idx] = true;
+            fp->resolved_field_idx = found_idx;
+            if (!bind_destruct_pat(s, fp, sd->fields[found_idx].resolved_type, is_const)) {
+                return false;
+            }
+        }
+        for (size_t j = 0u; j < sd->field_count; j++) {
+            if (!seen[j]) {
+                cev_diag_errorf(s->diags, pat->span,
+                                "missing field '%.*s' in struct destructuring of '%.*s' (all fields must be listed; use '%.*s: _' to ignore)",
+                                (int)sd->fields[j].name.len, sd->fields[j].name.ptr,
+                                (int)sd->name.len, sd->name.ptr,
+                                (int)sd->fields[j].name.len, sd->fields[j].name.ptr);
+                return false;
+            }
+        }
+        return true;
+    }
+    if (pat->kind == DESTRUCT_ARRAY) {
+        if (val_ty->kind != STY_ARRAY) {
+            cev_diag_errorf(s->diags, pat->span,
+                            "array destructuring requires a fixed-size array value, got '%s'",
+                            type_str(s, val_ty));
+            return false;
+        }
+        if ((uint64_t)pat->elem_count != val_ty->as.array.len) {
+            cev_diag_errorf(s->diags, pat->span,
+                            "array destructuring binding count (%zu) does not match array length (%llu)",
+                            pat->elem_count, (unsigned long long)val_ty->as.array.len);
+            return false;
+        }
+        pat->resolved_agg_type = val_ty;
+        for (size_t i = 0u; i < pat->elem_count; i++) {
+            if (!bind_destruct_pat(s, &pat->elems[i], val_ty->as.array.elem, is_const)) {
+                return false;
+            }
+        }
+        return true;
+    }
     if (pat->elem_count == 0u) {
         if (val_ty->kind != STY_VOID) {
             cev_diag_errorf(s->diags, pat->span,
@@ -8269,7 +8716,7 @@ static bool bind_destruct_pat(Sema *s,
                             type_str(s, val_ty));
             return false;
         }
-        pat->resolved_tuple_type = s->ty_void;
+        pat->resolved_agg_type = s->ty_void;
         return true;
     }
     if (val_ty->kind != STY_TUPLE) {
@@ -8284,7 +8731,7 @@ static bool bind_destruct_pat(Sema *s,
                         pat->elem_count, val_ty->as.tuple.elem_count);
         return false;
     }
-    pat->resolved_tuple_type = val_ty;
+    pat->resolved_agg_type = val_ty;
     for (size_t i = 0u; i < pat->elem_count; i++) {
         if (!bind_destruct_pat(s, &pat->elems[i], val_ty->as.tuple.elems[i], is_const)) {
             return false;
@@ -8311,7 +8758,7 @@ static bool type_contains_result(const SemaType *t) {
 
 static void bind_destruct_pat_poison(Sema *s, CevDestructPat *pat, bool is_const) {
     if (pat == NULL) return;
-    if (!pat->is_tuple) {
+    if (pat->kind == DESTRUCT_LEAF) {
         if (pat->name.len == 1u && pat->name.ptr[0] == '_') return;
         size_t dummy_id = 0u;
         if (declare_var(s, pat->name, s->ty_error, is_const, pat->span, &dummy_id)) {
@@ -8866,6 +9313,13 @@ static bool check_stmt(Sema *s, CevStmt *st) {
                     if (pt->as.ptr.inner == NULL) return false;
                     val_ty = pt;
                 } else {
+                    if (!(st->as.for_stmt.val_name.len == 1u && st->as.for_stmt.val_name.ptr[0] == '_') &&
+                        cev_type_ownership(et) > CEV_OWN_COPYABLE) {
+                        cev_diag_errorf(s->diags, st->as.for_stmt.val_span,
+                                        "cannot iterate by value over noncopyable element type '%s'; use '.&' to borrow elements",
+                                        type_str(s, et));
+                        return false;
+                    }
                     val_ty = et;
                 }
             } else if (it->kind == STY_SLICE) {
@@ -8876,6 +9330,13 @@ static bool check_stmt(Sema *s, CevStmt *st) {
                     pt->as.ptr.inner = et;
                     val_ty = pt;
                 } else {
+                    if (!(st->as.for_stmt.val_name.len == 1u && st->as.for_stmt.val_name.ptr[0] == '_') &&
+                        cev_type_ownership(et) > CEV_OWN_COPYABLE) {
+                        cev_diag_errorf(s->diags, st->as.for_stmt.val_span,
+                                        "cannot iterate by value over noncopyable element type '%s'; use '.&' to borrow elements",
+                                        type_str(s, et));
+                        return false;
+                    }
                     val_ty = et;
                 }
             } else if (it->kind == STY_STR) {
@@ -9078,6 +9539,14 @@ static bool check_stmt(Sema *s, CevStmt *st) {
                             type_str(s, ex->sema_type));
             return false;
         }
+        if (ex->kind == EXPR_BUILTIN_CALL &&
+            cev_str_eq_cstr(ex->as.builtin.name, "@replace") &&
+            cev_type_ownership(ex->sema_type) > CEV_OWN_COPYABLE) {
+            cev_diag_errorf(s->diags, ex->span,
+                            "noncopyable value ('%s') returned by '@replace' cannot be silently discarded; bind it or explicitly discard with '_ = @replace(...);'",
+                            type_str(s, ex->sema_type));
+            return false;
+        }
         return true;
     }
     }
@@ -9187,6 +9656,7 @@ static bool ct_expr_uses_param(const CevExpr *e, const CevParam *params, size_t 
     case EXPR_TYPE_ARG:
     case EXPR_TYPE_SIZE:
     case EXPR_TYPE_ALIGN:
+    case EXPR_TYPE_OWNERSHIP:
     case EXPR_TYPE_INFO:
         return ct_type_uses_param(e->as.type_query.type, params, count);
     default:
@@ -10300,6 +10770,10 @@ bool cev_sema_check(CevProgram *prog,
     }
     /* Pass 3c: evaluate all @comptime(...) expressions via layout-exact CFG-MIR sync interpreter */
     if (!cev_comptime_eval_program(prog, arena, diags)) {
+        return false;
+    }
+    /* Pass 3c2: 4-state MIR move / ownership verification on functions using affine/linear types */
+    if (!cev_mir_check_program_moves(prog, arena, diags)) {
         return false;
     }
     /* Pass 3d: whole-unit function reachability DCE & unused private function warnings */

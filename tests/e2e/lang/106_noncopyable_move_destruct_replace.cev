@@ -1,0 +1,116 @@
+// E2E test for Phase 1 ownership features:
+//   - noncopyable / must_consume / opaque modifiers & contagious propagation
+//   - explicit `move` on noncopyable and Copyable values, re-init after move
+//   - whole-aggregate struct, array, and tuple destructuring
+//   - consuming `switch (move expr)` and borrowed `switch (expr) { case .V(p.&): }`
+//   - `@replace` and `@forget`
+//   - `@ownership_of(T)` at comptime and runtime
+
+struct Token noncopyable {
+    id: i32,
+}
+
+struct MustRes must_consume {
+    code: i32,
+}
+
+struct Pair {
+    a: Token,
+    b: Token,
+}
+
+enum Boxed {
+    Empty,
+    Full: Token,
+}
+
+sync fn consume_token(t: Token) i32 {
+    return t.id;
+}
+
+sync fn make_token(v: i32) Token {
+    return Token { id: v };
+}
+
+sync fn fail(code: i32) i32 {
+    @println("FAIL", code);
+    return code;
+}
+
+fn main() i32 {
+    // 1. @ownership_of(T) comptime & runtime checks
+    if (@ownership_of(i32) != Ownership.Copyable) { return fail(1); }
+    if (@ownership_of(Token) != Ownership.NonCopyable) { return fail(2); }
+    if (@ownership_of(Pair) != Ownership.NonCopyable) { return fail(3); }
+    if (@ownership_of(Boxed) != Ownership.NonCopyable) { return fail(4); }
+    if (@ownership_of(MustRes) != Ownership.MustConsume) { return fail(5); }
+    if (@ownership_of([2] Token) != Ownership.NonCopyable) { return fail(6); }
+    if (@ownership_of((i32, Token)) != Ownership.NonCopyable) { return fail(7); }
+    if (@ownership_of((i32, MustRes)) != Ownership.MustConsume) { return fail(8); }
+
+    const rt_own: Ownership = @ownership_of(Token);
+    if (rt_own != Ownership.NonCopyable) { return fail(9); }
+
+    // 2. Basic move + re-initialization after move
+    var t: Token = make_token(10);
+    if (consume_token(move t) != 10) { return fail(10); }
+    t = make_token(20);
+    if (t.id != 20) { return fail(11); }
+    if (consume_token(move t) != 20) { return fail(12); }
+
+    // 3. `move` on Copyable lvalue acts as normal read
+    var n: i32 = 42;
+    const n2: i32 = move n;
+    if ((n != 42) || (n2 != 42)) { return fail(13); }
+
+    // 4. Whole-aggregate struct destructuring (shorthand, rename, discard)
+    const p: Pair = Pair { a: make_token(1), b: make_token(2) };
+    const { a, b } = move p;
+    if ((consume_token(move a) + consume_token(move b)) != 3) { return fail(14); }
+
+    const p2: Pair = Pair { a: make_token(30), b: make_token(40) };
+    const { a: first, b: _ } = move p2;
+    if (consume_token(move first) != 30) { return fail(15); }
+
+    // 5. Whole-aggregate array destructuring
+    const arr: [2] Token = [make_token(5), make_token(6)];
+    const [a0, a1] = move arr;
+    if ((consume_token(move a0) + consume_token(move a1)) != 11) { return fail(16); }
+
+    // 6. Tuple destructuring with noncopyable element
+    const tup: (i32, Token) = (100, make_token(7));
+    const (k, tk) = move tup;
+    if ((k + consume_token(move tk)) != 107) { return fail(17); }
+
+    // 7. Borrowed switch (.&) followed by consuming switch (move ...)
+    var bx: Boxed = .Full(make_token(50));
+    switch (bx) {
+        case .Empty: { return fail(18); }
+        case .Full(tp.&): {
+            tp.*.id += 5;
+        }
+    }
+    var extracted: i32 = 0;
+    switch (move bx) {
+        case .Empty: { return fail(19); }
+        case .Full(tok): {
+            extracted = consume_token(move tok);
+        }
+    }
+    if (extracted != 55) { return fail(20); }
+
+    // 8. @replace returning old value + explicit discard `_ = @replace(...)`
+    var slot: Token = make_token(77);
+    const old: Token = @replace(slot.&, make_token(88));
+    if (consume_token(move old) != 77) { return fail(21); }
+    if (slot.id != 88) { return fail(22); }
+    _ = @replace(slot.&, make_token(99));
+    if (consume_token(move slot) != 99) { return fail(23); }
+
+    // 9. @forget consumes noncopyable value
+    const disposable: Token = make_token(123);
+    @forget(move disposable);
+
+    @println("PASS");
+    return 0;
+}

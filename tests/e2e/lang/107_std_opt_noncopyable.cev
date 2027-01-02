@@ -1,0 +1,98 @@
+// E2E test for std/opt.Opt(T) with both Copyable and noncopyable payloads:
+//   - Opt(i32): is_some, is_none, take, replace, @ownership_of
+//   - Opt(Handle): is_some, is_none, borrowed switch (.&), take, replace, consuming switch (move)
+
+const opt = import "std/opt";
+
+struct Handle noncopyable {
+    fd: i32,
+}
+
+sync fn close_handle(h: Handle) i32 {
+    return h.fd;
+}
+
+sync fn fail(code: i32) i32 {
+    @println("FAIL", code);
+    return code;
+}
+
+fn main() i32 {
+    // Ownership propagation through Opt(T)
+    if (@ownership_of(opt.Opt(i32)) != Ownership.Copyable) { return fail(1); }
+    if (@ownership_of(opt.Opt(Handle)) != Ownership.NonCopyable) { return fail(2); }
+
+    // 1. Copyable payload: Opt(i32)
+    var oi: opt.Opt(i32) = .None;
+    if (@not(opt.is_none(oi.&))) { return fail(3); }
+    if (opt.is_some(oi.&)) { return fail(4); }
+
+    const prev_i0: opt.Opt(i32) = opt.replace(i32, oi.&, 42);
+    switch (prev_i0) {
+        case .None: {}
+        case .Some(_): { return fail(5); }
+    }
+    if (@not(opt.is_some(oi.&))) { return fail(6); }
+
+    const taken_i: opt.Opt(i32) = opt.take(i32, oi.&);
+    if (@not(opt.is_none(oi.&))) { return fail(7); }
+    switch (taken_i) {
+        case .None: { return fail(8); }
+        case .Some(v): {
+            if (v != 42) { return fail(9); }
+        }
+    }
+
+    // 2. Noncopyable payload: Opt(Handle)
+    var oh: opt.Opt(Handle) = .Some(Handle { fd: 7 });
+    if (@not(opt.is_some(oh.&))) { return fail(10); }
+    if (opt.is_none(oh.&)) { return fail(11); }
+
+    // Borrowed switch mutates payload in place
+    switch (oh) {
+        case .None: { return fail(12); }
+        case .Some(hp.&): {
+            hp.*.fd += 1;
+        }
+    }
+
+    // Take moves out payload and leaves .None
+    const taken_h: opt.Opt(Handle) = opt.take(Handle, oh.&);
+    if (@not(opt.is_none(oh.&))) { return fail(13); }
+    var closed_fd: i32 = 0;
+    switch (move taken_h) {
+        case .None: { return fail(14); }
+        case .Some(h): {
+            closed_fd = close_handle(move h);
+        }
+    }
+    if (closed_fd != 8) { return fail(15); }
+
+    // Replace into empty slot -> returns .None
+    const r0: opt.Opt(Handle) = opt.replace(Handle, oh.&, Handle { fd: 12 });
+    switch (move r0) {
+        case .None: {}
+        case .Some(_): { return fail(16); }
+    }
+    if (@not(opt.is_some(oh.&))) { return fail(17); }
+
+    // Replace into occupied slot -> returns previous .Some(12)
+    const r1: opt.Opt(Handle) = opt.replace(Handle, oh.&, Handle { fd: 34 });
+    switch (move r1) {
+        case .None: { return fail(18); }
+        case .Some(h): {
+            if (close_handle(move h) != 12) { return fail(19); }
+        }
+    }
+
+    // Final consuming switch directly on local var
+    switch (move oh) {
+        case .None: { return fail(20); }
+        case .Some(h): {
+            if (close_handle(move h) != 34) { return fail(21); }
+        }
+    }
+
+    @println("PASS");
+    return 0;
+}

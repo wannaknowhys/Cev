@@ -122,6 +122,7 @@ bool cev_ast_walk_expr(CevAstWalkCtx *ctx,
         case EXPR_TYPE_SIZE:
         case EXPR_TYPE_ALIGN:
         case EXPR_TYPE_INFO:
+        case EXPR_TYPE_OWNERSHIP:
         case EXPR_TYPE_ARG:
         case EXPR_EMIT_ENUM:
             break;
@@ -189,6 +190,7 @@ bool cev_ast_walk_expr(CevAstWalkCtx *ctx,
         case EXPR_POSTFIX_TAG:
         case EXPR_POSTFIX_EXPR_TYPE:
         case EXPR_TYPE_OF:
+        case EXPR_MOVE:
             if (!cev_ast_walk_expr(ctx, e->as.unary.target, cb, user)) {
                 walk_pop_frame(ctx);
                 return false;

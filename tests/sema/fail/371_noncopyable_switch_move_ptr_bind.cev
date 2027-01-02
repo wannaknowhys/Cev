@@ -1,0 +1,11 @@
+// EXPECT-ERROR: pointer binding 'h.&' is not allowed in consuming 'switch (move ...)'
+struct Handle noncopyable { fd: i32 }
+enum MaybeHandle { None, Some: Handle }
+fn main() i32 {
+    const m = MaybeHandle.Some(Handle{ fd: 1 });
+    switch (move m) {
+        case .None: {}
+        case .Some(h.&): { _ = h.*.fd; }
+    }
+    return 0;
+}

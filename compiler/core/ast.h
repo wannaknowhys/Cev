@@ -19,6 +19,12 @@ typedef struct SemaType SemaType;
 typedef struct CevComptimeVal CevComptimeVal;
 
 typedef enum {
+    CEV_OWN_COPYABLE = 0,
+    CEV_OWN_NONCOPYABLE = 1,
+    CEV_OWN_MUST_CONSUME = 2
+} CevOwnership;
+
+typedef enum {
     TY_NAMED = 0,
     TY_CALL,
     TY_PTR,
@@ -120,6 +126,8 @@ typedef enum {
     EXPR_TYPE_ALIGN,     /* @align(Type) */
     EXPR_TYPE_INFO,      /* @type_node(Type) -> .* const reflect.TypeNode */
     EXPR_TYPE_OF,        /* expr.@type_node -> .* const reflect.TypeNode */
+    EXPR_TYPE_OWNERSHIP, /* @ownership_of(Type) -> builtin Ownership enum */
+    EXPR_MOVE,           /* move expr */
     EXPR_TYPE_ARG,       /* type expression used as comptime argument or comptime value */
     EXPR_EMIT_STRUCT,    /* @emit struct { ... } inside comptime fn */
     EXPR_EMIT_ENUM,      /* @emit enum [: Tag] { ... } inside comptime fn */
@@ -270,6 +278,8 @@ struct CevExpr {
         } type_query;
         struct {
             bool is_packed;
+            bool is_opaque;
+            CevOwnership declared_ownership;
             CevExpr *align_expr; /* optional 'align(N)', NULL if omitted */
             CevStructField *fields;
             size_t field_count;
@@ -277,6 +287,8 @@ struct CevExpr {
             size_t padding_count;
         } emit_struct;
         struct {
+            bool is_opaque;
+            CevOwnership declared_ownership;
             CevType *tag_type; /* optional ': IntType', NULL -> u32 */
             CevEnumVariant *variants;
             size_t variant_count;
@@ -350,6 +362,7 @@ struct CevExpr {
             CevExpr *cond;
             CevSwitchArm *arms;
             size_t arm_count;
+            bool is_move;
             bool is_value_switch;
             bool cond_is_ptr;
             bool use_pattern_matrix;
@@ -379,19 +392,29 @@ struct CevExpr {
     } as;
 };
 
+typedef enum {
+    DESTRUCT_LEAF = 0,
+    DESTRUCT_TUPLE,
+    DESTRUCT_STRUCT,
+    DESTRUCT_ARRAY
+} CevDestructKind;
+
 typedef struct CevDestructPat CevDestructPat;
 struct CevDestructPat {
-    bool is_tuple; /* true: (p0, p1, ...), false: leaf binding name [: Type] */
+    CevDestructKind kind;
     CevSpan span;
-    /* leaf fields (when !is_tuple): */
+    /* struct field selector (populated on direct children of DESTRUCT_STRUCT): */
+    CevStr field_name;
+    size_t resolved_field_idx;
+    /* leaf fields (when kind == DESTRUCT_LEAF): */
     CevStr name;
     CevType *type;           /* optional, may be NULL */
     SemaType *resolved_type; /* populated by sema */
     size_t local_id;
-    /* tuple fields (when is_tuple): */
+    /* aggregate children (when kind != DESTRUCT_LEAF): */
     CevDestructPat *elems;
     size_t elem_count;
-    SemaType *resolved_tuple_type; /* populated by sema */
+    SemaType *resolved_agg_type; /* populated by sema */
 };
 
 typedef enum {
@@ -537,6 +560,7 @@ struct CevFnDecl {
     bool lower_as_frame; /* false = Track 1 register preserve_nonecc, true = Track 2 Heap Frame */
     bool is_reachable;   /* populated by sema Pass 3c reachability DCE */
     bool used_in_comptime; /* populated by Pass 3c comptime eval to suppress unused-fn warning */
+    bool uses_ownership_check; /* true if fn touches noncopyable/must_consume or move/@replace/@forget */
     size_t fn_index;     /* 0-based index in prog->fns, populated by Pass 3c */
     CevParam *params;
     size_t param_count;
@@ -580,6 +604,10 @@ typedef struct {
     uint32_t file_id;
     bool is_pub;
     bool is_packed;
+    bool is_opaque;
+    CevOwnership declared_ownership;
+    uint8_t own_state; /* 0 = unvisited, 1 = visiting, 2 = done */
+    CevOwnership effective_ownership;
     CevExpr *align_expr;    /* optional 'align(N)', NULL if omitted */
     uint64_t explicit_align;/* 0 if omitted, else validated power of 2 in [1, 4096] */
     CevStructField *fields;
@@ -621,6 +649,10 @@ struct CevEnumDecl {
     uint32_t pkg_id;
     uint32_t file_id;
     bool is_pub;
+    bool is_opaque;
+    CevOwnership declared_ownership;
+    uint8_t own_state; /* 0 = unvisited, 1 = visiting, 2 = done */
+    CevOwnership effective_ownership;
     CevType *tag_type;           /* optional ': IntType', NULL -> u32 */
     SemaType *resolved_tag_type; /* populated by sema */
     CevEnumVariant *variants;
@@ -706,6 +738,7 @@ typedef struct {
     bool has_reflect_pkg;
     uint32_t reflect_pkg_id;
     CevReflectTypes reflect;
+    CevEnumDecl *builtin_ownership_enum; /* synthesized compiler-builtin Ownership : u8 enum */
     CevFileInfo *files;
     size_t file_count;
     CevPkgInfo *pkgs;

@@ -6,6 +6,6 @@ const buf = import "std/buf";
 fn main() i32 {
     const x: i32 = -1;
     var b: buf.Buf = fmt.format(mem.mi_allocator(), "{:02x}", x).@unwrap();
-    buf.deinit(b.&);
+    buf.deinit(move b);
     return 0;
 }

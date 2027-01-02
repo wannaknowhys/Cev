@@ -71,14 +71,14 @@ sync fn fail(code: i32) i32 {
 
 sync fn ct_vec_zst(alloc: mem.Allocator) usize {
     var ve = vec.new(Empty, alloc);
-    defer vec.deinit(ve.&);
+    defer vec.deinit(move ve);
     vec.push(ve.&, Empty {}).@unwrap();
     vec.push(ve.&, Empty {}).@unwrap();
     vec.push(ve.&, Empty {}).@unwrap();
     _ = vec.pop(ve.&).@unwrap();
 
     var vv = vec.new(void, alloc);
-    defer vec.deinit(vv.&);
+    defer vec.deinit(move vv);
     vec.push(vv.&, ()).@unwrap();
     vec.push(vv.&, ()).@unwrap();
     vec.pop(vv.&).@unwrap();
@@ -99,7 +99,7 @@ fn main() i32 {
 
     // 1. Vec(Empty): zero heap allocation, cap == usize::MAX
     var ve = vec.with_capacity(Empty, alloc, 1000).@unwrap();
-    defer vec.deinit(ve.&);
+    defer vec.deinit(move ve);
     if (vec.capacity(ve.&) != max_u || vec.len(ve.&) != 0) { return fail(1); }
     for (i in 0..10) {
         _ = i;
@@ -123,7 +123,7 @@ fn main() i32 {
 
     // 2. Vec(void) & Vec(Align64): alignment preserved & zero heap allocation
     var vv = vec.new(void, alloc);
-    defer vec.deinit(vv.&);
+    defer vec.deinit(move vv);
     vec.push(vv.&, ()).@unwrap();
     vec.push(vv.&, ()).@unwrap();
     if (vec.len(vv.&) != 2) { return fail(8); }
@@ -131,7 +131,7 @@ fn main() i32 {
     if (vec.len(vv.&) != 1) { return fail(9); }
 
     var va = vec.new(Align64, alloc);
-    defer vec.deinit(va.&);
+    defer vec.deinit(move va);
     vec.push(va.&, Align64 {}).@unwrap();
     const pa = vec.get_ptr(va.&, 0);
     if (pa == null || ((pa.?.@cast(usize) & 63) != 0)) { return fail(10); }
@@ -169,7 +169,7 @@ fn main() i32 {
     // 5. std/json round-trip for structs with ZST fields (normal & packed)
     const wz = WithZstFields { id: 7, tag: Empty {}, u: (), wedge: Align64 {} };
     var out_b = buf.new(alloc);
-    defer buf.deinit(out_b.&);
+    defer buf.deinit(move out_b);
     json.write(out_b.&, wz).@unwrap();
     if (@not(str_mod.eql(buf.as_str(out_b.&), "{\"id\":7,\"tag\":{},\"u\":null,\"wedge\":{}}"))) {
         return fail(30);
@@ -179,7 +179,7 @@ fn main() i32 {
 
     const pz = PackedWithZst { a: 3, e: Empty {}, u: (), b: -99 };
     var out_p = buf.new(alloc);
-    defer buf.deinit(out_p.&);
+    defer buf.deinit(move out_p);
     json.write(out_p.&, pz).@unwrap();
     if (@not(str_mod.eql(buf.as_str(out_p.&), "{\"a\":3,\"e\":{},\"u\":null,\"b\":-99}"))) {
         return fail(32);
@@ -189,12 +189,12 @@ fn main() i32 {
 
     // 6. std/json write for [] Empty and ?.* Align64
     var out_sl = buf.new(alloc);
-    defer buf.deinit(out_sl.&);
+    defer buf.deinit(move out_sl);
     json.write(out_sl.&, parsed_sl).@unwrap();
     if (@not(str_mod.eql(buf.as_str(out_sl.&), "[{},{},{}]"))) { return fail(34); }
 
     var out_opt = buf.new(alloc);
-    defer buf.deinit(out_opt.&);
+    defer buf.deinit(move out_opt);
     json.write(out_opt.&, parsed_opt_some).@unwrap();
     if (@not(str_mod.eql(buf.as_str(out_opt.&), "{}"))) { return fail(35); }
 

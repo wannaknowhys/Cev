@@ -395,16 +395,16 @@ pub inline fn write_pretty(b: .* buf.Buf, val, indent: usize) void ! JsonError {
 
 pub inline fn stringify(alloc: mem.Allocator, val) buf.Buf ! JsonError {
     var b: buf.Buf = buf.new(alloc);
-    errdefer buf.deinit(b.&);
+    errdefer buf.deinit(move b);
     write(b.&, val)!;
-    return .Ok(b);
+    return .Ok(move b);
 }
 
 pub inline fn stringify_pretty(alloc: mem.Allocator, val, indent: usize) buf.Buf ! JsonError {
     var b: buf.Buf = buf.new(alloc);
-    errdefer buf.deinit(b.&);
+    errdefer buf.deinit(move b);
     write_pretty(b.&, val, indent)!;
-    return .Ok(b);
+    return .Ok(move b);
 }
 
 // =========================================================================
@@ -603,12 +603,13 @@ sync fn parse_string_to_buf(p: .* Parser, out: .* buf.Buf) void ! JsonError {
 // Parses a JSON string and returns an exact-sized owned copy in `alloc`.
 inline fn parse_owned_string(p: .* Parser, alloc: mem.Allocator) str ! JsonError {
     var tmp: buf.Buf = buf.new(alloc);
-    defer buf.deinit(tmp.&);
+    defer buf.deinit(move tmp);
     parse_string_to_buf(p, tmp.&)!;
-    if (tmp.len == 0) {
+    const tlen: usize = buf.len(tmp.&);
+    if (tlen == 0) {
         return .Ok("");
     }
-    const raw: [] u8 = mem.alloc(alloc, tmp.len, 1)!;
+    const raw: [] u8 = mem.alloc(alloc, tlen, 1)!;
     _ = mem.copy(raw, buf.as_slice(tmp.&));
     return .Ok(raw.@cast(str));
 }
@@ -928,7 +929,7 @@ sync fn parse_node_value(p: .* Parser, alloc: mem.Allocator) reflect.Node ! Json
             for (elem.& in vec.as_slice(items.&)) {
                 reflect.deinit_node(alloc, elem);
             }
-            vec.deinit(items.&);
+            vec.deinit(move items);
         }
         while (true) {
             const elem: reflect.Node = parse_node_value(p, alloc)!;
@@ -950,7 +951,7 @@ sync fn parse_node_value(p: .* Parser, alloc: mem.Allocator) reflect.Node ! Json
         for (i, elem in vec.as_slice(items.&)) {
             dst[i] = elem;
         }
-        vec.deinit(items.&);
+        vec.deinit(move items);
         return .Ok(.Array(dst));
     }
     if (c == '{') {
@@ -975,7 +976,7 @@ sync fn parse_node_value(p: .* Parser, alloc: mem.Allocator) reflect.Node ! Json
                 }
                 reflect.deinit_node(alloc, f.*.val.&);
             }
-            vec.deinit(fields.&);
+            vec.deinit(move fields);
         }
         while (true) {
             const key: str = parse_owned_string(p, alloc)!;
@@ -1006,7 +1007,7 @@ sync fn parse_node_value(p: .* Parser, alloc: mem.Allocator) reflect.Node ! Json
         for (i, f in vec.as_slice(fields.&)) {
             dst[i] = f;
         }
-        vec.deinit(fields.&);
+        vec.deinit(move fields);
         return .Ok(.Object(dst));
     }
     return .UnexpectedToken(p.*.pos);
@@ -1173,7 +1174,7 @@ inline fn parse_into(p: .* Parser, alloc: mem.Allocator, out) void ! JsonError {
                     return .Ok;
                 }
                 var items = vec.new(Elem, alloc);
-                defer vec.deinit(items.&);
+                defer vec.deinit(move items);
                 while (true) {
                     var elem: Elem;
                     parse_into(p, alloc, elem.&)!;
@@ -1243,7 +1244,7 @@ inline fn parse_into(p: .* Parser, alloc: mem.Allocator, out) void ! JsonError {
 
                 if (st.fields.len == 0) {
                     var key_buf_empty: buf.Buf = buf.new(alloc);
-                    defer buf.deinit(key_buf_empty.&);
+                    defer buf.deinit(move key_buf_empty);
                     skip_ws(p);
                     if ((p.*.pos < p.*.src.len) && (p.*.src[p.*.pos] == '}')) {
                         p.*.pos += 1;
@@ -1279,7 +1280,7 @@ inline fn parse_into(p: .* Parser, alloc: mem.Allocator, out) void ! JsonError {
                     }
 
                     var key_buf: buf.Buf = buf.new(alloc);
-                    defer buf.deinit(key_buf.&);
+                    defer buf.deinit(move key_buf);
 
                     skip_ws(p);
                     if ((p.*.pos < p.*.src.len) && (p.*.src[p.*.pos] == '}')) {
@@ -1345,7 +1346,7 @@ inline fn parse_into(p: .* Parser, alloc: mem.Allocator, out) void ! JsonError {
                 skip_ws(p);
                 const start: usize = p.*.pos;
                 var vbuf: buf.Buf = buf.new(alloc);
-                defer buf.deinit(vbuf.&);
+                defer buf.deinit(move vbuf);
                 parse_string_to_buf(p, vbuf.&)!;
                 const vstr: str = buf.as_str(vbuf.&);
                 var matched: bool = false;

@@ -61,12 +61,12 @@ fn main() i32 {
 
     // 2. std/fmt.format & append_format (zero runtime template parser)
     var fb: buf.Buf = format_summary_zero_dom(gpa, "cev", 443, 0x2a, 3.14159).@unwrap();
-    defer buf.deinit(fb.&);
+    defer buf.deinit(move fb);
     if (@not(str_mod.eql(buf.as_str(fb.&), "svc=cev port=443 hex=002a HEX=002A r=3.14 {ok}"))) {
         return 10;
     }
     var fb2: buf.Buf = buf.new(gpa);
-    defer buf.deinit(fb2.&);
+    defer buf.deinit(move fb2);
     const raw_bytes: [3] u8 = [0xde, 0xad, 0x05];
     const neg_val: i32 = -42;
     fmt.append_format(fb2.&, "b={} n={} h={:x} f0={:.0f} plain", true, neg_val, raw_bytes[0..3], 9.6).@unwrap();
@@ -74,7 +74,7 @@ fn main() i32 {
         return 11;
     }
     var fb0: buf.Buf = fmt.format(gpa, "no_args_{{}}").@unwrap();
-    defer buf.deinit(fb0.&);
+    defer buf.deinit(move fb0);
     if (@not(str_mod.eql(buf.as_str(fb0.&), "no_args_{}"))) {
         return 12;
     }
@@ -96,7 +96,7 @@ fn main() i32 {
         },
     };
     var jb: buf.Buf = serialize_cfg_zero_dom(gpa, orig.&).@unwrap();
-    defer buf.deinit(jb.&);
+    defer buf.deinit(move jb);
     const expected_json: str = "{\"name\":\"node\\n\\\"1\\\"\",\"mode\":\"Safe\",\"backup\":null,\"retries\":[1,2,3],\"scores\":[10,20],\"pair\":[-5,true],\"ratio\":1.5,\"ep\":{\"host\":\"127.0.0.1\",\"port\":9000,\"tls\":true}}";
     if (@not(str_mod.eql(buf.as_str(jb.&), expected_json))) {
         return 20;
@@ -104,7 +104,7 @@ fn main() i32 {
 
     // Parse back using an ArenaAllocator for one-shot bulk cleanup
     var arena: mem.ArenaAllocator = mem.arena_init(gpa);
-    defer mem.arena_deinit(arena.&);
+    defer mem.arena_deinit(move arena);
     const aa: mem.Allocator = mem.arena_allocator(arena.&);
 
     const decoded: Config = json.parse_strict(Config, aa, buf.as_str(jb.&)).@unwrap();
@@ -154,7 +154,7 @@ fn main() i32 {
     if (neg_m == null) { return 46; }
     neg_m.?.* = .Int(-123);
     var dyn_out: buf.Buf = json.stringify(gpa, node.&).@unwrap();
-    defer buf.deinit(dyn_out.&);
+    defer buf.deinit(move dyn_out);
     if (@not(str_mod.starts_with(buf.as_str(dyn_out.&), "{\"id\":18446744073709551615,\"neg\":-123,"))) {
         return 47;
     }

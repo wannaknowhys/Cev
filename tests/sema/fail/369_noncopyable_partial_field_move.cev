@@ -1,0 +1,9 @@
+// EXPECT-ERROR: cannot partially 'move' noncopyable value
+struct Handle noncopyable { fd: i32 }
+struct Wrap { h: Handle }
+sync fn close(h: Handle) { @forget(move h); }
+fn main() i32 {
+    const w = Wrap{ h: Handle{ fd: 1 } };
+    close(move w.h);
+    return 0;
+}

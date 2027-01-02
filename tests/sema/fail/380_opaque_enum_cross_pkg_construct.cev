@@ -1,0 +1,7 @@
+// EXPECT-ERROR: cannot construct variant of opaque enum 'SecretEnum'
+const ot = import "./pkg_fixtures/opaque_types";
+fn main() i32 {
+    const e = ot.SecretEnum.A;
+    _ = e;
+    return 0;
+}

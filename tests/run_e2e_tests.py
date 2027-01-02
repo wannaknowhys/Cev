@@ -1769,7 +1769,7 @@ fn main() i32 {
     var fba: mem.FixedBufferAllocator = mem.fixed_buffer_init(b[0..64]);
     const child: mem.Allocator = mem.fixed_buffer_allocator(fba.&);
     var arena: mem.ArenaAllocator = mem.arena_init(child);
-    mem.arena_deinit(arena.&);
+    mem.arena_deinit(move arena);
     return 0;
 }
 """,

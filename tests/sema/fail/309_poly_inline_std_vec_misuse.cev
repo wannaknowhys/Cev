@@ -7,7 +7,7 @@ const mem = import "std/mem";
 fn main() i32 {
     const alloc = mem.page_allocator();
     var v = vec.new(i32, alloc);
-    defer vec.deinit(v.&);
+    defer vec.deinit(move v);
     vec.push(v.&, "wrong").@unwrap();
     return 0;
 }

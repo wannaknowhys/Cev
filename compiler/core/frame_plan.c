@@ -330,6 +330,10 @@ static void scan_block_effects(BlockScanCtx *ctx,
             scan_op_read(ctx, &in->as.assign.src);
             scan_place_write(ctx, &in->as.assign.dst);
             break;
+        case MIR_INST_MOVE:
+            scan_mark_read(ctx, in->as.move_op.src);
+            scan_mark_full_write(ctx, in->as.move_op.dst);
+            break;
         case MIR_INST_LOAD:
             scan_place_read(ctx, &in->as.load.src);
             scan_mark_full_write(ctx, in->as.load.dst);

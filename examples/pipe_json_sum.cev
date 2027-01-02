@@ -87,7 +87,7 @@ struct TapCfg {
 fn stdout_tap(cfg: .* TapCfg, bytes: [] const u8) void ! io.IoError {
     cfg.*.hits.* += 1;
     var line: buf.Buf = fmt.format(cfg.*.alloc, "{}{}\n", cfg.*.label, bytes.@cast(str))!;
-    defer buf.deinit(line.&);
+    defer buf.deinit(move line);
     stdio.stdout_write(buf.as_str(line.&))!;
     return .Ok;
 }
@@ -96,7 +96,7 @@ fn stdout_tap(cfg: .* TapCfg, bytes: [] const u8) void ! io.IoError {
 // and rejects any output longer than the input chunk (or dst.len).
 sync fn sum_json_array(parent_alloc: .* mem.Allocator, src: [] const u8, dst: [] u8) usize ! io.IoError {
     var arena: mem.ArenaAllocator = mem.arena_init(parent_alloc.*);
-    defer mem.arena_deinit(arena.&);
+    defer mem.arena_deinit(move arena);
     const aa: mem.Allocator = mem.arena_allocator(arena.&);
 
     const root: reflect.Node = json.parse_node(aa, src.@cast(str), json.STRICT)!;
@@ -139,11 +139,12 @@ sync fn sum_json_array(parent_alloc: .* mem.Allocator, src: [] const u8, dst: []
     }
 
     // Enforce non-expanding contract: reject if output is longer than input (or dst).
-    if ((out_buf.len > src.len) || (out_buf.len > dst.len)) {
+    const out_len: usize = buf.len(out_buf.&);
+    if ((out_len > src.len) || (out_len > dst.len)) {
         return .Invalid(0);
     }
-    _ = mem.copy(dst[0..out_buf.len], buf.as_slice(out_buf.&));
-    return .Ok(out_buf.len);
+    _ = mem.copy(dst[0..out_len], buf.as_slice(out_buf.&));
+    return .Ok(out_len);
 }
 
 // =========================================================================
@@ -217,7 +218,7 @@ fn main() i32 {
     if ((b1 != 1) || (a1 != 1)) { return 2; }
     var file_data: buf.Buf = fs.read_file(alloc, out_path).@unwrap();
     const ok_content: bool = str_mod.eql(buf.as_str(file_data.&), "100");
-    buf.deinit(file_data.&);
+    buf.deinit(move file_data);
     if (@not(ok_content)) { return 3; }
     if (tracker.live_allocs != 0) { return 4; }
 
@@ -230,8 +231,8 @@ fn main() i32 {
     }
     if ((b2 != 1) || (a2 != 0)) { return 11; }
     var empty2: buf.Buf = fs.read_file(alloc, out_path).@unwrap();
-    const empty2_ok: bool = (empty2.len == 0);
-    buf.deinit(empty2.&);
+    const empty2_ok: bool = (buf.len(empty2.&) == 0);
+    buf.deinit(move empty2);
     if (@not(empty2_ok)) { return 12; }
     if (tracker.live_allocs != 0) { return 13; }
 
@@ -244,8 +245,8 @@ fn main() i32 {
     }
     if ((b3 != 1) || (a3 != 0)) { return 21; }
     var empty3: buf.Buf = fs.read_file(alloc, out_path).@unwrap();
-    const empty3_ok: bool = (empty3.len == 0);
-    buf.deinit(empty3.&);
+    const empty3_ok: bool = (buf.len(empty3.&) == 0);
+    buf.deinit(move empty3);
     if (@not(empty3_ok)) { return 22; }
     if (tracker.live_allocs != 0) { return 23; }
 

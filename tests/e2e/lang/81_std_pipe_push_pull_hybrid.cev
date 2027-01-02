@@ -35,16 +35,17 @@ reentrant fn upper_codec(alloc: mem.Allocator) (pipe.Cmd) pipe.Reply ! io.IoErro
                     buf.clear(tmp.&);
                     switch (buf.reserve(tmp.&, bytes.len)) {
                         case .Ok: {
+                            const dst_buf: [] u8 = buf.spare_mut(tmp.&);
                             var i: usize = 0;
                             while (i < bytes.len) {
                                 var c: u8 = bytes[i];
                                 if ((c >= 'a') && (c <= 'z')) {
                                     c = c - 32;
                                 }
-                                tmp.data[i] = c;
+                                dst_buf[i] = c;
                                 i += 1;
                             }
-                            tmp.len = bytes.len;
+                            buf.set_len(tmp.&, bytes.len);
                             const res: pipe.Reply ! io.IoError = down.?(.OnChunk(buf.as_slice(tmp.&)));
                             reply res;
                         }
@@ -119,7 +120,7 @@ reentrant fn upper_codec(alloc: mem.Allocator) (pipe.Cmd) pipe.Reply ! io.IoErro
             }
             case .Start: { reply .Ok(.Continue); }
             case .Quit(dir): {
-                buf.deinit(tmp.&);
+                buf.deinit(move tmp);
                 pipe.propagate_quit(dir, up, down);
                 reply .Ok(.Continue);
                 break;
@@ -201,7 +202,7 @@ fn main() i32 {
 
     // 1. Pure Push: slice_source(3) -> buffered_filter(5) -> upper_codec -> buf_drain
     var out1: buf.Buf = buf.new(a);
-    defer { buf.deinit(out1.&); }
+    defer { buf.deinit(move out1); }
     const n1: [4] pipe.Node = [
         pipe.slice_source("hello world!", 3),
         pipe.buffered_filter(a, 5),
@@ -223,7 +224,7 @@ fn main() i32 {
 
     // 2. Pure Pull: slice_source(0 = pull-only) -> buffered_filter(5) -> upper_codec -> limit_filter(7) -> buf_drain
     var out2: buf.Buf = buf.new(a);
-    defer { buf.deinit(out2.&); }
+    defer { buf.deinit(move out2); }
     const n2: [5] pipe.Node = [
         pipe.slice_source("abcdefghijkl", 0),
         pipe.buffered_filter(a, 5),
@@ -246,7 +247,7 @@ fn main() i32 {
 
     // 3. Hybrid Push -> Pause -> Pull -> Resume -> Push on the SAME wired pipe!
     var out3: buf.Buf = buf.new(a);
-    defer { buf.deinit(out3.&); }
+    defer { buf.deinit(move out3); }
     const n3: [3] pipe.Node = [
         pipe.slice_source("abcdefghijkl", 4),
         upper_codec(a),
@@ -268,9 +269,9 @@ fn main() i32 {
 
     // 4. Push limit_filter in-band .Stop + tee_drain fan-out
     var out4a: buf.Buf = buf.new(a);
-    defer { buf.deinit(out4a.&); }
+    defer { buf.deinit(move out4a); }
     var out4b: buf.Buf = buf.new(a);
-    defer { buf.deinit(out4b.&); }
+    defer { buf.deinit(move out4b); }
     const n4: [3] pipe.Node = [
         pipe.slice_source("0123456789abcdef", 3),
         pipe.limit_filter(5),
@@ -328,7 +329,7 @@ fn main() i32 {
 
     // 7. .Flush: buffered_filter holds sub-cap remainder until .Flush flushes it
     var out7: buf.Buf = buf.new(a);
-    defer { buf.deinit(out7.&); }
+    defer { buf.deinit(move out7); }
     const head7: pipe.Node = pipe.buffered_filter(a, 5);
     const n7: [2] pipe.Node = [
         head7,
@@ -343,7 +344,7 @@ fn main() i32 {
         case .Ok(_): {}
         else: { return 71; }
     }
-    if (out7.len != 0) {
+    if (buf.len(out7.&) != 0) {
         return 72;
     }
     switch (head7(.Flush)) {
@@ -361,7 +362,7 @@ fn main() i32 {
     // limit_filter manually and assert reply sequence Continue->Stop and
     // that a further chunk is not forwarded downstream.
     var out8: buf.Buf = buf.new(a);
-    defer { buf.deinit(out8.&); }
+    defer { buf.deinit(move out8); }
     const head8: pipe.Node = pipe.limit_filter(5);
     const n8: [2] pipe.Node = [
         head8,

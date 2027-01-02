@@ -60,7 +60,7 @@ pub struct DirEntry {
     kind: FileKind,
 }
 
-pub struct DirList {
+pub struct DirList opaque noncopyable {
     items: [] DirEntry,
     raw: [] u8,
     alloc: mem.Allocator,
@@ -94,7 +94,7 @@ pub struct OpenOptions {
     write_through: bool,
 }
 
-pub struct File {
+pub struct File opaque noncopyable {
     handle: i64,
     state: u32,
     flags: u32,
@@ -423,7 +423,7 @@ pub fn read_file(alloc: mem.Allocator, p: str) buf.Buf ! IoError {
     defer { _ = await close(f.&); }
 
     var out: buf.Buf = buf.new(alloc);
-    errdefer { buf.deinit(out.&); }
+    errdefer { buf.deinit(move out); }
 
     switch (await file_size(f.&)) {
         case .Ok(sz): {
@@ -444,7 +444,7 @@ pub fn read_file(alloc: mem.Allocator, p: str) buf.Buf ! IoError {
         buf.push(out.&, scratch[0..n])!;
         off += n.@cast(u64);
     }
-    return .Ok(out);
+    return .Ok(move out);
 }
 
 // Creates or truncates `p` and writes all bytes of `data`.
@@ -627,16 +627,19 @@ pub fn read_dir(alloc: mem.Allocator, p: str) DirList ! IoError {
     return .Other(0);
 }
 
-pub inline fn free_dir(d: .* DirList) {
-    if (d.*.items.len > 0) {
-        const bytes: [] u8 = d.*.items.ptr.@cast(.* u8)[0..(d.*.items.len * @size(DirEntry))];
-        mem.free(d.*.alloc, bytes, @align(DirEntry));
+pub inline fn dir_entries(d: .* const DirList) [] const DirEntry {
+    return d.*.items;
+}
+
+pub inline fn free_dir(d: DirList) {
+    const { items, raw, alloc } = move d;
+    if (items.len > 0) {
+        const bytes: [] u8 = items.ptr.@cast(.* u8)[0..(items.len * @size(DirEntry))];
+        mem.free(alloc, bytes, @align(DirEntry));
     }
-    if (d.*.raw.len > 0) {
-        mem.free(d.*.alloc, d.*.raw, 1);
+    if (raw.len > 0) {
+        mem.free(alloc, raw, 1);
     }
-    d.*.items = [];
-    d.*.raw = [];
 }
 
 // Recursively removes a directory tree using lstat (never follows symlinks).
@@ -647,11 +650,11 @@ pub fn remove_dir_all(alloc: mem.Allocator, p: str) void ! IoError {
         else: { return await remove_file(p); }
     }
     var list: DirList = await read_dir(alloc, p)!;
-    defer { free_dir(list.&); }
+    defer { free_dir(move list); }
 
     for (entry in list.items) {
         var child: buf.Buf = path.join(alloc, p, entry.name)!;
-        defer { buf.deinit(child.&); }
+        defer { buf.deinit(move child); }
         switch (entry.kind) {
             case .Dir: {
                 await remove_dir_all(alloc, buf.as_str(child.&))!;

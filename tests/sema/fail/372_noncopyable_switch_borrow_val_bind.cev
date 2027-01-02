@@ -1,0 +1,11 @@
+// EXPECT-ERROR: cannot bind noncopyable value 'h' by value in borrowed 'switch'
+struct Handle noncopyable { fd: i32 }
+enum MaybeHandle { None, Some: Handle }
+fn main() i32 {
+    const m = MaybeHandle.Some(Handle{ fd: 1 });
+    switch (m) {
+        case .None: {}
+        case .Some(h): { @forget(move h); }
+    }
+    return 0;
+}

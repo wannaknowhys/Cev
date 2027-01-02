@@ -22,5 +22,5 @@ pub extern sync fn kmain(backing_ptr: .* u8, backing_len: usize) usize {
     const a: mem.Allocator = mem.fixed_buffer_allocator(fba.&);
     var b: buf.Buf = fmt.format(a, "seq={} ok={} tag={}", BOOT_PKT.seq, BOOT_PKT.ok, BOOT_PKT.tag).@unwrap();
     json.write(b.&, BOOT_PKT).@unwrap();
-    return b.len;
+    return buf.len(b.&);
 }

@@ -166,7 +166,7 @@ fn main() i32 {
     var fba = mem.fixed_buffer_init(backing[..]);
     const alloc = mem.fixed_buffer_allocator(fba.&);
     var b = buf.new(alloc);
-    defer { buf.deinit(b.&); }
+    defer { buf.deinit(move b); }
     fmt.append_str(b.&, str.trim_ascii("  inline_ok  ")).@unwrap();
     buf.push_byte(b.&, ':').@unwrap();
     fmt.append_bool(b.&, str.starts_with(path.basename("dir/file.cev"), "file")).@unwrap();

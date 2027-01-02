@@ -265,22 +265,24 @@ sync fn emit_normalized_prefix(flavor: Flavor, out: .* buf.Buf, prefix: str) voi
 }
 
 sync fn pop_last_segment(out: .* buf.Buf, seg_start: usize, sep: u8) bool {
-    if (out.*.len <= seg_start) {
+    const cur_len: usize = buf.len(out);
+    if (cur_len <= seg_start) {
         return false;
     }
     // Check if the trailing segment is already ".."
-    var i: usize = out.*.len;
-    while ((i > seg_start) && (out.*.data[i - 1] != sep)) {
+    const data: [] const u8 = buf.as_slice(out);
+    var i: usize = cur_len;
+    while ((i > seg_start) && (data[i - 1] != sep)) {
         i -= 1;
     }
-    const seg_len: usize = out.*.len - i;
-    if ((seg_len == 2) && (out.*.data[i] == '.') && (out.*.data[i + 1] == '.')) {
+    const seg_len: usize = cur_len - i;
+    if ((seg_len == 2) && (data[i] == '.') && (data[i + 1] == '.')) {
         return false;
     }
     if (i > seg_start) {
-        out.*.len = i - 1;
+        buf.set_len(out, i - 1);
     } else {
-        out.*.len = seg_start;
+        buf.set_len(out, seg_start);
     }
     return true;
 }
@@ -294,7 +296,7 @@ sync fn normalize_into(flavor: Flavor, out: .* buf.Buf, p: str) void ! mem.Alloc
     const has_root_sep: bool = (root_len > 0) && is_sep(flavor, p[root_len - 1]);
 
     emit_normalized_prefix(flavor, out, p[0..root_len])!;
-    const seg_start: usize = out.*.len;
+    const seg_start: usize = buf.len(out);
 
     var i: usize = root_len;
     while (i < p.len) {
@@ -315,20 +317,20 @@ sync fn normalize_into(flavor: Flavor, out: .* buf.Buf, p: str) void ! mem.Alloc
             if (pop_last_segment(out, seg_start, sep)) {
                 // Popped a normal segment
             } else if (@not(has_root_sep)) {
-                if (out.*.len > seg_start) {
+                if (buf.len(out) > seg_start) {
                     buf.push_byte(out, sep)!;
                 }
                 buf.push(out, "..")!;
             }
         } else {
-            if (out.*.len > seg_start) {
+            if (buf.len(out) > seg_start) {
                 buf.push_byte(out, sep)!;
             }
             buf.push(out, seg)!;
         }
     }
 
-    if ((out.*.len == seg_start) && (root_len == 0)) {
+    if ((buf.len(out) == seg_start) && (root_len == 0)) {
         buf.push_byte(out, '.')!;
     }
     return .Ok;
@@ -337,9 +339,9 @@ sync fn normalize_into(flavor: Flavor, out: .* buf.Buf, p: str) void ! mem.Alloc
 // Returns the lexically normalized form of `p` in a newly allocated Buf.
 pub inline fn normalize_for(flavor: Flavor, alloc: mem.Allocator, p: str) buf.Buf ! mem.AllocError {
     var out: buf.Buf = buf.new(alloc);
-    errdefer { buf.deinit(out.&); }
+    errdefer { buf.deinit(move out); }
     normalize_into(flavor, out.&, p)!;
-    return .Ok(out);
+    return .Ok(move out);
 }
 
 pub inline fn normalize_posix(alloc: mem.Allocator, p: str) buf.Buf ! mem.AllocError {
@@ -363,7 +365,7 @@ pub inline fn join_for(flavor: Flavor, alloc: mem.Allocator, a: str, b: str) buf
         return normalize_for(flavor, alloc, a);
     }
     var tmp: buf.Buf = buf.new(alloc);
-    defer { buf.deinit(tmp.&); }
+    defer { buf.deinit(move tmp); }
     buf.push(tmp.&, a)!;
     if (@not(is_sep(flavor, a[a.len - 1]))) {
         buf.push_byte(tmp.&, flavor_sep(flavor))!;
@@ -438,9 +440,9 @@ pub sync fn relative_for(flavor: Flavor, alloc: mem.Allocator, base: str, target
         return .InvalidPath;
     }
     var nb: buf.Buf = buf.new(alloc);
-    defer { buf.deinit(nb.&); }
+    defer { buf.deinit(move nb); }
     var nt: buf.Buf = buf.new(alloc);
-    defer { buf.deinit(nt.&); }
+    defer { buf.deinit(move nt); }
 
     normalize_into(flavor, nb.&, base)!;
     normalize_into(flavor, nt.&, target)!;
@@ -478,7 +480,7 @@ pub sync fn relative_for(flavor: Flavor, alloc: mem.Allocator, base: str, target
     }
 
     var out: buf.Buf = buf.new(alloc);
-    errdefer { buf.deinit(out.&); }
+    errdefer { buf.deinit(move out); }
 
     // Emit ".." for each remaining segment in `base`.
     var bi: usize = b_pos;
@@ -490,7 +492,7 @@ pub sync fn relative_for(flavor: Flavor, alloc: mem.Allocator, base: str, target
         if (str_mod.eql(b_seg, "..")) {
             return .DifferentRoots;
         }
-        if (out.len > 0) {
+        if (buf.len(out.&) > 0) {
             buf.push_byte(out.&, sep)!;
         }
         buf.push(out.&, "..")!;
@@ -504,17 +506,17 @@ pub sync fn relative_for(flavor: Flavor, alloc: mem.Allocator, base: str, target
         if (@not(t_ok)) {
             break;
         }
-        if (out.len > 0) {
+        if (buf.len(out.&) > 0) {
             buf.push_byte(out.&, sep)!;
         }
         buf.push(out.&, t_seg)!;
         ti = t_next;
     }
 
-    if (out.len == 0) {
+    if (buf.len(out.&) == 0) {
         buf.push_byte(out.&, '.')!;
     }
-    return .Ok(out);
+    return .Ok(move out);
 }
 
 pub inline fn relative_posix(alloc: mem.Allocator, base: str, target: str) buf.Buf ! PathError {
